@@ -388,5 +388,160 @@
       "status": "unavailable",
       "error": "torch.compile/warmup failed: InductorError: InvalidCxxCompiler: No working C++ compiler found in torch._inductor.config.cpp.cxx: (None, 'g++')\n\nSet TORCHDYNAMO_VERBOSE=1 for the full Dynamo stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n"
     }
+  },
+  "v0_3_0_gemm_microbench": {
+    "date_utc": "2026-12-28T12:22:32Z",
+    "hardware": {
+      "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+      "logical_cpus": 4,
+      "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+    },
+    "threads": 4,
+    "trials": 7,
+    "loadavg_1min_start": 4.29,
+    "loadavg_1min_end": 6.19,
+    "c_compiler": "zig",
+    "flags": "-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread -lm",
+    "v020_commit": "68bcfa81f4569729433643c18b73db2df8065d28",
+    "source": "benchmarks/gemm_microbench.krn",
+    "method": "Kerna configs run interleaved per trial; headline = min ms/op over trials (peak throughput), medians also recorded. PyTorch helper runs its own interleaved trials.",
+    "rows": [
+      {
+        "size": 64,
+        "reps": 300,
+        "v020_runtime": {
+          "f32_ms_per_op": 0.012602766666666666,
+          "f32_gflops": 41.60102411375281,
+          "int8_ms_per_op": 0.010650199999999999,
+          "int8_gops": 49.227995718390275
+        },
+        "v030_scalar": {
+          "f32_ms_per_op": 0.012479433333333333,
+          "f32_gflops": 42.012164013857465,
+          "int8_ms_per_op": 0.010657366666666668,
+          "int8_gops": 49.19489179628488
+        },
+        "v030_avx2": {
+          "f32_ms_per_op": 0.0046157,
+          "f32_gflops": 113.58797148861493,
+          "int8_ms_per_op": 0.007122229999999999,
+          "int8_gops": 73.61289933068717
+        },
+        "speedup_v020_to_v030_avx2_f32": 2.730412866231918,
+        "speedup_v020_to_v030_avx2_int8": 1.4953462609323203,
+        "pytorch_f32": {
+          "ms_per_op_min": 0.016663500000504428,
+          "gflops_min": 31.463258018071176
+        },
+        "pytorch_int8_int_mm": {
+          "ms_per_op_min": 0.008502600000307817,
+          "gops_min": 61.66207983217126
+        }
+      },
+      {
+        "size": 256,
+        "reps": 100,
+        "v020_runtime": {
+          "f32_ms_per_op": 0.18445138,
+          "f32_gflops": 181.91477884307508,
+          "int8_ms_per_op": 0.140684,
+          "int8_gops": 238.5092263512553
+        },
+        "v030_scalar": {
+          "f32_ms_per_op": 0.14518129,
+          "f32_gflops": 231.120910965869,
+          "int8_ms_per_op": 0.18358568000000003,
+          "int8_gops": 182.7725996929608
+        },
+        "v030_avx2": {
+          "f32_ms_per_op": 0.11225168999999999,
+          "f32_gflops": 298.92139708542476,
+          "int8_ms_per_op": 0.10745889,
+          "int8_gops": 312.25366277280546
+        },
+        "speedup_v020_to_v030_avx2_f32": 1.6431946815232805,
+        "speedup_v020_to_v030_avx2_int8": 1.3091890303352287,
+        "pytorch_f32": {
+          "ms_per_op_min": 0.14444508999986283,
+          "gflops_min": 232.29887564909174
+        },
+        "pytorch_int8_int_mm": {
+          "ms_per_op_min": 0.04294789999676141,
+          "gops_min": 781.2822513447747
+        }
+      },
+      {
+        "size": 512,
+        "reps": 30,
+        "v020_runtime": {
+          "f32_ms_per_op": 1.3423522333333333,
+          "f32_gflops": 199.97393331958799,
+          "int8_ms_per_op": 0.9637699333333334,
+          "int8_gops": 278.52648927486075
+        },
+        "v030_scalar": {
+          "f32_ms_per_op": 1.3323599,
+          "f32_gflops": 201.47368289904253,
+          "int8_ms_per_op": 1.1380019333333335,
+          "int8_gops": 235.88312825947742
+        },
+        "v030_avx2": {
+          "f32_ms_per_op": 0.9779513000000001,
+          "f32_gflops": 274.4875496356516,
+          "int8_ms_per_op": 0.8658243,
+          "int8_gops": 310.03456012957827
+        },
+        "speedup_v020_to_v030_avx2_f32": 1.372616645975452,
+        "speedup_v020_to_v030_avx2_int8": 1.1131241446253395,
+        "pytorch_f32": {
+          "ms_per_op_min": 1.412185900001835,
+          "gflops_min": 190.08507024439996
+        },
+        "pytorch_int8_int_mm": {
+          "ms_per_op_min": 0.08881129998978092,
+          "gops_min": 3022.537177486284
+        }
+      },
+      {
+        "size": 1024,
+        "reps": 8,
+        "v020_runtime": {
+          "f32_ms_per_op": 12.198940625,
+          "f32_gflops": 176.0385359691838,
+          "int8_ms_per_op": 7.2831145,
+          "int8_gops": 294.85787268619765
+        },
+        "v030_scalar": {
+          "f32_ms_per_op": 14.0523405,
+          "f32_gflops": 152.8203538762813,
+          "int8_ms_per_op": 6.993422125,
+          "int8_gops": 307.0719326841721
+        },
+        "v030_avx2": {
+          "f32_ms_per_op": 9.267541875,
+          "f32_gflops": 231.7209543765887,
+          "int8_ms_per_op": 4.804002125,
+          "int8_gops": 447.01971234036455
+        },
+        "speedup_v020_to_v030_avx2_f32": 1.3163081202694864,
+        "speedup_v020_to_v030_avx2_int8": 1.5160514734368482,
+        "pytorch_f32": {
+          "ms_per_op_min": 7.292309625029247,
+          "gflops_min": 294.4860762122929
+        },
+        "pytorch_int8_int_mm": {
+          "ms_per_op_min": 0.7370575000322788,
+          "gops_min": 2913.590388681959
+        }
+      }
+    ],
+    "parity_checksum": {
+      "max_abs_f32": 0.0,
+      "max_abs_int8": 0.0,
+      "max_rel_f32": 0.0,
+      "max_rel_int8": 0.0
+    },
+    "pytorch_version": "2.16.0+cpu",
+    "raw_file": "benchmarks/gemm_results_v030.json"
   }
 }

@@ -1,0 +1,203 @@
+{
+  "small": {
+    "n_seeds": 3,
+    "eval_ce_mean": 0.11781645693333333,
+    "eval_ce_std": 0.08400464527992414,
+    "eval_acc_mean": 0.9791666666666666,
+    "eval_acc_std": 0.019661027175184243,
+    "train_loss_last_mean": 0.14703206413333333,
+    "ms_per_step_mean": 0.07736052666666667,
+    "train_ms_mean": 11.604078999999999,
+    "grow_steps": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "grow_invariance_max_abs_max": 0.0,
+    "all_watchdog_ok": true,
+    "per_seed": [
+      {
+        "seed": 101,
+        "run_id": "N2N_small_s101",
+        "dir": "harness/runs/N2N_small_s101",
+        "eval_ce": 0.0215427838,
+        "eval_acc": 1.0,
+        "train_loss_last": 0.0227292534,
+        "train_ms": 10.417629,
+        "ms_per_step": 0.06945086,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      },
+      {
+        "seed": 202,
+        "run_id": "N2N_small_s202",
+        "dir": "harness/runs/N2N_small_s202",
+        "eval_ce": 0.176215619,
+        "eval_acc": 0.9609375,
+        "train_loss_last": 0.29479301,
+        "train_ms": 10.298679,
+        "ms_per_step": 0.06865786,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      },
+      {
+        "seed": 303,
+        "run_id": "N2N_small_s303",
+        "dir": "harness/runs/N2N_small_s303",
+        "eval_ce": 0.155690968,
+        "eval_acc": 0.9765625,
+        "train_loss_last": 0.123573929,
+        "train_ms": 14.095929,
+        "ms_per_step": 0.09397286,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      }
+    ]
+  },
+  "grown": {
+    "n_seeds": 3,
+    "eval_ce_mean": 0.10054401386666667,
+    "eval_ce_std": 0.06319171984025371,
+    "eval_acc_mean": 0.9869791666666666,
+    "eval_acc_std": 0.011933790872280834,
+    "train_loss_last_mean": 0.0942696413,
+    "ms_per_step_mean": 0.04723324,
+    "train_ms_mean": 7.084986,
+    "grow_steps": [
+      51.0,
+      51.0,
+      69.0
+    ],
+    "grow_invariance_max_abs_max": 1.1920929e-07,
+    "all_watchdog_ok": true,
+    "per_seed": [
+      {
+        "seed": 101,
+        "run_id": "N2N_grown_s101",
+        "dir": "harness/runs/N2N_grown_s101",
+        "eval_ce": 0.0280483756,
+        "eval_acc": 1.0,
+        "train_loss_last": 0.0245771762,
+        "train_ms": 6.985459,
+        "ms_per_step": 0.0465697266667,
+        "watchdog_bad": 0.0,
+        "grew": 1.0,
+        "grow_step": 51.0,
+        "grow_invariance_max_abs": 1.1920929e-07
+      },
+      {
+        "seed": 202,
+        "run_id": "N2N_grown_s202",
+        "dir": "harness/runs/N2N_grown_s202",
+        "eval_ce": 0.129616857,
+        "eval_acc": 0.984375,
+        "train_loss_last": 0.196938887,
+        "train_ms": 7.35704,
+        "ms_per_step": 0.0490469333333,
+        "watchdog_bad": 0.0,
+        "grew": 1.0,
+        "grow_step": 51.0,
+        "grow_invariance_max_abs": 1.1920929e-07
+      },
+      {
+        "seed": 303,
+        "run_id": "N2N_grown_s303",
+        "dir": "harness/runs/N2N_grown_s303",
+        "eval_ce": 0.143966809,
+        "eval_acc": 0.9765625,
+        "train_loss_last": 0.0612928607,
+        "train_ms": 6.912459,
+        "ms_per_step": 0.04608306,
+        "watchdog_bad": 0.0,
+        "grew": 1.0,
+        "grow_step": 69.0,
+        "grow_invariance_max_abs": 1.1920929e-07
+      }
+    ]
+  },
+  "large": {
+    "n_seeds": 3,
+    "eval_ce_mean": 0.15123387933333335,
+    "eval_ce_std": 0.03479615633928323,
+    "eval_acc_mean": 0.9765625,
+    "eval_acc_std": 0.0,
+    "train_loss_last_mean": 0.1924176663,
+    "ms_per_step_mean": 0.07080034888886667,
+    "train_ms_mean": 10.620052333333334,
+    "grow_steps": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "grow_invariance_max_abs_max": 0.0,
+    "all_watchdog_ok": true,
+    "per_seed": [
+      {
+        "seed": 101,
+        "run_id": "N2N_large_s101",
+        "dir": "harness/runs/N2N_large_s101",
+        "eval_ce": 0.113841869,
+        "eval_acc": 0.9765625,
+        "train_loss_last": 0.124264464,
+        "train_ms": 7.298229,
+        "ms_per_step": 0.04865486,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      },
+      {
+        "seed": 202,
+        "run_id": "N2N_large_s202",
+        "dir": "harness/runs/N2N_large_s202",
+        "eval_ce": 0.157196045,
+        "eval_acc": 0.9765625,
+        "train_loss_last": 0.0833742619,
+        "train_ms": 13.342469,
+        "ms_per_step": 0.0889497933333,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      },
+      {
+        "seed": 303,
+        "run_id": "N2N_large_s303",
+        "dir": "harness/runs/N2N_large_s303",
+        "eval_ce": 0.182663724,
+        "eval_acc": 0.9765625,
+        "train_loss_last": 0.369614273,
+        "train_ms": 11.219459,
+        "ms_per_step": 0.0747963933333,
+        "watchdog_bad": 0.0,
+        "grew": 0.0,
+        "grow_step": 0.0,
+        "grow_invariance_max_abs": 0.0
+      }
+    ]
+  },
+  "config": {
+    "steps": 150,
+    "grow_thr": 1.6,
+    "lr": 0.006,
+    "h_small": 32,
+    "h_large": 64,
+    "engram_rows": 512,
+    "engram_heads": 4,
+    "seeds": [
+      101,
+      202,
+      303
+    ],
+    "symmetry_noise": 0.002,
+    "params_active_small": 8208,
+    "params_active_large": 11280,
+    "note": "Static-Small trains H=32 for 150 steps. Self-Grown trains H=32 until the first step where train loss < grow_thr, applies runtime net2net_grow_swiglu (H=32 -> 64, output-preserving), then continues training the wide model for the remaining steps (shared weights keep the global Adam step; new wide MLP weights use a fresh step counter). Static-Large trains H=64 from step 1. All three use identical init seeds for the shared weights."
+  }
+}

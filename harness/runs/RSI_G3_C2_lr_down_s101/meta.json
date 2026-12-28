@@ -1,0 +1,56 @@
+{
+  "run_id": "RSI_G3_C2_lr_down_s101",
+  "arm": "RSI_G3_C2_lr_down",
+  "config": {
+    "k": 1,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "title": "RSI gen3 cand2: lr 0.006 -> 0.003 (bounded [0.001, 0.05])",
+    "engram_rows": 1024,
+    "lr": 0.003
+  },
+  "seed": 101,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "16d6d8c7eace6041df37057530e821cbe0403da2202936703867e1b9cbea0073",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T12:22:10.912658+00:00",
+  "build_wall_s": 1.1430145119998087,
+  "run_wall_s": 0.03150465799990343,
+  "peak_rss_mb": 20.0625,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 491520,
+  "infer_macs_per_seq": 163840
+}

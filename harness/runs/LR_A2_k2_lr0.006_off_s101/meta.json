@@ -1,0 +1,56 @@
+{
+  "run_id": "LR_A2_k2_lr0.006_off_s101",
+  "arm": "LR_A2_k2_lr0.006_off",
+  "config": {
+    "k": 2,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "title": "A2_k2 lr=0.006 layerscale=None (A1 + looped shared core block x2 (stored-param parity))",
+    "lr": 0.006,
+    "layerscale": null
+  },
+  "seed": 101,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "fbf878f8145b067999e66774d8a895532f26cc68dc6c15f49f9258b705c55b81",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T12:20:25.135475+00:00",
+  "build_wall_s": 1.5355973079999785,
+  "run_wall_s": 0.02283634900004472,
+  "peak_rss_mb": 20.49609375,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 933888,
+  "infer_macs_per_seq": 311296
+}

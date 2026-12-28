@@ -1,0 +1,3 @@
+VERIFY_GRAD model_loss max_abs_err=6.426e-06 tol=1.000e-03 samples=256 worst_param=wq0 worst_idx=682 numeric=-0.0001862645 analytic=-0.0001926905 PASS
+ALL_GRAD_CHECKS_PASSED
+built: /workspace/projects/kerna/harness/runs/RSI_G0_parent_s101/verify.bin (307560 bytes) with /workspace/scratch/toolchain/zig-x86_64-linux-0.15.2/zig

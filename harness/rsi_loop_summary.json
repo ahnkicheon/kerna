@@ -1,0 +1,265 @@
+{
+  "date_utc": "2026-12-28T12:21:42Z",
+  "seeds": [
+    101,
+    202,
+    303
+  ],
+  "steps": 150,
+  "threads": 4,
+  "git_commit": "6b8553e57ec38aa664e5f9b3a294f734859f33c8",
+  "generations": [
+    {
+      "generation": 1,
+      "parent_id": "RSI_G0_parent",
+      "parent_primary_ce": 0.1325353321,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G1_C1_lr_up",
+          "mutation_type": "lr",
+          "mutation": {
+            "type": "lr",
+            "dir": "up"
+          },
+          "description": "lr 0.006 -> 0.012 (bounded [0.001, 0.05])",
+          "config": {
+            "k": 1,
+            "shared": true,
+            "eng": true,
+            "mlp": "gelu",
+            "q8": false,
+            "title": "RSI gen1 cand1: lr 0.006 -> 0.012 (bounded [0.001, 0.05])",
+            "lr": 0.012
+          },
+          "verdict": "REJECT",
+          "reason": "held-out CE 0.3410 vs parent 0.1325 (gain -0.2085 nats, -2.00 paired \u03c3), acc -3.9pp: below the pre-registered 0.02 nats / 2\u03c3 / +2pp keep gate.",
+          "primary_ce": 0.3410004926666667,
+          "primary_acc": 0.9270833333333334,
+          "delta_ce_vs_parent": 0.20846516056666667,
+          "delta_sigma_vs_parent": 2.0019946771945785,
+          "saved_flops_pct": 0.0,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 6.426e-06,
+            "wall_s": 1.2746872540001277
+          },
+          "early_exit": null
+        },
+        {
+          "candidate_id": "RSI_G1_C2_table_up",
+          "mutation_type": "engram_table_rows",
+          "mutation": {
+            "type": "engram_table_rows",
+            "dir": "up"
+          },
+          "description": "Engram table rows 512 -> 1024 (inactive host RAM, bounded [64, 4096])",
+          "config": {
+            "k": 1,
+            "shared": true,
+            "eng": true,
+            "mlp": "gelu",
+            "q8": false,
+            "title": "RSI gen1 cand2: Engram table rows 512 -> 1024 (inactive host RAM, bounded [64, 4096])",
+            "engram_rows": 1024
+          },
+          "verdict": "ADOPT",
+          "reason": "ADOPT via accuracy gate: acc +2.9pp >= +2pp (CE gain +0.0701 nats, 0.7 paired \u03c3 below CE gate) vs parent RSI_G0_parent (parent CE 0.1325 \u2192 candidate CE 0.0625, acc 96.6% \u2192 99.5%); verify-grad PASS (max err 6.13e-06).",
+          "primary_ce": 0.0624679315,
+          "primary_acc": 0.9947916666666666,
+          "delta_ce_vs_parent": -0.0700674006,
+          "delta_sigma_vs_parent": -0.6938962008583375,
+          "saved_flops_pct": 0.0,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 6.134e-06,
+            "wall_s": 1.2145979480001188
+          },
+          "early_exit": null
+        }
+      ],
+      "winner": "RSI_G1_C2_table_up"
+    },
+    {
+      "generation": 2,
+      "parent_id": "RSI_G1_C2_table_up",
+      "parent_primary_ce": 0.0624679315,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G2_C1_swiglu_width",
+          "mutation_type": "swiglu_width",
+          "mutation": {
+            "type": "swiglu_width",
+            "mode": "gelu_to_swiglu_iso"
+          },
+          "description": "GELU MLP hidden 64 (4096 FFN params) -> SwiGLU hidden 42 (4032 FFN params, iso-param)",
+          "config": {
+            "k": 1,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "title": "RSI gen2 cand1: GELU MLP hidden 64 (4096 FFN params) -> SwiGLU hidden 42 (4032 FFN params, iso-param)",
+            "engram_rows": 1024,
+            "swiglu_hidden": 42
+          },
+          "verdict": "REJECT",
+          "reason": "held-out CE 0.1878 vs parent 0.0625 (gain -0.1253 nats, -1.22 paired \u03c3), acc -4.4pp: below the pre-registered 0.02 nats / 2\u03c3 / +2pp keep gate.",
+          "primary_ce": 0.18780313436666665,
+          "primary_acc": 0.9505208333333334,
+          "delta_ce_vs_parent": 0.12533520286666666,
+          "delta_sigma_vs_parent": 1.2242751257228381,
+          "saved_flops_pct": 0.625,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 5.118e-06,
+            "wall_s": 1.351271909999923
+          },
+          "early_exit": null
+        },
+        {
+          "candidate_id": "RSI_G2_C2_heads_m2",
+          "mutation_type": "engram_heads",
+          "mutation": {
+            "type": "engram_heads",
+            "delta": -2
+          },
+          "description": "Engram heads 4 -> 2 (KERNA_ENGRAM_HEADS runtime knob, bounded [1, 4])",
+          "config": {
+            "k": 1,
+            "shared": true,
+            "eng": true,
+            "mlp": "gelu",
+            "q8": false,
+            "title": "RSI gen2 cand2: Engram heads 4 -> 2 (KERNA_ENGRAM_HEADS runtime knob, bounded [1, 4])",
+            "engram_rows": 1024,
+            "engram_heads": 2
+          },
+          "verdict": "REJECT",
+          "reason": "held-out CE 0.0295 vs parent 0.0625 (gain +0.0330 nats, 0.94 paired \u03c3), acc +0.3pp: below the pre-registered 0.02 nats / 2\u03c3 / +2pp keep gate.",
+          "primary_ce": 0.0294723933,
+          "primary_acc": 0.9973958333333334,
+          "delta_ce_vs_parent": -0.0329955382,
+          "delta_sigma_vs_parent": -0.9445846752266926,
+          "saved_flops_pct": 0.0,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 4.044e-06,
+            "wall_s": 1.2932267430001048
+          },
+          "early_exit": null
+        }
+      ],
+      "winner": null,
+      "note": "all proposals rejected; parent unchanged"
+    },
+    {
+      "generation": 3,
+      "parent_id": "RSI_G1_C2_table_up",
+      "parent_primary_ce": 0.0624679315,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G3_C1_early_exit_0p9",
+          "mutation_type": "early_exit_threshold",
+          "mutation": {
+            "type": "early_exit_threshold",
+            "threshold": 0.9
+          },
+          "description": "shared core k=1 -> k=2 + confidence-gated early exit (seq_conf >= 0.9 stops early)",
+          "config": {
+            "k": 2,
+            "shared": true,
+            "eng": true,
+            "mlp": "gelu",
+            "q8": false,
+            "title": "RSI gen3 cand1: shared core k=1 -> k=2 + confidence-gated early exit (seq_conf >= 0.9 stops early)",
+            "engram_rows": 1024,
+            "early_exit": [
+              0.9
+            ]
+          },
+          "verdict": "REJECT",
+          "reason": "early-exit candidate rejected: EE CE 0.3208 vs parent 0.0625 (\u0394 +0.2583 nats > +0.02 gate); saved 15.8% < 20% gate (avg layers 1.67/2).",
+          "primary_ce": 0.3208125146333333,
+          "primary_acc": 0.8932291666666666,
+          "delta_ce_vs_parent": 0.2583445831333333,
+          "delta_sigma_vs_parent": 0.5375779883518306,
+          "saved_flops_pct": 15.789474499999999,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 5.932e-06,
+            "wall_s": 1.454939803000343
+          },
+          "early_exit": {
+            "threshold": 0.9,
+            "ee_eval_ce_mean": 0.3208125146333333,
+            "ee_eval_ce_std": 0.4854070352780652,
+            "ee_eval_acc_mean": 0.8932291666666666,
+            "ee_avg_layers_mean": 1.6666666666666667,
+            "ee_saved_flops_pct_mean": 15.789474499999999,
+            "per_seed_ee_ce": {
+              "101": 0.0337220915,
+              "202": 0.0474592894,
+              "303": 0.881256163
+            }
+          }
+        },
+        {
+          "candidate_id": "RSI_G3_C2_lr_down",
+          "mutation_type": "lr",
+          "mutation": {
+            "type": "lr",
+            "dir": "down"
+          },
+          "description": "lr 0.006 -> 0.003 (bounded [0.001, 0.05])",
+          "config": {
+            "k": 1,
+            "shared": true,
+            "eng": true,
+            "mlp": "gelu",
+            "q8": false,
+            "title": "RSI gen3 cand2: lr 0.006 -> 0.003 (bounded [0.001, 0.05])",
+            "engram_rows": 1024,
+            "lr": 0.003
+          },
+          "verdict": "REJECT",
+          "reason": "held-out CE 0.2868 vs parent 0.0625 (gain -0.2244 nats, -1.13 paired \u03c3), acc -6.0pp: below the pre-registered 0.02 nats / 2\u03c3 / +2pp keep gate.",
+          "primary_ce": 0.2868244349333333,
+          "primary_acc": 0.9348958333333334,
+          "delta_ce_vs_parent": 0.22435650343333333,
+          "delta_sigma_vs_parent": 1.1286956386477305,
+          "saved_flops_pct": 0.0,
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 6.134e-06,
+            "wall_s": 1.2132001670001955
+          },
+          "early_exit": null
+        }
+      ],
+      "winner": null,
+      "note": "all proposals rejected; parent unchanged"
+    }
+  ],
+  "records": [
+    "RSI_G1_C1_lr_up",
+    "RSI_G1_C2_table_up",
+    "RSI_G2_C1_swiglu_width",
+    "RSI_G2_C2_heads_m2",
+    "RSI_G3_C1_early_exit_0p9",
+    "RSI_G3_C2_lr_down"
+  ],
+  "final_parent": {
+    "id": "RSI_G1_C2_table_up",
+    "config": {
+      "k": 1,
+      "shared": true,
+      "eng": true,
+      "mlp": "gelu",
+      "q8": false,
+      "title": "RSI gen1 cand2: Engram table rows 512 -> 1024 (inactive host RAM, bounded [64, 4096])",
+      "engram_rows": 1024
+    },
+    "primary_ce": 0.0624679315,
+    "primary_acc": 0.9947916666666666
+  }
+}

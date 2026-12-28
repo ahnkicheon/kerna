@@ -1,0 +1,78 @@
+{
+  "source": "examples/rsi_early_exit.krn",
+  "task": "prev_token_copy T=16 V=8, shared core k=4, SwiGLU H=42, Engram 64x16, 150 steps lr=0.004",
+  "eval_seeds": [
+    70001,
+    70002,
+    70003,
+    70004,
+    70005,
+    70006,
+    70007,
+    70008
+  ],
+  "train_ms": 44.686517,
+  "ms_per_step": 0.297910113333,
+  "full_eval_ce": 0.0392137915,
+  "full_eval_acc": 1.0,
+  "thresholds": [
+    {
+      "threshold": 0.0,
+      "eval_ce": 1.9040724,
+      "eval_acc": 0.3125,
+      "avg_layers": 1.0,
+      "saved_flops_pct": 72.9591827,
+      "delta_ce_vs_full": 1.8648586085
+    },
+    {
+      "threshold": 0.5,
+      "eval_ce": 0.149234474,
+      "eval_acc": 1.0,
+      "avg_layers": 2.625,
+      "saved_flops_pct": 33.4396248,
+      "delta_ce_vs_full": 0.11002068250000001
+    },
+    {
+      "threshold": 0.800000012,
+      "eval_ce": 0.0583485179,
+      "eval_acc": 1.0,
+      "avg_layers": 3.0,
+      "saved_flops_pct": 24.3197269,
+      "delta_ce_vs_full": 0.019134726400000003
+    },
+    {
+      "threshold": 0.899999976,
+      "eval_ce": 0.0559427105,
+      "eval_acc": 1.0,
+      "avg_layers": 3.125,
+      "saved_flops_pct": 21.2797604,
+      "delta_ce_vs_full": 0.016728919000000002
+    },
+    {
+      "threshold": 0.949999988,
+      "eval_ce": 0.0392137915,
+      "eval_acc": 1.0,
+      "avg_layers": 4.0,
+      "saved_flops_pct": 0.0,
+      "delta_ce_vs_full": 0.0
+    },
+    {
+      "threshold": 0.99000001,
+      "eval_ce": 0.0392137915,
+      "eval_acc": 1.0,
+      "avg_layers": 4.0,
+      "saved_flops_pct": 0.0,
+      "delta_ce_vs_full": 0.0
+    },
+    {
+      "threshold": 2.0,
+      "eval_ce": 0.0392137915,
+      "eval_acc": 1.0,
+      "avg_layers": 4.0,
+      "saved_flops_pct": 0.0,
+      "delta_ce_vs_full": 0.0
+    }
+  ],
+  "note": "Post-hoc confidence gate seq_conf = min_t max_v softmax(logits): the least confident token must exceed thr. thr=2.0 never exits early (4 layers). Training itself used all 4 layers (no early-exit aware training).",
+  "stdout": "TRAIN_LOSS_LAST=0.0436217263\nTRAIN_MS=44.686517\nMS_PER_STEP=0.297910113333\nWATCHDOG_BAD=0\nMAX_WEIGHT_ABS=0.563429117\nEE_0_THR=0\nEE_0_CE=1.9040724\nEE_0_ACC=0.3125\nEE_0_AVG_LAYERS=1\nEE_0_SAVED_PCT=72.9591827\nEE_1_THR=0.5\nEE_1_CE=0.149234474\nEE_1_ACC=1\nEE_1_AVG_LAYERS=2.625\nEE_1_SAVED_PCT=33.4396248\nEE_2_THR=0.800000012\nEE_2_CE=0.0583485179\nEE_2_ACC=1\nEE_2_AVG_LAYERS=3\nEE_2_SAVED_PCT=24.3197269\nEE_3_THR=0.899999976\nEE_3_CE=0.0559427105\nEE_3_ACC=1\nEE_3_AVG_LAYERS=3.125\nEE_3_SAVED_PCT=21.2797604\nEE_4_THR=0.949999988\nEE_4_CE=0.0392137915\nEE_4_ACC=1\nEE_4_AVG_LAYERS=4\nEE_4_SAVED_PCT=0\nEE_5_THR=0.99000001\nEE_5_CE=0.0392137915\nEE_5_ACC=1\nEE_5_AVG_LAYERS=4\nEE_5_SAVED_PCT=0\nEE_6_THR=2\nEE_6_CE=0.0392137915\nEE_6_ACC=1\nEE_6_AVG_LAYERS=4\nEE_6_SAVED_PCT=0\n"
+}

@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--torch-python", default=os.environ.get("TORCH_PYTHON"))
     ap.add_argument("--v020-commit", default=V020_COMMIT)
     ap.add_argument("--json-out", default=str(ROOT / "benchmarks" / "gemm_results_v030.json"))
+    ap.add_argument("--results-json", default=str(ROOT / "benchmarks" / "results.json"),
+                    help="also embed this GEMM table under key v0_3_0_gemm_microbench in results.json")
     args = ap.parse_args()
 
     cc = find_compiler(args.cc)
@@ -271,6 +273,39 @@ def main():
     })
     Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.json_out).write_text(json.dumps(results, indent=2), encoding="utf-8")
+    if args.results_json and Path(args.results_json).exists():
+        rj = json.loads(Path(args.results_json).read_text(encoding="utf-8"))
+        compact_rows = []
+        for r in rows:
+            cr = {
+                "size": r["size"], "reps": r["reps"],
+                "v020_runtime": {k: r["v020_runtime"][k] for k in
+                                 ("f32_ms_per_op", "f32_gflops", "int8_ms_per_op", "int8_gops")},
+                "v030_scalar": {k: r["v030_scalar"][k] for k in
+                                ("f32_ms_per_op", "f32_gflops", "int8_ms_per_op", "int8_gops")},
+                "v030_avx2": {k: r["v030_avx2"][k] for k in
+                              ("f32_ms_per_op", "f32_gflops", "int8_ms_per_op", "int8_gops")},
+                "speedup_v020_to_v030_avx2_f32": r["speedup_v020_to_v030_avx2_f32"],
+                "speedup_v020_to_v030_avx2_int8": r["speedup_v020_to_v030_avx2_int8"],
+            }
+            if r.get("pytorch_f32"):
+                cr["pytorch_f32"] = {"ms_per_op_min": r["pytorch_f32"].get("ms_per_op_min"),
+                                     "gflops_min": r["pytorch_f32"].get("gflops_min")}
+            if r.get("pytorch_int8_int_mm"):
+                cr["pytorch_int8_int_mm"] = {"ms_per_op_min": r["pytorch_int8_int_mm"].get("ms_per_op_min"),
+                                             "gops_min": r["pytorch_int8_int_mm"].get("gops_min")}
+            compact_rows.append(cr)
+        rj["v0_3_0_gemm_microbench"] = {
+            "date_utc": results["date_utc"], "hardware": results["hardware"], "threads": args.threads,
+            "trials": args.trials, "loadavg_1min_start": results["loadavg_1min_start"],
+            "loadavg_1min_end": results["loadavg_1min_end"],
+            "c_compiler": results["c_compiler"], "flags": results["flags"], "v020_commit": args.v020_commit,
+            "source": "benchmarks/gemm_microbench.krn", "method": results["method"],
+            "rows": compact_rows, "parity_checksum": parity, "pytorch_version": (torch_res or {}).get("torch_version"),
+            "raw_file": "benchmarks/gemm_results_v030.json",
+        }
+        Path(args.results_json).write_text(json.dumps(rj, indent=2), encoding="utf-8")
+        print(f"embedded v0_3_0_gemm_microbench into {args.results_json}")
 
     print("\n== GEMM f32 (min ms/op over trials, GFLOP/s) ==")
     print("| Size | v0.2.0 scalar ms | GFLOP/s | v0.3.0 AVX2 ms | GFLOP/s | Speedup vs v0.2.0 | PyTorch f32 ms | GFLOP/s | PyTorch / v0.3 AVX2 |")

@@ -1,17 +1,24 @@
-# Kerna Language Specification (v0.2.0)
+# Kerna Language Specification (v0.3.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.2.0, created with AI assistance. This document describes
+> Status: experimental v0.3.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
 > `engram_lookup`, `int8_quant_eval` / `int8_dequant`, general-purpose
 > `tensor_set` / `i2f`, numerical-watchdog helpers (`max_abs`, `tensor_finite`,
 > `isfinite`, `arena_peak`) and the compile-time `--print-mem-plan` report.
+>
+> v0.3.0 adds the Phase 3 RSI/runtime primitives: `tensor_copy`,
+> `net2net_grow_mlp`, `net2net_grow_swiglu`, `net2net_break_symmetry_mlp`,
+> `net2net_break_symmetry_swiglu`, `simd_available`, `simd_enabled`; AVX2+FMA
+> f32 and AVX2 INT8 GEMM microkernels with scalar fallback (`KERNA_SIMD=0|scalar`);
+> a runtime Engram head count override (`KERNA_ENGRAM_HEADS=1..8`, default 4);
+> and adaptive early-exit written in Kerna via `tensor_copy` + `break`.
 
 ## 1. Source model
 
@@ -135,6 +142,24 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `tensor_finite(t)` | bool | bit-level NaN/Inf check of all elements (`-ffast-math` safe) |
 | `isfinite(x: f32)` | bool | bit-level NaN/Inf check of a scalar |
 | `arena_peak()` | i64 | runtime arena high-water mark in bytes (validates `--print-mem-plan`) |
+
+#### v0.3.0 builtins (Phase 3 RSI / SIMD runtime helpers)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `tensor_copy(dst, src)` | void | copy an equal-shape tensor's elements in place (used to carry a hidden state across loop iterations whose arena allocations are reclaimed); compile-time shape equality check |
+| `net2net_grow_mlp(w1, w2, w1_wide, w2_wide)` | void | Net2Net function-preserving width growth `H -> 2H`: `w1 [D,H] -> [D,2H]` (each hidden column duplicated), `w2 [H,D] -> [2H,D]` (each row duplicated and halved). Forward output preserved exactly (0.5y+0.5y=y) up to f32 rounding; shape mismatch is a compile-time error |
+| `net2net_grow_swiglu(wg, wu, w2, wg_wide, wu_wide, w2_wide)` | void | SwiGLU variant of the same operator: `wg/wu [D,H] -> [D,2H]`, `w2 [H,D] -> [2H,D]` |
+| `net2net_break_symmetry_mlp(w1_wide, scale: f32, seed: i32)` | void | adds deterministic xorshift noise in `[-scale, +scale]` to the duplicated (second-half) columns of a wide MLP `w1` so the copies can specialise during training (Net2WiderNet-style symmetry breaking; apply after measuring growth invariance) |
+| `net2net_break_symmetry_swiglu(wg_wide, wu_wide, scale: f32, seed: i32)` | void | same for both wide SwiGLU gate/up matrices |
+| `simd_available()` | bool | true when the binary was compiled with `__AVX2__` and `__FMA__` (and not `KERNA_NO_SIMD`) |
+| `simd_enabled()` | bool | true when the AVX2 path will actually be used at runtime (false if `KERNA_SIMD=0|scalar|off`) |
+
+Runtime environment knobs (v0.3.0):
+
+- `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar kernels inside an AVX2 binary
+  (used for in-process A/B parity and benchmark comparison).
+- `KERNA_ENGRAM_HEADS=1..8` overrides the Engram hash head count (default 4).
 
 User functions cannot overload builtin names.
 
@@ -275,22 +300,31 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 
 ## 7. Execution backends
 
-### Tested: portable C11 + pthread work-sharing pool + SIMD-friendly kernels
+### Tested: portable C11 + pthread work-sharing pool + AVX2/FMA microkernels
 
 - `kernac` emits a single C11 file and compiles with
   `-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread -lm`
   (unless `--no-native` / `--no-fast-math`).
-- Matmul uses row-wise outer-product loops (contiguous `B` rows and `C` rows) so
-  the compiler auto-vectorizes with AVX2/AVX-512; transpose-gradient-A uses dot
-  products over contiguous rows; transpose-gradient-B accumulates row-wise.
+- **f32 matmul (v0.3.0):** when compiled with AVX2+FMA (`-march=native` on an AVX2
+  host) the runtime calls a cache-blocked, register-tiled 8-row x 8-column
+  microkernel (`KERNA_GEMM_KC=128`; 8 ymm accumulators, packed A panel,
+  `_mm256_fmadd_ps`, software prefetch). Non-multiple-of-8 row/column tails and the
+  `KERNA_SIMD=scalar` path use the exact v0.2.0 scalar outer-product row kernel.
+  ABI: both paths agree within `<1e-4` (in practice identical to printed precision
+  on the test shapes).
+- **INT8 W8A8 (v0.3.0):** the AVX2 path widens signed int8 x int8 to 16-bit
+  (`_mm256_cvtepi8_epi16`) and accumulates pairwise products with
+  `_mm256_madd_epi16` into int32 lanes for 8 output columns at once, followed by a
+  horizontal reduction; the int32 sums are bit-exact with the scalar path, so
+  dequantized outputs are identical. Requires `__AVX2__` (FMA not needed).
 - Parallelism: a persistent pthread pool splits rows across `KERNA_THREADS` (default
   = online CPUs). Operations parallelize only when estimated work
   `rows*cols*inner >= KERNA_PAR_MIN_WORK` (default 2,000,000 MACs for matmul; small
   ops stay single-threaded to avoid synchronization overhead). The authoring
   container had no system `omp.h`, so the built-in pthread pool is the tested
   work-sharing implementation; the generated code has no OpenMP dependency.
-- Auto-vectorization is compiler-dependent; no hand-written AVX/AVX-512 intrinsics
-  and no CBLAS/OpenBLAS/MKL linkage are used.
+- No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
+  intrinsics in `runtime/kerna.h`.
 
 ### Experimental, untested on GPU: `--backend cuda`
 
@@ -302,7 +336,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.2.0
+## 8. Limits of v0.3.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -311,12 +345,18 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   `rope(x, period)` supports the `[B*H*T, d]` head-batched layout on rank 2.)
 - `@grad` functions are straight-line SSA; no differentiable control flow. The
   shared-core looped block is unrolled in source (same weight variables reused
-  k times), so k is a compile-time constant.
+  k times), so k is a compile-time constant. Adaptive early-exit is an inference
+  loop (`for it ... { ... if conf >= thr { break; } tensor_copy(...) }`) written
+  in Kerna, not a differentiable halting unit.
+- Net2Net growth in the runtime is **width-doubling only** (`H -> 2H`) for an MLP
+  or SwiGLU FFN pair; no depth growth, no cross-layer cell surgery.
 - `mse_loss`/`cross_entropy` produce `[1]`; no reduction axes.
 - `int8_quant_eval` covers matrix multiplications only (not SwiGLU); no int8
   KV cache; KL divergence is not computed by the runtime.
-- No KV-cache primitive or GQA/sliding-window attention builtin in v0.2.0.
+- No KV-cache primitive or GQA/sliding-window attention builtin in v0.3.0.
 - The CPU backend is optimized for small/medium MLP/Transformer-block shapes; no
   claim is made that it beats MKL/PyTorch for large GEMMs, GPU workloads, or full
-  LLM training.
+  LLM training. PyTorch `torch._int_mm` (oneDNN int8 GEMM) is still 6-15x faster
+  than Kerna's W8A8 `int8_quant_eval` at 256-1024 because Kerna's kernel re-reads
+  the weight matrix once per activation row and also quantizes activations.
 - Compiler diagnostics are single-error (first error aborts compilation).
