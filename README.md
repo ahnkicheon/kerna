@@ -19,6 +19,22 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v0.4.0 (Phase 4)** replaces the GEMM core with a **packed-B cache-blocked
+> AVX-512 f32 GEMM** (8×32 FMA microkernel, cooperative B-panel packing +
+> blocking barrier, AVX2 fallback) and an **AVX-512 VNNI INT8 W8A8 GEMM**
+> (pre-packed VNNI weights cached per weight matrix, `_mm512_dpbusd_epi32`,
+> vectorized activation quantization, exact int32 parity), adds the raw
+> pre-quantized **`int8_gemm_raw`** builtin (apples-to-apples vs
+> `torch._int_mm`) + `simd_level()`, unifies our v0.3.0 winners into the
+> **Kerna-Arch v4 champion** (`examples/kerna_arch_v4.krn`: Engram + looped
+> shared core k=4 + LayerScale(0.1) + SwiGLU + multi-exit supervision +
+> confidence-gated early exit) tested on a **harder induction / lookahead-copy
+> task** (`mix_induction`, 5 seeds), and runs **RSI generations 4–6**
+> (`harness/rsi_loop_v4.py`) with an upgraded **>1σ screen → automatic 5-seed
+> confirmation** acceptance rule. See
+> [v0.4.0 results](#v040--phase-4-avx-512vnni-gemm--unified-champion--rsi-gen-46-cpu-s0-tiny)
+> for the honest wins AND losses.
+>
 > **v0.3.0 (Phase 3)** adds hand-written **AVX2+FMA f32 GEMM** and **AVX2 INT8
 > W8A8 GEMM** microkernels (scalar fallback + runtime `KERNA_SIMD` A/B switch),
 > **adaptive early-exit** inference (`examples/rsi_early_exit.krn`),
@@ -37,7 +53,7 @@ small/medium CPU training loops.
 > `harness/ledger.jsonl`). See
 > [v0.2.0 closed-loop results](#v020--phase-2-primitives--closed-loop-results-cpu-s0-tiny).
 >
-> Honest framing: Kerna v0.3.0 is still an experimental compiler/language, not a
+> Honest framing: Kerna v0.4.0 is still an experimental compiler/language, not a
 > mature replacement for PyTorch, JAX, Mojo, C++, or CUDA. "Beats PyTorch" below
 > refers **only** to the measured v0.1.0 CPU cold-start, RSS, and small/medium f32
 > training-loop cases on one machine — PyTorch is far broader and wins on large
@@ -55,14 +71,16 @@ small/medium CPU training loops.
 | AI-native tensor type | ✅ `Tensor<f32, [M,N]>` / `Tensor<f32, [N]>`, **compile-time shape checking** with `file:line:col` errors |
 | Tensor ops | ✅ `matmul`, `add`, `sub`, `mul` (+ broadcasting), `relu`, `gelu` (exact erf), `rmsnorm`, `softmax`, `transpose`, `scale`, `mse_loss`, `cross_entropy` (soft targets), `sgd`, `adamw`, `tensor_sum`, `tensor_at`, `tensor_set`, `i2f` |
 | v0.3.0 primitives | ✅ AVX2+FMA f32 GEMM (8×8 register tile, KC=128 blocking, scalar tail) and AVX2 INT8 W8A8 GEMM (`_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`), scalar fallback via `KERNA_SIMD=0|scalar`; `tensor_copy`, `net2net_grow_mlp`, `net2net_grow_swiglu`, `net2net_break_symmetry_mlp/swiglu`, `simd_available`, `simd_enabled`; runtime `KERNA_ENGRAM_HEADS=1..8` |
+| v0.4.0 primitives | ✅ **AVX-512 packed-B f32 GEMM** (MR=8 × NR=32 FMA microkernel, MC=64/NC=128/KC=256 blocking, cooperative B-panel packing + condvar barrier, masked edge kernel, AVX2 8×8 fallback below 65,536 MACs), **AVX-512 VNNI INT8 W8A8** (VNNI packed weights cached once per weight + `−128·Σw` bias correction + AVX-512 activation quantization; AVX2/scalar fallbacks), `int8_gemm_raw(x, w)` (raw pre-quantized INT8 GEMM), `simd_level()` (0 / 2 / 512) |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
 | RSI loop & experiments (v0.3.0) | ✅ `harness/rsi_loop.py` (3-generation propose → build → `--verify-grad` → train/eval → keep/reject loop, logs `parent_id`, `mutation_type`, `budget_flops`, `saved_flops_pct`, `verdict`, `git_commit`); `harness/rsi_experiments.py` (early-exit, Net2Net self-growth, LR sweep + LayerScale) |
+| Champion + RSI v4 (v0.4.0) | ✅ `examples/kerna_arch_v4.krn` (Engram + looped k=4 + LayerScale(0.1) + SwiGLU + multi-exit supervision + early exit) on the harder `mix_induction` task; `harness/arch_v4.py` (6-arm × 5-seed ablation → `harness/arch_v4_results.json`); `harness/rsi_loop_v4.py` (gens 4–6, >1σ screen → automatic 5-seed confirmation) |
 | Static reverse-mode autodiff | ✅ `@grad(...)` functions compiled to straight-line C11 forward + fused reverse kernels; **zero runtime tape**; generated `<fn>_grad` returns `g.loss` and `g.d_<param>` |
 | Arena memory | ✅ bump allocator, 64-byte alignment, `arena { }` + automatic per-loop-body mark/restore, **no `malloc`/`free` in the hot training loop** |
 | Gradient verifier | ✅ `kernac verify-grad` emits/runs finite-difference checks automatically (`eps=1e-3`, tolerance `1e-3`) |
-| CPU backend (tested) | ✅ portable C11 + persistent pthread pool + AVX2/FMA f32 & INT8 microkernels (v0.3.0) with exact scalar fallback; `-march=native -ffast-math` |
+| CPU backend (tested) | ✅ portable C11 + persistent pthread pool + AVX-512 packed-B f32 & AVX-512 VNNI INT8 microkernels (v0.4.0) with AVX2 and exact scalar fallbacks; `-march=native -ffast-math` |
 | CUDA backend (experimental) | ⚠️ `--backend cuda` emits a self-contained `.cu` kernel library + GPU self-test; **not compiled/run on a GPU by the author yet**; no full GPU autodiff lowering |
 | PyTorch parity | ✅ identical seed/init/architecture MLP for 20 AdamW steps; max loss diff `4.84e-8`, max gradient-sum diff `5.96e-8` |
 | Kaggle runner | ⚠️ `benchmarks/kaggle_t4_test.ipynb` + `benchmarks/kaggle_run.sh` are provided for a real T4 x2 / TPU v5e-8 run; **not yet executed on Kaggle by the author** |
@@ -135,6 +153,12 @@ python3 harness/rsi_loop.py --seeds 101,202,303 --steps 150 --threads 4   # appe
 # AVX2 vs v0.2.0 scalar vs PyTorch GEMM microbenchmark (needs a torch python for the PyTorch columns)
 TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v030.py --threads 4 --trials 7
 
+# 6d) v0.4.0: AVX-512/VNNI GEMM bench, unified champion ablation on the harder task, RSI gen 4-6
+./kernac build examples/kerna_arch_v4.krn -o build/kerna_arch_v4 && KERNA_THREADS=4 ./build/kerna_arch_v4
+python3 harness/arch_v4.py --steps 1200 --threads 4 --emit-example   # 6 arms x 5 seeds -> arch_v4_results.json
+python3 harness/rsi_loop_v4.py --steps 600 --threads 4                # gens 4-6 -> ledger.jsonl
+TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v040.py --threads 4 --trials 7
+
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
 nvcc -O2 -arch=native build/kerna_block.cu -o build/kerna_cuda_selftest
@@ -150,19 +174,23 @@ These are the actual results from this repository's test suite on the authoring
 machine (Linux x86_64, AMD EPYC 9R14, 4 logical CPUs visible, AVX2/AVX-512,
 4 GB RAM; Zig 0.15.2 `zig cc`; PyTorch `2.16.0+cpu`; `threads=4`).
 
-**v0.3.0 suite summary (`ALL_TESTS_PASSED`):** general-purpose runtime PASS,
+**v0.4.0 suite summary (`ALL_TESTS_PASSED`):** general-purpose runtime PASS,
 compile-fail **15/15 PASS** (8 v0.1 + 5 v0.2 + 2 v0.3 shape tests),
-finite-difference gradient verification PASS on **7 fixtures / 18 `@grad`
-functions** (worst new-op error **7.148e-06**; v0.3 examples `6.110e-06` and
-`3.971e-06`), `test_ops_v2.krn` **23/23** independent checks, `test_v3_ops.krn`
-**8/8** v0.3 checks (AVX2 vs scalar f32 max abs diff **0.0**, INT8 max abs diff
-**0.0**, Net2Net growth invariance **2.98e-08** < 1e-5), static `--print-mem-plan`
-peak equals runtime `arena_peak()` exactly (243,584 B on
-`examples/kerna_arch_v2.krn`), PyTorch parity PASS for both v0.1 MLP trajectory
-(`4.841e-08`) and v0.2 primitives (max abs diff `6.0e-08`).
+finite-difference gradient verification PASS on **8 fixtures / 19 `@grad`
+functions** (v0.4 champion example `examples/kerna_arch_v4.krn` **6.02e-06**;
+worst overall `tests/grad_ops.krn` `3.026e-05`), `test_ops_v2.krn` **23/23**
+independent checks, `test_v3_ops.krn` **8/8** v0.3 checks, **`test_v4_ops.krn`
+5/5** v0.4 checks (42 parity keys: f32 packed-B, W8A8 VNNI and raw INT8 max abs
+diff **0.0 / 0.0 / 0.0** vs scalar, `simd_level` 0 vs 512), static
+`--print-mem-plan` peak equals runtime `arena_peak()` exactly (243,584 B on
+`examples/kerna_arch_v2.krn`), `examples/kerna_arch_v4.krn` runtime check PASS
+(eval acc 96.1%, CE 0.129, watchdog_bad 0, early-exit thresholds emitted),
+PyTorch parity PASS for both v0.1 MLP trajectory (`4.841e-08`) and v0.2
+primitives (max abs diff `6.0e-08`).
 
-(v0.2.0 suite at the time: 13/13 compile-fail, 5 fixtures / 15 `@grad` functions,
-23/23 `test_ops_v2.krn`.)
+(v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
+23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
+5 fixtures / 15 `@grad` functions.)
 
 ### 1. General-purpose runtime — PASS
 
@@ -208,7 +236,7 @@ branch-ok
 All fifteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
 with exact file:line:col locations.
 
-### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (7 fixtures / 18 @grad functions)
+### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (8 fixtures / 19 @grad functions)
 
 | Fixture | `@grad` functions | Max absolute finite-difference error |
 |---|---:|---:|
@@ -219,6 +247,7 @@ with exact file:line:col locations.
 | `examples/kerna_arch_v2.krn` (looped core + SwiGLU + RoPE + Engram) | 1 | **5.511e-06** |
 | `examples/rsi_early_exit.krn` (v0.3 shared core ×4 + SwiGLU + RoPE + Engram) | 1 | **6.110e-06** |
 | `examples/rsi_self_grow.krn` (v0.3 Net2Net example: small + wide `@grad`) | 2 | **3.971e-06** |
+| `examples/kerna_arch_v4.krn` (v0.4 champion: loop k=4 + LayerScale + multi-exit aux CE) | 1 | **6.020e-06** |
 | `benchmarks/mlp_b64.krn` | 1 | 4.032e-07 |
 | `benchmarks/block_b32_d256.krn` | 1 | 1.216e-06 |
 
@@ -296,6 +325,24 @@ Shapes deliberately include non-multiple-of-8 tails: `[17,35]@[35,42]`,
 | Net2Net SwiGLU growth `D=12, H=20→40` output invariance (max abs diff) | **2.98e-08** (tol 1e-5) |
 | Duplication invariants (copied cols equal, halved rows exact) | **0** |
 | `--verify-grad` on v0.3 examples | `rsi_early_exit.krn` 6.110e-06, `rsi_self_grow.krn` 3.971e-06 (2 fns) |
+
+### 6. v0.4.0 SIMD parity (`tests/test_v4_ops.krn`) + champion example — 5/5 PASS
+
+Builds `tests/test_v4_ops.krn` once and runs it twice in the same binary:
+`KERNA_SIMD=scalar` (v0.2.0 scalar reference kernels) vs default (AVX-512
+packed-B f32 + AVX-512 VNNI INT8 on this host; `SIMD_LEVEL` = 0 vs 512).
+Fixtures deliberately reach the packed path (`>= 65,536` MACs) and include
+row / K / column tails: `64×64×64`, `37×83×131` (K=83 not a multiple of 4 or 16,
+N tail 3), `130×70×100` (M = 2·64+2), `128×256×256` (multi-thread pool path).
+
+| Check | Result |
+|---|---|
+| `simd_level()` / `simd_enabled()` | `0`/`false` (scalar) vs `512`/`true` (AVX-512 build) |
+| f32 f32 packed-B vs scalar max abs diff (42 parity keys) | **0.0** (tol 1e-4) |
+| INT8 W8A8 (`int8_quant_eval`) VNNI vs scalar max abs diff | **0.0** (tol 1e-5) |
+| raw INT8 (`int8_gemm_raw`) vs scalar max abs diff | **0.0** |
+| `examples/kerna_arch_v4.krn` runtime | eval acc **96.1%**, CE **0.129**, `WATCHDOG_BAD=0`, EE saved 0 / 3.0 / 21.3% at thr 0.9 / 0.8 / 0.7 |
+| `--verify-grad` on `examples/kerna_arch_v4.krn` (multi-exit loss) | PASS, max abs err **6.02e-06** |
 
 ---
 
@@ -638,6 +685,238 @@ every proposal and kept the gen-1 parent unchanged. **Final parent:
 
 ---
 
+## v0.4.0 — Phase 4: AVX-512/VNNI GEMM + unified champion + RSI gen 4–6 (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + **AVX-512 VNNI**,
+zig 0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
+[`benchmarks/gemm_results_v040.json`](benchmarks/gemm_results_v040.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v0_4_0_gemm_microbench`),
+[`harness/arch_v4_results.json`](harness/arch_v4_results.json),
+[`harness/rsi_loop_v4_summary.json`](harness/rsi_loop_v4_summary.json), and the
+appended records in [`harness/ledger.jsonl`](harness/ledger.jsonl) /
+[`harness/ledger.md`](harness/ledger.md).
+
+### New primitives (v0.4.0)
+
+| Primitive | What it does | Verified |
+|---|---|---|
+| AVX-512 packed-B f32 GEMM | `C = A @ B` with **8×32 FMA microkernel** (2 zmm per row, 16 accumulators, `_mm512_fmadd_ps`), `MC=64 / NC=128 / KC=256` cache blocking. B is packed once per call into `[NC/32][KC][32]` panels **cooperatively by the pool threads** (one release/acquire condvar barrier per call), then each thread owns MC-row blocks and packs its own A block into `[MR=8][KC][8]` micro-panels. Masked edge kernel for `mr<8`/`ncol<32`; K accumulation stays sequential so results match the scalar reference to the last ulp. Shapes below 65,536 MACs use the v0.3.0 AVX2 8×8 path (no packing); scalar fallback via `KERNA_SIMD=0|scalar` | `test_v4_ops.krn`: f32 max abs diff **0.0** vs scalar (4 fixtures); microbench checksums identical to scalar at all sizes |
+| AVX-512 VNNI INT8 W8A8 | per-channel symmetric weight quantization **pre-packed once per weight matrix** into a VNNI layout (`[ceil(N/32)][Kp/4][32 cols × 4 k]`, cached in the Q8 slot) + per-column bias `vbias[j] = −128·Σ_k w[j,k]`. Activations are quantized to unsigned `u8 = s8 + 128` with an AVX-512 pass (`amax` → `sx=amax/127` → `round-half-away` → clamp → +128), then an **8×32 VNNI microkernel** (`_mm512_dpbusd_epi32`) accumulates int32 with the bias pre-loaded into the accumulator, so `Σ(s8+128)w − 128Σw = Σ s8·w` is **bit-exact** with the scalar signed-int8 reference; dequant uses the exact scalar expression order | `test_v4_ops.krn`: W8A8 max abs diff **0.0** vs scalar on all 4 fixtures; raw int32 sums exact |
+| `int8_gemm_raw(x, w)` | raw pre-quantized INT8 GEMM: `x` holds already-quantized signed int8 integers (as f32, −127..127) — **no activation amax pass, sx = 1**; same packed VNNI GEMM + per-channel dequant `(float)acc · scale[j]`. Apples-to-apples with `torch._int_mm` | raw max abs diff **0.0** vs scalar at every size, checksum rel diff **0.0** |
+| `simd_level()` | active kernel level: `0` scalar (or `KERNA_SIMD=scalar`), `2` AVX2+FMA, `512` AVX-512 packed-B (INT8 additionally VNNI when `__AVX512VNNI__` is compiled in) | printed by `test_v4_ops.krn` and the extended microbench |
+| hard task `mix_induction` + multi-exit loss | `harness/closed_loop.py` now also emits the `mix_induction` task (`make_batch`) and optional **multi-exit supervision** (`aux_loss_weights`: auxiliary cross-entropy at intermediate core exits, e.g. `{2: 0.2}` = after core iteration 3) | `verify-grad` PASS on the multi-exit champion model (`6.02e-06`) |
+
+### v0.3.0 vs v0.4.0 vs PyTorch 2.16.0+cpu (MKL/oneDNN) — honest interleaved GEMM
+
+Method: 9 interleaved round-robin trials per config; headline = **min ms/op**
+over trials (peak throughput), medians and every trial are in the JSON. Host
+was busy during measurement (`loadavg_1min` **4.46 → 6.01**, recorded in JSON),
+so absolute numbers are lower than an idle machine — compare columns within
+this table. Configs: `v0.3.0` = exact v0.3.0 `runtime/kerna.h` from commit
+`8308f89` compiled against the same emitted C; `v0.4.0` = new runtime, default
+paths (`simd_level=512`); `v0.4.0 scalar` = same binary with `KERNA_SIMD=scalar`.
+PyTorch (`torch 2.16.0+cpu`, 4 threads) ran its own 9 interleaved trials in the
+same period. `torch._int_mm` is a **raw int8×int8→int32 GEMM** (no activation
+quantization, no dequant scale); Kerna's **W8A8** column is the full
+`int8_quant_eval` (dynamic per-row activation quant + GEMM + dequant), while the
+**raw INT8** column (`int8_gemm_raw`) is the like-for-like comparison.
+
+**f32 matmul** (`2·N³` FLOPs per op):
+
+| Size | v0.3.0 AVX2 ms | GFLOP/s | v0.4.0 scalar ms | v0.4.0 AVX-512 ms | GFLOP/s | Speedup vs v0.3.0 | PyTorch f32 ms | GFLOP/s | PyTorch ms / v0.4 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0046 | 114.0 | 0.0124 | **0.0041** | **127.7** | 1.12× | 0.0128 | 40.8 | **3.13× (Kerna faster)** |
+| 256 | 0.1249 | 268.7 | 0.1508 | **0.0957** | **350.5** | 1.30× | 0.1490 | 225.3 | **1.56× (Kerna faster)** |
+| 512 | 0.9172 | 292.7 | 1.3258 | **0.4138** | **648.7** | **2.22×** | 0.9265 | 289.7 | **2.24× (Kerna faster)** |
+| 1024 | 9.2179 | 233.0 | 11.5733 | **2.8305** | **758.7** | **3.26×** | 6.8391 | 314.0 | **2.42× (Kerna faster)** |
+
+**INT8 — full W8A8 `int8_quant_eval` vs PyTorch `_int_mm` (raw, a handicap for Kerna)**:
+
+| Size | v0.3.0 ms | GOPS | v0.4.0 W8A8 ms | GOPS | Speedup vs v0.3.0 | cold pack ms (1st call) | PyTorch `_int_mm` ms | GOPS | PyTorch / v0.4 W8A8 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0071 | 74.3 | **0.0010** | **503.2** | **6.77×** | 0.013 | 0.0074 | 70.9 | **7.4× (Kerna faster)** |
+| 256 | 0.0988 | 339.5 | 0.0273 | 1229.3 | **3.62×** | 0.072 | 0.0177 | 1896.0 | 0.65× (PyTorch faster) |
+| 512 | 0.5117 | 524.6 | 0.1023 | **2624.3** | **5.00×** | 0.327 | 0.0946 | 2838.4 | 0.92× (PyTorch faster) |
+| 1024 | 4.5522 | 471.7 | 0.8242 | 2605.6 | **5.52×** | 1.240 | 0.6976 | 3078.5 | 0.85× (PyTorch faster) |
+
+**INT8 — raw pre-quantized `int8_gemm_raw` vs PyTorch `_int_mm` (like-for-like)**:
+
+| Size | v0.4.0 raw ms | GOPS | PyTorch `_int_mm` ms | GOPS | PyTorch ms / v0.4 raw ms |
+|---:|---:|---:|---:|---:|---:|
+| 64 | **0.0008** | **678.6** | 0.0074 | 70.9 | **9.58× (Kerna faster)** |
+| 256 | 0.0260 | 1289.3 | 0.0177 | **1896.0** | 0.68× (**PyTorch faster**) |
+| 512 | **0.0923** | **2908.5** | 0.0946 | 2838.4 | **1.02× (Kerna faster)** |
+| 1024 | **0.5981** | **3590.5** | 0.6976 | 3078.5 | **1.17× (Kerna faster)** |
+
+Checksum parity across Kerna builds: **f32 rel diff 0.0** and **raw INT8 rel
+diff 0.0** at every size; **W8A8 rel diff 0.0** at 64/256/512 and **2.85e-05**
+at 1024 (see honest notes). Element-wise parity vs scalar on the tail-shape
+fixtures is 0.0 in `tests/test_v4_ops.krn`.
+
+**Honest notes on the GEMM table:**
+
+- Real, reproducible wins: the packed-B AVX-512 f32 kernel is **1.12–3.26×**
+  faster than v0.3.0 (1.4–2.7× faster than PyTorch MKL f32 on these four sizes
+  in this window), and the VNNI W8A8 kernel is **3.6–6.8×** faster than v0.3.0
+  — from ~57× behind `torch._int_mm` at 1024 in v0.3.0 (0.15×) to **0.85×** for
+  full W8A8 and **1.17×** for raw INT8 (oneDNN still wins at 256: 0.68× raw).
+- **Medians tell a noisier story** (host load 4.5→6.0): e.g. at 1024 v0.4.0 f32
+  median is 7.30 ms vs PyTorch median 8.49 ms; W8A8 median 1.53 ms vs
+  `_int_mm` 1.42 ms; raw INT8 median 1.07 ms vs 1.42 ms. The min-of-9 headline
+  is the peak-throughput statistic (same convention as the v0.3.0 table).
+- **Cold pack cost** (one-time per weight matrix, first `int8_quant_eval` call):
+  0.013 / 0.072 / 0.327 / 1.240 ms for 64/256/512/1024 weights — amortized, it
+  is <1% of the timed W8A8 loop at 1024 (8 reps) and ~1.3% at 512 (30 reps);
+  weights are repacked only when a new weight tensor is first quantized.
+- The **W8A8 1024 checksum** differs from scalar by 2.85e-05 relative: an audit
+  of the element-wise dump shows **1 row of 1024** (row 725) quantizes one
+  activation element 1 LSB differently — the scalar reference loop is
+  auto-vectorized by clang and contracts `x·inv + 0.5` into an FMA for that one
+  element. All int32 dot products are exact (the `−128·Σw` bias trick is
+  integer-exact) and **raw INT8 parity is 0.0** at every size.
+- Small sizes (64) are dispatch/pack dominated in every implementation; the
+  Python-side timing includes `torch` Python call overhead, which is part of
+  why PyTorch f32 at 64 is 3× slower here.
+- This is not a claim to beat MKL/oneDNN generally: it is 4 vCPUs, AVX-512
+  VNNI, tiny-to-medium square GEMMs, shared host.
+
+### Unified champion architecture (`examples/kerna_arch_v4.krn`) on the harder task
+
+The v0.3.0 winners are combined into one model: **Engram**(1024×16 table) +
+**SwiGLU**(H=42) + **shared core looped k=4** + **LayerScale(γ init 0.1)** on the
+FFN residual branch + **RoPE** + **RMSNorm**, plus **multi-exit supervision**
+(auxiliary cross-entropy after core iteration 3, weight 0.2, main exit 1.0) and
+a **confidence-gated early exit** (`seq_conf = min_t max_v softmax ≥ thr`).
+
+Harder task `mix_induction` (T=16, V=8, full bidirectional attention): `x[0..7]`
+are 8 random tokens, `x[8..15] = x[0..7]` (the block repeats); targets are
+**distance-1 lookahead copy** `tgt[t] = x[t+1]` for `t<8` and **induction-head
+successor** `tgt[t] = x[t-7]` for `t≥8` (the token that followed the previous
+occurrence of the current token). No output can be read off the current token
+alone — the first half needs positional shift-1 attention, the second half needs
+a content match (q·k) to the earlier occurrence followed by a 1-position shift.
+
+5 seeds [101,202,303,404,505], 1200 AdamW steps, lr 0.006, 8 held-out eval
+sequences (seeds 70001..70008). `harness/arch_v4.py` → `arch_v4_results.json`.
+
+| Arm | Active params (+ Engram table) | Train MACs/step | Infer MACs/seq | Held-out CE (mean±std, 5 seeds) | Acc % |
+|---|---:|---:|---:|---:|---:|
+| `A0` plain (RMSNorm+RoPE+GELU MLP, k=1) | 8,704 | 466,944 | 155,648 | 0.4300 ± 0.1684 | 88.3 |
+| `A1` = A0 + Engram 1024×16 | 9,232 (+16,384 f32 = 64 KiB) | 491,520 | 163,840 | 0.3494 ± 0.2058 | 90.3 |
+| `V4_loop4_LS` champion core | 9,200 (+16,384) | 1,818,624 | 602,112 | **0.1281 ± 0.1095** | **96.4** |
+| `V4_loop4_LS_EE` = core + multi-exit aux (exit 3, w=0.2) + early exit | 9,200 (+16,384) | 1,818,624 (+4,096 aux coda MACs) | 602,112 (full) | **0.1218 ± 0.1103** | **96.7** |
+| `V4_loop4_LS_EE_strong` = core + aux exits 1,2,3 (w=0.1 each) | 9,200 (+16,384) | 1,818,624 (+12,288) | 602,112 (full) | 0.2385 ± 0.1393 | 94.7 |
+
+Paired (identical seeds): `A1 − A0` = **−0.0806 nats** (−1.30 paired σ), acc
++2.0pp; `V4_loop4_LS − A1` = **−0.2213 nats** (−1.15 σ), acc +6.1pp;
+`V4_loop4_LS − A0` = **−0.3019 nats** (−1.62 σ), acc +8.1pp. Per-seed CE for the
+champion: 0.0427 / 0.2885 / 0.0459 / 0.0679 / 0.1958 (one weak seed dominates
+the std — genuinely 5 seeds, not cherry-picked).
+
+**Early-exit threshold sweep** (same trained weights; `EE` = early-exit CE of
+the confidence-gated model, savings = inference MACs saved vs the full 4-block
+pass; effective MACs/seq = `infer_MACs · (1 − saved)`):
+
+| Arm | Gate thr | EE CE | ΔCE vs own full CE | Acc % | Avg layers (of 4) | MACs saved % | Effective MACs/seq |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `EE` (aux exit-3 w=0.2) | 0.9 | 0.1253 | +0.0034 | 96.7 | 3.45 | 13.4 | 521,574 |
+| `EE` (aux exit-3 w=0.2) | 0.8 | 0.1282 | +0.0063 | 96.7 | 3.35 | 15.8 | 506,931 |
+| `EE` (aux exit-3 w=0.2) | 0.7 | **0.1448** | +0.0229 | 96.9 | 2.85 | **28.0** | **433,715** |
+| `EE_noaux` (post-hoc gate) | 0.9 | 0.1290 | +0.0009 | 96.6 | 3.67 | 7.9 | 554,522 |
+| `EE_noaux` (post-hoc gate) | 0.8 | 0.1382 | +0.0100 | 96.6 | 3.42 | 14.0 | 517,914 |
+| `EE_noaux` (post-hoc gate) | 0.7 | 0.1610 | +0.0329 | 96.4 | 2.95 | 25.5 | 448,358 |
+| `EE_strong` (aux 0.1×3) | 0.9 | 0.2451 | (vs own 0.2385) | 94.7 | 3.42 | 14.0 | 517,914 |
+| `EE_strong` (aux 0.1×3) | 0.8 | 0.2642 | | 94.5 | 2.48 | 37.1 | 378,803 |
+| `EE_strong` (aux 0.1×3) | 0.7 | 0.2756 | | 94.4 | 2.12 | 45.6 | 327,552 |
+
+**Honest reading of the ablation:**
+
+- The unified champion (`V4_loop4_LS`) is a real, consistent improvement over
+  the v0.2.0 plain/Engram baselines on this harder task: **CE 0.4300 → 0.3494 →
+  0.1281** (A0 → A1 → V4), accuracy 88.3 → 90.3 → **96.4%** (paired vs A0: −1.6σ
+  with n=5 — directionally consistent on all 5 seeds, but not a 2σ claim).
+  Its cost is honest: the looped k=4 core uses **3.7× the train/infer MACs** of
+  A1 (602,112 vs 163,840 infer MACs/seq) for 9,200 vs 9,232 active params
+  (stored-parameter parity, not equal-FLOPs parity — an equal-FLOPs unrolled
+  k=4 control was not run at this budget).
+- **Early-exit without training awareness** saves little at tight gates (7.9%
+  at thr 0.9) and its CE degrades as the gate loosens (+0.0329 nats at 25.5%
+  saved) — because the intermediate exits were never trained.
+- **Multi-exit supervision works as intended at the light dose**: `EE` with
+  aux CE after exit 3 (w=0.2) has the *best full CE* (0.1218 vs 0.1281) and
+  **beats the post-hoc gate at matched savings** (thr 0.7: 0.1448 vs 0.1610 =
+  −0.0162 nats at 28.0% vs 25.5% saved; thr 0.9: 0.1253 vs 0.1290 at 13.4% vs
+  7.9% saved). The heavy dose (aux 0.1 at exits 1,2,3) shifts the
+
+  frontier much further — **37–46% MACs saved** at thr 0.8/0.7 — but costs
+  full-model CE (0.2385 vs 0.1281): supervision trades main-exit sharpness for
+  exit-1/2 sharpness. All three are the same 9,200-param stored model.
+- Against the early-exit gate (EE CE within +0.02 nats of the champion core's
+  full CE **and** ≥20% MACs saved), the `EE` arm **passes at thr 0.7**:
+  0.1448 − 0.1281 = **+0.0166 nats** ≤ +0.02 with **28.0%** MACs saved → ledger
+  verdict **ADOPT** (its own full CE is 0.1218, so measured against its own full
+  CE the delta is +0.0229). The post-hoc `EE_noaux` arm fails the gate at every
+  threshold (+0.0329 nats at 25.5% saved → TIE). In the RSI loop at the 600-step
+  frontier the analogous early-exit candidate passed its 3-seed screen but
+  failed the 5-seed confirmation (Δ +0.0613, saved 19.5% < 20%).
+
+### RSI loop generations 4–6 (`harness/rsi_loop_v4.py`) — upgraded >1σ → 5-seed confirmation rule
+
+Continues `harness/ledger.jsonl` after v0.3.0's gens 1–3, on the harder
+`mix_induction` task, 600 steps (the learning-frontier budget where mutations
+separate), 3-seed screen [101,202,303] and **automatic 5-seed confirmation**
+[101,202,303,404,505]. Rule: a candidate whose 3-seed screen beats the parent
+CE by **> 1 paired σ** (σ ≤ −1.0), or gains ≥ +2pp accuracy, or (early-exit
+candidate) meets the early-exit gate on the screen, triggers a 5-seed
+confirmation rerun (parent and candidate on seeds 404/505 in addition to the
+screen seeds) — and only the **5-seed** statistics decide ADOPT/REJECT against
+the pre-registered gates (CE gain ≥ 0.02 nats AND ≥ 2σ, or acc +2pp; early-exit:
+EE CE ≤ parent + 0.02 nats AND ≥ 20% MACs saved). Every candidate runs
+`kernac verify-grad` (all PASS, 3.7e-06–6.0e-06).
+
+Gen-4 parent = champion core (LayerScale(0.1) + looped k=4 + Engram + SwiGLU(42),
+lr 0.006): screen CE **0.2366 ± 0.1206**, acc 94.8% (per-seed 0.340 / 0.266 / 0.104).
+
+| Gen | Candidate | Mutation | verify-grad max err | Screen CE (3 seeds) | Screen Δ (σ) | 5-seed confirmation | Verdict |
+|---:|---|---|---:|---:|---:|---|---|
+| 0 | `RSI_G4_parent` | champion core baseline | 5.27e-06 | 0.2366 | — | — | BASELINE |
+| 4 | `RSI_G4_C1_headsm2` | Engram heads 4 → 2 | 4.26e-06 | **0.1734** | −0.0632 (**−2.97σ**) → triggered | cand 0.1872 vs parent 0.2138: Δ −0.0267, σ **−0.25**, acc +0.5pp | **REJECT** (below 2σ on 5 seeds) |
+| 4 | `RSI_G4_C2_table_up` | Engram table 1024 → 2048 | 4.34e-06 | 0.1750 | −0.0617 (−0.83σ) | not triggered | REJECT (below >1σ trigger) |
+| 5 | `RSI_G5_C1_ls_0p05` | LayerScale init 0.1 → 0.05 | 5.27e-06 | 0.2330 | −0.0037 (−0.04σ) | not triggered | REJECT |
+| 5 | `RSI_G5_C2_ls_0p2` | LayerScale init 0.1 → 0.2 | 5.27e-06 | **0.0992** | −0.1374 (**−1.04σ**), acc +2.3pp → triggered | cand 0.1494 vs parent 0.2138: Δ −0.0644, σ **−0.47**, acc +0.8pp | **REJECT** (below 2σ / +2pp on 5 seeds) |
+| 5 | `RSI_G5_C3_swiglu_x1p5` | SwiGLU hidden 42 → 63 (×1.5) | 3.71e-06 | 0.1764 | −0.0602 (**−1.57σ**) → triggered | cand 0.2024 vs parent 0.2138: Δ −0.0114, σ **−0.15** | **REJECT** |
+| 6 | `RSI_G6_C1_early_exit_0p7` | early-exit gate 0.7 + multi-exit aux CE (exit 3, w=0.2) | 6.02e-06 | EE CE 0.2172 | Δ vs parent full −0.0194, saved 25.3% → triggered | 5-seed: EE CE 0.2755 vs parent full 0.2138 (Δ +0.0613), saved **19.5%** (< 20% gate) | **REJECT** |
+| 6 | `RSI_G6_C2_swiglu_x0p75` | SwiGLU hidden 42 → 32 (×0.75) | 4.04e-06 | 0.8855 | +0.6489 (−0.56σ, acc −27.9pp) | not triggered | REJECT |
+
+**Outcome:** all 3 generations ran autonomously (7 candidates, 3 of them
+triggered the automatic 5-seed confirmation, all 7 `--verify-grad` PASS). The
+5-seed confirmation **rejected all three screen "wins"**: the 3-seed screen
+systematically over-states effects on this task (e.g. `headsm2`: −2.97σ on 3
+seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5`: −1.57σ →
+−0.15σ). **Final parent unchanged: `RSI_G4_parent` (screen CE 0.2366).**
+
+**Honest notes on the loop:**
+
+- The new rule worked as a false-rejection fix *and* as a false-adoption guard:
+  in v0.3.0 the `heads 4→2` candidate (0.0295 CE, 0.9σ) was rejected without a
+  confirmation run; here the analogous `heads 4→2` on the hard task reached
+  −2.97σ on 3 seeds, got its 5-seed rerun, and the confirming 5 seeds showed the
+  gain was **not** significant (−0.25σ). Three different candidates triggered the
+  confirmation and none survived it — the loop kept a honest, unchanged parent
+  rather than adopting a 3-seed artifact.
+- At 1200 steps the same task's CE variance explodes (per-seed 0.0004–0.19 for
+  the same config: some seeds lock onto the induction circuit, others don't), so
+  3-seed screens are nearly powerless there; the 600-step frontier was chosen
+  for the loop because the screen is able to separate candidates at all. This is
+  a toy-scale diagnostic (T=16, V=8, D=32, 1 task), not a claim of large-scale
+  RSI gains.
+- `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
+  record's config carries `engram_heads: 2` and the runner exported
+  `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
 ## Honest head-to-head CPU benchmarks
 
 Raw data: [`benchmarks/results.json`](benchmarks/results.json). Reproduce with
@@ -759,9 +1038,10 @@ kerna/
     codegen.py               C11 emitter + finite-difference verifier emitter
     memplan.py               compile-time static memory plan (--print-mem-plan)
     cuda_codegen.py          experimental CUDA kernel emitter
-  runtime/kerna.h            single-header C11 runtime (arena, pool, scalar + AVX2/FMA f32
-                             and AVX2 INT8 microkernels, SwiGLU, RoPE, Engram (runtime
-                             heads override), INT8 PTQ, Net2Net growth/symmetry-break,
+  runtime/kerna.h            single-header C11 runtime (arena, pool, scalar + AVX-512 packed-B /
+                             AVX2 f32 microkernels and AVX-512 VNNI / AVX2 INT8 microkernels,
+                             SwiGLU, RoPE, Engram (runtime heads override), INT8 PTQ with cached
+                             VNNI packed weights, raw int8 GEMM, Net2Net growth/symmetry-break,
                              AdamW, watchdog helpers)
   examples/
     general_prime.krn        general-purpose primes example
@@ -770,6 +1050,8 @@ kerna/
     kern_arch_v2.krn         v0.2 looped shared core + SwiGLU + RoPE + Engram + watchdog
     rsi_early_exit.krn       v0.3 RSI #1: shared core k=4 + confidence-gated early exit eval
     rsi_self_grow.krn        v0.3 RSI #2: Net2Net SwiGLU 32->64 self-growth standalone example
+    kern_arch_v4.krn         v0.4 unified champion: Engram + looped k=4 + LayerScale(0.1) +
+                             SwiGLU + multi-exit supervision + early exit on mix_induction task
   tests/
     run_tests.py             runs all checks below
     test_general.krn         general-purpose runtime output test
@@ -777,6 +1059,7 @@ kerna/
     grad_ops_v2.krn          v0.2 swiglu / rope / engram_lookup gradient verification
     test_ops_v2.krn          v0.2 primitive runtime + independent reference checks
     test_v3_ops.krn          v0.3 AVX2-vs-scalar parity + Net2Net growth invariance
+    test_v4_ops.krn          v0.4 packed-B f32 / VNNI W8A8 / raw INT8 parity vs scalar (tail shapes)
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
@@ -785,14 +1068,21 @@ kerna/
     closed_loop.py           Tesla-style closed loop: generate .krn -> build -> run -> ledger
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
     rsi_loop.py              v0.3 RSI #3: 3-generation bounded mutation loop -> ledger
+    arch_v4.py               v0.4 champion ablation on the harder mix_induction task (6 arms x 5 seeds)
+    rsi_loop_v4.py           v0.4 RSI gens 4-6: >1 sigma screen -> automatic 5-seed confirmation -> ledger
     hypotheses/H-0001..5.yaml pre-registered claims, gates, falsification conditions
-    ledger.jsonl ledger.md   append-only verdict ledger (A0-A4 + 3-gen RSI records)
+    ledger.jsonl ledger.md   append-only verdict ledger (A0-A4 + gen 1-3 + v0.4 arch + gen 4-6 records)
     rsi_v030_results.json    early-exit / Net2Net / LR-sweep raw results
     rsi_loop_summary.json    per-generation RSI loop proposals, verdicts, final parent
+    arch_v4_results.json     v0.4 champion ablation raw results (paired deltas, EE sweeps)
+    rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
-    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0_gemm_microbench)
+    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0 + v0_4_0 gemm microbenches)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
+    gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
+    bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
+    gemm_microbench_v040.krn v0.4.0 extended microbench source (f32 + W8A8 + raw INT8 + cold pack)
     run_benchmarks.py        benchmark harness (wait4 RSS, warmup, medians)
     bench_pytorch.py         PyTorch eager baseline replicas
     bench_gemm_v030.py       v0.3.0 GEMM bench driver (v0.2.0 runtime from git vs v0.3 AVX2 vs PyTorch)
@@ -824,6 +1114,27 @@ kerna/
   now **1.1–1.5×** with the AVX2 microkernel (vs PyTorch `torch._int_mm` which is
   still 2.5–10× faster at 256–1024); INT8 covers matmuls only (not SwiGLU), and
   there is no KV-cache/GQA/sliding-window primitive yet.
+- **v0.4.0 GEMM wins are AVX-512-VNNI-specific and measured on a shared host:** the
+  packed-B f32 kernel (758.7 GFLOP/s at 1024, min-of-9, loadavg 4.5→6.0) and the
+  VNNI W8A8 kernel (2,606 GOPS full W8A8, 3,590 GOPS raw INT8) beat v0.3.0 by
+  1.1–6.8× and matched/beat `torch._int_mm` at 64/512/1024 (raw INT8) in this
+  window, but PyTorch oneDNN still wins raw INT8 at 256 (0.68×) and W8A8 at
+  256–1024 (0.65–0.92×, a handicapped comparison for Kerna since W8A8 includes
+  activation quantization), and medians are noisier than mins. Non-AVX-512 hosts
+  fall back to the v0.3.0 AVX2 kernels. One W8A8 checksum row of 1024 differs by
+  1 activation LSB from the auto-vectorized scalar reference (2.85e-05 rel); raw
+  INT8 parity is exactly 0.
+- **v0.4.0 champion / RSI gens 4–6 are S0-tiny, one synthetic task:** the
+  `mix_induction` task (T=16, V=8, D=32), 5 seeds, 1200 steps for the ablation
+  and 600 steps for the RSI screen. The looped k=4 champion costs 3.7× the
+  MACs of A1 (stored-parameter parity, no equal-FLOPs unrolled-k4 control at
+  this budget); paired deltas vs A0/A1 are −1.2 to −1.6σ with n=5 (consistent
+  direction on all 5 seeds but not a 2σ claim). All three RSI screen "wins" were
+  rejected by the 5-seed confirmation; final parent unchanged. The early-exit
+  arm (aux CE w=0.2 at exit 3) beats the post-hoc gate at matched savings
+  (−0.016 nats at ~28% saved) and clears the +0.02-nats gate at thr 0.7 against
+  the champion core (+0.0166 nats, 28.0% saved); the heavy multi-exit variant
+  saves 37–46% MACs at a cost of +0.11–0.14 nats full CE.
 - **v0.3.0 RSI results are S0-tiny, few-seed diagnostics:** early-exit (1 model,
   8 eval sequences), Net2Net self-growth (3 seeds, width doubling only, one grow
   threshold, one symmetry-noise value), the LR/LayerScale sweep (3 seeds × 12
@@ -873,6 +1184,41 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   신뢰도 게이트 조기 종료), `examples/rsi_self_grow.krn`(Net2Net 32→64 자기 성장),
   `harness/rsi_loop.py`(3세대 자동 변이 루프 → `harness/ledger.jsonl`, `parent_id`·`mutation_type`·
   `budget_flops`·`saved_flops_pct`·`verdict`·`git_commit` 기록).
+- **v0.4.0 (Phase 4) 추가:** **AVX-512 packed-B f32 GEMM**(8×32 FMA 마이크로커널, MC=64/NC=128/KC=256,
+  풀 스레드 협동 B 패널 패킹 + condvar 배리어, 마스킹 엣지 커널, AVX2 폴백) · **AVX-512 VNNI INT8 W8A8**
+  (가중치별 1회 VNNI 패킹 캐시 + `−128·Σw` 바이어스 보정 + AVX-512 활성화 양자화, int32 비트 정확) ·
+  `int8_gemm_raw`(사전 양자화 INT8 원시 GEMM, `torch._int_mm` 과 동등 비교) · `simd_level()` (0/2/512) ·
+  `examples/kerna_arch_v4.krn`(Engram + 루프 k=4 + LayerScale(0.1) + SwiGLU + 다중 출구 보조 손실 +
+  신뢰도 게이트 조기 종료, 더 어려운 `mix_induction` 과제에서 5시드 실측) ·
+  `harness/arch_v4.py`(6개 팔 × 5시드 소거 실험) · `harness/rsi_loop_v4.py`(4~6세대, 3시드 화면에서
+  >1σ 이면 **자동 5시드 확인 재실험** 후 판정).
+- **v0.4.0 실측 (CPU, 4 vCPU, 공유 호스트 loadavg 4.46→6.01, interleaved 9 trials min-of-9):**
+  - f32 GEMM: 64 → **0.0041 ms·127.7 GFLOP/s** (v0.3.0 대비 1.12×, PyTorch 0.0128·40.8 대비 3.13× 빠름);
+    256 → **0.0957·350.5** (1.30×, PyTorch 0.1490·225.3 대비 1.56×); 512 → **0.4138·648.7**
+    (**2.22×**, PyTorch 0.9265·289.7 대비 2.24×); 1024 → **2.8305·758.7** (**3.26×**, PyTorch 6.8391·314.0 대비 2.42×).
+  - INT8 W8A8(활성화 양자화 포함 전체 `int8_quant_eval`): 64 **0.0010 ms·503 GOPS** (**6.77×**,
+    PyTorch `_int_mm` 0.0074·70.9 대비 7.4× 빠름); 256 0.0273·1229 (3.62×, PyTorch 0.0177·1896 — 0.65× 패배);
+    512 0.1023·2624 (5.00×, PyTorch 0.0946·2838 — 0.92×); 1024 0.8242·2606 (**5.52×**, PyTorch 0.6976·3079 — 0.85×).
+  - INT8 원시 GEMM(`int8_gemm_raw`, `_int_mm` 과 동등 비교): 64 **0.0008 ms·679 GOPS** (9.58× 빠름);
+    256 0.0260·1289 (PyTorch 0.0177·1896 에 0.68× 패배); 512 **0.0923·2909** (1.02×);
+    1024 **0.5981·3591 GOPS** (PyTorch 0.6976·3078 대비 **1.17×**). 콜드 가중치 패킹 1회 비용
+    0.013 / 0.072 / 0.327 / 1.240 ms. 체크섬 패리티 f32 **0.0**, raw INT8 **0.0**, W8A8 64–512 **0.0**,
+    1024 **2.85e-05**(1024행 중 1행, 활성화 1 LSB — 스칼라 참조 루프 자동 벡터화 시 FMA 축약 때문; int32 합은 정확).
+  - **통합 챔피언 소거** (`mix_induction` 과제: 블록 반복 + 거리1 lookahead 복사 + induction-head 후속 토큰,
+    5시드, 1200스텝): `A0` 0.4300±0.1684 (88.3%) → `A1`(+Engram) 0.3494±0.2058 (90.3%) →
+    `V4_loop4_LS` **0.1281±0.1095 (96.4%)**; `V4_loop4_LS_EE`(exit3 보조 CE w=0.2) 전체 **0.1218±0.1103 (96.7%)**,
+    조기 종료 thr 0.9: EE CE 0.1253 (Δ+0.0034)·3.45층·**13.4% 절감**; thr 0.8: 0.1282·3.35층·15.8%;
+    thr 0.7: **0.1448 (Δ+0.0229)·2.85층·28.0% 절감** (같은 절감에서 보조 손실 없는 사후 게이트 0.1610 보다 −0.0162 nats 우수).
+    무거운 보조 손실(exit 1–3, 0.1씩)은 37–46% 절감이지만 전체 CE 0.2385 로 악화. 루프 k=4 는 A1 대비
+    MACs 3.7× (저장 파라미터 기준 동등, FLOPs 동등은 아님), A0 대비 paired −1.62σ (5시드 전부 개선 방향).
+  - **RSI 4–6세대** (`mix_induction`, 600스텝, 3시드 화면 → >1σ 이면 자동 5시드 확인): 부모 `RSI_G4_parent`
+    화면 CE 0.2366·94.8%. 7후보 모두 `--verify-grad` PASS, 그중 3개가 5시드 확인 실행 →
+    `headsm2`(화면 −2.97σ) 확인 −0.25σ, `ls_0p2`(−1.04σ) 확인 −0.47σ, `swiglu ×1.5`(−1.57σ) 확인 −0.15σ,
+    `early_exit_0p7`(화면 Δ−0.0194·25.3% 절감) 확인 Δ+0.0613·19.5% 절감 → **전부 REJECT, 최종 부모 유지 CE 0.2366**.
+    3시드 화면이 과대평가함을 5시드 확인 규칙이 걸러냄.
+  - **검증 (v0.4.0):** `ALL_TESTS_PASSED`, 컴파일 실패 15/15, 유한차분 gradient **8 fixture / 19개 `@grad`**
+    (`kerna_arch_v4` 6.02e-06), `test_ops_v2` 23/23, `test_v3_ops` 8/8, **`test_v4_ops` 5/5**
+    (42개 패리티 키: f32·W8A8·raw INT8 최대차 모두 **0.0**, `simd_level` 0 vs 512), mem-plan 피크 243,584 B 일치.
 - **v0.3.0 실측 (CPU S0-tiny, 4 vCPU, 공유 호스트 loadavg 4.3→6.2 기록):**
   - GEMM f32 (min-of-7, ms/op · GFLOP/s): 64 → **0.0046 ms·113.6** (v0.2.0 0.0126·41.6 대비 **2.73×**,
     PyTorch 0.0167·31.5 대비 3.61× 빠름); 256 → **0.1123·298.9** (v0.2 대비 **1.64×**, PyTorch 0.1444·232.3);

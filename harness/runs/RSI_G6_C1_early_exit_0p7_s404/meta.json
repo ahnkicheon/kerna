@@ -1,0 +1,65 @@
+{
+  "run_id": "RSI_G6_C1_early_exit_0p7_s404",
+  "arm": "RSI_G6_C1_early_exit_0p7",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 42,
+    "layerscale": 0.1,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "title": "RSI gen6 cand1: confidence-gated early exit thr 0.7 (seq_conf >= 0.7 stops after a core iteration) + multi-exit supervision: aux CE after core iteration 3 weight 0.2 (main exit 1.0)",
+    "early_exit": [
+      0.7
+    ],
+    "aux_loss_weights": {
+      "2": 0.2
+    }
+  },
+  "seed": 404,
+  "steps": 600,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "feab16c27f408df7c5d8d1361ce77ca8b5af72a71264c97fdd69b08676fed085",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T13:20:48.626222+00:00",
+  "build_wall_s": 3.955091024000012,
+  "run_wall_s": 0.17549770999994507,
+  "peak_rss_mb": 20.265625,
+  "returncode": 0,
+  "params_active": 9200,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 1806336,
+  "infer_macs_per_seq": 602112
+}

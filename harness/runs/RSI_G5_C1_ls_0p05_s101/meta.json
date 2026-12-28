@@ -1,0 +1,59 @@
+{
+  "run_id": "RSI_G5_C1_ls_0p05_s101",
+  "arm": "RSI_G5_C1_ls_0p05",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 42,
+    "layerscale": 0.05,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "title": "RSI gen5 cand1: LayerScale init gamma 0.1 -> 0.05 (learned per-channel residual scale, bounded [0.001, 0.5])"
+  },
+  "seed": 101,
+  "steps": 600,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "1c019b4c9506f465dbff55048b6a073b2452bc2061715bee0f610ef5e185368f",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T13:19:38.627630+00:00",
+  "build_wall_s": 2.883310187999996,
+  "run_wall_s": 0.12450754199994662,
+  "peak_rss_mb": 20.140625,
+  "returncode": 0,
+  "params_active": 9200,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 1806336,
+  "infer_macs_per_seq": 602112
+}

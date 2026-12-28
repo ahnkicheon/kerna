@@ -1,0 +1,59 @@
+{
+  "run_id": "RSI_G4_C2_table_up_s101",
+  "arm": "RSI_G4_C2_table_up",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 42,
+    "layerscale": 0.1,
+    "engram_rows": 2048,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "title": "RSI gen4 cand2: Engram table rows 1024 -> 2048 (inactive host RAM, bounded [64, 4096])"
+  },
+  "seed": 101,
+  "steps": 600,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "d437d0dbbb8f2e03f99e71284765452f78bb266de44b280a49c252f36c9706fc",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T13:19:27.017248+00:00",
+  "build_wall_s": 2.9037229969999316,
+  "run_wall_s": 0.2520932349998475,
+  "peak_rss_mb": 20.140625,
+  "returncode": 0,
+  "params_active": 9200,
+  "params_inactive_table": 32768,
+  "train_macs_per_step": 1806336,
+  "infer_macs_per_seq": 602112
+}

@@ -1,0 +1,56 @@
+{
+  "run_id": "V4_A1_s101",
+  "arm": "V4_A1",
+  "config": {
+    "k": 1,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "engram_rows": 1024,
+    "task": "mix_induction",
+    "title": "A1 = A0 + Engram hash memory 1024x16 on mix_induction task"
+  },
+  "seed": 101,
+  "steps": 1200,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "3b066f61820ba455f6cbfd406fe6e3b0c3794b70812ca515d4d350bdf4b64877",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T12:57:53.647149+00:00",
+  "build_wall_s": 1.4722053220000362,
+  "run_wall_s": 0.13750390199999174,
+  "peak_rss_mb": 20.0546875,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 491520,
+  "infer_macs_per_seq": 163840
+}

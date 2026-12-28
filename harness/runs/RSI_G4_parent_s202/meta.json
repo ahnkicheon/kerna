@@ -1,0 +1,59 @@
+{
+  "run_id": "RSI_G4_parent_s202",
+  "arm": "RSI_G4_parent",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 42,
+    "layerscale": 0.1,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "title": "RSI gen4 parent (champion core: LayerScale(0.1)+Looped k=4+Engram+SwiGLU(42), lr 0.006)"
+  },
+  "seed": 202,
+  "steps": 600,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "c89d7ae0b1db32d92854282b497f187828caba665a24a026a8b78f7b37375eb8",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T13:18:48.035883+00:00",
+  "build_wall_s": 2.9640322839998134,
+  "run_wall_s": 0.23503797600005782,
+  "peak_rss_mb": 20.140625,
+  "returncode": 0,
+  "params_active": 9200,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 1806336,
+  "infer_macs_per_seq": 602112
+}

@@ -1,0 +1,59 @@
+{
+  "run_id": "RSI_G5_C3_swiglu_x1p5_s505",
+  "arm": "RSI_G5_C3_swiglu_x1p5",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 63,
+    "layerscale": 0.1,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "title": "RSI gen5 cand3: SwiGLU hidden 42 -> 63 (bounded [16, 128])"
+  },
+  "seed": 505,
+  "steps": 600,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "9ef9b9ca112e384ff278669bc26b3c41567b98a76860cf602d9b69742f56bd90",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T13:20:27.787149+00:00",
+  "build_wall_s": 2.7766319939998994,
+  "run_wall_s": 0.20737472800010437,
+  "peak_rss_mb": 20.265625,
+  "returncode": 0,
+  "params_active": 11216,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 2193408,
+  "infer_macs_per_seq": 731136
+}

@@ -1,0 +1,575 @@
+{
+  "date_utc": "2026-12-28T13:18:54Z",
+  "task": "mix_induction",
+  "steps": 600,
+  "threads": 4,
+  "git_commit": "8308f89d960da13cf600167854b3a85785b9ce82",
+  "screen_seeds": [
+    101,
+    202,
+    303
+  ],
+  "confirm_seeds": [
+    101,
+    202,
+    303,
+    404,
+    505
+  ],
+  "generations": [
+    {
+      "generation": 4,
+      "parent_id": "RSI_G4_parent",
+      "parent_screen_ce": 0.2366233666666667,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G4_C1_headsm2",
+          "mutation_type": "engram_heads",
+          "mutation": {
+            "type": "engram_heads",
+            "delta": -2
+          },
+          "description": "Engram heads 4 -> 2 (KERNA_ENGRAM_HEADS runtime knob, bounded [1, 4])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 42,
+            "layerscale": 0.1,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen4 cand1: Engram heads 4 -> 2 (KERNA_ENGRAM_HEADS runtime knob, bounded [1, 4])",
+            "engram_heads": 2
+          },
+          "verdict": "REJECT",
+          "reason": "5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0267 nats (-0.25 paired \u03c3), acc +0.5pp. Parent CE 0.2138 \u2192 candidate 0.1872; verify-grad PASS (max err 4.26e-06).",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.17343807233333333,
+            "cand_acc": 0.9609375,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": 0.06318529433333336,
+            "delta_ce": -0.06318529433333334,
+            "sigma": -2.9689828745220397,
+            "acc_gain_pp": 1.302083333333337,
+            "triggered_confirmation": true
+          },
+          "confirmation": {
+            "ran": true,
+            "seeds": [
+              101,
+              202,
+              303,
+              404,
+              505
+            ],
+            "cand_ce": 0.18717385758,
+            "cand_acc": 0.9578125,
+            "parent_ce": 0.2138250976,
+            "parent_acc": 0.953125,
+            "metric": "eval_ce",
+            "gain": 0.026651240020000022,
+            "delta_ce": -0.02665124002,
+            "sigma": -0.24656369006897252,
+            "acc_gain_pp": 0.46874999999999556,
+            "per_seed_delta": [
+              -0.03963428699999999,
+              -0.08103759600000002,
+              -0.068884,
+              -0.1056747321,
+              0.161974415
+            ],
+            "verdict": "REJECT"
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 4.259e-06,
+            "wall_s": 3.0740304469998136
+          },
+          "candidate_ce": 0.17343807233333333,
+          "candidate_acc": 0.9609375,
+          "saved_flops_pct": 0.0
+        },
+        {
+          "candidate_id": "RSI_G4_C2_table_up",
+          "mutation_type": "engram_table_rows",
+          "mutation": {
+            "type": "engram_table_rows",
+            "dir": "up"
+          },
+          "description": "Engram table rows 1024 -> 2048 (inactive host RAM, bounded [64, 4096])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 42,
+            "layerscale": 0.1,
+            "engram_rows": 2048,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen4 cand2: Engram table rows 1024 -> 2048 (inactive host RAM, bounded [64, 4096])"
+          },
+          "verdict": "REJECT",
+          "reason": "screen (3 seeds) below the >1\u03c3 trigger: CE 0.1750 vs parent 0.2366 (screen: CE gain +0.0617 nats (0.83 paired \u03c3), acc +0.0pp); no 5-seed confirmation run.",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.17495963233333334,
+            "cand_acc": 0.9479166666666666,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": 0.06166373433333336,
+            "delta_ce": -0.06166373433333333,
+            "sigma": -0.8330326347220339,
+            "acc_gain_pp": 0.0,
+            "triggered_confirmation": false
+          },
+          "confirmation": {
+            "ran": false
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 4.341e-06,
+            "wall_s": 2.5365615189998607
+          },
+          "candidate_ce": 0.17495963233333334,
+          "candidate_acc": 0.9479166666666666,
+          "saved_flops_pct": 0.0
+        }
+      ],
+      "winner": null,
+      "note": "all proposals rejected; parent unchanged"
+    },
+    {
+      "generation": 5,
+      "parent_id": "RSI_G4_parent",
+      "parent_screen_ce": 0.2366233666666667,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G5_C1_ls_0p05",
+          "mutation_type": "layerscale",
+          "mutation": {
+            "type": "layerscale",
+            "to": 0.05
+          },
+          "description": "LayerScale init gamma 0.1 -> 0.05 (learned per-channel residual scale, bounded [0.001, 0.5])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 42,
+            "layerscale": 0.05,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen5 cand1: LayerScale init gamma 0.1 -> 0.05 (learned per-channel residual scale, bounded [0.001, 0.5])"
+          },
+          "verdict": "REJECT",
+          "reason": "screen (3 seeds) below the >1\u03c3 trigger: CE 0.2330 vs parent 0.2366 (screen: CE gain +0.0037 nats (0.04 paired \u03c3), acc +0.3pp); no 5-seed confirmation run.",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.23295125866666666,
+            "cand_acc": 0.9505208333333334,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": 0.003672108000000035,
+            "delta_ce": -0.003672107999999998,
+            "sigma": -0.040692705612962426,
+            "acc_gain_pp": 0.26041666666667407,
+            "triggered_confirmation": false
+          },
+          "confirmation": {
+            "ran": false
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 5.266e-06,
+            "wall_s": 2.9209934359998897
+          },
+          "candidate_ce": 0.23295125866666666,
+          "candidate_acc": 0.9505208333333334,
+          "saved_flops_pct": 0.0
+        },
+        {
+          "candidate_id": "RSI_G5_C2_ls_0p2",
+          "mutation_type": "layerscale",
+          "mutation": {
+            "type": "layerscale",
+            "to": 0.2
+          },
+          "description": "LayerScale init gamma 0.1 -> 0.2 (learned per-channel residual scale, bounded [0.001, 0.5])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 42,
+            "layerscale": 0.2,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen5 cand2: LayerScale init gamma 0.1 -> 0.2 (learned per-channel residual scale, bounded [0.001, 0.5])"
+          },
+          "verdict": "REJECT",
+          "reason": "5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0644 nats (-0.47 paired \u03c3), acc +0.8pp. Parent CE 0.2138 \u2192 candidate 0.1494; verify-grad PASS (max err 5.27e-06).",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.0991888412,
+            "cand_acc": 0.9713541666666666,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": 0.13743452546666668,
+            "delta_ce": -0.13743452546666665,
+            "sigma": -1.0441501083142752,
+            "acc_gain_pp": 2.34375,
+            "triggered_confirmation": true
+          },
+          "confirmation": {
+            "ran": true,
+            "seeds": [
+              101,
+              202,
+              303,
+              404,
+              505
+            ],
+            "cand_ce": 0.14940108752,
+            "cand_acc": 0.9609375,
+            "parent_ce": 0.2138250976,
+            "parent_acc": 0.953125,
+            "metric": "eval_ce",
+            "gain": 0.06442401008000001,
+            "delta_ce": -0.06442401008000001,
+            "sigma": -0.4708417424490835,
+            "acc_gain_pp": 0.78125,
+            "per_seed_delta": [
+              -0.167783528,
+              -0.2512325304,
+              0.006712481999999992,
+              0.033724472000000005,
+              0.05645905399999998
+            ],
+            "verdict": "REJECT"
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 5.266e-06,
+            "wall_s": 3.319573852999838
+          },
+          "candidate_ce": 0.0991888412,
+          "candidate_acc": 0.9713541666666666,
+          "saved_flops_pct": 0.0
+        },
+        {
+          "candidate_id": "RSI_G5_C3_swiglu_x1p5",
+          "mutation_type": "swiglu_width",
+          "mutation": {
+            "type": "swiglu_width",
+            "factor": 1.5
+          },
+          "description": "SwiGLU hidden 42 -> 63 (bounded [16, 128])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 63,
+            "layerscale": 0.1,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen5 cand3: SwiGLU hidden 42 -> 63 (bounded [16, 128])"
+          },
+          "verdict": "REJECT",
+          "reason": "5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0114 nats (-0.15 paired \u03c3), acc -0.3pp. Parent CE 0.2138 \u2192 candidate 0.2024; verify-grad PASS (max err 3.71e-06).",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.17642882716666666,
+            "cand_acc": 0.9609375,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": 0.06019453950000003,
+            "delta_ce": -0.060194539500000005,
+            "sigma": -1.5663130804958711,
+            "acc_gain_pp": 1.302083333333337,
+            "triggered_confirmation": true
+          },
+          "confirmation": {
+            "ran": true,
+            "seeds": [
+              101,
+              202,
+              303,
+              404,
+              505
+            ],
+            "cand_ce": 0.20242118690000002,
+            "cand_acc": 0.95,
+            "parent_ce": 0.2138250976,
+            "parent_acc": 0.953125,
+            "metric": "eval_ce",
+            "gain": 0.011403910699999992,
+            "delta_ce": -0.011403910700000002,
+            "sigma": -0.15229684426370824,
+            "acc_gain_pp": -0.31250000000000444,
+            "per_seed_delta": [
+              -0.017636715999999997,
+              -0.09236124200000001,
+              -0.07058566050000001,
+              0.090242297,
+              0.033321768
+            ],
+            "verdict": "REJECT"
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 3.706e-06,
+            "wall_s": 2.9588319329998285
+          },
+          "candidate_ce": 0.17642882716666666,
+          "candidate_acc": 0.9609375,
+          "saved_flops_pct": 0.0
+        }
+      ],
+      "winner": null,
+      "note": "all proposals rejected; parent unchanged"
+    },
+    {
+      "generation": 6,
+      "parent_id": "RSI_G4_parent",
+      "parent_screen_ce": 0.2366233666666667,
+      "proposals": [
+        {
+          "candidate_id": "RSI_G6_C1_early_exit_0p7",
+          "mutation_type": "early_exit_threshold",
+          "mutation": {
+            "type": "early_exit_threshold",
+            "threshold": 0.7,
+            "aux_weight": 0.2
+          },
+          "description": "confidence-gated early exit thr 0.7 (seq_conf >= 0.7 stops after a core iteration) + multi-exit supervision: aux CE after core iteration 3 weight 0.2 (main exit 1.0)",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 42,
+            "layerscale": 0.1,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen6 cand1: confidence-gated early exit thr 0.7 (seq_conf >= 0.7 stops after a core iteration) + multi-exit supervision: aux CE after core iteration 3 weight 0.2 (main exit 1.0)",
+            "early_exit": [
+              0.7
+            ],
+            "aux_loss_weights": {
+              "2": 0.2
+            }
+          },
+          "verdict": "REJECT",
+          "reason": "5-seed confirmation (n=5): EE CE 0.2751 vs parent full CE 0.2138 (\u0394 +0.0613, gate <= +0.02), EE acc 93.9%, avg layers 3.20/4, saved 19.5% inference MACs (gate >= 20%): REJECT.",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.210910124,
+            "cand_acc": 0.9557291666666666,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "early_exit_ce",
+            "ee_ce": 0.21723078943333332,
+            "delta_ce": -0.019392577233333375,
+            "sigma": -1.1115585361378728,
+            "saved_pct": 25.3330485,
+            "avg_layers": 2.9583333333333335,
+            "ee_acc": 0.9557291666666666,
+            "triggered_confirmation": true
+          },
+          "confirmation": {
+            "ran": true,
+            "seeds": [
+              101,
+              202,
+              303,
+              404,
+              505
+            ],
+            "cand_ce": 0.2755258694,
+            "cand_acc": 0.9390625,
+            "parent_ce": 0.2138250976,
+            "parent_acc": 0.953125,
+            "metric": "early_exit_ce",
+            "ee_ce": 0.27508443146,
+            "delta_ce": 0.06125933385999999,
+            "sigma": 0.5083588872506933,
+            "saved_pct": 19.455781268000003,
+            "avg_layers": 3.2,
+            "per_seed_ee_ce": [
+              0.30791229,
+              0.266293377,
+              0.0774867013,
+              0.272785902,
+              0.450943887
+            ],
+            "verdict": "REJECT"
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 6.02e-06,
+            "wall_s": 3.200381928999832
+          },
+          "candidate_ce": 0.210910124,
+          "candidate_acc": 0.9557291666666666,
+          "saved_flops_pct": 19.455781268000003,
+          "early_exit": {
+            "threshold": 0.7,
+            "per_ce": {
+              "101": 0.30791229,
+              "202": 0.266293377,
+              "303": 0.0774867013
+            },
+            "per_acc": {
+              "101": 0.9375,
+              "202": 0.9375,
+              "303": 0.9921875
+            },
+            "per_layers": {
+              "101": 2.25,
+              "202": 3.25,
+              "303": 3.375
+            },
+            "per_saved": {
+              "101": 42.5595207,
+              "202": 18.2397957,
+              "303": 15.1998291
+            },
+            "ce_mean": 0.21723078943333332,
+            "ce_std": 0.1227979686557885,
+            "acc_mean": 0.9557291666666666,
+            "avg_layers_mean": 2.9583333333333335,
+            "saved_pct_mean": 25.3330485
+          }
+        },
+        {
+          "candidate_id": "RSI_G6_C2_swiglu_x0p75",
+          "mutation_type": "swiglu_width",
+          "mutation": {
+            "type": "swiglu_width",
+            "factor": 0.75
+          },
+          "description": "SwiGLU hidden 42 -> 32 (bounded [16, 128])",
+          "config": {
+            "k": 4,
+            "shared": true,
+            "eng": true,
+            "mlp": "swiglu",
+            "q8": false,
+            "swiglu_hidden": 32,
+            "layerscale": 0.1,
+            "engram_rows": 1024,
+            "lr": 0.006,
+            "task": "mix_induction",
+            "title": "RSI gen6 cand2: SwiGLU hidden 42 -> 32 (bounded [16, 128])"
+          },
+          "verdict": "REJECT",
+          "reason": "screen (3 seeds) below the >1\u03c3 trigger: CE 0.8855 vs parent 0.2366 (screen: CE gain -0.6489 nats (-0.56 paired \u03c3), acc -27.9pp); no 5-seed confirmation run.",
+          "screen": {
+            "seeds": [
+              101,
+              202,
+              303
+            ],
+            "cand_ce": 0.8855275913333333,
+            "cand_acc": 0.6692708333333334,
+            "parent_ce": 0.2366233666666667,
+            "parent_acc": 0.9479166666666666,
+            "metric": "eval_ce",
+            "gain": -0.6489042246666665,
+            "delta_ce": 0.6489042246666666,
+            "sigma": 0.5637770056716863,
+            "acc_gain_pp": -27.864583333333325,
+            "triggered_confirmation": false
+          },
+          "confirmation": {
+            "ran": false
+          },
+          "verify_grad": {
+            "passed": true,
+            "max_abs_err": 4.038e-06,
+            "wall_s": 3.192655129000059
+          },
+          "candidate_ce": 0.8855275913333333,
+          "candidate_acc": 0.6692708333333334,
+          "saved_flops_pct": 0.0
+        }
+      ],
+      "winner": null,
+      "note": "all proposals rejected; parent unchanged"
+    }
+  ],
+  "records": [
+    "RSI_G4_parent",
+    "RSI_G4_C1_headsm2",
+    "RSI_G4_C2_table_up",
+    "RSI_G5_C1_ls_0p05",
+    "RSI_G5_C2_ls_0p2",
+    "RSI_G5_C3_swiglu_x1p5",
+    "RSI_G6_C1_early_exit_0p7",
+    "RSI_G6_C2_swiglu_x0p75"
+  ],
+  "acceptance_rule": "3-seed screen: CE gain > 1 paired sigma OR acc gain >= +2pp OR early-exit gate => automatic 5-seed confirmation rerun (seeds 101..505); final verdict from 5-seed paired stats: CE gain >= 0.02 nats AND >= 2 paired sigma, or acc gain >= +2pp, or early-exit EE CE <= parent + 0.02 nats AND >= 20% MAC saved.",
+  "final_parent": {
+    "id": "RSI_G4_parent",
+    "config": {
+      "k": 4,
+      "shared": true,
+      "eng": true,
+      "mlp": "swiglu",
+      "q8": false,
+      "swiglu_hidden": 42,
+      "layerscale": 0.1,
+      "engram_rows": 1024,
+      "lr": 0.006,
+      "task": "mix_induction",
+      "title": "RSI gen4 parent (champion core: LayerScale(0.1)+Looped k=4+Engram+SwiGLU(42), lr 0.006)"
+    },
+    "primary_ce": 0.2366233666666667
+  }
+}

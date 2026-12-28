@@ -1,0 +1,69 @@
+{
+  "run_id": "V4_V4_loop4_LS_EE_strong_s404",
+  "arm": "V4_V4_loop4_LS_EE_strong",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "swiglu_hidden": 42,
+    "layerscale": 0.1,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "task": "mix_induction",
+    "aux_loss_weights": {
+      "0": 0.1,
+      "1": 0.1,
+      "2": 0.1
+    },
+    "early_exit": [
+      0.9,
+      0.8,
+      0.7
+    ],
+    "title": "V4 core + heavy multi-exit supervision (exits 1-3 w=0.1 each) + early-exit gate"
+  },
+  "seed": 404,
+  "steps": 1200,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "e6c439eb0589d55d1850552168f234f2c10eb8ebe6e1268221d24f09c1ab9a1d",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T12:59:11.367848+00:00",
+  "build_wall_s": 3.3828482289999897,
+  "run_wall_s": 0.2523756649999882,
+  "peak_rss_mb": 20.0546875,
+  "returncode": 0,
+  "params_active": 9200,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 1806336,
+  "infer_macs_per_seq": 602112
+}

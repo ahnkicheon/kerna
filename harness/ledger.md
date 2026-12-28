@@ -15,6 +15,20 @@
 | RSI_G2_C2_heads_m2 | RSI_G1_C2_table_up | engram_heads | REJECT | 0.0295±0.0122 | 99.7 | 9232 (16384) | 491520 | 163840 | 0.083 | 25.1 |
 | RSI_G3_C1_early_exit_0p9 | RSI_G1_C2_table_up | early_exit_threshold | REJECT | 0.3155±0.4902 | 89.3 | 9232 (16384) | 933888 | 311296 | 0.100 | 27.6 |
 | RSI_G3_C2_lr_down | RSI_G1_C2_table_up | lr | REJECT | 0.2868±0.2376 | 93.5 | 9232 (16384) | 491520 | 163840 | 0.115 | 27.8 |
+| V4_A1 | V4_A0 | add_engram_hash_memory | ADOPT | 0.3494±0.2058 | 90.3 | 9232 (16384) | 491520 | 163840 | 0.086 | 20.8 |
+| V4_loop4_LS | V4_A1 | looped_k4_layerscale_swiglu | ADOPT | 0.1281±0.1095 | 96.4 | 9200 (16384) | 1806336 | 602112 | 0.166 | 80.2 |
+| V4_loop4_LS_EE | V4_loop4_LS | multi_exit_supervision_early_exit | ADOPT | 0.1218±0.1103 | 96.7 | 9200 (16384) | 1806336 | 602112 | 0.195 | 79.5 |
+| V4_loop4_LS_EE_noaux | V4_loop4_LS | posthoc_early_exit_no_aux | TIE | 0.1281±0.1095 | 96.4 | 9200 (16384) | 1806336 | 602112 | 0.196 | 79.9 |
+| V4_loop4_LS_EE_strong | V4_loop4_LS | heavy_multi_exit_supervision_early_exit | TIE | 0.2385±0.1393 | 94.7 | 9200 (16384) | 1806336 | 602112 | 0.215 | 80.5 |
+| V4_A0 | None | baseline | BASELINE | 0.4300±0.1684 | 88.3 | 8704 (0) | 466944 | 155648 | 0.090 | 19.2 |
+| RSI_G4_parent | RSI_G1_C2_table_up | baseline | BASELINE | 0.2366±0.1206 | 94.8 | 9200 (16384) | 1806336 | 602112 | nan | nan |
+| RSI_G4_C1_headsm2 | RSI_G4_parent | engram_heads | REJECT | 0.1872±0.1467 | 95.8 | 9200 (16384) | 1806336 | 602112 | nan | nan |
+| RSI_G4_C2_table_up | RSI_G4_parent | engram_table_rows | REJECT | 0.1750±0.0660 | 94.8 | 9200 (32768) | 1806336 | 602112 | nan | nan |
+| RSI_G5_C1_ls_0p05 | RSI_G4_parent | layerscale | REJECT | 0.2330±0.0310 | 95.1 | 9200 (16384) | 1806336 | 602112 | nan | nan |
+| RSI_G5_C2_ls_0p2 | RSI_G4_parent | layerscale | REJECT | 0.1494±0.0921 | 96.1 | 9200 (16384) | 1806336 | 602112 | nan | nan |
+| RSI_G5_C3_swiglu_x1p5 | RSI_G4_parent | swiglu_width | REJECT | 0.2024±0.1082 | 95.0 | 11216 (16384) | 2193408 | 731136 | nan | nan |
+| RSI_G6_C1_early_exit_0p7 | RSI_G4_parent | early_exit_threshold | REJECT | 0.2755±0.1347 | 93.9 | 9200 (16384) | 1806336 | 602112 | nan | nan |
+| RSI_G6_C2_swiglu_x0p75 | RSI_G4_parent | swiglu_width | REJECT | 0.8855±1.0347 | 66.9 | 8240 (16384) | 1622016 | 540672 | nan | nan |
 
 ## Reasons
 
@@ -31,3 +45,17 @@
 - **RSI_G2_C2_heads_m2 (REJECT)**: held-out CE 0.0295 vs parent 0.0625 (gain +0.0330 nats, 0.94 paired σ), acc +0.3pp: below the pre-registered 0.02 nats / 2σ / +2pp keep gate.
 - **RSI_G3_C1_early_exit_0p9 (REJECT)**: early-exit candidate rejected: EE CE 0.3208 vs parent 0.0625 (Δ +0.2583 nats > +0.02 gate); saved 15.8% < 20% gate (avg layers 1.67/2).
 - **RSI_G3_C2_lr_down (REJECT)**: held-out CE 0.2868 vs parent 0.0625 (gain -0.2244 nats, -1.13 paired σ), acc -6.0pp: below the pre-registered 0.02 nats / 2σ / +2pp keep gate.
+- **V4_A1 (ADOPT)**: A1 vs A0 on mix_induction: CE 0.4300 -> 0.3494 (delta -0.0806 nats, -1.30 paired sigma), acc 88.3% -> 90.3% (+2.0pp).
+- **V4_loop4_LS (ADOPT)**: V4_loop4_LS vs A1 on mix_induction: CE 0.3494 -> 0.1281 (delta -0.2213 nats, -1.15 paired sigma), acc 90.3% -> 96.4% (+6.1pp); train/infer MACs = 1806336/602112 vs A1 491520/163840.
+- **V4_loop4_LS_EE (ADOPT)**: V4_loop4_LS_EE (multi-exit aux CE after core iteration 3, weight 0.2 + early-exit gate sweep 0.9/0.8/0.7): thr 0.9: EE CE 0.1253 (delta -0.0029 vs champion CE 0.1281), acc 96.7%, avg layers 3.45/4, saved 13.4%; thr 0.8: EE CE 0.1282 (delta +0.0000 vs champion CE 0.1281), acc 96.7%, avg layers 3.35/4, saved 15.8%; thr 0.7: EE CE 0.1448 (delta +0.0166 vs champion CE 0.1281), acc 96.9%, avg layers 2.85/4, saved 28.0% [PASS]. Paired EE CE thr0.8 vs champion full CE: delta +0.0000 nats (+0.00 sigma).
+- **V4_loop4_LS_EE_noaux (TIE)**: Diagnostic: post-hoc early-exit gate without aux supervision: thr 0.9: EE CE 0.1290 (delta +0.0009 vs champion CE 0.1281), acc 96.6%, avg layers 3.67/4, saved 7.9%; thr 0.8: EE CE 0.1382 (delta +0.0100 vs champion CE 0.1281), acc 96.6%, avg layers 3.42/4, saved 14.0%; thr 0.7: EE CE 0.1610 (delta +0.0329 vs champion CE 0.1281), acc 96.4%, avg layers 2.95/4, saved 25.5%. (same trained weights as V4_loop4_LS, only the inference gate differs)
+- **V4_loop4_LS_EE_strong (TIE)**: Diagnostic: heavier multi-exit supervision (exits after iterations 1,2,3, weight 0.1 each): full-model CE 0.2385 +/- 0.1393 (acc 94.7%); thr 0.9: EE CE 0.2451 (delta +0.1170 vs champion CE 0.1281), acc 94.7%, avg layers 3.42/4, saved 14.0%; thr 0.8: EE CE 0.2642 (delta +0.1360 vs champion CE 0.1281), acc 94.5%, avg layers 2.48/4, saved 37.1%; thr 0.7: EE CE 0.2756 (delta +0.1475 vs champion CE 0.1281), acc 94.4%, avg layers 2.12/4, saved 45.6%
+- **V4_A0 (BASELINE)**: A0 baseline on mix_induction: CE 0.4300 +/- 0.1684, acc 88.3% (random CE=2.0794, acc=12.5%).
+- **RSI_G4_parent (BASELINE)**: Gen-4 parent: held-out CE 0.2366 ± 0.1206 nats, acc 94.8% on mix_induction (n=3 screen seeds); verify-grad PASS (max err 5.27e-06).
+- **RSI_G4_C1_headsm2 (REJECT)**: 5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0267 nats (-0.25 paired σ), acc +0.5pp. Parent CE 0.2138 → candidate 0.1872; verify-grad PASS (max err 4.26e-06).
+- **RSI_G4_C2_table_up (REJECT)**: screen (3 seeds) below the >1σ trigger: CE 0.1750 vs parent 0.2366 (screen: CE gain +0.0617 nats (0.83 paired σ), acc +0.0pp); no 5-seed confirmation run.
+- **RSI_G5_C1_ls_0p05 (REJECT)**: screen (3 seeds) below the >1σ trigger: CE 0.2330 vs parent 0.2366 (screen: CE gain +0.0037 nats (0.04 paired σ), acc +0.3pp); no 5-seed confirmation run.
+- **RSI_G5_C2_ls_0p2 (REJECT)**: 5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0644 nats (-0.47 paired σ), acc +0.8pp. Parent CE 0.2138 → candidate 0.1494; verify-grad PASS (max err 5.27e-06).
+- **RSI_G5_C3_swiglu_x1p5 (REJECT)**: 5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0114 nats (-0.15 paired σ), acc -0.3pp. Parent CE 0.2138 → candidate 0.2024; verify-grad PASS (max err 3.71e-06).
+- **RSI_G6_C1_early_exit_0p7 (REJECT)**: 5-seed confirmation (n=5): EE CE 0.2751 vs parent full CE 0.2138 (Δ +0.0613, gate <= +0.02), EE acc 93.9%, avg layers 3.20/4, saved 19.5% inference MACs (gate >= 20%): REJECT.
+- **RSI_G6_C2_swiglu_x0p75 (REJECT)**: screen (3 seeds) below the >1σ trigger: CE 0.8855 vs parent 0.2366 (screen: CE gain -0.6489 nats (-0.56 paired σ), acc -27.9pp); no 5-seed confirmation run.

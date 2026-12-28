@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.3.0)
+# Kerna Language Specification (v0.4.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.3.0, created with AI assistance. This document describes
+> Status: experimental v0.4.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -19,6 +19,16 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > f32 and AVX2 INT8 GEMM microkernels with scalar fallback (`KERNA_SIMD=0|scalar`);
 > a runtime Engram head count override (`KERNA_ENGRAM_HEADS=1..8`, default 4);
 > and adaptive early-exit written in Kerna via `tensor_copy` + `break`.
+>
+> v0.4.0 adds the Phase 4 runtime primitives: `int8_gemm_raw(x, w)` (raw
+> pre-quantized INT8 GEMM, no activation quantization / scale = 1) and
+> `simd_level()` (0 scalar, 2 AVX2+FMA, 512 AVX-512); AVX-512 packed-B f32 GEMM
+> (8x32 FMA microkernel, cooperative B-panel packing + barrier, MC/NC/KC
+> blocking, AVX2 8x8 fallback below 65,536 MACs) and AVX-512 VNNI INT8 W8A8
+> (VNNI packed weights cached once per weight matrix, `-128*sum(w)` bias
+> correction, vectorized activation quantization) when compiled with
+> `__AVX512F__/__AVX512BW__/__AVX512VL__/__AVX512DQ__` (+ `__AVX512VNNI__` for
+> INT8), with the v0.3.0 AVX2 and exact scalar paths kept as fallbacks.
 
 ## 1. Source model
 
@@ -155,11 +165,22 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `simd_available()` | bool | true when the binary was compiled with `__AVX2__` and `__FMA__` (and not `KERNA_NO_SIMD`) |
 | `simd_enabled()` | bool | true when the AVX2 path will actually be used at runtime (false if `KERNA_SIMD=0|scalar|off`) |
 
-Runtime environment knobs (v0.3.0):
+#### v0.4.0 builtins (Phase 4 GEMM / introspection)
 
-- `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar kernels inside an AVX2 binary
-  (used for in-process A/B parity and benchmark comparison).
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `int8_gemm_raw(x, w)` | `[M, N]` | raw pre-quantized INT8 GEMM: `x:[M,K]` holds already-quantized signed int8 integers as f32 (-127..127), **no activation amax pass, sx = 1**; uses the same per-channel symmetric INT8 weight slot (packed VNNI layout when AVX-512 VNNI is compiled in) and the exact int32 accumulation + per-channel dequant `(float)acc * scale[j]`; inference-only (not allowed inside `@grad`); compile-time shape check identical to `int8_quant_eval` |
+| `simd_level()` | i32 | active kernel level at runtime: `0` scalar (`KERNA_SIMD=scalar` or no SIMD compile), `2` AVX2+FMA (v0.3.0 8x8 f32 / AVX2 INT8 kernels), `512` AVX-512 packed-B f32 GEMM plus AVX-512 VNNI INT8 when `__AVX512VNNI__` is available |
+
+Runtime environment knobs (v0.3.0/v0.4.0):
+
+- `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
+  SIMD binary (used for in-process A/B parity and benchmark comparison).
 - `KERNA_ENGRAM_HEADS=1..8` overrides the Engram hash head count (default 4).
+- `KERNA_THREADS=N` sets the pthread pool width (default = online CPUs).
+- `KERNA_PAR_MIN_WORK=MACs` sets the minimum work for a matmul to use the pool
+  (default 2,000,000 MACs).
+- `KERNA_ARENA_BYTES=N` overrides the arena capacity.
 
 User functions cannot overload builtin names.
 
@@ -300,23 +321,39 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 
 ## 7. Execution backends
 
-### Tested: portable C11 + pthread work-sharing pool + AVX2/FMA microkernels
+### Tested: portable C11 + pthread work-sharing pool + AVX-512 / AVX2 microkernels
 
 - `kernac` emits a single C11 file and compiles with
   `-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread -lm`
   (unless `--no-native` / `--no-fast-math`).
-- **f32 matmul (v0.3.0):** when compiled with AVX2+FMA (`-march=native` on an AVX2
-  host) the runtime calls a cache-blocked, register-tiled 8-row x 8-column
-  microkernel (`KERNA_GEMM_KC=128`; 8 ymm accumulators, packed A panel,
-  `_mm256_fmadd_ps`, software prefetch). Non-multiple-of-8 row/column tails and the
-  `KERNA_SIMD=scalar` path use the exact v0.2.0 scalar outer-product row kernel.
-  ABI: both paths agree within `<1e-4` (in practice identical to printed precision
-  on the test shapes).
-- **INT8 W8A8 (v0.3.0):** the AVX2 path widens signed int8 x int8 to 16-bit
-  (`_mm256_cvtepi8_epi16`) and accumulates pairwise products with
-  `_mm256_madd_epi16` into int32 lanes for 8 output columns at once, followed by a
-  horizontal reduction; the int32 sums are bit-exact with the scalar path, so
-  dequantized outputs are identical. Requires `__AVX2__` (FMA not needed).
+- **f32 matmul (v0.4.0, AVX-512 packed-B):** when compiled with AVX-512
+  F/BW/VL/DQ (`-march=native` on a Zen4/Zen5 or Ice-Lake+ host) and the work is at
+  least 65,536 MACs, `kerna_matmul` runs the packed-B cache-blocked kernel:
+  `MC=64 / NC=128 / KC=256` blocking, B packed once per call into `[NC/32][KC][32]`
+  panels **cooperatively by the pool threads** behind a release/acquire condvar
+  barrier, A blocks packed per thread into `[MR=8][KC][8]` micro-panels, and an
+  8x32 FMA microkernel (2 zmm per row, 16 accumulators, `_mm512_fmadd_ps`,
+  masked edge path for `mr<8` or `ncol<32`). Smaller shapes and AVX2-only hosts
+  use the v0.3.0 cache-blocked 8x8 AVX2+FMA kernel (`KERNA_GEMM_KC=128`); the
+  `KERNA_SIMD=scalar` path is the exact v0.2.0 scalar outer-product row kernel.
+  Accumulation over k stays sequential (KC chunks accumulate in C), so SIMD
+  results agree with the scalar reference to f32 rounding (`<1e-4`; printed
+  parity on the test fixtures is exactly 0.0).
+- **INT8 W8A8 (v0.4.0, AVX-512 VNNI):** when compiled with `__AVX512VNNI__`, the
+  first `int8_quant_eval` / `int8_gemm_raw` on a weight matrix builds and caches a
+  VNNI packed layout (`[ceil(N/32)][Kp/4][32 cols x 4 k]`, K padded to a multiple
+  of 4) plus a per-column bias `vbias[j] = -128 * sum_k w[j,k]`. Activations are
+  quantized per row to unsigned `u8 = s8 + 128` (`sx = amax/127`, round-half-away,
+  clamp to +-127, vectorized with AVX-512) and an 8x32 `_mm512_dpbusd_epi32`
+  microkernel accumulates int32 starting from `vbias`, so
+  `sum (s8+128)w - 128 sum w = sum s8 w` is bit-exact with the scalar signed-int8
+  reference; dequant keeps the scalar expression order. AVX2-only hosts fall back
+  to the v0.3.0 AVX2 INT8 kernel (`_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`,
+  bit-exact int32 sums); `KERNA_SIMD=scalar` uses the scalar row kernel.
+- **Raw INT8 GEMM (`int8_gemm_raw`):** pre-quantized integer activations (stored
+  as f32) skip the amax/scale pass (`sx = 1`) and run the same packed kernel +
+  per-channel dequant, giving a like-for-like comparison with
+  `torch._int_mm`.
 - Parallelism: a persistent pthread pool splits rows across `KERNA_THREADS` (default
   = online CPUs). Operations parallelize only when estimated work
   `rows*cols*inner >= KERNA_PAR_MIN_WORK` (default 2,000,000 MACs for matmul; small
@@ -336,7 +373,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.3.0
+## 8. Limits of v0.4.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -354,9 +391,19 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - `int8_quant_eval` covers matrix multiplications only (not SwiGLU); no int8
   KV cache; KL divergence is not computed by the runtime.
 - No KV-cache primitive or GQA/sliding-window attention builtin in v0.3.0.
-- The CPU backend is optimized for small/medium MLP/Transformer-block shapes; no
-  claim is made that it beats MKL/PyTorch for large GEMMs, GPU workloads, or full
-  LLM training. PyTorch `torch._int_mm` (oneDNN int8 GEMM) is still 6-15x faster
-  than Kerna's W8A8 `int8_quant_eval` at 256-1024 because Kerna's kernel re-reads
-  the weight matrix once per activation row and also quantizes activations.
+- The CPU backend is optimized for small/medium square GEMM and MLP/Transformer-block
+  shapes on AVX-512-VNNI hosts; no claim is made that it beats MKL/PyTorch for
+  large GEMMs, GPU workloads, or full LLM training. On the authoring host (v0.4.0,
+  min-of-9 interleaved, loadavg 4.5-6.0) the packed-B f32 kernel beat PyTorch MKL
+  at 64-1024 (1.6-3.1x) and the VNNI W8A8 kernel beat `torch._int_mm` at 64 but
+  was 0.65-0.92x at 256-1024 (raw INT8: 9.6x faster at 64, 0.68x at 256, 1.02x
+  at 512, 1.17x at 1024). Non-AVX-512 hosts use the slower v0.3.0 AVX2 kernels.
+- One W8A8 activation row out of 1024 in the 1024x1024 x 1024 random microbench
+  quantizes one element 1 LSB differently from the (clang auto-vectorized, FMA-
+  contracted) scalar reference (checksum rel diff 2.85e-05); int32 dot products
+  are exact and raw INT8 (sx = 1) parity is 0.0.
+- The v0.4.0 champion and RSI gens 4-6 results are S0-tiny (T=16, V=8, D=32, one
+  synthetic `mix_induction` task, <= 1200 steps); the looped k=4 core uses 3.7x
+  the MACs of A1 at stored-parameter parity (no equal-FLOPs unrolled control at
+  this budget).
 - Compiler diagnostics are single-error (first error aborts compilation).
