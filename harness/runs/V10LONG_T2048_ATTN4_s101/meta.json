@@ -1,0 +1,22 @@
+{
+  "run_id": "V10LONG_T2048_ATTN4_s101",
+  "arm": "ATTN4",
+  "blocks": [
+    "attn",
+    "attn",
+    "attn",
+    "attn"
+  ],
+  "seed": 101,
+  "steps": 200,
+  "T": 2048,
+  "skipped": true,
+  "reason": "standard ATTN4 static arena peak 488,673,536 B (466.0 MiB) exceeds the 256 MB OOM-risk threshold",
+  "predicted_peak_arena": 488673536,
+  "predicted_auto_arena_cap": 519215680,
+  "source_sha256": "e7c323bba34bd2a4851927913284430031c55b5e9bdc72f8e4b8ac6812863e89",
+  "memplan": {
+    "predicted_peak_arena": 488673536,
+    "predicted_auto_arena_cap": 519215680
+  }
+}

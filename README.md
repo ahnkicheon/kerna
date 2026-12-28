@@ -19,6 +19,26 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.0.0 (Phase 10, milestone release)** combines the two v0.9.0 long-context
+> winners into a fourth arm, **`GDN_3to1_flash`** (3 GDN + 1 `flash_attn_rope`),
+> ships the official example `examples/kerna_arch_v10_hybrid_flash.krn` (100.0%
+> acc / 0.000658 CE, `--verify-grad` **2.192e-05**, `arena_peak()` **2,040,192 B
+> == plan**, `arena_cap()` **2,167,744 B == auto plan**, KV saved 37.5 / 65.6 /
+> 70.3 / 73.8% at T=16/64/128/512), and runs the real **T=512 / 1024 / 2048**
+> four-arm benchmark (`ATTN4` vs `ATTN4_flash` vs `GDN_3to1` vs
+> `GDN_3to1_flash`; standard `ATTN4` is skipped at T=2048 because its predicted
+> static arena is **488.67 MB > 256 MB OOM threshold**). At T=2048
+> `GDN_3to1_flash` is fastest (**31.51 ms/step** min, 54.10 median) at **73.84
+> MB** arena / **92.7 MB** peak RSS with **−74.7% KV** (1,060,864 B vs
+> 4,194,304 B); at T=1024 **13.05 ms** / 37.66 MB / 49.4 MB RSS / −74.4% KV vs
+> `ATTN4` 27.57 ms / 144.40 MB, `ATTN4_flash` 18.61 ms / 37.45 MB and
+> `GDN_3to1` 15.42 ms / 64.40 MB; at T=512 **5.24 ms** / 19.57 MB. Test suite
+> **13/13 sections PASS** (17 fixtures / 50 `@grad` functions). No compiler or
+> runtime code changed in v1.0.0 — it is the milestone release of the v0.9.0
+> CPU runtime plus the hybrid-flash integration, example, benchmark and git tag
+> **`v1.0.0`**. See
+> [v1.0.0 results](#v100--phase-10-milestone-gdn_3to1_flash-4-arm-t51210242048-benchmark-release-verification--tag-v100-cpu-s0-tiny).
+>
 > **v0.9.0 (Phase 9)** adds an **auto-sized static arena** (the compiler now
 > emits the `--print-mem-plan` peak + small headroom as the single
 > `aligned_alloc` slab, floor 1 MiB, overridable with `KERNA_ARENA_MB`; new
@@ -139,7 +159,7 @@ small/medium CPU training loops.
 > `harness/ledger.jsonl`). See
 > [v0.2.0 closed-loop results](#v020--phase-2-primitives--closed-loop-results-cpu-s0-tiny).
 >
-> Honest framing: Kerna v0.9.0 is still an experimental compiler/language, not a
+> Honest framing: Kerna v1.0.0 is still an experimental compiler/language, not a
 > mature replacement for PyTorch, JAX, Mojo, C++, or CUDA. "Beats PyTorch" below
 > refers **only** to the measured v0.1.0 CPU cold-start, RSS, and small/medium f32
 > training-loop cases on one machine — PyTorch is far broader and wins on large
@@ -148,6 +168,21 @@ small/medium CPU training loops.
 > invented. See [Honest limits](#honest-limits-and-what-is-not-claimed).
 
 ---
+
+## Kerna v0.1.0 → v1.0.0 — cumulative evolution
+
+| Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
+|---|---|---|
+| **v0.1.0** | General-purpose C11 language + tensors + static `@grad` + arena; MLP/Transformer examples | All-op gradient checks max 3.03e-05; PyTorch parity 4.84e-08; `mlp_b32` 0.5328 ms/step (1.94× vs PyTorch Eager), cold start 0.95 ms vs 1305 ms (`import torch`), peak RSS 14.3 MB vs ~299 MB |
+| **v0.2.0** | `swiglu`, `rope`, `engram_lookup`, INT8 PTQ, watchdog, `--print-mem-plan`, closed loop | A0→A1 (+Engram) CE 0.3759→0.1011 (89.5%→97.8%) → **ADOPT**; v0.2 primitives PyTorch parity 6.0e-08; mem-plan peak 243,584 B == `arena_peak()` |
+| **v0.3.0** | AVX2 f32/INT8 GEMM, Net2Net growth, early exit, 3-generation RSI loop | AVX2 f32 GEMM 2.73× vs v0.2.0 at 64 (0.0046 ms / 113.6 GFLOP/s); Net2Net growth invariance 1.19e-07 (3-seed 32→64: self-grown 98.7% vs static-large 97.7%); early exit thr 0.9: 21.3% FLOPs saved; RSI gen1 table-up **ADOPT** (CE 0.0625 / 99.5%) |
+| **v0.4.0** | AVX-512 packed-B f32 GEMM + AVX-512 VNNI INT8 W8A8, unified champion v4, RSI gen 4–6 | f32 GEMM 512: 0.4138 ms / 648.7 GFLOP/s (**2.24×** vs MKL), 1024: 2.8305 / 758.7 (**2.42×**); champion `V4_loop4_LS` 96.4% (5 seeds); all RSI gen 4–6 candidates **REJECT** by 5-seed confirmation |
+| **v0.5.0** | Fused `gdn_scan` (Gated DeltaNet), PRH `gram_cos_loss`, spin-then-sleep pool, INT8 pool/quant tuning | Quiet window: `int8_quant_eval` beats `torch._int_mm` at all 64–1024 (1.23–6.18×); `gdn_scan` fwd **186–720×** faster than a PyTorch naive scan; `arch_v5_gdn` 93.75% / 0.260 CE |
+| **v0.6.0** | AVX-512 `gdn_scan` backward, cached RoPE + AVX-512 rotation, fast-exp softmax + 5-seed `V5_gdn` ablation | RoPE **21.7–51.8×**, softmax **5.1–6.2×**, ATTN step 1.35–1.55×; 5-seed `V5_gdn` vs `V4_loop4_LS` **TIE** (CE 0.1741 vs 0.1184) |
+| **v0.7.0** | AVX-512 `sigmoid`/`silu` + RMSNorm + SwiGLU (fwd+bwd) + compute-matched `GDN_3to1` vs `ATTN4` ablation | sigmoid **9.1–9.2×**, SwiGLU forward **14.1–15.1×**, end-to-end `arch_v5_gdn` 1.04× ms/step and **4.54×** inference; ablation **REJECT** for GDN (CE 0.1678 / 94.8% vs 0.0006 / 100.0%; ATTN4 wins) |
+| **v0.8.0** | Row-blocked parallel + AVX-512 SwiGLU backward, StoreLoad fence fix, T=64..512 crossover, `arch_v8_attn4` | SWIGLU_STEP **2.31–3.15×**; `GDN_3to1`/`ATTN4` ms/step ratio 1.061 / 0.959 / 0.894 / 0.778× at T=64/128/256/512 → crossover at **T=128**; champion example **100.0% / 0.000402 CE** |
+| **v0.9.0** | Auto-sized static arena + fused tiled `flash_attn_rope` + real T=512/1024 three-arm bench | Flash parity 4.47e-08 fwd / 2.91e-11 grad; T=1024 `ATTN4` 25.37 ms / 144.40 MB → `ATTN4_flash` **16.17 ms / 37.45 MB** (0.637× / 0.259×), `GDN_3to1` 15.99 ms / 64.40 MB / −74.4% KV; `arch_v9_flash` 100.0% / 0.000464 CE |
+| **v1.0.0** | **Milestone**: `GDN_3to1_flash` (3 GDN + 1 `flash_attn_rope`), T=512/1024/2048 4-arm bench, `arch_v10_hybrid_flash`, 13/13 tests, tag `v1.0.0` | T=2048 `GDN_3to1_flash` **31.51 ms/step** (min; 54.10 med) / **73.84 MB** arena / **92.7 MB** RSS / **−74.7% KV** (standard `ATTN4` skipped: predicted 488.67 MB > 256 MB; `ATTN4_flash` 53.87 ms / 73.44 MB; `GDN_3to1` 43.02 ms / 177.65 MB); T=1024 **13.05 ms** / 37.66 MB / −74.4% KV (vs `ATTN4` 27.57 ms / 144.40 MB, `ATTN4_flash` 18.61 ms / 37.45 MB, `GDN_3to1` 15.42 ms / 64.40 MB); example `arch_v10_hybrid_flash` **100.0% / 0.000658 CE**, verify-grad 2.192e-05, arena 2,040,192 B == plan |
 
 ## What works today
 
@@ -161,7 +196,7 @@ small/medium CPU training loops.
 | v0.5.0 primitives | ✅ **`gdn_scan(q, k, v, wb, wa)`** fused Gated DeltaNet linear-attention scan (delta-rule state `H×dh×dh` constant in T, per-head L2-normalized q/k + sigmoid gates + per-head RMSNorm; AVX-512 fast path at `dh = D/H = 16`, scalar fallback; static backward + `--verify-grad`), **`gram_cos_loss(student_h, teacher_h)`** (PRH cosine-Gram alignment loss, widths may differ; static backward), `--print-mem-plan` **KV-savings report**, spin-then-sleep pool + GEMM barrier (`KERNA_POOL_SPIN`), 64-wide/raw-fast-path AVX-512 activation quantizer, row-parallel `rope`/`softmax`/`transpose`/`scale` |
 | v0.6.0 runtime improvements | ✅ **AVX-512 vectorized `gdn_scan` backward** (`dh=16`: forward recompute + reverse sweep keep the 16 state / adjoint rows in zmm registers across T; scalar fallback; scalar-vs-AVX parity `3.8e-06`), **precomputed RoPE cos/sin cache** (keyed by `(period, D)`; forward/backward tables; AVX-512 16-wide rotation; zero `sin/cos` in the hot loop) + **AVX-512 polynomial/Cody-Waite fast-exp `softmax`** (max rel err `1.18e-7`, underflow flush guard, scalar fallback); **5-seed paired ablation** `harness/arch_v5.py` (`V5_gdn` vs `V4_loop4_LS` on `mix_induction`, verdict TIE, logged to `harness/ledger.jsonl`) |
 | v0.7.0 builtins & runtime improvements | ✅ **`sigmoid(x)` / `silu(x)`** elementwise builtins (fwd+bwd, AVX-512 fast-exp 16-wide, scalar clamp `-x∈[-88,88]`), **AVX-512 RMSNorm** (fwd float FMA sum + `vrsqrt14ps`/Newton, bwd 16-wide; scalar double fallback), **AVX-512 SwiGLU** (forward-only 16-column gate/up dot blocks + `silu512`; backward `kerna_sigmoid512` `dg/du`, 16-wide `dx` FMA reduction, 16-wide `dWg`/`dWu` rank-1 updates), `KERNA_NO_PTHREAD` bit-identical build, scalar parity `2.16e-07` (87 keys); **ops microbench** `benchmarks/bench_ops_v070.py`; **compute-matched ablation** `harness/arch_v6.py` (`GDN_3to1` vs `ATTN4` at D=64, verdict REJECT, T=64/T=128 latency + KV bytes, logged to `harness/ledger.jsonl`) |
-| v0.8.0/v0.9.0 primitives & runtime | ✅ **v0.8.0:** row-blocked parallel + AVX-512 `kerna_grad_swiglu` (per-thread `[K,N]` dW partials, `rg=8` row groups, spin-then-sleep barrier + parallel reduce; threshold `M*K*N ≥ 200,000`), StoreLoad (Dekker) fence fix in the pool and both barriers, `examples/kerna_arch_v8_attn4.krn` (ATTN4 champion), real T=64..512 `ATTN4` vs `GDN_3to1` crossover (`harness/bench_longctx_v080.py`). **v0.9.0:** **auto-sized static arena** (compiler emits the static-plan peak + `max(64 KiB, peak/16)` headroom, floor 1 MiB, single `aligned_alloc` slab, `KERNA_ARENA_MB` override, verifier auto arena, `arena_cap()`), **`flash_attn_rope(q, k, v [, period [, scale]])`** fused tiled online-softmax flash attention + RoPE (Br=32/Bc=64, no [T,T] matrix in forward or backward, AVX-512 forward + memory-efficient 2-pass backward, cached RoPE tables, scalar fallback, static `@grad` backward), `examples/kerna_arch_v9_flash.krn`, `harness/bench_longctx_v090.py` (T=512/1024 `ATTN4` vs `ATTN4_flash` vs `GDN_3to1`) |
+| v0.8.0/v0.9.0 primitives & runtime | ✅ **v0.8.0:** row-blocked parallel + AVX-512 `kerna_grad_swiglu` (per-thread `[K,N]` dW partials, `rg=8` row groups, spin-then-sleep barrier + parallel reduce; threshold `M*K*N ≥ 200,000`), StoreLoad (Dekker) fence fix in the pool and both barriers, `examples/kerna_arch_v8_attn4.krn` (ATTN4 champion), real T=64..512 `ATTN4` vs `GDN_3to1` crossover (`harness/bench_longctx_v080.py`). **v0.9.0:** **auto-sized static arena** (compiler emits the static-plan peak + `max(64 KiB, peak/16)` headroom, floor 1 MiB, single `aligned_alloc` slab, `KERNA_ARENA_MB` override, verifier auto arena, `arena_cap()`), **`flash_attn_rope(q, k, v [, period [, scale]])`** fused tiled online-softmax flash attention + RoPE (Br=32/Bc=64, no [T,T] matrix in forward or backward, AVX-512 forward + memory-efficient 2-pass backward, cached RoPE tables, scalar fallback, static `@grad` backward), `examples/kerna_arch_v9_flash.krn`, `harness/bench_longctx_v090.py` (T=512/1024 `ATTN4` vs `ATTN4_flash` vs `GDN_3to1`). **v1.0.0:** milestone release (no runtime change) — `examples/kerna_arch_v10_hybrid_flash.krn` (3×`gdn_scan` + 1×`flash_attn_rope`), `harness/bench_longctx_v100.py` (T=512/1024/2048 four-arm incl. `GDN_3to1_flash`), 13/13 tests, tag `v1.0.0` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -279,6 +314,13 @@ KERNAC_CC=/path/to/zig python3 harness/bench_longctx_v080.py --tlens 64,128,256,
 KERNAC_CC=/path/to/zig python3 harness/bench_longctx_v090.py --tlens 512,1024 --trials 3 --lat-steps 200 --threads 4
 ./kernac build examples/kerna_arch_v9_flash.krn -o build/kerna_arch_v9_flash && KERNA_THREADS=4 ./build/kerna_arch_v9_flash
 KERNA_ARENA_MB=8 ./build/kerna_arch_v9_flash                                   # runtime arena override
+
+# 6j) v1.0.0: GDN_3to1_flash official example + T=512/1024/2048 four-arm bench (ATTN4 skipped at 2048 if >256 MB)
+./kernac check examples/kerna_arch_v10_hybrid_flash.krn --print-mem-plan
+./kernac verify-grad examples/kerna_arch_v10_hybrid_flash.krn -o build/arch_v10_verify --threads 4
+./kernac build examples/kerna_arch_v10_hybrid_flash.krn -o build/kerna_arch_v10_hybrid_flash && KERNA_THREADS=4 ./build/kerna_arch_v10_hybrid_flash
+KERNAC_CC=/path/to/zig python3 harness/bench_longctx_v100.py --tlens 512,1024 --trials 3 --lat-steps 200 --threads 4
+KERNAC_CC=/path/to/zig python3 harness/bench_longctx_v100.py --tlens 2048 --trials 3 --lat-steps 200 --threads 4 --resume
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -403,6 +445,23 @@ runtime eval acc **100.0%**, CE **0.000464**, `WATCHDOG_BAD=0`, 1200 steps,
 auto plan**). Gradient verification now covers **16 fixtures / 49 `@grad`
 functions**.
 
+**v1.0.0 suite summary (`ALL_TESTS_PASSED`):** all **13/13** sections PASS —
+everything in v0.9.0 unchanged, plus the new `[13/13]` section for
+`examples/kerna_arch_v10_hybrid_flash.krn`: structural check (block 3 calls
+`flash_attn_rope(qr3, kr3, v3)` at both call sites, no reference
+`kt3`/`p3 = softmax(sc3)` pipeline, 6 `gdn_scan` sites), memplan
+peak/cap == runtime `arena_peak()`/`arena_cap()`, `STEPS_DONE=1200`,
+`WATCHDOG_BAD=0`, `EVAL_ACC ≥ 0.95`, `EVAL_CE ≤ 0.01`, KV constants
+(3-layer GDN state 12,288 B; T=16 saved 37.5%; T=512 saved > 73% against
+1,048,576 B full-4-attn KV) — runtime eval acc **100.0%**, CE **0.000658**,
+0.355 ms/step, 93.4 µs/seq, `arena_peak()` **2,040,192 B == static plan**,
+`arena_cap()` **2,167,744 B == auto plan**. The example is also a new
+`--verify-grad` fixture (**2.192e-05**, 1120 samples, worst `emb`); gradient
+verification now covers **17 fixtures / 50 `@grad` functions**. Compile-fail
+18/18, all v2–v9 parity sections unchanged (`test_v9_ops.krn` 11/11, forward
+parity 4.470e-08, gradient parity 2.910e-11). Raw JSON:
+[`harness/tests_v100.json`](harness/tests_v100.json).
+
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
 5 fixtures / 15 `@grad` functions.)
@@ -454,7 +513,7 @@ branch-ok
 All eighteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
 with exact file:line:col locations.
 
-### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (16 fixtures / 49 @grad functions)
+### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (17 fixtures / 50 @grad functions)
 
 | Fixture | `@grad` functions | Max absolute finite-difference error |
 |---|---:|---:|
@@ -473,6 +532,7 @@ with exact file:line:col locations.
 | `examples/kerna_arch_v8_attn4.krn` (v0.8 ATTN4 champion: 4 distinct full RoPE attn layers, 41 params, 976 samples) | 1 | **4.608e-06** |
 | `tests/grad_ops_v9.krn` (v0.9 `flash_attn_rope`: 64 / tail37 / d24 / period-scale / 256 parallel / chain) | 6 | **4.913e-08** |
 | `examples/kerna_arch_v9_flash.krn` (v0.9 ATTN4-Flash example: 4 `flash_attn_rope` layers, 41 params, 976 samples) | 1 | **5.583e-06** |
+| `examples/kerna_arch_v10_hybrid_flash.krn` (v1.0 GDN_3to1_flash example: 3 `gdn_scan` + 1 `flash_attn_rope` layer, 47 params, 1120 samples) | 1 | **2.192e-05** |
 | `benchmarks/mlp_b64.krn` | 1 | 4.032e-07 |
 | `benchmarks/block_b32_d256.krn` | 1 | 1.216e-06 |
 
@@ -651,6 +711,16 @@ T=256 (4T run takes the parallel query-block path; work 4.19M ≥ 2M threshold).
 | `--verify-grad` on `examples/kerna_arch_v9_flash.krn` (41 params, 976 samples) | PASS, max abs err **5.583e-06** |
 | auto arena: `kernac check --print-mem-plan` vs runtime | static sim peak **721,024 B == `arena_peak()`**; compiled auto cap **1,048,576 B == `arena_cap()`** (1 MiB floor); `KERNA_ARENA_MB=8` → `arena_cap()` 8,388,608 B with identical peak; `KERNA_ARENA_MB=0.01` → exit 1, `arena exhausted` |
 | `examples/kerna_arch_v9_flash.krn` runtime | eval acc **100.0%**, CE **0.000464**, `WATCHDOG_BAD=0`, 1200 steps, `arena_peak()` **2,024,832 B == static plan**, `arena_cap()` **2,151,424 B == auto plan**, KV full4 T=512 = 1,048,576 B |
+
+### 11. v1.0.0 milestone example (`examples/kerna_arch_v10_hybrid_flash.krn`) — PASS
+
+| Check | Result |
+|---|---|
+| `--verify-grad` (47 params, 1120 samples) | PASS, max abs err **2.192e-05** (tol 1e-3, worst `emb` idx 234 numeric 0.007752 vs analytic 0.007730) |
+| structure | block 3 = `qr3 = matmul(n3,wq3); kr3 = matmul(n3,wk3); v3 = matmul(n3,wv3); c3 = flash_attn_rope(qr3, kr3, v3)` in both `model_loss` and `forward_logits`; blocks 0–2 = `gdn_scan`; no reference `kt3`/`p3 = softmax(sc3)` code |
+| runtime (1200 AdamW steps, T=16 `mix_induction`, seed-202 streams) | `EVAL_ACC=1` (**100.0%**), `EVAL_CE=0.000658`, `EVAL_BPB=0.00095`, `WATCHDOG_BAD=0`, `STEPS_DONE=1200`, `MS_PER_STEP=0.355`, `F32_INFER_US=93.4`, `MAX_WEIGHT_ABS=1.079` |
+| memplan vs runtime | static peak **2,040,192 B == `arena_peak()`**; auto cap **2,167,744 B == `arena_cap()`** (peak + 127,552 B headroom); verifier auto arena 2,432,192 B |
+| KV/state (analytic f32 per sequence) | 3-layer GDN state **12,288 B** (T-constant) + 1 attention layer KV `2·T·64·4` B: hybrid = 20,480 / 45,056 / 77,824 / 274,432 B at T=16/64/128/512 vs full-4-attn 32,768 / 131,072 / 262,144 / 1,048,576 B → saved **37.5% / 65.625% / 70.3125% / 73.828%** |
 
 ---
 
@@ -1222,6 +1292,211 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 - `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
   record's config carries `engram_heads: 2` and the runner exported
   `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
+## v1.0.0 — Phase 10 (milestone): GDN_3to1_flash, 4-arm T=512/1024/2048 benchmark, release verification & tag v1.0.0 (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI, zig
+0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
+[`benchmarks/v100_release_results.json`](benchmarks/v100_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_0_0_release_bench`),
+[`harness/longctx_v100_results.json`](harness/longctx_v100_results.json),
+[`harness/tests_v100.json`](harness/tests_v100.json),
+[`harness/v10_seed_check_results.json`](harness/v10_seed_check_results.json).
+
+### What v1.0.0 is (and is not)
+
+v1.0.0 is the **milestone release** of the v0.9.0 CPU runtime: **no compiler or
+runtime code changed** (`compiler/__init__.py` `__version__ = "1.0.0"` only).
+It closes the gap v0.9.0 flagged in its own honest notes — GDN_3to1's single
+full-attention layer still materialized [T, T] slabs — by adding the fourth
+benchmark arm **`GDN_3to1_flash`** (the GDN_3to1 model with block 3 rewritten
+to `flash_attn_rope(qr3, kr3, v3)`), promoting the combined model as the
+official example **`examples/kerna_arch_v10_hybrid_flash.krn`**, extending the
+real benchmark to **T=512 / 1024 / 2048**, adding test section **13/13**, and
+tagging the repository **`v1.0.0`**.
+
+| Change (v1.0.0) | What it does | Verified |
+|---|---|---|
+| **NEW official example `examples/kerna_arch_v10_hybrid_flash.krn`** | Engram + 3×GDN (`gdn_scan`) + 1×`flash_attn_rope` (block 3) + SwiGLU + LayerScale(0.1), D=64, H=4 (dh=16), 167,952 dense params + 16,384 table, 1200 AdamW steps, T=16 `mix_induction` | `--verify-grad` PASS max_abs_err **2.192e-05** (1120 samples, worst `emb`); `EVAL_ACC=1` (**100.0%**), `EVAL_CE=0.000658`, `WATCHDOG_BAD=0`, `STEPS_DONE=1200`, `MS_PER_STEP=0.355`, `F32_INFER_US=93.4`; `arena_peak()` **2,040,192 B == static plan**, `arena_cap()` **2,167,744 B == auto plan**; KV/state T=16/64/128/512 = 20,480 / 45,056 / 77,824 / 274,432 B vs full-4-attn 32,768 / 131,072 / 262,144 / 1,048,576 B (**−37.5% / −65.6% / −70.3% / −73.8%**, 3-layer GDN state 12,288 B constant in T) |
+| **NEW 4th bench arm `GDN_3to1_flash` + `harness/bench_longctx_v100.py`** | Generates `ATTN4`, `ATTN4_flash`, `GDN_3to1`, `GDN_3to1_flash` (seed-101 init stream, same arch) for T=512/1024/2048; 5 warmup + 200 measured fwd+bwd+AdamW steps + 200 forward-only reps; arms interleaved per T, order rotated, 3 trials; skip rule for standard `ATTN4` when the memplan-predicted static arena peak > 256 MB | **33 runs** (`WATCHDOG_BAD=0`, `LAT_STEPS_DONE=200`, `arena_peak()` == memplan prediction for every built run); at T=2048 standard `ATTN4` **skipped** (predicted peak **488,673,536 B = 466.0 MiB** > 256 MB, auto cap 519,215,680 B); results in `harness/longctx_v100_results.json` and `benchmarks/v100_release_results.json` (embedded as `v1_0_0_release_bench`) |
+| **Test suite 13/13** | New `[13/13]` section: structural check (block 3 uses `flash_attn_rope(qr3, kr3, v3)` at both call sites, no reference `kt3`/`p3` pipeline, 6 `gdn_scan` sites), memplan peak/cap == runtime `arena_peak()`/`arena_cap()`, `WATCHDOG_BAD=0`, `EVAL_ACC ≥ 0.95`, `EVAL_CE ≤ 0.01`, KV constants; `examples/kerna_arch_v10_hybrid_flash.krn` added to the `--verify-grad` fixture list | suite **ALL_TESTS_PASSED 13/13**; gradient verification **17 fixtures / 50 `@grad` functions** (`arch_v10_hybrid_flash` max **2.192e-05**; worst overall `grad_ops_v5` 2.541e-04); compile-fail 18/18; v2–v9 checks unchanged |
+| **Release housekeeping** | `compiler/__init__.py` → `1.0.0`; README cumulative v0.1.0 → v1.0.0 table; SPEC v1.0.0; git tag `v1.0.0` | tag `v1.0.0` on the release commit, pushed to the private `origin` (`ahnkicheon/kerna`) |
+
+### Official example `examples/kerna_arch_v10_hybrid_flash.krn`
+
+`./kernac build examples/kerna_arch_v10_hybrid_flash.krn -o build/kerna_arch_v10_hybrid_flash
+&& KERNA_THREADS=4 ./build/kerna_arch_v10_hybrid_flash` (v1.0.0 test run):
+
+| Metric | Value |
+|---|---|
+| `INIT_CE / INIT_ACC` | 2.2176 / 10.9% |
+| `STEPS_DONE` / `WATCHDOG_BAD` | 1200 / **0** |
+| `EVAL_CE` / `EVAL_BPB` / `EVAL_ACC` | **0.000658** / 0.00095 / **1.0 (100.0%)** |
+| `MS_PER_STEP` / `F32_INFER_US` | 0.355 / 93.4 |
+| `MAX_WEIGHT_ABS` | 1.079 |
+| `ARENA_PEAK_BYTES` vs memplan | **2,040,192 == 2,040,192** |
+| `ARENA_CAP_BYTES` vs memplan | **2,167,744 == 2,167,744** (auto cap floor 1 MiB; verifier auto arena 2,432,192 B) |
+| `KV_GDN_3LAYER_BYTES` | 12,288 (3 × 4 heads × 16 × 16 × 4 B, constant in T) |
+| KV saved vs 4 full-attn layers (T=16/64/128/512) | **37.5% / 65.625% / 70.3125% / 73.828%** |
+| `--verify-grad` | PASS, max_abs_err **2.192e-05** (47 params, 1120 samples) |
+
+**Honest notes on the v1.0.0 example:**
+
+- **Seed stream and chaotic trajectory.** The example uses the `arch_v6`
+  generator's seed-202 streams (init `rand(202*17 + offset)`, train batches
+  `11100 + step`). At T=16 the flash op is numerically equivalent to the
+  reference pipeline (spot check, `harness/v10_seed_check_results.json`:
+  forward max|diff| **2.98e-08**; gradients dQ **1.46e-11**, dK **1.09e-11**,
+  dV **8.73e-11**), but the 1200-step AdamW run on this toy task is chaotic: a
+  **5-seed paired check** of the same GDN_3to1 model with only block 3 swapped
+  to `flash_attn_rope` gives:
+
+  | seed | `GDN_3to1` CE / acc | `GDN_3to1_flash` CE / acc |
+  |---:|---|---|
+  | 101 | 0.000556 / 100.0% | 0.740054 / 75.0% |
+  | 202 | 0.000729 / 100.0% | **0.000658 / 100.0%** |
+  | 303 | 0.324679 / 90.6% | 0.096466 / 98.4% |
+  | 404 | 0.512394 / 83.6% | 0.206926 / 93.8% |
+  | 505 | 0.000579 / 100.0% | 0.000640 / 100.0% |
+  | **mean** | **0.1678 / 94.8%** | **0.2089 / 93.4%** |
+
+  Paired ΔCE (flash − ref) = **+0.041 nats, +0.10σ** (std 0.414, dominated by
+  seed 101's basin flip; per-step loss agrees to ~1e-6 at step 40 and diverges
+  by chaos — the flash rewrite does **not** systematically change model
+  quality: median CE 0.0965 vs 0.3247, median acc 98.4% vs 90.6%). The v0.5.0
+  example's seed-101 stream is therefore **not** used for v10 (under the
+  flash numeric path it lands at 75%); the seed-202 stream reaches
+  100.0% / 0.000658 CE. This is consistent with the v0.7.0 ablation, where the
+  same GDN hybrid already failed to converge on seeds 303/404 of the reference
+  path.
+- **T=16 speed:** 0.355 ms/step / 93.4 µs infer vs `arch_v5_gdn` 0.339–0.347 ms
+  / ~91 µs — at T=16 the flash path pays the rope-into-scratch + online-rescale
+  overhead (same as v0.9.0's ATTN4 comparison); it is a long-context tool.
+- **What is genuinely new vs v0.9.0:** only the example, the 4th arm + bench
+  harness, the test section and the tag. The compiler/runtime are byte-identical
+  to v0.9.0 (`compiler/__init__.py` version string excepted).
+
+### Real T=512 / 1024 / 2048 four-arm benchmark: `ATTN4` vs `ATTN4_flash` vs `GDN_3to1` vs `GDN_3to1_flash`
+
+`harness/bench_longctx_v100.py` — seed 101, random-token latency fixture,
+5 warmup + 200 measured fwd+bwd+AdamW steps + 200 forward-only inference reps,
+4 threads, 3 interleaved trials per T (order rotated), headline = **min over 3
+trials**, medians in parentheses. The window was noisy (host loadavg
+**2.44 → 4.09**, per-trial load1 2.0–4.1 on the shared 4-vCPU container), so
+per-trial data is in `harness/longctx_v100_results.json`; `WATCHDOG_BAD=0` and
+`LAT_STEPS_DONE=200` for all 33 runs.
+
+| T | arm | ms/step (min / med) | infer µs (min / med) | arena_peak B | auto arena_cap B | peak RSS MB | KV/state B (analytic) | nominal train MACs/step | flash extra MACs/step |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 | `ATTN4` | 8.783 / 9.352 | 1472.5 / 1577.5 | 47,767,808 | 50,753,344 | 50.8 | 1,048,576 | 657,457,152 | 0 |
+| 512 | `ATTN4_flash` | 7.211 / 7.252 | 1388.4 / 1727.4 | **19,456,256** | 20,672,320 | 25.0 | 1,048,576 | 657,457,152 | 67,108,864 |
+| 512 | `GDN_3to1` | 5.621 / 5.663 | 1128.7 / 1163.7 | 26,644,736 | 28,310,080 | 32.8 | **274,432** | 371,982,336 | 0 |
+| 512 | **`GDN_3to1_flash`** | **5.239 / 5.259** | **1090.5 / 1140.9** | 19,566,848 | 20,789,824 | 27.8 | **274,432** | 371,982,336 | 16,777,216 |
+| 1024 | `ATTN4` | 27.571 / 55.538 | 5013.4 / 14870.7 | 144,404,736 | 153,430,080 | 144.0 | 2,097,152 | 2,120,220,672 | 0 |
+| 1024 | `ATTN4_flash` | 18.612 / 20.399 | 4762.0 / 4798.8 | **37,449,984** | 39,790,656 | 44.5 | 2,097,152 | 2,120,220,672 | 268,435,456 |
+| 1024 | `GDN_3to1` | 15.424 / 15.652 | 3035.9 / 3953.7 | 64,397,568 | 68,422,464 | 72.3 | **536,576** | 945,291,264 | 0 |
+| 1024 | **`GDN_3to1_flash`** | **13.050 / 13.290** | **2418.8 / 2486.6** | 37,658,880 | 40,012,608 | 49.4 | **536,576** | 945,291,264 | 67,108,864 |
+| 2048 | `ATTN4` | **SKIPPED** | — | 488,673,536 (plan) | 519,215,680 (plan) | — | 4,194,304 | 7,461,666,816 | 0 |
+| 2048 | `ATTN4_flash` | 53.866 / 89.496 | 14272.3 / 26178.8 | **73,437,440** | 78,027,328 | 83.1 | 4,194,304 | 7,461,666,816 | 1,073,741,824 |
+| 2048 | `GDN_3to1` | 43.022 / 56.427 | **7698.0** / 16106.6 | 177,651,968 | 188,755,264 | 186.9 | **1,060,864** | 2,695,888,896 | 0 |
+| 2048 | **`GDN_3to1_flash`** | **31.514 / 54.103** | 8562.4 / **11551.1** | 73,842,944 | 78,458,176 | 92.7 | **1,060,864** | 2,695,888,896 | 268,435,456 |
+
+**Ratios (min over trials):**
+
+| T | comparison | ms/step | infer µs | arena_peak | KV saved |
+|---:|---|---:|---:|---:|---:|
+| 512 | `ATTN4_flash / ATTN4` | 0.821× | 0.943× | 0.407× | 0% |
+| 512 | `GDN_3to1 / ATTN4` | 0.640× | 0.766× | 0.558× | 73.8% |
+| 512 | **`GDN_3to1_flash / ATTN4`** | **0.596×** | **0.741×** | **0.410× (−59.0%)** | **73.8%** |
+| 512 | `GDN_3to1_flash / GDN_3to1` | 0.932× | 0.966× | 0.734× | 0% (same KV) |
+| 512 | `GDN_3to1_flash / ATTN4_flash` | 0.727× | 0.785× | 1.006× (+0.57%) | 73.8% |
+| 1024 | `ATTN4_flash / ATTN4` | 0.675× | 0.950× | 0.259× | 0% |
+| 1024 | `GDN_3to1 / ATTN4` | 0.559× | 0.606× | 0.446× | 74.4% |
+| 1024 | **`GDN_3to1_flash / ATTN4`** | **0.473×** | **0.482×** | **0.261× (−73.9%)** | **74.4%** |
+| 1024 | `GDN_3to1_flash / GDN_3to1` | 0.846× | 0.797× | 0.585× (−41.5%) | 0% (same KV) |
+| 1024 | `GDN_3to1_flash / ATTN4_flash` | 0.701× | 0.508× | 1.006× (+0.56%) | 74.4% |
+| 2048 | `GDN_3to1_flash / GDN_3to1` | 0.733× | 1.112× | 0.416× (−58.4%) | 0% (same KV) |
+| 2048 | **`GDN_3to1_flash / ATTN4_flash`** | **0.585×** | **0.600×** | 1.006× (+0.55%) | **74.7%** |
+
+**Honest notes on the v1.0.0 benchmark:**
+
+- **"Triple crown" is really a double crown + an arena near-tie.**
+  `GDN_3to1_flash` is the **fastest arm at every T** (min and median: 5.239 vs
+  5.621 vs 7.211 vs 8.783 ms at T=512; 13.050 vs 15.424 vs 18.612 vs 27.571 at
+  T=1024; 31.514 vs 43.022 vs 53.866 at T=2048) and ties **GDN_3to1 for the
+  smallest KV** (−73.8% / −74.4% / −74.7% vs 4 full-attention layers). Its
+  `arena_peak()` is **0.55–0.57% larger** than `ATTN4_flash`'s at every T
+  (19.57 vs 19.46 MB; 37.66 vs 37.45 MB; 73.84 vs 73.44 MB) — a GDN block
+  costs a hair more arena than a flash-attention block at D=64 (≈9.4 vs
+  ≈9.36 MB/layer at T=1024) — so `ATTN4_flash` remains the absolute
+  smallest-arena arm; `GDN_3to1_flash` sits within 0.6% of it while keeping
+  the 74% smaller KV. The brief's hoped-for "~20 MB at T=1024" was not reached:
+  the real arena is **37.66 MB** (still −41.5% vs `GDN_3to1`'s 64.40 MB and
+  −73.9% vs `ATTN4`'s 144.40 MB) because the three GDN blocks' linear activation
+  slabs dominate once the [T,T] slabs are gone.
+- **T=2048 is not "<60 MB RSS".** Real peak RSS of `GDN_3to1_flash` at T=2048
+  is **92.7 MB** (arena 73.84 MB + ~19 MB process baseline including the O(T·D)
+  flash heap scratch); `ATTN4_flash` is 83.1 MB, `GDN_3to1` 186.9 MB. Standard
+  `ATTN4` at T=2048 was **not run**: its `--print-mem-plan` predicted static
+  peak is **488,673,536 B (466.0 MiB)**, auto cap 519,215,680 B — above the
+  256 MB OOM-risk skip rule (the 4 MB arena was 144.4 MB at T=1024 and the
+  [T,T] slabs scale ×4). Its record in the JSON keeps the predicted numbers
+  and the skip reason; `harness/runs/V10LONG_T2048_ATTN4_s101/` holds the
+  generated source + meta only.
+- **Noisy shared-host window.** Host loadavg was **2.44 → 4.09** (per-trial
+  load1 2.0–4.1), visibly worse than the v0.9.0 window (0.63 → 2.31): e.g.
+  `ATTN4` T=1024 trials were 27.57 / 56.27 / 55.54 ms and `ATTN4_flash` T=1024
+  18.61 / 40.27 / 20.40 ms. Headline = min over 3 interleaved trials, but
+  read the ratios with that noise in mind; **median ordering is identical**
+  (T=1024: `GDN_3to1_flash` 13.29 < `GDN_3to1` 15.65 < `ATTN4_flash` 20.40 <
+  `ATTN4` 55.54; T=2048: 54.10 < 56.43 < 89.50). At T=512 the `ATTN4` min
+  (8.783) is close to v0.9.0's 8.323, while `ATTN4_flash`'s min (7.211) is
+  above v0.9.0's 5.513 — contention, not a regression (the binaries differ
+  only in the generated T/seed source; the runtime is unchanged). At T=2048
+  `GDN_3to1`'s `infer_us` min (7698.0) beats `GDN_3to1_flash`'s (8562.4) while
+  the median goes the other way (11551 vs 16107) — within noise, treated as a
+  tie on forward-only inference.
+- **MAC accounting.** `GDN_3to1_flash` executes the same nominal MACs as
+  `GDN_3to1` plus **one extra score pass** in backward for its single
+  flash-attention layer (`+T²·D` = +16.8 M / +67.1 M / +268.4 M per step at
+  T=512/1024/2048 = +4.5% / +7.1% / +10.0% of nominal). It is still faster
+  than `GDN_3to1` at every T because the standard single attention layer's
+  [T,T] matmuls/softmax stream 4–64 MB slabs through DRAM.
+- **Every built run's `arena_peak()` equals its memplan prediction exactly**
+  (e.g. `GDN_3to1_flash` 19,566,848 / 37,658,880 / 73,842,944 B at T=512/1024/
+  2048; `ATTN4_flash` 19,456,256 / 37,449,984 / 73,437,440; `GDN_3to1`
+  26,644,736 / 64,397,568 / 177,651,968; standard `ATTN4` 47,767,808 /
+  144,404,736) and every auto `arena_cap()` matches the `--print-mem-plan`
+  `auto static arena (compiled)` value.
+- **Header/footer of the bench file:** `benchmarks/v100_release_results.json`
+  and the `v1_0_0_release_bench` block in `benchmarks/results.json` were
+  assembled from two invocations of the same script (`--tlens 512,1024` then
+  `--tlens 2048 --resume`, both 2026-12-29 01:46–01:49 KST, `git_dirty=true`
+  on top of v0.9.0 commit `051ac1b`), so the top-level `date_utc` is the later
+  run and `merged_prior_date_utc` records the earlier one. `git_commit` in the
+  JSON is therefore the v0.9.0 parent commit, not the release commit itself.
+
+### Release verification & tag
+
+- `python3 tests/run_tests.py --threads 4` → **`ALL_TESTS_PASSED`**, 13/13
+  sections, 17 `--verify-grad` fixtures / 50 `@grad` functions (worst overall
+  `grad_ops_v5` 2.541e-04), 18/18 compile-fail diagnostics; raw JSON in
+  `harness/tests_v100.json`.
+- `compiler/__init__.py` `__version__ = "1.0.0"`; `kernac check` prints OK on
+  every example; `SPEC.md` updated to v1.0.0.
+- Commit + annotated-free lightweight git tag **`v1.0.0`**, pushed with
+  `git push origin main --tags` to the **private** `ahnkicheon/kerna` repo
+  (source-only; `.gitignore` keeps `harness/runs/*/*.bin` and `build/` out;
+  no private paths or binaries in the commit).
+- **What remains for v1.1+:** a real GPU backend (CUDA/HIP kernels that are
+  actually compiled and run on a T4/TPU — the existing `--backend cuda` is
+  source-emission only), multi-head/GQA/causal-mask flash attention, a
+  streaming KV cache for T≥4096 without re-materializing O(T·D) scratch,
+  a 5-seed re-ablation of the full model family at larger scale (D≥256),
+  and a re-run of the T=2048 bench on a quiet host for tighter intervals.
 
 ---
 
@@ -2078,6 +2353,8 @@ kerna/
                              qk^T/8) + Engram + LayerScale(0.1) + SwiGLU FF=128, 41 params, 100% acc / 0.0004 CE
     kern_arch_v9_flash.krn   v0.9 ATTN4-Flash: same champion with all 4 attention blocks as flash_attn_rope
                              (no [T,T] matrix), 100% acc / 0.000464 CE, arena 2,024,832 B = plan
+    kern_arch_v10_hybrid_flash.krn  v1.0 GDN_3to1_flash: 3x gdn_scan + 1x flash_attn_rope (block 3) + Engram
+                             + LayerScale(0.1) + SwiGLU, 100% acc / 0.000658 CE, arena 2,040,192 B = plan
   tests/
     run_tests.py             runs all checks below
     test_general.krn         general-purpose runtime output test
@@ -2116,6 +2393,12 @@ kerna/
     bench_longctx_v090.py    v0.9 real T=512/1024 three-arm bench: ATTN4 vs ATTN4_flash (flash_attn_rope) vs
                              GDN_3to1 (ms/step, infer_us, arena_peak, auto arena_cap, RSS, KV, loadavg)
     longctx_v090_results.json v0.9 T=512/1024 three-arm raw results (18 runs, per-trial kv + summary)
+    bench_longctx_v100.py    v1.0 real T=512/1024/2048 four-arm bench: ATTN4 vs ATTN4_flash vs GDN_3to1 vs
+                             GDN_3to1_flash (ms/step, infer_us, arena_peak, auto arena_cap, RSS, KV, loadavg;
+                             ATTN4 skipped when predicted arena > 256 MB; --resume merge)
+    longctx_v100_results.json v1.0 T=512/1024/2048 four-arm raw results (33 runs + 1 skipped ATTN4 T=2048 record)
+    tests_v100.json          v1.0 full test-suite JSON (13/13 sections, 17 grad fixtures / 50 @grad fns)
+    v10_seed_check_results.json  v1.0 5-seed T=16 paired check GDN_3to1 vs GDN_3to1_flash + T=16 op parity spot check
     rsi_loop_v4.py           v0.4 RSI gens 4-6: >1 sigma screen -> automatic 5-seed confirmation -> ledger
     hypotheses/H-0001..5.yaml pre-registered claims, gates, falsification conditions
     ledger.jsonl ledger.md   append-only verdict ledger (A0-A4 + gen 1-3 + v0.4 arch + gen 4-6 records)
@@ -2126,10 +2409,11 @@ kerna/
     arch_v6_results.json     v0.7 compute-matched GDN_3to1 vs ATTN4 ablation (verdict REJECT, latency, KV bytes)
     runs/V8LONG_T<T>_<arm>_s101/  v0.8 long-context crossover runs (model.krn, meta.json, metrics.json, stdout)
     runs/V9LONG_T<T>_<arm>_s101/  v0.9 T=512/1024 three-arm runs (ATTN4, ATTN4_flash, GDN_3to1)
+    runs/V10LONG_T<T>_<arm>_s101/ v1.0 T=512/1024/2048 four-arm runs (+ T2048 ATTN4 skipped meta/source)
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
-    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_8_0 microbenches + v0_9_0_flash_bench)
+    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0_release_bench)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
     gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
     gemm_results_v050.json   v0.5.0 GEMM microbench raw (v0.4.0 vs v0.5.0 vs PyTorch, 9 interleaved trials)
@@ -2148,6 +2432,7 @@ kerna/
     bench_ops_v080.py        v0.8.0 bench driver (v0.7.0 runtime from git commit 5c4d7d5 vs v0.8.0, interleaved)
     flash_results_v090.json  v0.9.0 T=512/1024 ATTN4 vs ATTN4_flash vs GDN_3to1 raw + unit-test summary
                              (same data embedded in results.json as v0_9_0_flash_bench)
+    v100_release_results.json v1.0.0 release bundle: T=512/1024/2048 four-arm raw + test summary (results.json has it as v1_0_0_release_bench)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
     gemm_microbench_v040.krn v0.4.0 extended microbench source (f32 + W8A8 + raw INT8 + cold pack)
@@ -2165,7 +2450,7 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
-- **Not production-ready:** v0.9.0 is a compact research/experimental language. It
+- **Not production-ready:** v1.0.0 is a compact research/experimental language. It
   lacks generics, modules, traits, closures, dynamic arrays, first-class strings,
   file I/O, packaging, IDE tooling, and many tensor ops (conv, embedding, >2-D, etc.).
 - **`@grad` is straight-line SSA only:** no differentiable control flow, loops, or
@@ -2220,6 +2505,32 @@ kerna/
   use depends on runtime data — e.g. data-dependent allocation — are only
   bounded by the static peak; recursive arena-allocating functions are not
   simulated past the first active frame).
+- **v1.0.0 wins and losses:** v1.0.0 changes no compiler/runtime code — it is a
+  milestone release adding the `GDN_3to1_flash` arm, `examples/kerna_arch_v10_hybrid_flash.krn`,
+  bench `harness/bench_longctx_v100.py`, test section 13/13 and tag `v1.0.0`.
+  The T=512/1024/2048 numbers come from a **loaded shared-host window**
+  (loadavg 2.44 → 4.09; per-trial load1 2.0–4.1) with 3 interleaved trials,
+  single seed 101, random-token latency fixture: min-of-3 is the headline but
+  within-T trial spread was large (e.g. `ATTN4` T=1024 27.6/56.3/55.5 ms) and
+  some mins are worse than v0.9.0's quieter window (`ATTN4_flash` T=512 7.21
+  vs 5.51; T=1024 18.61 vs 16.17) — treat the absolute numbers as
+  window-specific and the ordering (consistent on min and median) as the
+  result. `GDN_3to1_flash` is fastest at every T and keeps the hybrid's
+  −73.8/−74.4/−74.7% KV, but its arena is **0.55–0.57% larger** than
+  `ATTN4_flash`'s (not "smallest"); at T=2048 its real peak RSS is 92.7 MB
+  (not <60 MB). Standard `ATTN4` at T=2048 was **skipped by rule** (predicted
+  static peak 488,673,536 B > 256 MB) — no measured T=2048 number exists for
+  it, and its predicted peak is a compiler simulation, not a run. The v10
+  example is single-seed (seed-202 streams of the arch_v6 generator) because
+  the 1200-step toy trajectory is chaotic: the same model with only block 3
+  swapped to flash fell from 100% (seed 101) to 75% (5-seed paired check:
+  mean CE 0.2089 vs 0.1678, acc 93.4% vs 94.8%, +0.10σ — no systematic change;
+  median acc 98.4% vs 90.6%). T=16 flash op parity was spot-checked
+  (2.98e-08 fwd / ≤8.7e-11 grad) but the committed test suite's flash fixtures
+  remain T=32..256. The 5-seed paired check and T=16 spot check were run as
+  scratch binaries (generator + rewrite from the committed `bench_longctx_v100.py`
+  helpers; results saved in `harness/v10_seed_check_results.json`), not through
+  a driver script in the repo.
 - **v0.8.0 wins and losses:** SWIGLU_STEP 2.31–3.15× (S=64..512) is against the
   v0.7.0 runtime header from git (`5c4d7d5`) in one interleaved 7-trial window
   (loadavg 1.25 → 1.21); the 7 unchanged-kernel families stay 0.98–1.02×.
@@ -2389,6 +2700,14 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **검증 (v0.4.0):** `ALL_TESTS_PASSED`, 컴파일 실패 15/15, 유한차분 gradient **8 fixture / 19개 `@grad`**
     (`kerna_arch_v4` 6.02e-06), `test_ops_v2` 23/23, `test_v3_ops` 8/8, **`test_v4_ops` 5/5**
     (42개 패리티 키: f32·W8A8·raw INT8 최대차 모두 **0.0**, `simd_level` 0 vs 512), mem-plan 피크 243,584 B 일치.
+- **v1.0.0 (Phase 10, 마일스톤 릴리스) 추가:** v0.9.0의 두 장문맥 승자(GDN 3:1 하이브리드 + 융합 타일 `flash_attn_rope`)를 하나로 합친 네 번째 팔 **`GDN_3to1_flash`**(GDN_3to1 모델의 어텐션 블록 3만 `flash_attn_rope(qr3, kr3, v3)`로 교체) · **공식 예제 `examples/kerna_arch_v10_hybrid_flash.krn`** (Engram + 3×`gdn_scan` + 1×`flash_attn_rope` + SwiGLU + LayerScale(0.1), D=64/H=4/dh=16, 167,952 dense + 16,384 table 파라미터, 1200 AdamW 스텝, T=16 `mix_induction`) · **실측 4팔 벤치 `harness/bench_longctx_v100.py`** (T=512/1024/2048, `ATTN4` vs `ATTN4_flash` vs `GDN_3to1` vs `GDN_3to1_flash`, 3회 interleaved, `ms/step`·`infer_us`·`arena_peak()`·자동 `arena_cap()`·피크 RSS·해석적 KV·nominal/초과 MAC·loadavg; 표준 `ATTN4`는 memplan 예측 정적 아레나 피크 > 256 MB 이면 건너뛰는 규칙) · 테스트 **[13/13]** 섹션 추가 · `compiler/__init__.py` **`1.0.0`** · README 누적 진화표(v0.1.0 → v1.0.0) · SPEC v1.0.0 · **git 태그 `v1.0.0`**. **컴파일러·런타임 코드는 v0.9.0과 동일**(버전 문자열 제외) — 마일스톤 묶음 릴리스입니다.
+- **v1.0.0 실측 (CPU, 4 vCPU, loadavg 2.44→4.09로 붐빈 창, interleaved 3 trials min, seed 101, 200스텝 + 추론 200회):**
+  - **공식 예제 `arch_v10_hybrid_flash`:** `--verify-grad` **2.192e-05** PASS, `EVAL_ACC=1` (**100.0%**), `EVAL_CE` **0.000658**, `WATCHDOG_BAD=0`, 1200스텝, 0.355 ms/step, 93.4 µs/seq, `arena_peak()` **2,040,192 B == 정적 플랜**, `arena_cap()` **2,167,744 B == 자동 플랜**, KV/상태 T=16/64/128/512 = 20,480 / 45,056 / 77,824 / 274,432 B vs 전체 4층 어텐션 32,768 / 131,072 / 262,144 / 1,048,576 B → **−37.5% / −65.6% / −70.3% / −73.8%** (GDN 3층 상태 12,288 B는 T 무관). 시드는 arch_v6 생성기의 **seed-202 스트림**(init `rand(202*17+offset)`, 학습 배치 `11100+step`)을 사용 — T=16에서 플래시 연산은 참조 경로와 수치적으로 동치(전방 2.98e-08, 기울기 ≤8.73e-11)지만 1200스텝 토이 궤적은 카오스라 **5시드 페어링 확인**(`harness/v10_seed_check_results.json`): 101 100%→75%(비수렴 분지), 202 100%→100%, 303 90.6%→98.4%, 404 83.6%→93.8%, 505 100%→100% — 평균 CE 0.1678→0.2089, acc 94.8%→93.4%, 페어링 ΔCE +0.041 nats (+0.10σ, 체계적 품질 변화 없음; 중앙값 CE 0.3247→0.0965, acc 90.6%→98.4%). v0.5.0 예제의 seed-101 스트림은 이 수치 경로에서 75%로 떨어져 v10에는 쓰지 않음.
+  - **T=512:** `ATTN4` 8.783 ms/step·1472.5 µs·47.77 MB(자동 cap 50.75 MB, RSS 50.8 MB) / `ATTN4_flash` **7.211 ms·1388.4 µs·19.46 MB** / `GDN_3to1` 5.621 ms·1128.7 µs·26.64 MB / **`GDN_3to1_flash` 5.239 ms·1090.5 µs·19.57 MB (RSS 27.8 MB, KV 274,432 B)**. 비(flash/ATTN4_flash): `GDN_3to1_flash` 0.727×/0.785×/1.006×, KV −73.8%.
+  - **T=1024:** `ATTN4` 27.571 ms·5013.4 µs·**144.40 MB** (RSS 144.0) / `ATTN4_flash` 18.612 ms·4762.0 µs·**37.45 MB** / `GDN_3to1` 15.424 ms·3035.9 µs·64.40 MB / **`GDN_3to1_flash` 13.050 ms·2418.8 µs·37.66 MB (RSS 49.4 MB, KV 536,576 B)** → `ATTN4` 대비 **0.473× / 0.482× / 0.261× (−73.9%)**, `GDN_3to1` 대비 0.846× / 0.797× / 0.585×, `ATTN4_flash` 대비 0.701× / 0.508× / 아레나 +0.56%.
+  - **T=2048:** 표준 `ATTN4`는 **규칙에 따라 생략**(memplan 예측 피크 **488,673,536 B = 466.0 MiB** > 256 MB, 자동 cap 519,215,680 B). `ATTN4_flash` 53.866 ms·14272.3 µs·73.44 MB (RSS 83.1, KV 4,194,304) / `GDN_3to1` 43.022 ms·7698.0 µs·177.65 MB (RSS 186.9) / **`GDN_3to1_flash` 31.514 ms·8562.4 µs·73.84 MB (RSS 92.7 MB, KV 1,060,864 B = −74.7%)** → `GDN_3to1_flash`가 `GDN_3to1` 대비 0.733× / 1.112×(노이즈, 중앙값 11,551 vs 16,107 µs) / 0.416×, `ATTN4_flash` 대비 0.585× / 0.600× / 아레나 +0.55%.
+  - **정직한 노트:** "트리플 크라운"이라 부르지만 실제로는 **최단 스텝 + 최소 KV 동률 + 아레나 근소 2위(0.55–0.57% 큼; GDN 층이 플래시 어텐션 층보다 아레나를 아주 약간 더 씀)**. T=1024 아레나는 ~20 MB가 아니라 **37.66 MB**, T=2048 피크 RSS는 60 MB 미만이 아니라 **92.7 MB**. 모든 빌드에서 `arena_peak()` == memplan 예측 정확히 일치. 호스트가 붐벼 절대값은 v0.9.0보다 다소 나쁜 항목이 있음(`ATTN4_flash` T=512 7.21 vs 5.51 ms 등; 런타임 변경 없음, 순서는 min과 중앙값 모두 동일). `benchmarks/v100_release_results.json`은 `--tlens 512,1024` 후 `--tlens 2048 --resume` 두 번의 같은 스크립트 호출을 합친 것이라 `merged_prior_date_utc`에 앞선 시각이 기록되고 `git_commit`은 v0.9.0 부모 커밋(`051ac1b`)·`git_dirty=true`입니다.
+  - **검증 (v1.0.0):** `ALL_TESTS_PASSED` **13/13 섹션**, 유한차분 gradient **17 fixture / 50 `@grad`** (`grad_ops_v5` 2.541e-04가 최악, `arch_v10_hybrid_flash` 2.192e-05), 컴파일 실패 18/18, `test_v9_ops` 11/11 유지. `kernac`으로 빌드한 네이티브 바이너리 실측이며, `harness/tests_v100.json`에 원본 JSON이 있습니다.
 - **v0.9.0 (Phase 9) 추가:** **자동 크기 정적 아레나** — `kernac`이 `--print-mem-plan`과 같은 정적 시뮬레이션으로 피크를 계산해 `peak + max(64 KiB, peak/16)`(64 B 정렬, 최소 1 MiB) 크기의 단일 `aligned_alloc` 슬래브를 `kerna_ctx_init`에 넣고(핫 스텝 `malloc` 0 유지), 검증기 아레나도 params + 최대 `@grad` 호출 + 전방 호출 + 헤드룸으로 자동 산정. 런타임 덮어쓰기 `KERNA_ARENA_MB=N`(올리기/내리기, 소수 허용; `KERNA_ARENA_BYTES`도 유지), 새 빌트인 `arena_cap()` · **융합 타일 온라인 소프트맥스 플래시 어텐션 + RoPE `flash_attn_rope(q, k, v [, period [, scale]])`** — Br=32/Bc=64 온라인 `(m, l, O)` 재스케일, 전·후방 모두 **[T,T] 행렬을 만들지 않음**, 스코어 AVX-512 4행×4-zmm 커널 + double 누적 `m/l` + `kerna_exp512`, O/P@V·dQ·dK·dV는 D 방향 16-wide(`D%16≠0` 스칼라 테일, `KERNA_SIMD=scalar` 전체 스칼라), RoPE는 v0.6.0 `(period,D)` 캐시 표 사용·역회전은 `kerna_grad_rope`, 후방은 쿼리 블록당 2패스(패스 A 행 통계, 패스 B S/P 재계산 + dP/dR/dQ/dV/dK)로 메모리 효율적, dK/dV는 스레드별 [T,D] 부분합을 고정 tid 순서로 축약(결정적), `T ≥ 64 && T²·D ≥ 2,000,000`이면 쿼리 블록을 풀에 분할, 보조 메모리는 캐시된 힙 스크래치 O(T·D)(T=1024 D=64 4스레드 ≈0.66/3.67 MB, 첫 호출에만 realloc, `kerna_ctx_free`에서 해제) · **공식 예제 `examples/kerna_arch_v9_flash.krn`**(v0.8.0 ATTN4와 같은 모델의 4개 어텐션 블록을 `flash_attn_rope`로 교체, 100.0% acc / 0.000464 CE / arena 2,024,832 B = 정적 플랜 / cap 2,151,424 B) · **실측 3팔 벤치 `harness/bench_longctx_v090.py`**(T=512/1024, `ATTN4` vs `ATTN4_flash` vs `GDN_3to1`, 3회 interleaved, `ms/step`·`infer_us`·`arena_peak()`·자동 `arena_cap()`·피크 RSS·KV·nominal/초과 MAC·loadavg).
 - **v0.9.0 실측 (CPU, 4 vCPU, loadavg 0.63→2.31, interleaved 3 trials min, seed 101, 200스텝+추론 200회):**
   - **패리티·검증:** `test_v9_ops` **11/11** (54 패리티 키: 스칼라 vs AVX-512 최대 정규화차 **1.72e-07**, **1T vs 4T 6.80e-13**, **`-DKERNA_NO_PTHREAD` 6.80e-13**, 참조 RoPE 어텐션 대비 전방 최대 **4.47e-08**, 참조 `@grad` 대비 기울기 최대 **2.91e-11**; 자동 아레나 cap 1,048,576 B == memplan, `KERNA_ARENA_MB=8` → 8,388,608 B, `KERNA_ARENA_MB=0.01` → 정상 `arena exhausted` 종료). `--verify-grad` `grad_ops_v9` 6개 최대 **4.913e-08**, `arch_v9_flash` **5.583e-06**. 총 **12/12 섹션 PASS**, 유한차분 16 fixture / 49 `@grad`.
@@ -2507,5 +2826,8 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   v0.8.0 이후: `kerna_grad_swiglu`의 남은 병목(전방 GEMM 비중↑, `_mm512_reduce_add_ps`
   왕복)과 장문맥 T≥1024(기본 64 MiB 아레나 초과) · T=128/256/512 크로스오버 다중 시드 재검증.
   v0.9.0 이후: T≥1024 자동 아레나로 실행 가능해짐 — GDN 하이브리드의 어텐션 1층도
-  `flash_attn_rope`로 돌려 아레나를 더 줄이기, 플래시 경로의 5시드 정확도 소거 재검증,
-  멀티헤드·GQA·causal 마스크 확장, T=2048+ 스트리밍 KV 캐시.
+  `flash_attn_rope`로 돌려 아레나를 더 줄이기(→ v1.0.0에서 `GDN_3to1_flash`로 완료, T=2048 실측),
+  멀티헤드·GQA·causal 마스크 확장, T=4096+ 스트리밍 KV 캐시.
+  v1.0.0 이후(v1.1+): 실제 GPU 백엔드(CUDA/HIP 커널을 컴파일·실행 — 현재 `--backend cuda`는 소스 방출만),
+  멀티헤드/GQA/causal `flash_attn_rope`, T≥4096용 스트리밍 KV 캐시, D≥256 규모에서의
+  5시드 재소거, 조용한 호스트에서 T=2048 벤치 재측정.

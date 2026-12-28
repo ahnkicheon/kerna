@@ -20,6 +20,10 @@ Covers:
      scalar-vs-SIMD, 1-thread-vs-4-thread, KERNA_NO_PTHREAD parity, reference
      attention parity, auto-sized static arena (memplan == arena_cap, KERNA_ARENA_MB
      override) + examples/kerna_arch_v9_flash.krn
+ 13. v1.0.0 milestone example examples/kerna_arch_v10_hybrid_flash.krn
+     (Engram + 3 GDN + 1 flash_attn_rope + SwiGLU + LayerScale): structural
+     check (block 3 uses flash_attn_rope, no reference [T,T] pipeline), memplan
+     peak/cap == runtime arena_peak()/arena_cap(), WATCHDOG_BAD=0, KV savings
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -86,13 +90,14 @@ def main():
                "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {},
                "v5": {}, "v5_parity": {}, "arch_v5": {}, "v6": {}, "v7": {}, "v7_nopthread": {},
                "v8": {}, "v8_nopthread": {}, "arch_v8": {}, "memplan_v8": {},
-               "v9": {}, "v9_nopthread": {}, "arch_v9": {}, "memplan_v9": {}}
+               "v9": {}, "v9_nopthread": {}, "arch_v9": {}, "memplan_v9": {},
+               "arch_v10": {}, "memplan_v10": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/12] general-purpose runtime test ==")
+        print("== [1/13] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -122,7 +127,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/12] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/13] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -157,7 +162,7 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/12] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/13] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
@@ -175,6 +180,7 @@ def main():
             ("examples/kerna_arch_v8_attn4.krn", "v0.8 ATTN4 champion (4 distinct full RoPE attn layers, D=64)"),
             ("tests/grad_ops_v9.krn", "v0.9 flash_attn_rope fwd+bwd (64/tail37/d24/period-scale/256/chain)"),
             ("examples/kerna_arch_v9_flash.krn", "v0.9 ATTN4-Flash example (4 flash_attn_rope layers, D=64)"),
+            ("examples/kerna_arch_v10_hybrid_flash.krn", "v1.0 GDN_3to1_flash hybrid example (3 GDN + 1 flash_attn_rope, D=64)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -203,7 +209,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/12] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/13] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -340,7 +346,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/12] PyTorch numerical parity ==")
+        print("\n== [5/13] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -386,7 +392,7 @@ def main():
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         # 6) v0.3.0 SIMD/Net2Net checks
-        print("\n== [6/12] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        print("\n== [6/13] v0.3.0 SIMD parity + Net2Net growth invariance ==")
         v3_src = ROOT / "tests" / "test_v3_ops.krn"
         v3_bin = td / "test_v3_ops"
         p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
@@ -453,7 +459,7 @@ def main():
                 failures.append("v0.3 SIMD/Net2Net checks")
 
         # 7) v0.4.0 AVX-512 packed-B f32 / VNNI INT8 parity + champion example
-        print("\n== [7/12] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
+        print("\n== [7/13] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
         v4_src = ROOT / "tests" / "test_v4_ops.krn"
         v4_bin = td / "test_v4_ops"
         p = run([KERNAC, "build", str(v4_src), "-o", str(v4_bin)], env=base_env)
@@ -539,7 +545,7 @@ def main():
                 failures.append("arch_v4 example runtime check")
 
         # 8) v0.5.0 gdn_scan + gram_cos_loss parity, KV memplan report, arch_v5 example
-        print("\n== [8/12] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
+        print("\n== [8/13] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
         v5_src = ROOT / "tests" / "test_v5_ops.krn"
         v5_bin = td / "test_v5_ops"
         p = run([KERNAC, "build", str(v5_src), "-o", str(v5_bin)], env=base_env)
@@ -674,7 +680,7 @@ def main():
         results["passed"] = len(failures) == 0
         results["failures"] = failures
         # 9) v0.6.0 cached RoPE + AVX-512 fast-exp softmax + vectorized GDN backward
-        print("\n== [9/12] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
+        print("\n== [9/13] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
         v6_src = ROOT / "tests" / "test_v6_ops.krn"
         v6_bin = td / "test_v6_ops"
         p = run([KERNAC, "build", str(v6_src), "-o", str(v6_bin)], env=base_env)
@@ -738,7 +744,7 @@ def main():
                 failures.append("v0.6 ops parity checks")
 
         # 10) v0.7.0 AVX-512 fast-exp sigmoid/silu + AVX-512 RMSNorm + AVX-512 SwiGLU
-        print("\n== [10/12] v0.7.0 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity + KERNA_NO_PTHREAD ==")
+        print("\n== [10/13] v0.7.0 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity + KERNA_NO_PTHREAD ==")
         v7_src = ROOT / "tests" / "test_v7_ops.krn"
         v7_bin = td / "test_v7_ops"
         p = run([KERNAC, "build", str(v7_src), "-o", str(v7_bin)], env=base_env)
@@ -840,7 +846,7 @@ def main():
                 failures.append("v0.7 ops parity checks")
 
         # 11) v0.8.0 row-blocked parallel + AVX-512 SwiGLU backward
-        print("\n== [11/12] v0.8.0 parallel row-blocked SwiGLU backward parity + arch_v8_attn4 example ==")
+        print("\n== [11/13] v0.8.0 parallel row-blocked SwiGLU backward parity + arch_v8_attn4 example ==")
         v8_src = ROOT / "tests" / "test_v8_ops.krn"
         v8_bin = td / "test_v8_ops"
         p = run([KERNAC, "build", str(v8_src), "-o", str(v8_bin)], env=base_env)
@@ -983,7 +989,7 @@ def main():
             failures.append("arch_v8 example runtime check")
 
         # 12) v0.9.0 fused tiled flash attention + auto-sized static arena
-        print("\n== [12/12] v0.9.0 flash_attn_rope parity (scalar/AVX, 1T/4T, NO_PTHREAD) + auto arena + arch_v9_flash example ==")
+        print("\n== [12/13] v0.9.0 flash_attn_rope parity (scalar/AVX, 1T/4T, NO_PTHREAD) + auto arena + arch_v9_flash example ==")
         v9_src = ROOT / "tests" / "test_v9_ops.krn"
         v9_bin = td / "test_v9_ops"
         p = run([KERNAC, "build", str(v9_src), "-o", str(v9_bin)], env=base_env)
@@ -1153,6 +1159,88 @@ def main():
                                  "predicted_arena_cap": predicted_auto9e}
         if not arch9_ok:
             failures.append("arch_v9 example runtime check")
+
+        # 13) v1.0.0 milestone example: GDN_3to1_flash hybrid (3 GDN + 1 flash_attn_rope)
+        print("\n== [13/13] v1.0.0 GDN_3to1_flash official example (3 GDN + 1 flash_attn_rope) + memplan/arena check ==")
+        v10_src = ROOT / "examples" / "kerna_arch_v10_hybrid_flash.krn"
+        v10_text = v10_src.read_text(encoding="utf-8")
+        v10_code = [ln for ln in v10_text.splitlines() if not ln.lstrip().startswith("//")]
+        v10_flash_sites = sum(1 for ln in v10_code if "flash_attn_rope(qr3, kr3, v3)" in ln)
+        v10_struct = {
+            "has_flash_block3": v10_flash_sites >= 2,
+            "no_ref_block3": not any(("let kt3 = transpose(k3);" in ln or "let p3 = softmax(sc3);" in ln)
+                                     for ln in v10_code),
+            "has_gdn_scan": sum(1 for ln in v10_code if "gdn_scan(q" in ln) >= 6,
+            "flash_sites": v10_flash_sites,
+        }
+        mp10 = run([KERNAC, "check", str(v10_src), "--print-mem-plan"], env=base_env)
+        m_peak10 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp10.stdout)
+        predicted_peak10 = int(m_peak10.group(1).replace(",", "")) if m_peak10 else -1
+        m_auto10 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp10.stdout)
+        predicted_auto10 = int(m_auto10.group(1).replace(",", "")) if m_auto10 else -1
+        arch10_bin = td / "kerna_arch_v10_hybrid_flash"
+        pb10 = run([KERNAC, "build", str(v10_src), "-o", str(arch10_bin)], env=base_env)
+        arch10_ok = False
+        a10 = {}
+        if pb10.returncode == 0:
+            pr10 = run([str(arch10_bin)], env=base_env, timeout=300)
+            for ln in pr10.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    a10[k.strip()] = v.strip()
+            actual_peak10 = int(float(a10.get("ARENA_PEAK_BYTES", "-1")))
+            actual_cap10 = int(float(a10.get("ARENA_CAP_BYTES", "-1")))
+            checks10 = {
+                "build_run_ok": pr10.returncode == 0,
+                "structure_flash_block3": (v10_struct["has_flash_block3"] and v10_struct["no_ref_block3"]
+                                           and v10_struct["has_gdn_scan"] and v10_struct["flash_sites"] == 2),
+                "steps_done_1200": a10.get("STEPS_DONE") == "1200",
+                "watchdog_bad_0": a10.get("WATCHDOG_BAD") == "0",
+                "eval_acc_ge_0_95": float(a10.get("EVAL_ACC", "0")) >= 0.95,
+                "eval_ce_le_0_01": float(a10.get("EVAL_CE", "9")) <= 0.01,
+                "arena_peak_matches_plan": abs(actual_peak10 - predicted_peak10) == 0 and predicted_peak10 > 0,
+                "arena_cap_matches_auto_plan": actual_cap10 == predicted_auto10 and predicted_auto10 >= predicted_peak10,
+                "kv_gdn_3layer_12288": abs(float(a10.get("KV_GDN_3LAYER_BYTES", "0")) - 12288.0) < 1e-3,
+                "kv_saved_t16_37_5": abs(float(a10.get("KV_SAVED_T16_PCT", "0")) - 37.5) < 1e-3,
+                "kv_hybrid_t64_45056": abs(float(a10.get("KV_HYBRID_T64_BYTES", "0")) - 45056.0) < 1e-3,
+                "kv_hybrid_t128_77824": abs(float(a10.get("KV_HYBRID_T128_BYTES", "0")) - 77824.0) < 1e-3,
+                "kv_saved_t512_gt_73": float(a10.get("KV_SAVED_T512_PCT", "0")) > 73.0,
+                "kv_full4_t512_1048576": abs(float(a10.get("KV_FULL4_T512_BYTES", "0")) - 1048576.0) < 1e-3,
+            }
+            arch10_ok = all(checks10.values())
+            results["arch_v10"] = {"passed": arch10_ok, "checks": checks10,
+                                   "structure": v10_struct,
+                                   "eval_ce": float(a10.get("EVAL_CE", "nan")),
+                                   "eval_acc": float(a10.get("EVAL_ACC", "0")),
+                                   "ms_per_step": float(a10.get("MS_PER_STEP", "nan")),
+                                   "infer_us": float(a10.get("F32_INFER_US", "nan")),
+                                   "arena_peak_actual": actual_peak10,
+                                   "arena_peak_predicted": predicted_peak10,
+                                   "arena_cap_actual": actual_cap10,
+                                   "arena_cap_predicted": predicted_auto10,
+                                   "kv_saved_t16_pct": a10.get("KV_SAVED_T16_PCT"),
+                                   "kv_saved_t64_pct": a10.get("KV_SAVED_T64_PCT"),
+                                   "kv_saved_t128_pct": a10.get("KV_SAVED_T128_PCT"),
+                                   "kv_saved_t512_pct": a10.get("KV_SAVED_T512_PCT"),
+                                   "watchdog_bad": a10.get("WATCHDOG_BAD")}
+            bad10 = [k for k, v in checks10.items() if not v]
+            print(f"{'PASS' if arch10_ok else 'FAIL'}  examples/kerna_arch_v10_hybrid_flash.krn: "
+                  f"eval_acc={a10.get('EVAL_ACC')} eval_ce={a10.get('EVAL_CE')} "
+                  f"ms/step={a10.get('MS_PER_STEP')} infer_us={a10.get('F32_INFER_US')} "
+                  f"arena_peak actual={actual_peak10} vs plan={predicted_peak10} "
+                  f"arena_cap actual={actual_cap10} vs plan={predicted_auto10} "
+                  f"KV saved T16/64/128/512={a10.get('KV_SAVED_T16_PCT')}/"
+                  f"{a10.get('KV_SAVED_T64_PCT')}/{a10.get('KV_SAVED_T128_PCT')}/"
+                  f"{a10.get('KV_SAVED_T512_PCT')}% watchdog_bad={a10.get('WATCHDOG_BAD')}"
+                  + (f" failed={bad10}" if bad10 else ""))
+        else:
+            print("FAIL  build examples/kerna_arch_v10_hybrid_flash.krn")
+            print(pb10.stderr)
+        results["memplan_v10"] = {"passed": predicted_peak10 > 0 and predicted_auto10 > 0,
+                                  "predicted_arena_peak": predicted_peak10,
+                                  "predicted_arena_cap": predicted_auto10}
+        if not arch10_ok:
+            failures.append("arch_v10 example runtime check")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

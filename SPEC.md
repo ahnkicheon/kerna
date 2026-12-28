@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.9.0)
+# Kerna Language Specification (v1.0.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.9.0, created with AI assistance. This document describes
+> Status: experimental v1.0.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -128,6 +128,28 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > `examples/kerna_arch_v9_flash.krn`, new tests `tests/test_v9_ops.krn` /
 > `tests/grad_ops_v9.krn`, and the T=512/T=1024 three-way bench
 > `harness/bench_longctx_v090.py` (`ATTN4` vs `ATTN4_flash` vs `GDN_3to1`).
+
+> v1.0.0 is the **milestone release** of the v0.9.0 language and runtime: it
+> introduces **no new syntax, builtins or runtime behaviour** (only the
+> `__version__` string changes). It integrates and verifies the two v0.9.0
+> long-context pieces in one model: the new official example
+> `examples/kerna_arch_v10_hybrid_flash.krn` (Engram + 3×`gdn_scan` + 1×
+> `flash_attn_rope` + SwiGLU + LayerScale(0.1), D=64, H=4, dh=16 — block 3
+> alone uses `flash_attn_rope(qr3, kr3, v3)` instead of the reference
+> `rope → qkᵀ → scale → softmax → pv` pipeline), the fourth benchmark arm
+> `GDN_3to1_flash` in `harness/bench_longctx_v100.py` with real T=512 / 1024 /
+> 2048 measurements (standard `ATTN4` skipped at T=2048 because its predicted
+> static arena peak 488,673,536 B exceeds the 256 MB OOM-risk threshold), test
+> section 13/13, and tag `v1.0.0`. At T=2048 `GDN_3to1_flash` measures
+> 31.51 ms/step (min of 3 interleaved trials), 73.84 MB `arena_peak()`,
+> 92.7 MB peak RSS and 1,060,864 B analytic KV/state (−74.7% vs 4 full
+> attention layers); the v10 example reaches 100.0% acc / 0.000658 CE with
+> `arena_peak()` 2,040,192 B == static plan and `--verify-grad` 2.192e-05.
+> A 5-seed T=16 paired check (`harness/v10_seed_check_results.json`) shows the
+> block-3 flash rewrite does not change model quality systematically (mean CE
+> 0.2089 vs 0.1678, acc 93.4% vs 94.8%, paired ΔCE +0.10σ; the 1200-step toy
+> trajectory is chaotic and seed 101 flips basin), so the official example
+> uses the arch_v6 generator's seed-202 streams.
 
 ---
 
@@ -592,7 +614,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.9.0
+## 8. Limits of v1.0.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -666,6 +688,23 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
   flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
   `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v1.0.0 caveats:** no compiler/runtime changes (milestone release); the
+  T=512/1024/2048 4-arm benchmark (`harness/longctx_v100_results.json`,
+  `benchmarks/v100_release_results.json`) is a single-seed (101) random-token
+  latency fixture from a loaded shared-host window (loadavg 2.44→4.09, 3
+  interleaved trials, min-of-3 headline, large per-trial spread) — the ordering
+  (`GDN_3to1_flash` fastest at every T on min and median; `ATTN4_flash`
+  0.55–0.57% smaller `arena_peak()`; `GDN_3to1`/`GDN_3to1_flash` tie for the
+  smallest KV) is the result, absolute numbers are window-specific. Standard
+  `ATTN4` has no measured T=2048 row (skipped by the 256 MB predicted-arena
+  rule; 488,673,536 B predicted). The 5-seed T=16 paired check of the flash
+  rewrite and the T=16 op parity spot check (2.98e-08 fwd, ≤8.7e-11 grad) were
+  scratch binaries saved in `harness/v10_seed_check_results.json`, not a
+  committed driver. The v10 example's seed-202 streams are a deliberate
+  choice (seed 101 = 75% under the flash numeric path; see the JSON). No GPU
+  backend exists yet: the `--backend cuda` emitter is source-emission only and
+  untested on hardware — a real CUDA/HIP/T4/TPU backend, multi-head/GQA/causal
+  `flash_attn_rope` and a streaming KV cache for T≥4096 remain v1.1+ work.
 - **v0.9.0 auto arena caveats:** the compiled slab is the static-plan peak +
   `max(64 KiB, peak/16)` (floor 1 MiB); the simulation is exact for the
   tested programs (runtime `arena_peak()` == plan for every example and

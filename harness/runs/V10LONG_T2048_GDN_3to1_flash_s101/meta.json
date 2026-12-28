@@ -1,0 +1,50 @@
+{
+  "run_id": "V10LONG_T2048_GDN_3to1_flash_s101",
+  "arm": "GDN_3to1_flash",
+  "blocks": [
+    "gdn",
+    "gdn",
+    "gdn",
+    "attn"
+  ],
+  "seed": 101,
+  "steps": 200,
+  "T": 2048,
+  "task": {
+    "name": "random_tokens_latency_T2048",
+    "T": 2048,
+    "V": 8
+  },
+  "threads": 4,
+  "cc": "zig",
+  "source_sha256": "2f89166fe239b8bcbf0f609e761465fc8a4187fc330e87ceb86808b96e9f420b",
+  "params_active": 167952,
+  "params_inactive_table": 16384,
+  "train_macs_per_step_nominal": 2695888896,
+  "infer_macs_per_seq": 898629632,
+  "flash_extra_macs_per_step": 268435456,
+  "flash_layers": 1,
+  "kv_bytes": {
+    "T2048": {
+      "T": 2048,
+      "n_gdn": 3,
+      "n_attn": 1,
+      "gdn_state_bytes": 12288,
+      "attn_kv_bytes_per_layer": 1048576,
+      "total_bytes": 1060864,
+      "full4_attn_bytes": 4194304,
+      "saved_vs_full4_pct": 74.71
+    }
+  },
+  "memplan": {
+    "predicted_peak_arena": 73842944,
+    "predicted_auto_arena_cap": 78458176
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "build_wall_s": 2.9018068669993227,
+  "built_at": "2026-12-28T16:49:08.870859+00:00"
+}
