@@ -1,0 +1,10 @@
+// Expected to FAIL at compile time: @grad functions must return [1] loss.
+@grad(x)
+fn not_a_loss(x: Tensor<f32, [4, 8]>) -> Tensor<f32, [4, 8]> {
+    let y = relu(x);
+    return y;
+}
+
+fn main() -> i32 {
+    return 0;
+}

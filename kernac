@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""kernac - the Kerna compiler driver.
+
+Zero third-party Python dependencies. Compiles .krn sources to standalone
+C11 executables (via gcc/clang/zig cc) or emits CUDA kernel sources.
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from compiler import __version__
+from compiler.ast import KernaError
+from compiler.parser import parse_source
+from compiler.sema import check_program
+from compiler.codegen import Codegen
+
+
+def load_program(path):
+    p = Path(path)
+    try:
+        src = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise KernaError(f"cannot read source: {e}", str(p), 0, 0)
+    program = parse_source(src, str(p))
+    sema = check_program(program)
+    return program, sema
+
+
+def find_compiler(explicit=None):
+    cand = explicit or os.environ.get("KERNAC_CC")
+    if cand:
+        # Allow a path or a simple executable name.
+        if os.path.sep in cand and Path(cand).exists():
+            return cand
+        found = shutil.which(cand)
+        if found:
+            return found
+        if Path(cand).exists():
+            return cand
+        raise KernaError(f"C compiler not found: {cand}", "<driver>", 0, 0)
+    for name in ("gcc", "clang", "cc", "zig"):
+        found = shutil.which(name)
+        if found:
+            return found
+    local_zig = str(Path.home() / ".local/bin/zig")
+    if Path(local_zig).exists():
+        return local_zig
+    raise KernaError(
+        "no C compiler found: install gcc/clang, or set KERNAC_CC=/path/to/zig",
+        "<driver>", 0, 0,
+    )
+
+
+def compiler_cmd(cc):
+    if Path(cc).name.lower().startswith("zig"):
+        return [cc, "cc"]
+    return [cc]
+
+
+def c_flags(native=True, fast_math=True):
+    flags = ["-std=c11", "-O3", "-funroll-loops"]
+    if native:
+        flags.append("-march=native")
+    if fast_math:
+        flags.append("-ffast-math")
+    flags.extend(["-pthread", "-w"])
+    return flags
+
+
+def compile_c(source_path, out_path, cc, native=True, fast_math=True, extra=None):
+    cmd = compiler_cmd(cc) + c_flags(native, fast_math)
+    if extra:
+        cmd.extend(extra)
+    cmd += ["-I", str(ROOT / "runtime"), str(source_path), "-o", str(out_path), "-lm"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        raise KernaError(f"C compilation failed (exit {proc.returncode})", str(source_path), 0, 0)
+    return cmd
+
+
+def cmd_check(args):
+    program, sema = load_program(args.file)
+    ngrad = sum(1 for x in program.items if x.kind == "FnDecl" and x.grad_params is not None)
+    nfn = sum(1 for x in program.items if x.kind == "FnDecl")
+    nstruct = sum(1 for x in sema.structs.values() if not x.synthetic)
+    print(f"OK: {args.file} ({nfn} functions, {ngrad} @grad, {nstruct} structs) - types and tensor shapes verified")
+    return 0
+
+
+def build_paths(args, verify):
+    src = Path(args.file)
+    if args.emit_c and args.emit_only:
+        out = None
+    else:
+        if args.output:
+            out = Path(args.output)
+        else:
+            suffix = ".verify_grad" if verify else ""
+            out = src.with_name(src.stem + suffix)
+    return out
+
+
+def cmd_build(args, force_verify=False):
+    verify = bool(getattr(args, "verify_grad", False)) or force_verify
+    program, sema = load_program(args.file)
+    cg = Codegen(program, sema)
+    backend = args.backend
+    out = build_paths(args, verify)
+
+    if backend == "cuda":
+        from compiler.cuda_codegen import CudaCodegen, validate_cuda_surface
+        src = CudaCodegen(program, sema).generate()
+        surface = validate_cuda_surface(src)
+        if args.emit_c:
+            cpath = Path(args.emit_c)
+        elif args.output:
+            cpath = Path(args.output)
+            if cpath.suffix != ".cu":
+                cpath = cpath.with_suffix(".cu")
+        else:
+            cpath = Path(args.file).with_suffix(".cu")
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(src, encoding="utf-8")
+        print(f"emitted CUDA source: {cpath} (surface validation: {surface['kernels']} kernels, balanced delimiters, {surface['bytes']} bytes)")
+        print(f"NOTE: CUDA backend is experimental and UNTESTED on GPU in this environment; compile on NVIDIA: nvcc -O2 {cpath} -o kerna_cuda && ./kerna_cuda")
+        return 0
+
+    if backend != "c":
+        raise KernaError(f"unsupported backend '{backend}'", "<driver>", 0, 0)
+
+    if verify:
+        csrc = cg.generate_verifier()
+    else:
+        csrc = cg.generate(include_main=True)
+
+    if args.emit_c:
+        cpath = Path(args.emit_c)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(csrc, encoding="utf-8")
+        if args.emit_only:
+            print(f"emitted C11 source: {cpath}")
+            return 0
+        compile_source = cpath
+        tmpdir = None
+    else:
+        tmpdir = tempfile.TemporaryDirectory(prefix="kernac-")
+        cpath = Path(tmpdir.name) / (Path(args.file).stem + ".c")
+        cpath.write_text(csrc, encoding="utf-8")
+        compile_source = cpath
+
+    if out is None:
+        out = Path(args.file).with_suffix("")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cc = find_compiler(args.cc)
+    compile_c(compile_source, out, cc, native=not args.no_native,
+              fast_math=not args.no_fast_math)
+    if tmpdir:
+        tmpdir.cleanup()
+    if args.emit_c:
+        print(f"emitted C11 source: {args.emit_c}")
+    print(f"built: {out} ({out.stat().st_size} bytes) with {cc}")
+    if verify:
+        env = dict(os.environ)
+        if args.threads:
+            env["KERNA_THREADS"] = str(args.threads)
+        proc = subprocess.run([str(out)], env=env)
+        return proc.returncode
+    return 0
+
+
+def cmd_verify_grad(args):
+    return cmd_build(args, force_verify=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="kernac", description="Kerna compiler (C11 + AI language)")
+    parser.add_argument("--version", action="version", version=f"kernac {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser("check", help="parse and type/shape-check a .krn file")
+    p_check.add_argument("file")
+    p_check.set_defaults(func=cmd_check)
+
+    for name, func, helptext in (
+        ("build", lambda a: cmd_build(a, False), "compile a .krn program to a native binary"),
+        ("verify-grad", cmd_verify_grad, "compile and run finite-difference gradient verification"),
+    ):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("file")
+        p.add_argument("-o", "--output", help="output binary (or .cu for --backend cuda)")
+        p.add_argument("--backend", choices=["c", "cuda"], default="c", help="code generation backend (default: c)")
+        p.add_argument("--emit-c", help="write generated C (or CUDA source) to this path")
+        p.add_argument("--emit-only", action="store_true", help="with --emit-c, do not invoke the C compiler")
+        p.add_argument("--cc", help="C compiler path/name (gcc, clang, zig cc); env KERNAC_CC")
+        p.add_argument("--no-native", action="store_true", help="do not pass -march=native")
+        p.add_argument("--no-fast-math", action="store_true", help="do not pass -ffast-math")
+        p.add_argument("--threads", type=int, default=0, help="KERNA_THREADS for verify-grad run")
+        if name == "build":
+            p.add_argument("--verify-grad", action="store_true", help="generate and run the gradient verifier")
+        p.set_defaults(func=func)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KernaError as e:
+        print(e.format(), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

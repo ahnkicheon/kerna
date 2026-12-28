@@ -1,0 +1,76 @@
+// General-purpose runtime test: functions, recursion, structs, arrays, loops,
+// branches, mutability, continue/break, and deterministic arena blocks.
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Rect {
+    origin: Point,
+    w: i32,
+    h: i32,
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn make_point(x: i32, y: i32) -> Point {
+    return Point { x: x, y: y };
+}
+
+fn rect_area(r: Rect) -> i32 {
+    return r.w * r.h;
+}
+
+fn main() -> i32 {
+    println("fib(10)=", fib(10));
+    let mut p = make_point(3, 4);
+    println("p=", p.x, ",", p.y);
+    p.x += 10;
+    println("p.x=", p.x);
+
+    let mut arr: [i32; 5] = [1, 2, 3, 4, 5];
+    let mut sum: i32 = 0;
+    for i in 0..5 {
+        sum += arr[i];
+    }
+    arr[2] = 30;
+    println("sum=", sum, " arr2=", arr[2]);
+
+    let r = Rect { origin: p, w: 4, h: 5 };
+    println("area=", rect_area(r));
+
+    let mut k: i32 = 0;
+    let mut acc: i32 = 0;
+    while k < 10 {
+        k += 1;
+        if k == 3 {
+            continue;
+        }
+        if k == 7 {
+            break;
+        }
+        acc += k;
+    }
+    println("acc=", acc);
+
+    arena {
+        let tmp = make_point(1, 2);
+        println("tmp=", tmp.x + tmp.y);
+        let tile: Tensor<f32, [2, 2]> = full(7.0);
+        println("tile_sum=", tensor_sum(tile));
+    }
+
+    let flag = true;
+    if flag && (sum == 15) {
+        println("branch-ok");
+    } else {
+        println("branch-bad");
+    }
+    return 0;
+}

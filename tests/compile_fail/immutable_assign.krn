@@ -1,0 +1,6 @@
+// Expected to FAIL at compile time: assigning to an immutable binding.
+fn main() -> i32 {
+    let x: i32 = 1;
+    x = 2;
+    return 0;
+}

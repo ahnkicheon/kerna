@@ -1,0 +1,789 @@
+"""Name resolution, type checking, and compile-time tensor shape checking."""
+
+from .ast import KernaError, Node
+from .typesys import (
+    Type, I32, I64, F32, F64, BOOL, VOID, STRING,
+    tensor_type, array_type, struct_type, shape_str,
+)
+
+
+class StructInfo:
+    def __init__(self, name, decl=None, fields=None, synthetic=False):
+        self.name = name
+        self.decl = decl
+        self.fields = fields or []  # list[(name, Type)]
+        self.synthetic = synthetic
+        self.cname = "ks_" + name.replace("_", "_")
+
+    def field_map(self):
+        return dict(self.fields)
+
+
+class FnInfo:
+    def __init__(self, name, params, ret, decl=None, is_grad=False, grad_of=None,
+                 grad_params=None, grad_return=None):
+        self.name = name
+        self.params = params  # list[(name, Type)]
+        self.ret = ret
+        self.decl = decl
+        self.is_grad = is_grad
+        self.grad_of = grad_of
+        self.grad_params = grad_params or []
+        self.cname = ("kgrad_" if is_grad else "kfn_") + name
+
+
+class Symbol:
+    def __init__(self, name, ty, mutable, cname, kind="var", line=0, col=0):
+        self.name = name
+        self.type = ty
+        self.mutable = mutable
+        self.cname = cname
+        self.kind = kind
+        self.line = line
+        self.col = col
+
+
+TENSOR_UNARY = {"relu", "gelu", "rmsnorm", "softmax", "transpose"}
+TENSOR_BINARY = {"matmul", "add", "sub", "mul", "mse_loss", "cross_entropy"}
+BUILTIN_NAMES = {
+    "print", "println", "assert", "now_ms", "zeros", "ones", "full", "rand",
+    "matmul", "add", "sub", "mul", "relu", "gelu", "rmsnorm", "softmax",
+    "transpose", "scale", "mse_loss", "cross_entropy", "sgd", "adamw",
+    "tensor_sum", "tensor_at",
+}
+
+
+class Sema:
+    def __init__(self, program):
+        self.program = program
+        self.filename = program.filename
+        self.structs = {}
+        self.functions = {}
+        self.scopes = []
+        self.counter = 0
+        self.current_fn = None
+        self.loop_depth = 0
+
+    # ---- diagnostics ----
+    def error(self, msg, node=None):
+        node = node or Node("?", 0, 0)
+        raise KernaError(msg, self.filename, getattr(node, "line", 0), getattr(node, "col", 0))
+
+    def fresh(self, prefix):
+        self.counter += 1
+        return f"{prefix}_{self.counter}"
+
+    # ---- helpers ----
+    def push_scope(self):
+        self.scopes.append({})
+
+    def pop_scope(self):
+        self.scopes.pop()
+
+    def declare(self, sym, node):
+        scope = self.scopes[-1]
+        if sym.name in scope:
+            self.error(f"redeclaration of '{sym.name}' in the same scope", node)
+        scope[sym.name] = sym
+
+    def lookup(self, name):
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def resolve_type(self, tn):
+        if tn.kind == "prim":
+            return {"i32": I32, "i64": I64, "f32": F32, "f64": F64,
+                    "bool": BOOL, "void": VOID}[tn.name]
+        if tn.kind == "tensor":
+            if tn.dtype != "f32":
+                self.error(f"unsupported tensor element type '{tn.dtype}' (only f32 is implemented)", tn)
+            return tensor_type(tn.shape)
+        if tn.kind == "array":
+            elem = self.resolve_type(tn.elem)
+            if elem.kind == "array":
+                self.error("nested arrays are not supported", tn)
+            return array_type(elem, tn.length)
+        if tn.kind == "named":
+            if tn.name not in self.structs:
+                self.error(f"unknown type '{tn.name}'", tn)
+            return struct_type(tn.name)
+        self.error(f"invalid type annotation {tn.kind}", tn)
+
+    def check_same(self, got, want, node, context="value"):
+        if got != want:
+            self.error(f"type mismatch in {context}: expected {want}, got {got}", node)
+
+    def coerce_literal(self, expr, expected):
+        """Allow integer/float literal coercion when the expected type is known."""
+        if expr.kind == "IntLit" and expected.is_numeric():
+            expr.type = expected
+            expr.coerced = True
+            return True
+        if expr.kind == "FloatLit" and expected.is_float():
+            expr.type = expected
+            expr.coerced = True
+            return True
+        return False
+
+    # ---- program ----
+    def run(self):
+        program = self.program
+        # Pass 0: collect struct names so field types can reference structs.
+        for item in program.items:
+            if item.kind == "StructDecl":
+                if item.name in self.structs:
+                    self.error(f"duplicate struct '{item.name}'", item)
+                self.structs[item.name] = StructInfo(item.name, item)
+        # Resolve fields.
+        for sinfo in self.structs.values():
+            fields = []
+            seen = set()
+            for fd in sinfo.decl.fields:
+                if fd.name in seen:
+                    self.error(f"duplicate field '{fd.name}' in struct '{sinfo.name}'", fd)
+                seen.add(fd.name)
+                fields.append((fd.name, self.resolve_type(fd.type)))
+            sinfo.fields = fields
+
+        # Pass 1: register functions and synthetic grad functions.
+        for item in program.items:
+            if item.kind != "FnDecl":
+                continue
+            if item.name == "main":
+                if item.params:
+                    self.error("main must not take parameters", item)
+            if item.name in self.functions:
+                self.error(f"duplicate function '{item.name}'", item)
+            params = [(p.name, self.resolve_type(p.type)) for p in item.params]
+            for pname, pty in params:
+                if pty.kind == "array":
+                    self.error(f"array parameter '{pname}' is not supported (pass a struct or use tensors)", item)
+            if len({n for n, _ in params}) != len(params):
+                self.error(f"duplicate parameter name in function '{item.name}'", item)
+            ret = self.resolve_type(item.ret)
+            if ret.kind == "array":
+                self.error("returning arrays from functions is not supported", item)
+            info = FnInfo(item.name, params, ret, item)
+            self.functions[item.name] = info
+            item.fn_info = info
+            if item.grad_params is not None:
+                self.register_grad(info, item)
+
+        # Pass 2: check bodies.
+        for item in program.items:
+            if item.kind == "FnDecl":
+                self.check_fn(item)
+            elif item.kind == "StructDecl":
+                pass
+        return self
+
+    def register_grad(self, finfo, decl):
+        params = finfo.params
+        ptypes = dict(params)
+        if finfo.ret.kind != "tensor" or tuple(finfo.ret.shape) != (1,):
+            self.error("@grad functions must return a scalar loss Tensor<f32, [1]>", decl)
+        for pname, pty in params:
+            if pty.kind != "tensor":
+                self.error(f"@grad function parameter '{pname}' must be a tensor (got {pty})", decl)
+        if len(set(decl.grad_params)) != len(decl.grad_params):
+            self.error("duplicate parameter in @grad(...) list", decl)
+        for name in decl.grad_params:
+            if name not in ptypes:
+                self.error(f"@grad lists unknown parameter '{name}'", decl)
+            if ptypes[name].kind != "tensor":
+                self.error(f"@grad parameter '{name}' is not a tensor", decl)
+        gname = finfo.name + "_grad"
+        if gname in self.functions:
+            self.error(f"generated gradient function '{gname}' conflicts with an existing function", decl)
+        gstruct_name = "__Grad_" + finfo.name
+        fields = [("loss", F32)]
+        for pname in decl.grad_params:
+            fields.append(("d_" + pname, ptypes[pname]))
+        ginfo = StructInfo(gstruct_name, fields=fields, synthetic=True)
+        ginfo.cname = "KernaGrad_" + finfo.name
+        self.structs[gstruct_name] = ginfo
+        gtype = struct_type(gstruct_name)
+        gfn = FnInfo(gname, params, gtype, decl=None, is_grad=True,
+                     grad_of=finfo, grad_params=list(decl.grad_params), grad_return=gtype)
+        gfn.grad_struct = ginfo
+        self.functions[gname] = gfn
+        finfo.grad_fn = gfn
+        finfo.grad_struct = ginfo
+        decl.grad_fn = gfn
+
+    # ---- function checking ----
+    def check_fn(self, fn):
+        self.current_fn = fn
+        self.loop_depth = 0
+        self.push_scope()
+        for p, (pname, pty) in zip(fn.params, fn.fn_info.params):
+            sym = Symbol(pname, pty, False, self.fresh("p_" + pname), "param", p.line, p.col)
+            p.sym = sym
+            self.declare(sym, p)
+        fn.fn_info.param_syms = [p.sym for p in fn.params]
+        ret = fn.fn_info.ret
+        if ret == VOID:
+            if fn.name == "main":
+                self.error("main must return i32", fn)
+        elif fn.name == "main" and ret != I32:
+            self.error("main must have return type i32", fn)
+        self.check_block(fn.body, new_scope=False)
+        self.pop_scope()
+        # Validate straight-line SSA shape for differentiable functions.
+        if fn.grad_params is not None:
+            self.validate_grad_body(fn)
+        self.current_fn = None
+
+    def validate_grad_body(self, fn):
+        for stmt in fn.body.stmts:
+            if stmt.kind == "VarDecl":
+                ty = stmt.sym.type
+                if ty.kind == "tensor" and stmt.mutable:
+                    self.error("mutable tensor bindings are not supported inside @grad functions", stmt)
+                if ty.kind not in ("tensor", "prim"):
+                    self.error("@grad functions may only contain tensor/scalar let bindings", stmt)
+            elif stmt.kind == "Return":
+                if stmt.value is None:
+                    self.error("return a Tensor<f32, [1]> loss from @grad function", stmt)
+            else:
+                self.error("@grad functions are straight-line SSA: only 'let' declarations and a final 'return' are supported", stmt)
+        for stmt in fn.body.stmts:
+            if stmt.kind == "VarDecl" and stmt.sym.type.kind != "tensor":
+                self.error("only tensor let-bindings are allowed inside @grad functions (use scalar literals directly)", stmt)
+
+    # ---- statements ----
+    def check_block(self, block, new_scope=True):
+        if new_scope:
+            self.push_scope()
+        for stmt in block.stmts:
+            self.check_stmt(stmt)
+        if new_scope:
+            self.pop_scope()
+
+    def check_stmt(self, stmt):
+        k = stmt.kind
+        if k == "VarDecl":
+            expected = self.resolve_type(stmt.type_anno) if stmt.type_anno else None
+            if expected == VOID:
+                self.error("variable cannot have type void", stmt)
+            init_ty = self.infer_expr(stmt.init, expected=expected)
+            if expected is not None:
+                if init_ty != expected:
+                    if not self.coerce_literal(stmt.init, expected):
+                        self.error(f"type mismatch in declaration of '{stmt.name}': expected {expected}, got {init_ty}", stmt)
+                ty = expected
+            else:
+                ty = init_ty
+            if ty == VOID:
+                self.error(f"cannot bind void result to '{stmt.name}'", stmt)
+            sym = Symbol(stmt.name, ty, stmt.mutable, self.fresh("v_" + stmt.name),
+                         "var", stmt.name_line, stmt.name_col)
+            stmt.sym = sym
+            self.declare(sym, stmt)
+            return
+        if k == "Assign":
+            target = stmt.target
+            if target.kind == "Ident":
+                sym = self.lookup(target.name)
+                if sym is None:
+                    self.error(f"undefined variable '{target.name}'", target)
+                if not sym.mutable:
+                    self.error(f"cannot assign to immutable variable '{target.name}' (declare it with 'mut')", target)
+                target.sym = sym
+                target.type = sym.type
+                tty = sym.type
+            elif target.kind == "Field":
+                bt = self.infer_expr(target.base)
+                if bt.kind != "struct":
+                    self.error("field assignment requires a struct value", target)
+                fmap = dict(self.structs[bt.name].fields)
+                if target.field not in fmap:
+                    self.error(f"struct '{bt.name}' has no field '{target.field}'", target)
+                self.require_mutable_lvalue(target.base, target)
+                target.type = fmap[target.field]
+                target.field_type = target.type
+                tty = target.type
+            elif target.kind == "Index":
+                bt = self.infer_expr(target.base)
+                if bt.kind != "array":
+                    self.error("index assignment requires an array", target)
+                it = self.infer_expr(target.index, expected=I32)
+                if it != I32:
+                    self.error(f"array index must be i32, got {it}", target.index)
+                self.require_mutable_lvalue(target.base, target)
+                target.type = bt.elem
+                tty = target.type
+            else:
+                self.error("left side of assignment is not assignable", target)
+            val_ty = self.infer_expr(stmt.value, expected=tty)
+            if val_ty != tty:
+                if not self.coerce_literal(stmt.value, tty):
+                    self.error(f"type mismatch in assignment: expected {tty}, got {val_ty}", stmt)
+            if stmt.op != "=":
+                if not tty.is_numeric():
+                    self.error(f"compound assignment '{stmt.op}' requires a numeric type", stmt)
+                if stmt.op == "%=" and not tty.is_int():
+                    self.error("'%=' requires an integer type", stmt)
+            return
+        if k == "If":
+            ct = self.infer_expr(stmt.cond)
+            if ct != BOOL:
+                self.error(f"if condition must be bool, got {ct}", stmt.cond)
+            self.check_block(stmt.then)
+            if stmt.else_ is not None:
+                if stmt.else_.kind == "If":
+                    self.check_stmt(stmt.else_)
+                else:
+                    self.check_block(stmt.else_)
+            return
+        if k == "While":
+            ct = self.infer_expr(stmt.cond)
+            if ct != BOOL:
+                self.error(f"while condition must be bool, got {ct}", stmt.cond)
+            self.loop_depth += 1
+            self.check_block(stmt.body)
+            self.loop_depth -= 1
+            return
+        if k == "For":
+            st = self.infer_expr(stmt.start, expected=I32)
+            if st != I32:
+                self.error(f"for range start must be i32, got {st}", stmt.start)
+            et = self.infer_expr(stmt.end, expected=I32)
+            if et != I32:
+                self.error(f"for range end must be i32, got {et}", stmt.end)
+            self.push_scope()
+            sym = Symbol(stmt.var_name, I32, False, self.fresh("i_" + stmt.var_name),
+                         "loop", stmt.var_line, stmt.var_col)
+            stmt.sym = sym
+            self.declare(sym, stmt)
+            self.loop_depth += 1
+            self.check_block(stmt.body, new_scope=True)
+            self.loop_depth -= 1
+            self.pop_scope()
+            return
+        if k == "Return":
+            ret = self.current_fn.fn_info.ret
+            if stmt.value is None:
+                if ret != VOID:
+                    self.error(f"function '{self.current_fn.name}' must return {ret}", stmt)
+            else:
+                if ret == VOID:
+                    self.error("void function cannot return a value", stmt)
+                vt = self.infer_expr(stmt.value, expected=ret)
+                if vt != ret:
+                    if not self.coerce_literal(stmt.value, ret):
+                        self.error(f"return type mismatch: expected {ret}, got {vt}", stmt)
+            return
+        if k == "Break":
+            if self.loop_depth == 0:
+                self.error("'break' outside loop", stmt)
+            return
+        if k == "Continue":
+            if self.loop_depth == 0:
+                self.error("'continue' outside loop", stmt)
+            return
+        if k == "ArenaBlock":
+            self.check_block(stmt.body)
+            return
+        if k == "ExprStmt":
+            self.infer_expr(stmt.expr)
+            return
+        self.error(f"unsupported statement {k}", stmt)
+
+    def require_mutable_lvalue(self, expr, err_node):
+        if expr.kind == "Ident":
+            sym = self.lookup(expr.name)
+            if sym is None:
+                self.error(f"undefined variable '{expr.name}'", expr)
+            if not sym.mutable:
+                self.error(f"cannot modify immutable variable '{expr.name}' (declare it with 'mut')", err_node)
+            expr.sym = sym
+            expr.type = sym.type
+        elif expr.kind in ("Field", "Index"):
+            self.require_mutable_lvalue(expr.base, err_node)
+        else:
+            self.error("expression is not assignable", err_node)
+
+    # ---- expressions ----
+    def infer_expr(self, expr, expected=None):
+        k = expr.kind
+        if k == "IntLit":
+            ty = expected if (expected is not None and expected.is_numeric()) else I32
+            expr.type = ty
+            if ty != I32:
+                expr.coerced = True
+            return ty
+        if k == "FloatLit":
+            ty = expected if (expected is not None and expected.is_float()) else F32
+            expr.type = ty
+            if ty != F32:
+                expr.coerced = True
+            return ty
+        if k == "BoolLit":
+            expr.type = BOOL
+            return BOOL
+        if k == "StrLit":
+            expr.type = STRING
+            return STRING
+        if k == "Ident":
+            sym = self.lookup(expr.name)
+            if sym is None:
+                self.error(f"undefined variable '{expr.name}'", expr)
+            expr.sym = sym
+            expr.type = sym.type
+            return sym.type
+        if k == "Unary":
+            op = expr.op
+            if op == "!":
+                t = self.infer_expr(expr.operand)
+                if t != BOOL:
+                    self.error(f"operator '!' requires bool, got {t}", expr)
+                expr.type = BOOL
+            else:
+                t = self.infer_expr(expr.operand, expected=expected)
+                if not t.is_numeric() or t == BOOL:
+                    self.error(f"unary '{op}' requires a numeric operand, got {t}", expr)
+                expr.type = t
+            return expr.type
+        if k == "Binary":
+            return self.infer_binary(expr, expected)
+        if k == "Call":
+            return self.infer_call(expr, expected)
+        if k == "ArrayLit":
+            if expected is not None and expected.kind == "array":
+                elem_ty = expected.elem
+                if len(expr.elems) != expected.length:
+                    self.error(f"array literal has {len(expr.elems)} elements, expected {expected.length}", expr)
+                for e in expr.elems:
+                    t = self.infer_expr(e, expected=elem_ty)
+                    if t != elem_ty and not self.coerce_literal(e, elem_ty):
+                        self.error(f"array element type mismatch: expected {elem_ty}, got {t}", e)
+                expr.type = expected
+                return expected
+            if not expr.elems:
+                self.error("cannot infer the type of an empty array literal; add a type annotation", expr)
+            first = self.infer_expr(expr.elems[0])
+            for e in expr.elems[1:]:
+                t = self.infer_expr(e, expected=first)
+                if t != first and not self.coerce_literal(e, first):
+                    self.error(f"array elements must have the same type ({first} vs {t})", e)
+            expr.type = array_type(first, len(expr.elems))
+            return expr.type
+        if k == "StructInit":
+            if expr.name not in self.structs:
+                self.error(f"unknown struct '{expr.name}'", expr)
+            sinfo = self.structs[expr.name]
+            fmap = dict(sinfo.fields)
+            seen = set()
+            for fi in expr.fields:
+                if fi.name not in fmap:
+                    self.error(f"struct '{expr.name}' has no field '{fi.name}'", fi)
+                if fi.name in seen:
+                    self.error(f"duplicate field '{fi.name}' in struct literal", fi)
+                seen.add(fi.name)
+                ft = fmap[fi.name]
+                t = self.infer_expr(fi.value, expected=ft)
+                if t != ft and not self.coerce_literal(fi.value, ft):
+                    self.error(f"field '{fi.name}' expects {ft}, got {t}", fi)
+                fi.field_type = ft
+            missing = [n for n, _ in sinfo.fields if n not in seen]
+            if missing:
+                self.error(f"missing field(s) in '{expr.name}' literal: {', '.join(missing)}", expr)
+            expr.struct_info = sinfo
+            expr.type = struct_type(expr.name)
+            return expr.type
+        if k == "Field":
+            base = self.infer_expr(expr.base)
+            if base.kind != "struct":
+                self.error(f"field access requires a struct, got {base}", expr)
+            if base.name not in self.structs:
+                self.error(f"unknown struct type '{base.name}'", expr)
+            fmap = dict(self.structs[base.name].fields)
+            if expr.field not in fmap:
+                self.error(f"struct '{base.name}' has no field '{expr.field}'", expr)
+            expr.field_type = fmap[expr.field]
+            expr.type = expr.field_type
+            return expr.type
+        if k == "Index":
+            base = self.infer_expr(expr.base)
+            if base.kind != "array":
+                self.error(f"indexing requires an array, got {base}", expr)
+            it = self.infer_expr(expr.index, expected=I32)
+            if it != I32:
+                self.error(f"array index must be i32, got {it}", expr.index)
+            expr.type = base.elem
+            return expr.type
+        self.error(f"unsupported expression {k}", expr)
+
+    def infer_binary(self, expr, expected):
+        op = expr.op
+        if op in ("&&", "||"):
+            lt = self.infer_expr(expr.left)
+            rt = self.infer_expr(expr.right)
+            if lt != BOOL or rt != BOOL:
+                self.error(f"operator '{op}' requires bool operands, got {lt} and {rt}", expr)
+            expr.type = BOOL
+            return BOOL
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            lt = self.infer_expr(expr.left)
+            rt = self.infer_expr(expr.right, expected=lt if lt.is_numeric() else None)
+            if rt != lt:
+                if not self.coerce_literal(expr.right, lt):
+                    self.error(f"comparison '{op}' has mismatched operand types: {lt} and {rt}", expr)
+            expr.type = BOOL
+            return BOOL
+        # arithmetic
+        lt = self.infer_expr(expr.left, expected=expected if (expected is not None and expected.is_numeric()) else None)
+        rt = self.infer_expr(expr.right, expected=lt if lt.is_numeric() else None)
+        if rt != lt:
+            if not self.coerce_literal(expr.right, lt):
+                self.error(f"binary '{op}' has mismatched operand types: {lt} and {rt}", expr)
+        if not lt.is_numeric():
+            self.error(f"binary '{op}' requires numeric operands, got {lt}", expr)
+        if op == "%" and not lt.is_int():
+            self.error("operator '%' requires integer operands", expr)
+        expr.type = lt
+        return lt
+
+    def expect_args(self, expr, n, name):
+        if len(expr.args) != n:
+            self.error(f"'{name}' expects {n} argument(s), got {len(expr.args)}", expr)
+
+    def infer_tensor_arg(self, arg, context):
+        t = self.infer_expr(arg)
+        if t.kind != "tensor":
+            self.error(f"{context} requires a tensor, got {t}", arg)
+        return t
+
+    def broadcast(self, a, b, node, opname):
+        if a.kind != "tensor" or b.kind != "tensor":
+            self.error(f"{opname} requires tensor operands, got {a} and {b}", node)
+        if len(a.shape) == 1 and len(b.shape) == 1:
+            if a.shape[0] != b.shape[0]:
+                self.error(f"shape mismatch in {opname}: {shape_str(a.shape)} and {shape_str(b.shape)}", node)
+            return a.shape
+        # Promote rank-1 to [1, N] when combined with a 2-D tensor.
+        sa = (1,) + a.shape if len(a.shape) == 1 else a.shape
+        sb = (1,) + b.shape if len(b.shape) == 1 else b.shape
+        if len(sa) == 1:
+            sa = (1, sa[0])
+        if len(sb) == 1:
+            sb = (1, sb[0])
+        m = max(sa[0], sb[0])
+        n = max(sa[1], sb[1])
+        ok_rows = sa[0] == sb[0] or sa[0] == 1 or sb[0] == 1
+        ok_cols = sa[1] == sb[1] or sa[1] == 1 or sb[1] == 1
+        if not (ok_rows and ok_cols):
+            self.error(
+                f"shape mismatch in {opname}: cannot broadcast {shape_str(a.shape)} with {shape_str(b.shape)}",
+                node,
+            )
+        return (m, n)
+
+    def infer_call(self, expr, expected):
+        callee = expr.callee
+        if callee.kind != "Ident":
+            self.error("callee must be a function name", callee)
+        name = callee.name
+        args = expr.args
+        # ---- special / generic builtins ----
+        if name in ("print", "println"):
+            for a in args:
+                t = self.infer_expr(a)
+                if t == VOID:
+                    self.error("cannot print a void value", a)
+                if t.kind in ("array", "struct"):
+                    self.error(f"cannot print a value of type {t} (print scalars or tensors)", a)
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "assert":
+            self.expect_args(expr, 1, name)
+            t = self.infer_expr(args[0])
+            if t != BOOL:
+                self.error(f"assert expects bool, got {t}", args[0])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "now_ms":
+            self.expect_args(expr, 0, name)
+            expr.type = F64
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return F64
+        if name in ("zeros", "ones"):
+            self.expect_args(expr, 0, name)
+            if expected is None or expected.kind != "tensor":
+                self.error(f"cannot infer tensor shape for {name}(); add a tensor type annotation", expr)
+            expr.type = expected
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return expected
+        if name == "full":
+            self.expect_args(expr, 1, name)
+            if expected is None or expected.kind != "tensor":
+                self.error("cannot infer tensor shape for full(); add a tensor type annotation", expr)
+            vt = self.infer_expr(args[0], expected=F32)
+            if not vt.is_float():
+                if not self.coerce_literal(args[0], F32):
+                    self.error(f"full() expects an f32 value, got {vt}", args[0])
+            expr.type = expected
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return expected
+        if name == "rand":
+            self.expect_args(expr, 2, name)
+            if expected is None or expected.kind != "tensor":
+                self.error("cannot infer tensor shape for rand(); add a tensor type annotation", expr)
+            st = self.infer_expr(args[0], expected=I32)
+            if st != I32:
+                self.error(f"rand() seed must be i32, got {st}", args[0])
+            sc = self.infer_expr(args[1], expected=F32)
+            if not sc.is_float():
+                self.error(f"rand() scale must be f32, got {sc}", args[1])
+            expr.type = expected
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return expected
+        # ---- tensor operations ----
+        if name == "matmul":
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], "matmul")
+            b = self.infer_tensor_arg(args[1], "matmul")
+            if len(a.shape) != 2 or len(b.shape) != 2:
+                self.error(f"matmul requires rank-2 tensors, got {a} and {b}", expr)
+            M, K = a.shape
+            K2, N = b.shape
+            if K != K2:
+                self.error(f"shape mismatch in matmul: {shape_str(a.shape)} @ {shape_str(b.shape)} requires inner dimensions {K} == {K2}", expr)
+            res = tensor_type((M, N))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type = a, b
+            return res
+        if name in ("add", "sub", "mul", "mse_loss", "cross_entropy"):
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], name)
+            b = self.infer_tensor_arg(args[1], name)
+            if name in ("mse_loss", "cross_entropy"):
+                if a.shape != b.shape:
+                    self.error(f"shape mismatch in {name}: {shape_str(a.shape)} vs {shape_str(b.shape)} (must be identical)", expr)
+                if name == "cross_entropy" and len(a.shape) != 2:
+                    self.error("cross_entropy expects rank-2 [batch, classes] tensors", expr)
+                res = tensor_type((1,))
+            else:
+                sh = self.broadcast(a, b, expr, name)
+                res = tensor_type(sh)
+                if len(a.shape) == 1 and len(b.shape) == 1:
+                    res = tensor_type(a.shape)
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type = a, b
+            return res
+        if name in ("relu", "gelu", "rmsnorm", "softmax"):
+            self.expect_args(expr, 1, name)
+            a = self.infer_tensor_arg(args[0], name)
+            expr.type = a
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return a
+        if name == "transpose":
+            self.expect_args(expr, 1, name)
+            a = self.infer_tensor_arg(args[0], "transpose")
+            if len(a.shape) != 2:
+                self.error("transpose requires a rank-2 tensor", expr)
+            res = tensor_type((a.shape[1], a.shape[0]))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return res
+        if name == "scale":
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], "scale")
+            st = self.infer_expr(args[1], expected=F32)
+            if not st.is_float():
+                if not self.coerce_literal(args[1], F32):
+                    self.error(f"scale() expects an f32 scalar, got {st}", args[1])
+            expr.type = a
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return a
+        if name == "sgd":
+            self.expect_args(expr, 3, name)
+            w = self.infer_tensor_arg(args[0], "sgd")
+            g = self.infer_tensor_arg(args[1], "sgd")
+            if w.shape != g.shape:
+                self.error(f"shape mismatch in sgd: parameter {shape_str(w.shape)} vs gradient {shape_str(g.shape)}", expr)
+            lr = self.infer_expr(args[2], expected=F32)
+            if not lr.is_float():
+                self.error(f"sgd learning rate must be f32, got {lr}", args[2])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "adamw":
+            self.expect_args(expr, 8, name)
+            w = self.infer_tensor_arg(args[0], "adamw")
+            g = self.infer_tensor_arg(args[1], "adamw")
+            if w.shape != g.shape:
+                self.error(f"shape mismatch in adamw: parameter {shape_str(w.shape)} vs gradient {shape_str(g.shape)}", expr)
+            for idx, label in [(2, "learning rate"), (3, "beta1"), (4, "beta2"), (5, "eps"), (6, "weight decay")]:
+                t = self.infer_expr(args[idx], expected=F32)
+                if not t.is_float():
+                    self.error(f"adamw {label} must be f32, got {t}", args[idx])
+            st = self.infer_expr(args[7], expected=I32)
+            if st != I32:
+                self.error(f"adamw step must be i32, got {st}", args[7])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "tensor_sum":
+            self.expect_args(expr, 1, name)
+            self.infer_tensor_arg(args[0], "tensor_sum")
+            expr.type = F32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return F32
+        if name == "tensor_at":
+            self.expect_args(expr, 2, name)
+            self.infer_tensor_arg(args[0], "tensor_at")
+            it = self.infer_expr(args[1], expected=I32)
+            if it != I32:
+                self.error(f"tensor_at index must be i32, got {it}", args[1])
+            expr.type = F32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return F32
+        if name in BUILTIN_NAMES:
+            self.error(f"builtin '{name}' cannot be used with this signature", expr)
+        # ---- user / generated gradient functions ----
+        if name not in self.functions:
+            self.error(f"undefined function '{name}'", callee)
+        finfo = self.functions[name]
+        # Registering a synthetic grad function replaced FnInfo.ret; re-fetch here.
+        if len(args) != len(finfo.params):
+            self.error(f"function '{name}' expects {len(finfo.params)} argument(s), got {len(args)}", expr)
+        for i, (a, (pname, pty)) in enumerate(zip(args, finfo.params)):
+            t = self.infer_expr(a, expected=pty)
+            if t != pty:
+                if not self.coerce_literal(a, pty):
+                    self.error(f"argument {i + 1} ('{pname}') of '{name}': expected {pty}, got {t}", a)
+        expr.type = finfo.ret
+        expr.target_kind = "grad" if finfo.is_grad else "user"
+        expr.fn_info = finfo
+        callee.sym_ref = finfo
+        return finfo.ret
+
+
+def check_program(program):
+    return Sema(program).run()

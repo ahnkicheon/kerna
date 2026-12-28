@@ -1,0 +1,37 @@
+# Build / runtime artifacts
+build/
+*.o
+*.out
+*.exe
+*.verify_grad
+__pycache__/
+*.pyc
+.cache/
+*.cu.out
+
+# Local test/bench binaries that might be emitted next to source files
+examples/mlp_train
+examples/transformer_block
+examples/general_prime
+benchmarks/coldstart
+benchmarks/mlp_b32
+benchmarks/mlp_b64
+benchmarks/block_b16_d128
+benchmarks/block_b32_d256
+tests/test_general
+tests/parity_mlp
+
+# Local virtualenvs / toolchains / temp data
+.venv/
+venv/
+torch-venv/
+.zig-cache/
+zig-cache/
+*.log
+*.tmp
+
+# Kaggle / notebook intermediates
+benchmarks/kaggle_*_out/
+benchmarks/kaggle_cpu_*.json
+benchmarks/kaggle_cuda_selftest
+*.ipynb_checkpoints/

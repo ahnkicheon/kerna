@@ -1,0 +1,7 @@
+// Expected to FAIL at compile time: inner matmul dimensions 8 != 9.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = zeros();
+    let b: Tensor<f32, [9, 4]> = zeros();
+    let c = matmul(a, b);
+    return 0;
+}

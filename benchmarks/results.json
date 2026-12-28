@@ -1,0 +1,392 @@
+{
+  "date_utc": "2026-12-28T11:14:25Z",
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R14 96-Core Processor",
+    "logical_cpus": 4,
+    "simd_flags": [
+      "avx2",
+      "avx512f",
+      "avx512vl",
+      "fma",
+      "sse4_2"
+    ],
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41",
+    "python": "3.12.16"
+  },
+  "threads": 4,
+  "c_compiler": "0.15.2",
+  "c_compiler_path": "zig (path omitted)",
+  "kerna_flags": "-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread -lm",
+  "torch": {
+    "version": "2.16.0+cpu",
+    "python": "torch-venv/bin/python (path omitted)"
+  },
+  "trials": 5,
+  "cold_start": {
+    "kerna_minimal_binary": {
+      "binary_bytes": 25920,
+      "runs_ms": [
+        1.2601110001924098,
+        0.7319699998333817,
+        1.4188909999575117,
+        0.679049999689596,
+        0.9675609999248991,
+        0.6905699997332704,
+        1.2483010000323702,
+        0.9283509998567752,
+        0.9139009998762049,
+        1.2665009999182075,
+        1.0022400001616916,
+        0.8741209999243438,
+        1.1391610000828223,
+        0.723040000139008,
+        0.9452410004087142
+      ],
+      "median_ms": 0.9452410004087142
+    },
+    "pytorch_import_torch": {
+      "runs_ms": [
+        2742.2855820000223,
+        2199.2940730001465,
+        1304.8162830000365,
+        1225.478596999892,
+        1170.1114570000755,
+        1193.2644729999993,
+        1484.6241410000403
+      ],
+      "median_ms": 1304.8162830000365
+    },
+    "bare_python_startup": {
+      "runs_ms": [
+        11.358807999840792,
+        11.377777999769023,
+        10.842917999980273,
+        11.373847999948339,
+        10.41067699998166,
+        11.246638000102394,
+        10.675656999865168
+      ],
+      "median_ms": 11.246638000102394
+    }
+  },
+  "cases": {
+    "mlp_b32": {
+      "steps": 200,
+      "kerna": {
+        "binary_bytes": 124728,
+        "trials": [
+          {
+            "loop_ms": 120.786256,
+            "ms_per_step": 0.60393128,
+            "process_wall_ms": 123.60090800029866,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.133505717,
+            "final_loss": 3.46507545e-06
+          },
+          {
+            "loop_ms": 107.629877,
+            "ms_per_step": 0.538149385,
+            "process_wall_ms": 110.21938800013231,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.133505717,
+            "final_loss": 3.46507545e-06
+          },
+          {
+            "loop_ms": 104.851305,
+            "ms_per_step": 0.524256525,
+            "process_wall_ms": 107.58924699985073,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.133505717,
+            "final_loss": 3.46507545e-06
+          },
+          {
+            "loop_ms": 102.139123,
+            "ms_per_step": 0.510695615,
+            "process_wall_ms": 104.76325399986308,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.133505717,
+            "final_loss": 3.46507545e-06
+          },
+          {
+            "loop_ms": 106.558396,
+            "ms_per_step": 0.53279198,
+            "process_wall_ms": 109.23941800001558,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.133505717,
+            "final_loss": 3.46507545e-06
+          }
+        ],
+        "ms_per_step_median": 0.53279198,
+        "ms_per_step_min": 0.510695615,
+        "process_wall_median_ms": 109.23941800001558,
+        "peak_rss_mb": 14.33203125,
+        "initial_loss": 0.133505717,
+        "final_loss": 3.46507545e-06
+      },
+      "pytorch_eager": {
+        "trials_ms": [
+          215.43600399991192,
+          206.73227799989036,
+          249.07769799983726,
+          206.2737780001953,
+          207.13460800016037
+        ],
+        "ms_per_step_median": 1.0356730400008018,
+        "ms_per_step_min": 1.0313688900009765,
+        "e2e_process_wall_ms": 3994.856357000117,
+        "e2e_peak_rss_mb": 298.90234375,
+        "initial_loss": 0.13350573182106018,
+        "final_loss": 3.318873995072913e-11
+      },
+      "speedup_pytorch_over_kerna": 1.9438600408377051
+    },
+    "mlp_b64": {
+      "steps": 200,
+      "kerna": {
+        "binary_bytes": 124744,
+        "trials": [
+          {
+            "loop_ms": 246.596406,
+            "ms_per_step": 1.23298203,
+            "process_wall_ms": 250.34644900006242,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.134579882,
+            "final_loss": 5.88437579e-05
+          },
+          {
+            "loop_ms": 156.299331,
+            "ms_per_step": 0.781496655,
+            "process_wall_ms": 159.94762499985882,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.134579882,
+            "final_loss": 5.88437579e-05
+          },
+          {
+            "loop_ms": 161.225165,
+            "ms_per_step": 0.806125825,
+            "process_wall_ms": 164.2646870000135,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.134579882,
+            "final_loss": 5.88437579e-05
+          },
+          {
+            "loop_ms": 149.002427,
+            "ms_per_step": 0.745012135,
+            "process_wall_ms": 152.17595800004347,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.134579882,
+            "final_loss": 5.88437579e-05
+          },
+          {
+            "loop_ms": 146.552695,
+            "ms_per_step": 0.732763475,
+            "process_wall_ms": 149.60998699962147,
+            "peak_rss_mb": 14.33203125,
+            "steps": 200,
+            "initial_loss": 0.134579882,
+            "final_loss": 5.88437579e-05
+          }
+        ],
+        "ms_per_step_median": 0.781496655,
+        "ms_per_step_min": 0.732763475,
+        "process_wall_median_ms": 159.94762499985882,
+        "peak_rss_mb": 14.33203125,
+        "initial_loss": 0.134579882,
+        "final_loss": 5.88437579e-05
+      },
+      "pytorch_eager": {
+        "trials_ms": [
+          250.81477999992785,
+          242.84047299988742,
+          240.84339299997737,
+          228.77364300029512,
+          238.92618099989704
+        ],
+        "ms_per_step_median": 1.2042169649998868,
+        "ms_per_step_min": 1.1438682150014756,
+        "e2e_process_wall_ms": 3347.092234000229,
+        "e2e_peak_rss_mb": 299.52734375,
+        "initial_loss": 0.1345798671245575,
+        "final_loss": 4.618817001755815e-06
+      },
+      "speedup_pytorch_over_kerna": 1.540911221174564
+    },
+    "block_b16_d128": {
+      "steps": 100,
+      "kerna": {
+        "binary_bytes": 188160,
+        "trials": [
+          {
+            "loop_ms": 45.127692,
+            "ms_per_step": 0.45127692,
+            "process_wall_ms": 48.68706499973996,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.092440322,
+            "final_loss": 2.42058013e-05
+          },
+          {
+            "loop_ms": 44.133051,
+            "ms_per_step": 0.44133051,
+            "process_wall_ms": 47.407744000338425,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.092440322,
+            "final_loss": 2.42058013e-05
+          },
+          {
+            "loop_ms": 43.920552,
+            "ms_per_step": 0.43920552,
+            "process_wall_ms": 47.07052300000214,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.092440322,
+            "final_loss": 2.42058013e-05
+          },
+          {
+            "loop_ms": 44.672152,
+            "ms_per_step": 0.44672152,
+            "process_wall_ms": 47.97999499987782,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.092440322,
+            "final_loss": 2.42058013e-05
+          },
+          {
+            "loop_ms": 43.907331,
+            "ms_per_step": 0.43907331,
+            "process_wall_ms": 47.126183999807836,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.092440322,
+            "final_loss": 2.42058013e-05
+          }
+        ],
+        "ms_per_step_median": 0.44133051,
+        "ms_per_step_min": 0.43907331,
+        "process_wall_median_ms": 47.407744000338425,
+        "peak_rss_mb": 14.33203125,
+        "initial_loss": 0.092440322,
+        "final_loss": 2.42058013e-05
+      },
+      "pytorch_eager": {
+        "trials_ms": [
+          116.36418299985962,
+          112.40786999996999,
+          111.73866999979509,
+          107.80371700002433,
+          108.69688799994037
+        ],
+        "ms_per_step_median": 1.117386699997951,
+        "ms_per_step_min": 1.0780371700002433,
+        "e2e_process_wall_ms": 3546.734987000036,
+        "e2e_peak_rss_mb": 302.92578125,
+        "initial_loss": 0.09244032204151154,
+        "final_loss": 0.00010251283674733713
+      },
+      "speedup_pytorch_over_kerna": 2.5318591728406696
+    },
+    "block_b32_d256": {
+      "steps": 100,
+      "kerna": {
+        "binary_bytes": 174360,
+        "trials": [
+          {
+            "loop_ms": 451.835903,
+            "ms_per_step": 4.51835903,
+            "process_wall_ms": 460.33155900022393,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.0867127702,
+            "final_loss": 7.24717074e-06
+          },
+          {
+            "loop_ms": 259.539086,
+            "ms_per_step": 2.59539086,
+            "process_wall_ms": 268.71653299986065,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.0867127702,
+            "final_loss": 7.24717074e-06
+          },
+          {
+            "loop_ms": 216.607665,
+            "ms_per_step": 2.16607665,
+            "process_wall_ms": 223.49805900012143,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.0867127702,
+            "final_loss": 7.24717074e-06
+          },
+          {
+            "loop_ms": 214.095203,
+            "ms_per_step": 2.14095203,
+            "process_wall_ms": 221.27485800001523,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.0867127702,
+            "final_loss": 7.24717074e-06
+          },
+          {
+            "loop_ms": 211.096791,
+            "ms_per_step": 2.11096791,
+            "process_wall_ms": 217.87704600001234,
+            "peak_rss_mb": 14.33203125,
+            "steps": 100,
+            "initial_loss": 0.0867127702,
+            "final_loss": 7.24717074e-06
+          }
+        ],
+        "ms_per_step_median": 2.16607665,
+        "ms_per_step_min": 2.11096791,
+        "process_wall_median_ms": 223.49805900012143,
+        "peak_rss_mb": 14.33203125,
+        "initial_loss": 0.0867127702,
+        "final_loss": 7.24717074e-06
+      },
+      "pytorch_eager": {
+        "trials_ms": [
+          297.3299529999167,
+          293.97031999997125,
+          290.135237999948,
+          291.42697799989037,
+          306.48747899977025
+        ],
+        "ms_per_step_median": 2.9397031999997125,
+        "ms_per_step_min": 2.90135237999948,
+        "e2e_process_wall_ms": 3980.6491970002753,
+        "e2e_peak_rss_mb": 310.5703125,
+        "initial_loss": 0.08671277016401291,
+        "final_loss": 3.912146348739043e-05
+      },
+      "speedup_pytorch_over_kerna": 1.3571556666749132
+    }
+  },
+  "torch_compile": {
+    "mlp_b32": {
+      "status": "unavailable",
+      "error": "torch.compile/warmup failed: InductorError: InvalidCxxCompiler: No working C++ compiler found in torch._inductor.config.cpp.cxx: (None, 'g++')\n\nSet TORCHDYNAMO_VERBOSE=1 for the full Dynamo stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n"
+    },
+    "mlp_b64": {
+      "status": "unavailable",
+      "error": "torch.compile/warmup failed: InductorError: InvalidCxxCompiler: No working C++ compiler found in torch._inductor.config.cpp.cxx: (None, 'g++')\n\nSet TORCHDYNAMO_VERBOSE=1 for the full Dynamo stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n"
+    },
+    "block_b16_d128": {
+      "status": "unavailable",
+      "error": "torch.compile/warmup failed: InductorError: InvalidCxxCompiler: No working C++ compiler found in torch._inductor.config.cpp.cxx: (None, 'g++')\n\nSet TORCHDYNAMO_VERBOSE=1 for the full Dynamo stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n"
+    },
+    "block_b32_d256": {
+      "status": "unavailable",
+      "error": "torch.compile/warmup failed: InductorError: InvalidCxxCompiler: No working C++ compiler found in torch._inductor.config.cpp.cxx: (None, 'g++')\n\nSet TORCHDYNAMO_VERBOSE=1 for the full Dynamo stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n"
+    }
+  }
+}

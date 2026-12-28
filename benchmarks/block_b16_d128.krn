@@ -1,0 +1,85 @@
+// Kerna benchmark: Transformer block B=16, D=128, FFN=256, 100 steps, FP32 AdamW.
+@grad(wq, bq, wk, bk, wv, bv, wo, bo, w1, b1, w2, b2)
+fn block_loss(
+    x: Tensor<f32, [16, 128]>,
+    target: Tensor<f32, [16, 128]>,
+    wq: Tensor<f32, [128, 128]>, bq: Tensor<f32, [128]>,
+    wk: Tensor<f32, [128, 128]>, bk: Tensor<f32, [128]>,
+    wv: Tensor<f32, [128, 128]>, bv: Tensor<f32, [128]>,
+    wo: Tensor<f32, [128, 128]>, bo: Tensor<f32, [128]>,
+    w1: Tensor<f32, [128, 256]>, b1: Tensor<f32, [256]>,
+    w2: Tensor<f32, [256, 128]>, b2: Tensor<f32, [128]>
+) -> Tensor<f32, [1]> {
+    let xn = rmsnorm(x);
+    let q = add(matmul(xn, wq), bq);
+    let k = add(matmul(xn, wk), bk);
+    let v = add(matmul(xn, wv), bv);
+    let kt = transpose(k);
+    let scores = scale(matmul(q, kt), 0.0883883476);
+    let probs = softmax(scores);
+    let ctx = matmul(probs, v);
+    let attn = add(matmul(ctx, wo), bo);
+    let hpre = add(matmul(attn, w1), b1);
+    let hidden = gelu(hpre);
+    let mlp = add(matmul(hidden, w2), b2);
+    let out = add(attn, mlp);
+    let loss = mse_loss(out, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let steps: i32 = 100;
+    let lr: f32 = 0.002;
+    let beta1: f32 = 0.9;
+    let beta2: f32 = 0.999;
+    let eps: f32 = 0.00000001;
+    let wd: f32 = 0.01;
+    let x: Tensor<f32, [16, 128]> = rand(11, 0.5);
+    let target: Tensor<f32, [16, 128]> = rand(12, 0.5);
+    let wq: Tensor<f32, [128, 128]> = rand(20, 0.0883883476);
+    let bq: Tensor<f32, [128]> = zeros();
+    let wk: Tensor<f32, [128, 128]> = rand(21, 0.0883883476);
+    let bk: Tensor<f32, [128]> = zeros();
+    let wv: Tensor<f32, [128, 128]> = rand(22, 0.0883883476);
+    let bv: Tensor<f32, [128]> = zeros();
+    let wo: Tensor<f32, [128, 128]> = rand(23, 0.0883883476);
+    let bo: Tensor<f32, [128]> = zeros();
+    let w1: Tensor<f32, [128, 256]> = rand(24, 0.0883883476);
+    let b1: Tensor<f32, [256]> = zeros();
+    let w2: Tensor<f32, [256, 128]> = rand(25, 0.0883883476);
+    let b2: Tensor<f32, [128]> = zeros();
+    let mut last_loss: f32 = 0.0;
+    arena {
+        let g0 = block_loss_grad(x, target, wq, bq, wk, bk, wv, bv, wo, bo, w1, b1, w2, b2);
+        last_loss = g0.loss;
+    }
+    println("INITIAL_LOSS=", last_loss);
+    let t0 = now_ms();
+    for step in 1..101 {
+        arena {
+            let g = block_loss_grad(x, target, wq, bq, wk, bk, wv, bv, wo, bo, w1, b1, w2, b2);
+            adamw(wq, g.d_wq, lr, beta1, beta2, eps, wd, step);
+            adamw(bq, g.d_bq, lr, beta1, beta2, eps, wd, step);
+            adamw(wk, g.d_wk, lr, beta1, beta2, eps, wd, step);
+            adamw(bk, g.d_bk, lr, beta1, beta2, eps, wd, step);
+            adamw(wv, g.d_wv, lr, beta1, beta2, eps, wd, step);
+            adamw(bv, g.d_bv, lr, beta1, beta2, eps, wd, step);
+            adamw(wo, g.d_wo, lr, beta1, beta2, eps, wd, step);
+            adamw(bo, g.d_bo, lr, beta1, beta2, eps, wd, step);
+            adamw(w1, g.d_w1, lr, beta1, beta2, eps, wd, step);
+            adamw(b1, g.d_b1, lr, beta1, beta2, eps, wd, step);
+            adamw(w2, g.d_w2, lr, beta1, beta2, eps, wd, step);
+            adamw(b2, g.d_b2, lr, beta1, beta2, eps, wd, step);
+            last_loss = g.loss;
+        }
+        if step % 20 == 0 {
+            print("STEP ", step, " LOSS=", last_loss, "\n");
+        }
+    }
+    let elapsed = now_ms() - t0;
+    println("STEPS=", steps);
+    println("FINAL_LOSS=", last_loss);
+    println("LOOP_MS=", elapsed);
+    println("MS_PER_STEP=", elapsed / 100.0);
+    return 0;
+}

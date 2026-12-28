@@ -1,0 +1,11 @@
+// Cold-start / binary-size probe: minimal native Kerna executable.
+fn main() -> i32 {
+    let mut s: i32 = 0;
+    for i in 0..100 {
+        s += i;
+    }
+    if s == 4950 {
+        return 0;
+    }
+    return 1;
+}

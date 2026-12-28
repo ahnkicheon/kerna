@@ -1,0 +1,74 @@
+// Kerna example: full MLP training with compile-time static reverse-mode autodiff.
+// Architecture: [128] -> 256 (ReLU) -> 256 (ReLU) -> 10, FP32, MSE loss, AdamW.
+// The target is a deterministic linear projection of x, so the task is learnable.
+
+@grad(w1, b1, w2, b2, w3, b3)
+fn mlp_loss(
+    x: Tensor<f32, [32, 128]>,
+    target: Tensor<f32, [32, 10]>,
+    w1: Tensor<f32, [128, 256]>,
+    b1: Tensor<f32, [256]>,
+    w2: Tensor<f32, [256, 256]>,
+    b2: Tensor<f32, [256]>,
+    w3: Tensor<f32, [256, 10]>,
+    b3: Tensor<f32, [10]>
+) -> Tensor<f32, [1]> {
+    let z1 = add(matmul(x, w1), b1);
+    let h1 = relu(z1);
+    let z2 = add(matmul(h1, w2), b2);
+    let h2 = relu(z2);
+    let logits = add(matmul(h2, w3), b3);
+    let loss = mse_loss(logits, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let steps: i32 = 200;
+    let lr: f32 = 0.003;
+    let beta1: f32 = 0.9;
+    let beta2: f32 = 0.999;
+    let eps: f32 = 0.00000001;
+    let wd: f32 = 0.01;
+
+    // Persistent buffers (allocated once, outside the training loop).
+    let x: Tensor<f32, [32, 128]> = rand(1, 0.5);
+    let target_w: Tensor<f32, [128, 10]> = rand(2, 0.2);
+    let target = matmul(x, target_w);
+
+    let w1: Tensor<f32, [128, 256]> = rand(3, 0.08);
+    let b1: Tensor<f32, [256]> = zeros();
+    let w2: Tensor<f32, [256, 256]> = rand(4, 0.06);
+    let b2: Tensor<f32, [256]> = zeros();
+    let w3: Tensor<f32, [256, 10]> = rand(5, 0.08);
+    let b3: Tensor<f32, [10]> = zeros();
+
+    let mut last_loss: f32 = 0.0;
+    arena {
+        let g0 = mlp_loss_grad(x, target, w1, b1, w2, b2, w3, b3);
+        last_loss = g0.loss;
+    }
+    println("INITIAL_LOSS=", last_loss);
+
+    let t0 = now_ms();
+    for step in 1..201 {
+        arena {
+            let g = mlp_loss_grad(x, target, w1, b1, w2, b2, w3, b3);
+            adamw(w1, g.d_w1, lr, beta1, beta2, eps, wd, step);
+            adamw(b1, g.d_b1, lr, beta1, beta2, eps, wd, step);
+            adamw(w2, g.d_w2, lr, beta1, beta2, eps, wd, step);
+            adamw(b2, g.d_b2, lr, beta1, beta2, eps, wd, step);
+            adamw(w3, g.d_w3, lr, beta1, beta2, eps, wd, step);
+            adamw(b3, g.d_b3, lr, beta1, beta2, eps, wd, step);
+            last_loss = g.loss;
+        }
+        if step % 40 == 0 {
+            print("STEP ", step, " LOSS=", last_loss, "\n");
+        }
+    }
+    let elapsed = now_ms() - t0;
+    println("STEPS=", steps);
+    println("FINAL_LOSS=", last_loss);
+    println("LOOP_MS=", elapsed);
+    println("MS_PER_STEP=", elapsed / 200.0);
+    return 0;
+}

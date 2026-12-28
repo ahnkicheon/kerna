@@ -1,0 +1,63 @@
+// Finite-difference gradient verification across all tensor ops:
+// matmul, add/sub/mul + broadcast, relu, gelu, rmsnorm, softmax, transpose,
+// scale, mse_loss, and soft-target cross_entropy.
+// Run: kernac verify-grad tests/grad_ops.krn -o build/grad_ops_verify
+
+@grad(x, w, b)
+fn loss_matmul_gelu(x: Tensor<f32, [3, 4]>, w: Tensor<f32, [4, 2]>, b: Tensor<f32, [2]>, target: Tensor<f32, [3, 2]>) -> Tensor<f32, [1]> {
+    let z = add(matmul(x, w), b);
+    let h = gelu(z);
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_relu(x: Tensor<f32, [3, 4]>, target: Tensor<f32, [3, 4]>) -> Tensor<f32, [1]> {
+    let y = relu(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_rmsnorm(x: Tensor<f32, [3, 5]>, target: Tensor<f32, [3, 5]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_softmax(x: Tensor<f32, [3, 5]>, target: Tensor<f32, [3, 5]>) -> Tensor<f32, [1]> {
+    let p = softmax(x);
+    let loss = mse_loss(p, target);
+    return loss;
+}
+
+@grad(logits, target)
+fn loss_cross_entropy(logits: Tensor<f32, [3, 5]>, target: Tensor<f32, [3, 5]>) -> Tensor<f32, [1]> {
+    let loss = cross_entropy(logits, target);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_attention(q: Tensor<f32, [2, 4]>, k: Tensor<f32, [2, 4]>, v: Tensor<f32, [2, 4]>, target: Tensor<f32, [2, 4]>) -> Tensor<f32, [1]> {
+    let kt = transpose(k);
+    let scores = scale(matmul(q, kt), 0.5);
+    let p = softmax(scores);
+    let ctx = matmul(p, v);
+    let loss = mse_loss(ctx, target);
+    return loss;
+}
+
+@grad(a, b)
+fn loss_broadcast(a: Tensor<f32, [3, 4]>, b: Tensor<f32, [4]>, target: Tensor<f32, [3, 4]>) -> Tensor<f32, [1]> {
+    let c = mul(a, b);
+    let d = sub(c, target);
+    let e = add(d, b);
+    let loss = mse_loss(e, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("gradient ops test binary");
+    return 0;
+}

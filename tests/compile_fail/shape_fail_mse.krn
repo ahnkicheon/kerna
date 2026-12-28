@@ -1,0 +1,7 @@
+// Expected to FAIL at compile time: mse_loss requires identical shapes.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = zeros();
+    let b: Tensor<f32, [4, 7]> = zeros();
+    let loss = mse_loss(a, b);
+    return 0;
+}

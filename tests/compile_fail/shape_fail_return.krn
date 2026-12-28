@@ -1,0 +1,9 @@
+// Expected to FAIL at compile time: function promises [1] but returns [4].
+fn bad_return(x: Tensor<f32, [4]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    return y;
+}
+
+fn main() -> i32 {
+    return 0;
+}

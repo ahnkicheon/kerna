@@ -1,0 +1,7 @@
+// Expected to FAIL at compile time: [4, 8] and [4, 7] cannot broadcast.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = zeros();
+    let b: Tensor<f32, [4, 7]> = zeros();
+    let c = add(a, b);
+    return 0;
+}

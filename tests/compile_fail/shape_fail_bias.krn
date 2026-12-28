@@ -1,0 +1,7 @@
+// Expected to FAIL at compile time: bias [7] does not match columns of [4, 8].
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = zeros();
+    let b: Tensor<f32, [7]> = zeros();
+    let c = add(a, b);
+    return 0;
+}
