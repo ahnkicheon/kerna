@@ -48,13 +48,13 @@ def main():
     base_env["KERNA_THREADS"] = str(args.threads)
     results = {"cc": args.cc or base_env.get("KERNAC_CC", "auto"), "threads": args.threads,
                "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
-               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}}
+               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/6] general-purpose runtime test ==")
+        print("== [1/7] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -84,7 +84,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/6] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/7] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -116,7 +116,7 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/6] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/7] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
@@ -125,6 +125,7 @@ def main():
             ("examples/kerna_arch_v2.krn", "Kerna-Arch v2 (looped+SwiGLU+RoPE+Engram)"),
             ("examples/rsi_early_exit.krn", "v0.3 RSI early-exit looped model (k=4)"),
             ("examples/rsi_self_grow.krn", "v0.3 RSI Net2Net self-growth example (small+wide @grad)"),
+            ("examples/kerna_arch_v4.krn", "v0.4 unified champion (Engram+looped k=4+LayerScale+SwiGLU+multi-exit)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -153,7 +154,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/6] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/7] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -290,7 +291,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/6] PyTorch numerical parity ==")
+        print("\n== [5/7] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -336,7 +337,7 @@ def main():
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         # 6) v0.3.0 SIMD/Net2Net checks
-        print("\n== [6/6] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        print("\n== [6/7] v0.3.0 SIMD parity + Net2Net growth invariance ==")
         v3_src = ROOT / "tests" / "test_v3_ops.krn"
         v3_bin = td / "test_v3_ops"
         p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
@@ -401,6 +402,92 @@ def main():
             print(f"   Net2Net invariance: mlp={kv_avx.get('MLP_GROW_MAXDIFF')} swiglu={kv_avx.get('SWIGLU_GROW_MAXDIFF')} (tol 1e-5)")
             if not v3_ok:
                 failures.append("v0.3 SIMD/Net2Net checks")
+
+        # 7) v0.4.0 AVX-512 packed-B f32 / VNNI INT8 parity + champion example
+        print("\n== [7/7] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
+        v4_src = ROOT / "tests" / "test_v4_ops.krn"
+        v4_bin = td / "test_v4_ops"
+        p = run([KERNAC, "build", str(v4_src), "-o", str(v4_bin)], env=base_env)
+        v4_ok = False
+        if p.returncode != 0:
+            failures.append("v0.4 ops build")
+            print(p.stderr)
+        else:
+            def run_v4(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(v4_bin)], env=env)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_s, kv_scalar = run_v4({"KERNA_SIMD": "scalar"})
+            rc_d, kv_simd = run_v4({})
+            simd_available = kv_simd.get("SIMD_AVAILABLE") == "true"
+            max_diff = {"F32": 0.0, "Q8": 0.0, "RAW": 0.0}
+            keys_checked = 0
+            for k in kv_scalar:
+                if not k.startswith(("F32_", "Q8_", "RAW_")):
+                    continue
+                a = float(kv_scalar[k]); b = float(kv_simd[k])
+                keys_checked += 1
+                d = abs(a - b)
+                for pref in max_diff:
+                    if k.startswith(pref + "_"):
+                        max_diff[pref] = max(max_diff[pref], d)
+            checks4 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and kv_scalar.get("SIMD_LEVEL") == "0"
+                           and kv_scalar.get("SIMD_ENABLED") == "false",
+                "simd_level": (int(kv_simd.get("SIMD_LEVEL", "0")) in (2, 512)) if simd_available else True,
+                "f32_parity_le_1e-4": max_diff["F32"] <= 1e-4,
+                "int8_parity_le_1e-5": max_diff["Q8"] <= 1e-5,
+                "raw_int8_parity_le_1e-5": max_diff["RAW"] <= 1e-5,
+            }
+            v4_ok = all(checks4.values())
+            results["v4"] = {"passed": v4_ok, "simd_available": simd_available,
+                             "simd_level_default": kv_simd.get("SIMD_LEVEL"),
+                             "simd_level_scalar": kv_scalar.get("SIMD_LEVEL"),
+                             "keys_checked": keys_checked, "max_abs_diff": max_diff,
+                             "checks": checks4, "scalar": kv_scalar, "simd": kv_simd}
+            bad = [k for k, v in checks4.items() if not v]
+            print(f"{'PASS' if v4_ok else 'FAIL'}  test_v4_ops.krn: {sum(checks4.values())}/{len(checks4)} checks "
+                  f"(simd_level scalar={kv_scalar.get('SIMD_LEVEL')} default={kv_simd.get('SIMD_LEVEL')}, "
+                  f"{keys_checked} parity keys; max|diff| f32={max_diff['F32']:.3e} "
+                  f"int8={max_diff['Q8']:.3e} raw_int8={max_diff['RAW']:.3e})"
+                  + (f" failed={bad}" if bad else ""))
+            if not v4_ok:
+                failures.append("v0.4 SIMD parity checks")
+
+            # examples/kerna_arch_v4.krn runtime check (champion architecture, hard task)
+            v4ex_bin = td / "kerna_arch_v4"
+            pb = run([KERNAC, "build", str(ROOT / "examples" / "kerna_arch_v4.krn"), "-o", str(v4ex_bin)], env=base_env)
+            ex_ok = False
+            ex_kv = {}
+            if pb.returncode == 0:
+                pr = run([str(v4ex_bin)], env=base_env, timeout=300)
+                for ln in pr.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        ex_kv[k.strip()] = v.strip()
+                ex_ok = (pr.returncode == 0 and ex_kv.get("WATCHDOG_BAD") == "0"
+                         and float(ex_kv.get("EVAL_ACC", "0")) >= 0.5
+                         and "EE_0_CE" in ex_kv and "EE_2_CE" in ex_kv)
+                results["arch_v4"] = {"passed": ex_ok, "eval_ce": float(ex_kv.get("EVAL_CE", "nan")),
+                                      "eval_acc": float(ex_kv.get("EVAL_ACC", "0")),
+                                      "ee_0_ce": ex_kv.get("EE_0_CE"), "ee_2_ce": ex_kv.get("EE_2_CE"),
+                                      "ee_2_saved_pct": ex_kv.get("EE_2_SAVED_PCT"),
+                                      "watchdog_bad": ex_kv.get("WATCHDOG_BAD")}
+                print(f"{'PASS' if ex_ok else 'FAIL'}  examples/kerna_arch_v4.krn: eval_acc={ex_kv.get('EVAL_ACC')} "
+                      f"eval_ce={ex_kv.get('EVAL_CE')} EE(thr0.9/0.8/0.7) saved={ex_kv.get('EE_0_SAVED_PCT')}/"
+                      f"{ex_kv.get('EE_1_SAVED_PCT')}/{ex_kv.get('EE_2_SAVED_PCT')}% watchdog_bad={ex_kv.get('WATCHDOG_BAD')}")
+            else:
+                print("FAIL  build examples/kerna_arch_v4.krn")
+                print(pb.stderr)
+            if not ex_ok:
+                failures.append("arch_v4 example runtime check")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

@@ -242,10 +242,30 @@ def _names(cfg):
     return ", ".join(n for n, _, _, _ in param_specs(cfg))
 
 
-def _emit_core(cfg, quant=False):
-    """Emit Body lets for prelude -> core x k -> coda; returns (lines, last_id)."""
+def _aux_terms(cfg):
+    """Sorted (iteration, weight) auxiliary-exit supervision terms."""
+    aw = cfg.get("aux_loss_weights")
+    if not aw:
+        return []
+    terms = []
+    for kk, w in aw.items():
+        it = int(kk)
+        if float(w) > 0.0 and it < cfg["k"] - 1:
+            terms.append((it, float(w)))
+    return sorted(terms)
+
+
+def _emit_core(cfg, quant=False, aux=False):
+    """Emit Body lets for prelude -> core x k -> coda; returns (lines, last_id).
+
+    v0.4.0: aux=True (used only in the @grad loss function) adds intermediate-exit
+    cross-entropy terms `ace{it}` for every iteration in cfg["aux_loss_weights"]
+    (training-aware multi-exit supervision for early-exit inference).
+    """
     lns = []
     ls_init = cfg.get("layerscale")
+    aux_terms = _aux_terms(cfg) if aux else []
+    aux_map = {it: w for it, w in aux_terms}
     if quant:
         lns.append(f"    let x0 = int8_quant_eval(xoh, emb);")
     else:
@@ -289,6 +309,10 @@ def _emit_core(cfg, quant=False):
         else:
             lns.append(f"    let h{it + 1} = add(a{it}, f{it});")
         prev = f"h{it + 1}"
+        if it in aux_map:
+            lns.append(f"    let az{it} = rmsnorm(h{it + 1});")
+            lns.append(f"    let al{it} = matmul(az{it}, whead);")
+            lns.append(f"    let ace{it} = cross_entropy(al{it}, tgt);")
     lns.append(f"    let hz = rmsnorm({prev});")
     if quant:
         lns.append(f"    let logits = int8_quant_eval(hz, whead);")
@@ -402,21 +426,50 @@ def generate_source(arm_name, cfg, seed, steps):
     out.append(f"// {title}")
     out.append("// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).")
     out.append("")
+    task = cfg.get("task", "prev_copy")
     out.append("fn make_batch(seed: i32, ids: Tensor<f32, [16]>, xoh: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) {")
-    out.append("    // Zero xoh/tgt before calling. Overflow-safe i32 LCG (state < 65536).")
-    out.append("    let mut st: i32 = seed;")
-    out.append("    st = st % 65536;")
-    out.append("    if st <= 0 { st = 1; }")
-    out.append("    let mut prev: i32 = 0;")
-    out.append("    for t in 0..16 {")
-    out.append("        st = (st * 25173 + 13849) % 65536;")
-    out.append("        let tok: i32 = (st / 256) % 8;")
-    out.append("        if t == 0 { prev = tok; }")
-    out.append("        tensor_set(ids, t, i2f(tok));")
-    out.append("        tensor_set(xoh, t * 8 + tok, 1.0);")
-    out.append("        tensor_set(tgt, t * 8 + prev, 1.0);")
-    out.append("        prev = tok;")
-    out.append("    }")
+    if task == "mix_induction":
+        # v0.4.0 harder task: 8 random tokens repeated twice; first half = next-token
+        # lookahead copy x[t+1], second half = induction-head successor
+        # (token following the previous occurrence of the current token).
+        out.append("    // HARD TASK mix_induction: x[8..15] = x[0..7]; tgt[t]=x[t+1] (t<8), tgt[t]=x[t-7] (t>=8).")
+        out.append("    let mut st: i32 = seed;")
+        out.append("    st = st % 65536;")
+        out.append("    if st <= 0 { st = 1; }")
+        out.append("    let mut seq: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];")
+        out.append("    for t in 0..8 {")
+        out.append("        st = (st * 25173 + 13849) % 65536;")
+        out.append("        let tok: i32 = (st / 256) % 8;")
+        out.append("        seq[t] = tok;")
+        out.append("        seq[t + 8] = tok;")
+        out.append("    }")
+        out.append("    for t in 0..16 {")
+        out.append("        tensor_set(ids, t, i2f(seq[t]));")
+        out.append("        tensor_set(xoh, t * 8 + seq[t], 1.0);")
+        out.append("    }")
+        out.append("    for t in 0..8 {")
+        out.append("        let tt: i32 = seq[t + 1];")
+        out.append("        tensor_set(tgt, t * 8 + tt, 1.0);")
+        out.append("    }")
+        out.append("    for t in 8..16 {")
+        out.append("        let tt: i32 = seq[t - 7];")
+        out.append("        tensor_set(tgt, t * 8 + tt, 1.0);")
+        out.append("    }")
+    else:
+        out.append("    // Zero xoh/tgt before calling. Overflow-safe i32 LCG (state < 65536).")
+        out.append("    let mut st: i32 = seed;")
+        out.append("    st = st % 65536;")
+        out.append("    if st <= 0 { st = 1; }")
+        out.append("    let mut prev: i32 = 0;")
+        out.append("    for t in 0..16 {")
+        out.append("        st = (st * 25173 + 13849) % 65536;")
+        out.append("        let tok: i32 = (st / 256) % 8;")
+        out.append("        if t == 0 { prev = tok; }")
+        out.append("        tensor_set(ids, t, i2f(tok));")
+        out.append("        tensor_set(xoh, t * 8 + tok, 1.0);")
+        out.append("        tensor_set(tgt, t * 8 + prev, 1.0);")
+        out.append("        prev = tok;")
+        out.append("    }")
     out.append("}")
     out.append("")
     out.append("fn accuracy(logits: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) -> f32 {")
@@ -451,9 +504,18 @@ def generate_source(arm_name, cfg, seed, steps):
     # --- @grad loss function ---
     out.append(f"@grad({gp})")
     out.append(f"fn model_loss({_sig_params(cfg, with_data=True, with_tgt=True)}) -> Tensor<f32, [1]> {{")
-    out.extend(_emit_core(cfg, quant=False))
+    aux_terms = _aux_terms(cfg)
+    out.extend(_emit_core(cfg, quant=False, aux=bool(aux_terms)))
     out.append("    let loss = cross_entropy(logits, tgt);")
-    out.append("    return loss;")
+    if aux_terms:
+        cur = "loss"
+        for idx, (it, w) in enumerate(aux_terms):
+            nxt = f"lossx{idx}"
+            out.append(f"    let {nxt} = add({cur}, scale(ace{it}, {w:.9g}));")
+            cur = nxt
+        out.append(f"    return {cur};")
+    else:
+        out.append("    return loss;")
     out.append("}")
     out.append("")
     # --- forward logits (eval) ---
@@ -729,7 +791,8 @@ def run_one(arm_name, cfg, seed, steps, runs_dir, cc, threads):
         "kernac_build_cmd": ["build", "model.krn", "-o", "model.bin"] + (["--cc", cc_name] if cc else []),
         "threads": threads,
         "source_sha256": hashlib.sha256(src.encode()).hexdigest(),
-        "task": {"name": "prev_token_copy", "T": T, "V": V, "eval_seeds": EVAL_SEEDS},
+        "task": {"name": "mix_induction" if cfg.get("task") == "mix_induction" else "prev_token_copy",
+                 "T": T, "V": V, "eval_seeds": EVAL_SEEDS},
         "hardware": {"cpu": platform.processor() or "x86_64", "logical_cpus": os.cpu_count(),
                      "platform": platform.platform()},
         "cc": cc_name,

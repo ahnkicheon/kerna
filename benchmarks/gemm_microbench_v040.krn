@@ -1,0 +1,204 @@
+// Kerna v0.4.0 GEMM microbenchmark (extended): f32 matmul, full INT8 W8A8
+// quant-eval (int8_quant_eval) AND raw pre-quantized INT8 GEMM
+// (int8_gemm_raw: inputs are already-quantized int8 integers stored as f32,
+// no activation amax pass / sx = 1, so it is apples-to-apples with
+// torch._int_mm) on square matrices 64, 256, 512, 1024.
+//
+// Also prints the one-time cold-call cost of each weight matrix's first
+// int8_quant_eval (Q8_*_FIRST_CALL_MS): v0.4.0 builds the VNNI packed-weight
+// layout + bias correction once per weight and caches it in the Q8 registry
+// slot, so the timed loops below run in steady state (cached packed weights).
+//
+// Timing is in-program CLOCK_MONOTONIC ms summed over REPS calls; the Python
+// driver (benchmarks/bench_gemm_v040.py) converts to ms/op and GFLOP/s/GOPS.
+// KERNA_SIMD=scalar forces the exact scalar reference paths in the same
+// binary; default uses the AVX-512 packed-B / VNNI kernels when compiled in.
+//
+// Build:  ./kernac build benchmarks/gemm_microbench_v040.krn -o build/gemm_microbench_v040
+// Run:    KERNA_THREADS=4 ./build/gemm_microbench_v040
+
+fn fill_int_64(x: Tensor<f32, [64, 64]>) -> f32 {
+    let mut st: i32 = 5001;
+    let mut acc: f32 = 0.0;
+    for i in 0..4096 {
+        st = (st * 25173 + 13849) % 65536;
+        let v: i32 = (st / 256) % 255 - 127;
+        tensor_set(x, i, i2f(v));
+        acc = acc + i2f(v);
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    let a64: Tensor<f32, [64, 64]> = rand(101, 0.5);
+    let b64: Tensor<f32, [64, 64]> = rand(102, 0.5);
+    let a256: Tensor<f32, [256, 256]> = rand(201, 0.5);
+    let b256: Tensor<f32, [256, 256]> = rand(202, 0.5);
+    let a512: Tensor<f32, [512, 512]> = rand(301, 0.5);
+    let b512: Tensor<f32, [512, 512]> = rand(302, 0.5);
+    let a1024: Tensor<f32, [1024, 1024]> = rand(401, 0.5);
+    let b1024: Tensor<f32, [1024, 1024]> = rand(402, 0.5);
+
+    // Raw INT8 activation inputs: integers in [-127, 127] stored as f32.
+    let xi64: Tensor<f32, [64, 64]> = zeros();
+    let xi256: Tensor<f32, [256, 256]> = zeros();
+    let xi512: Tensor<f32, [512, 512]> = zeros();
+    let xi1024: Tensor<f32, [1024, 1024]> = zeros();
+    let mut fsum: f32 = 0.0;
+    fsum = fsum + fill_int_64(xi64);
+    let mut st: i32 = 5002;
+    for i in 0..65536 {
+        st = (st * 25173 + 13849) % 65536;
+        tensor_set(xi256, i, i2f((st / 256) % 255 - 127));
+    }
+    st = 5003;
+    for i in 0..262144 {
+        st = (st * 25173 + 13849) % 65536;
+        tensor_set(xi512, i, i2f((st / 256) % 255 - 127));
+    }
+    st = 5004;
+    for i in 0..1048576 {
+        st = (st * 25173 + 13849) % 65536;
+        tensor_set(xi1024, i, i2f((st / 256) % 255 - 127));
+    }
+
+    let mut sink: f32 = 0.0;
+    let mut chk: f32 = 0.0;
+    let mut t: f64 = 0.0;
+    let mut cold: f64 = 0.0;
+
+    // ---- f32 matmul ----
+    arena {
+        let t0 = now_ms();
+        for r in 0..300 { let y = matmul(a64, b64); sink = sink + tensor_at(y, 0); if r == 299 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_64_REPS=300");
+    println("F32_64_MS=", t);
+    println("F32_64_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..100 { let y = matmul(a256, b256); sink = sink + tensor_at(y, 0); if r == 99 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_256_REPS=100");
+    println("F32_256_MS=", t);
+    println("F32_256_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..30 { let y = matmul(a512, b512); sink = sink + tensor_at(y, 0); if r == 29 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_512_REPS=30");
+    println("F32_512_MS=", t);
+    println("F32_512_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..8 { let y = matmul(a1024, b1024); sink = sink + tensor_at(y, 0); if r == 7 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_1024_REPS=8");
+    println("F32_1024_MS=", t);
+    println("F32_1024_CHK=", chk);
+
+    // ---- INT8 W8A8 quant-eval (cold first call = slot + packed-weight build) ----
+    arena {
+        let c0 = now_ms();
+        let y0 = int8_quant_eval(a64, b64);
+        cold = now_ms() - c0;
+        sink = sink + tensor_at(y0, 0);
+    }
+    println("Q8_64_FIRST_CALL_MS=", cold);
+    arena {
+        let t0 = now_ms();
+        for r in 0..300 { let y = int8_quant_eval(a64, b64); sink = sink + tensor_at(y, 0); if r == 299 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_64_REPS=300");
+    println("Q8_64_MS=", t);
+    println("Q8_64_CHK=", chk);
+    arena {
+        let c0 = now_ms();
+        let y0 = int8_quant_eval(a256, b256);
+        cold = now_ms() - c0;
+        sink = sink + tensor_at(y0, 0);
+    }
+    println("Q8_256_FIRST_CALL_MS=", cold);
+    arena {
+        let t0 = now_ms();
+        for r in 0..100 { let y = int8_quant_eval(a256, b256); sink = sink + tensor_at(y, 0); if r == 99 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_256_REPS=100");
+    println("Q8_256_MS=", t);
+    println("Q8_256_CHK=", chk);
+    arena {
+        let c0 = now_ms();
+        let y0 = int8_quant_eval(a512, b512);
+        cold = now_ms() - c0;
+        sink = sink + tensor_at(y0, 0);
+    }
+    println("Q8_512_FIRST_CALL_MS=", cold);
+    arena {
+        let t0 = now_ms();
+        for r in 0..30 { let y = int8_quant_eval(a512, b512); sink = sink + tensor_at(y, 0); if r == 29 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_512_REPS=30");
+    println("Q8_512_MS=", t);
+    println("Q8_512_CHK=", chk);
+    arena {
+        let c0 = now_ms();
+        let y0 = int8_quant_eval(a1024, b1024);
+        cold = now_ms() - c0;
+        sink = sink + tensor_at(y0, 0);
+    }
+    println("Q8_1024_FIRST_CALL_MS=", cold);
+    arena {
+        let t0 = now_ms();
+        for r in 0..8 { let y = int8_quant_eval(a1024, b1024); sink = sink + tensor_at(y, 0); if r == 7 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_1024_REPS=8");
+    println("Q8_1024_MS=", t);
+    println("Q8_1024_CHK=", chk);
+
+    // ---- raw pre-quantized INT8 GEMM (weights already packed in the slot) ----
+    arena {
+        let t0 = now_ms();
+        for r in 0..300 { let y = int8_gemm_raw(xi64, b64); sink = sink + tensor_at(y, 0); if r == 299 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("RAW_64_REPS=300");
+    println("RAW_64_MS=", t);
+    println("RAW_64_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..100 { let y = int8_gemm_raw(xi256, b256); sink = sink + tensor_at(y, 0); if r == 99 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("RAW_256_REPS=100");
+    println("RAW_256_MS=", t);
+    println("RAW_256_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..30 { let y = int8_gemm_raw(xi512, b512); sink = sink + tensor_at(y, 0); if r == 29 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("RAW_512_REPS=30");
+    println("RAW_512_MS=", t);
+    println("RAW_512_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..8 { let y = int8_gemm_raw(xi1024, b1024); sink = sink + tensor_at(y, 0); if r == 7 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("RAW_1024_REPS=8");
+    println("RAW_1024_MS=", t);
+    println("RAW_1024_CHK=", chk);
+
+    println("SINK=", sink);
+    println("FSUM=", fsum);
+    return 0;
+}

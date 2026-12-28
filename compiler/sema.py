@@ -57,6 +57,8 @@ BUILTIN_NAMES = {
     "tensor_copy", "net2net_grow_mlp", "net2net_grow_swiglu",
     "net2net_break_symmetry_mlp", "net2net_break_symmetry_swiglu",
     "simd_available", "simd_enabled",
+    # v0.4 primitives (raw pre-quantized INT8 GEMM, SIMD kernel level)
+    "int8_gemm_raw", "simd_level",
 }
 
 
@@ -826,17 +828,17 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type, expr.c_type = ids, table, gate
             return res
-        if name in ("int8_quant_eval", "int8_dequant"):
-            if name == "int8_quant_eval":
+        if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw"):
+            if name in ("int8_quant_eval", "int8_gemm_raw"):
                 self.expect_args(expr, 2, name)
                 a = self.infer_tensor_arg(args[0], name)
                 b = self.infer_tensor_arg(args[1], name)
                 if len(a.shape) != 2 or len(b.shape) != 2:
-                    self.error(f"int8_quant_eval requires rank-2 tensors, got {a} and {b}", expr)
+                    self.error(f"{name} requires rank-2 tensors, got {a} and {b}", expr)
                 M, K = a.shape
                 K2, N = b.shape
                 if K != K2:
-                    self.error(f"shape mismatch in int8_quant_eval: {shape_str(a.shape)} @ {shape_str(b.shape)} requires inner dimensions {K} == {K2}", expr)
+                    self.error(f"shape mismatch in {name}: {shape_str(a.shape)} @ {shape_str(b.shape)} requires inner dimensions {K} == {K2}", expr)
                 res = tensor_type((M, N))
             else:
                 self.expect_args(expr, 1, name)
@@ -996,6 +998,12 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return BOOL
+        if name == "simd_level":
+            self.expect_args(expr, 0, name)
+            expr.type = I32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return I32
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----

@@ -1,0 +1,118 @@
+// v0.4.0 runtime test: AVX-512 packed-B f32 GEMM, AVX-512 VNNI INT8 W8A8 and
+// raw pre-quantized INT8 GEMM (int8_gemm_raw) parity probes vs the scalar
+// reference, on shapes that reach the packed path (>= 65536 MACs) including
+// row / K / column tails.
+//
+// The test runner builds this file once and runs it twice:
+//   KERNA_SIMD=scalar  (v0.2.0 scalar reference kernels)  vs  default (SIMD)
+// and compares every printed value (f32 tolerance 1e-4, INT8 near-exact,
+// raw INT8 exact).
+//
+// Fixtures:
+//   64 x 64 x 64   M=64 (MC=64 block), K=64, N=64        (no tails)
+//   37 x 83 x 131  M, K, N tails: K=83 not multiple of 4 or 16, N=131=4*32+3
+//   130 x 70 x 100 M=130 (2 MC blocks + tail), K=70, N=100 (N tail after 3*32)
+//   128 x 256 x 256 standard mid-size
+
+fn fill_raw_37x83(x: Tensor<f32, [37, 83]>) -> f32 {
+    let mut st: i32 = 6001;
+    let mut acc: f32 = 0.0;
+    for i in 0..3071 {
+        st = (st * 25173 + 13849) % 65536;
+        let v: i32 = (st / 256) % 255 - 127;
+        tensor_set(x, i, i2f(v));
+        acc = acc + i2f(v);
+    }
+    return acc;
+}
+
+fn fill_raw_64(x: Tensor<f32, [64, 64]>) -> f32 {
+    let mut st: i32 = 6002;
+    let mut acc: f32 = 0.0;
+    for i in 0..4096 {
+        st = (st * 25173 + 13849) % 65536;
+        let v: i32 = (st / 256) % 255 - 127;
+        tensor_set(x, i, i2f(v));
+        acc = acc + i2f(v);
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- fixture 1: 64 x 64 x 64 ----
+    let a1: Tensor<f32, [64, 64]> = rand(2011, 0.5);
+    let b1: Tensor<f32, [64, 64]> = rand(2012, 0.5);
+    let y1 = matmul(a1, b1);
+    println("F32_64_SUM=", tensor_sum(y1));
+    println("F32_64_M0=", tensor_at(y1, 0));
+    println("F32_64_ML=", tensor_at(y1, 4095));
+    println("F32_64_MA=", max_abs(y1));
+    let q1 = int8_quant_eval(a1, b1);
+    println("Q8_64_SUM=", tensor_sum(q1));
+    println("Q8_64_M0=", tensor_at(q1, 0));
+    println("Q8_64_ML=", tensor_at(q1, 4095));
+    println("Q8_64_MA=", max_abs(q1));
+    let xi1: Tensor<f32, [64, 64]> = zeros();
+    let fs1 = fill_raw_64(xi1);
+    let r1 = int8_gemm_raw(xi1, b1);
+    println("RAW_64_SUM=", tensor_sum(r1));
+    println("RAW_64_M0=", tensor_at(r1, 0));
+    println("RAW_64_ML=", tensor_at(r1, 4095));
+    println("RAW_64_MA=", max_abs(r1));
+    println("RAW_64_FS=", fs1);
+
+    // ---- fixture 2: 37 x 83 x 131 (M, K, N tails) ----
+    let a2: Tensor<f32, [37, 83]> = rand(2021, 0.5);
+    let b2: Tensor<f32, [83, 131]> = rand(2022, 0.5);
+    let y2 = matmul(a2, b2);
+    println("F32_TAIL_SUM=", tensor_sum(y2));
+    println("F32_TAIL_M0=", tensor_at(y2, 0));
+    println("F32_TAIL_ML=", tensor_at(y2, 4846));
+    println("F32_TAIL_MA=", max_abs(y2));
+    let q2 = int8_quant_eval(a2, b2);
+    println("Q8_TAIL_SUM=", tensor_sum(q2));
+    println("Q8_TAIL_M0=", tensor_at(q2, 0));
+    println("Q8_TAIL_ML=", tensor_at(q2, 4846));
+    println("Q8_TAIL_MA=", max_abs(q2));
+    let xi2: Tensor<f32, [37, 83]> = zeros();
+    let fs2 = fill_raw_37x83(xi2);
+    let r2 = int8_gemm_raw(xi2, b2);
+    println("RAW_TAIL_SUM=", tensor_sum(r2));
+    println("RAW_TAIL_M0=", tensor_at(r2, 0));
+    println("RAW_TAIL_ML=", tensor_at(r2, 4846));
+    println("RAW_TAIL_MA=", max_abs(r2));
+    println("RAW_TAIL_FS=", fs2);
+
+    // ---- fixture 3: 130 x 70 x 100 (M=2*64+2, K=70, N=3*32+4) ----
+    let a3: Tensor<f32, [130, 70]> = rand(2031, 0.5);
+    let b3: Tensor<f32, [70, 100]> = rand(2032, 0.5);
+    let y3 = matmul(a3, b3);
+    println("F32_MTAIL_SUM=", tensor_sum(y3));
+    println("F32_MTAIL_M0=", tensor_at(y3, 0));
+    println("F32_MTAIL_ML=", tensor_at(y3, 12999));
+    println("F32_MTAIL_MA=", max_abs(y3));
+    let q3 = int8_quant_eval(a3, b3);
+    println("Q8_MTAIL_SUM=", tensor_sum(q3));
+    println("Q8_MTAIL_M0=", tensor_at(q3, 0));
+    println("Q8_MTAIL_ML=", tensor_at(q3, 12999));
+    println("Q8_MTAIL_MA=", max_abs(q3));
+
+    // ---- fixture 4: 128 x 256 x 256 (multi-thread pool path, 8.4M MACs) ----
+    let a4: Tensor<f32, [128, 256]> = rand(2041, 0.5);
+    let b4: Tensor<f32, [256, 256]> = rand(2042, 0.5);
+    let y4 = matmul(a4, b4);
+    println("F32_MT_SUM=", tensor_sum(y4));
+    println("F32_MT_M0=", tensor_at(y4, 0));
+    println("F32_MT_ML=", tensor_at(y4, 32767));
+    println("F32_MT_MA=", max_abs(y4));
+    let q4 = int8_quant_eval(a4, b4);
+    println("Q8_MT_SUM=", tensor_sum(q4));
+    println("Q8_MT_M0=", tensor_at(q4, 0));
+    println("Q8_MT_ML=", tensor_at(q4, 32767));
+    println("Q8_MT_MA=", max_abs(q4));
+    return 0;
+}

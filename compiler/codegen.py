@@ -79,8 +79,8 @@ class Codegen:
 
         def walk(n):
             if hasattr(n, "kind"):
-                if n.kind == "Call" and getattr(n, "builtin", None) in ("int8_quant_eval", "int8_dequant"):
-                    idx = 1 if n.builtin == "int8_quant_eval" else 0
+                if n.kind == "Call" and getattr(n, "builtin", None) in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw"):
+                    idx = 0 if n.builtin == "int8_dequant" else 1
                     if len(n.args) > idx and n.args[idx].kind == "Ident":
                         names.add(n.args[idx].name)
                 for v in n.__dict__.values():
@@ -671,6 +671,14 @@ class Codegen:
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_int8_matmul(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
             return tmp
+        if name == "int8_gemm_raw":
+            x = self.emit_expr(args[0])
+            w = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_int8_matmul_raw(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
+            return tmp
         if name == "int8_dequant":
             w = self.emit_expr(args[0])
             rows, cols = self.tdims(expr.type)
@@ -727,6 +735,8 @@ class Codegen:
             return "(kerna_simd_available() != 0)"
         if name == "simd_enabled":
             return "(kerna_simd_enabled() != 0)"
+        if name == "simd_level":
+            return "((int32_t)kerna_simd_level())"
         self.error(f"internal: unhandled builtin '{name}'", expr)
 
     # ---- verifier ----
