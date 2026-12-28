@@ -1,0 +1,145 @@
+// v0.3.0 runtime test: tensor_copy, Net2Net function-preserving width growth
+// (mlp + swiglu), SIMD introspection, and AVX2-vs-scalar parity probes on
+// GEMM shapes with non-multiple-of-8 tails (M=17, K=35, N=42).
+//
+// The test runner builds this file once and runs it twice:
+//   KERNA_SIMD=scalar  (v0.2.0 scalar kernels)  vs  default (AVX2+FMA path)
+// and compares every printed value (f32 tolerance 1e-4, INT8 near-exact).
+
+fn maxdiff(a: Tensor<f32, [16, 32]>, b: Tensor<f32, [16, 32]>) -> f32 {
+    let mut m: f32 = 0.0;
+    for i in 0..512 {
+        let d = tensor_at(a, i) - tensor_at(b, i);
+        let mut ad = d;
+        if ad < 0.0 { ad = -ad; }
+        if ad > m { m = ad; }
+    }
+    return m;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+
+    // ---- tensor_copy ----
+    let src: Tensor<f32, [3, 5]> = rand(71, 1.0);
+    let dst: Tensor<f32, [3, 5]> = zeros();
+    tensor_copy(dst, src);
+    let mut cdiff: f32 = 0.0;
+    for i in 0..15 {
+        let d = tensor_at(dst, i) - tensor_at(src, i);
+        let mut ad = d;
+        if ad < 0.0 { ad = -ad; }
+        if ad > cdiff { cdiff = ad; }
+    }
+    println("COPY_MAXDIFF=", cdiff);
+    println("COPY_SUM=", tensor_sum(dst));
+
+    // ---- Net2Net MLP growth: [4,6] -> gelu -> [6,5] -> wide hidden 10 ----
+    let xm: Tensor<f32, [4, 6]> = rand(81, 0.8);
+    let w1: Tensor<f32, [6, 5]> = rand(82, 0.5);
+    let w2: Tensor<f32, [5, 6]> = rand(83, 0.5);
+    let w1w: Tensor<f32, [6, 10]> = zeros();
+    let w2w: Tensor<f32, [10, 6]> = zeros();
+    let ys = matmul(gelu(matmul(xm, w1)), w2);
+    net2net_grow_mlp(w1, w2, w1w, w2w);
+    let yw = matmul(gelu(matmul(xm, w1w)), w2w);
+    let mut mdiff: f32 = 0.0;
+    for i in 0..24 {
+        let d = tensor_at(ys, i) - tensor_at(yw, i);
+        let mut ad = d;
+        if ad < 0.0 { ad = -ad; }
+        if ad > mdiff { mdiff = ad; }
+    }
+    println("MLP_GROW_MAXDIFF=", mdiff);
+    // duplication invariants: w1w col j == col j+H; w2w row j+H == 0.5 * row j
+    let mut mlerr: f32 = 0.0;
+    for i in 0..6 {
+        for j in 0..5 {
+            let d1 = tensor_at(w1w, i * 10 + j) - tensor_at(w1w, i * 10 + j + 5);
+            let mut a1 = d1;
+            if a1 < 0.0 { a1 = -a1; }
+            if a1 > mlerr { mlerr = a1; }
+            let d2 = tensor_at(w2w, (j + 5) * 6 + i) - 0.5 * tensor_at(w2, j * 6 + i);
+            let mut a2 = d2;
+            if a2 < 0.0 { a2 = -a2; }
+            if a2 > mlerr { mlerr = a2; }
+        }
+    }
+    println("MLP_GROW_INVARIANT_ERR=", mlerr);
+
+    // ---- Net2Net SwiGLU growth: D=12, H=20 -> 40, T=16 (tail shapes) ----
+    let xs: Tensor<f32, [16, 12]> = rand(91, 0.8);
+    let wg: Tensor<f32, [12, 20]> = rand(92, 0.4);
+    let wu: Tensor<f32, [12, 20]> = rand(93, 0.4);
+    let wd: Tensor<f32, [20, 12]> = rand(94, 0.4);
+    let wgw: Tensor<f32, [12, 40]> = zeros();
+    let wuw: Tensor<f32, [12, 40]> = zeros();
+    let wdw: Tensor<f32, [40, 12]> = zeros();
+    let gs = matmul(swiglu(xs, wg, wu), wd);
+    net2net_grow_swiglu(wg, wu, wd, wgw, wuw, wdw);
+    let gw = matmul(swiglu(xs, wgw, wuw), wdw);
+    // compare on a [16,12] view via loops (use maxdiff on reshaped? sizes equal 192)
+    let mut sdiff: f32 = 0.0;
+    for i in 0..192 {
+        let d = tensor_at(gs, i) - tensor_at(gw, i);
+        let mut ad = d;
+        if ad < 0.0 { ad = -ad; }
+        if ad > sdiff { sdiff = ad; }
+    }
+    println("SWIGLU_GROW_MAXDIFF=", sdiff);
+    let mut swerr: f32 = 0.0;
+    for i in 0..12 {
+        for j in 0..20 {
+            let a = tensor_at(wgw, i * 40 + j) - tensor_at(wgw, i * 40 + j + 20);
+            let mut aa = a;
+            if aa < 0.0 { aa = -aa; }
+            if aa > swerr { swerr = aa; }
+            let b = tensor_at(wuw, i * 40 + j) - tensor_at(wuw, i * 40 + j + 20);
+            let mut bb = b;
+            if bb < 0.0 { bb = -bb; }
+            if bb > swerr { swerr = bb; }
+            let c = tensor_at(wdw, (j + 20) * 12 + i) - 0.5 * tensor_at(wd, j * 12 + i);
+            let mut cc = c;
+            if cc < 0.0 { cc = -cc; }
+            if cc > swerr { swerr = cc; }
+        }
+    }
+    println("SWIGLU_GROW_INVARIANT_ERR=", swerr);
+
+    // ---- parity probes: tail-shape f32 matmul + INT8 quant eval ----
+    // A[17,35] @ B[35,42]  (M tail, K tail, N tail)
+    let pa: Tensor<f32, [17, 35]> = rand(111, 0.6);
+    let pb: Tensor<f32, [35, 42]> = rand(112, 0.5);
+    let py = matmul(pa, pb);
+    println("MM17x35x42_SUM=", tensor_sum(py));
+    println("MM17x35x42_M0=", tensor_at(py, 0));
+    println("MM17x35x42_M713=", tensor_at(py, 713));
+    println("MM17x35x42_MAXABS=", max_abs(py));
+    let pq = int8_quant_eval(pa, pb);
+    println("Q8_17x35x42_SUM=", tensor_sum(pq));
+    println("Q8_17x35x42_M0=", tensor_at(pq, 0));
+    println("Q8_17x35x42_M713=", tensor_at(pq, 713));
+    println("Q8_17x35x42_MAXABS=", max_abs(pq));
+
+    // A[64,32] @ B[32,42] (N tail only)
+    let ra: Tensor<f32, [64, 32]> = rand(113, 0.6);
+    let rb: Tensor<f32, [32, 42]> = rand(114, 0.5);
+    let ry = matmul(ra, rb);
+    println("MM64x32x42_SUM=", tensor_sum(ry));
+    println("MM64x32x42_MAXABS=", max_abs(ry));
+    let rq = int8_quant_eval(ra, rb);
+    println("Q8_64x32x42_SUM=", tensor_sum(rq));
+    println("Q8_64x32x42_MAXABS=", max_abs(rq));
+
+    // A[33,64] @ B[64,64] (M tail only)
+    let sa: Tensor<f32, [33, 64]> = rand(115, 0.6);
+    let sb: Tensor<f32, [64, 64]> = rand(116, 0.5);
+    let sy = matmul(sa, sb);
+    println("MM33x64x64_SUM=", tensor_sum(sy));
+    println("MM33x64x64_MAXABS=", max_abs(sy));
+    let sq = int8_quant_eval(sa, sb);
+    println("Q8_33x64x64_SUM=", tensor_sum(sq));
+    println("Q8_33x64x64_MAXABS=", max_abs(sq));
+    return 0;
+}

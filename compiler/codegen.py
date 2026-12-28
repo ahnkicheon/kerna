@@ -698,6 +698,35 @@ class Codegen:
             return f"kerna_isfinite((double)({x}))"
         if name == "arena_peak":
             return "((int64_t)ctx->arena.peak)"
+        if name == "tensor_copy":
+            dst = self.emit_expr(args[0])
+            src = self.emit_expr(args[1])
+            self.emit(f"kerna_tensor_copy(&({dst}), &({src}));")
+            return None
+        if name == "net2net_grow_mlp":
+            a = [self.emit_expr(x) for x in args]
+            self.emit(f"kerna_net2net_grow_mlp(&({a[0]}), &({a[1]}), &({a[2]}), &({a[3]}));")
+            return None
+        if name == "net2net_grow_swiglu":
+            a = [self.emit_expr(x) for x in args]
+            self.emit(
+                f"kerna_net2net_grow_swiglu(&({a[0]}), &({a[1]}), &({a[2]}), &({a[3]}), &({a[4]}), &({a[5]}));"
+            )
+            return None
+        if name == "net2net_break_symmetry_mlp":
+            a = [self.emit_expr(x) for x in args]
+            self.emit(f"kerna_net2net_break_symmetry_mlp(&({a[0]}), (float)({a[1]}), (int32_t)({a[2]}));")
+            return None
+        if name == "net2net_break_symmetry_swiglu":
+            a = [self.emit_expr(x) for x in args]
+            self.emit(
+                f"kerna_net2net_break_symmetry_swiglu(&({a[0]}), &({a[1]}), (float)({a[2]}), (int32_t)({a[3]}));"
+            )
+            return None
+        if name == "simd_available":
+            return "(kerna_simd_available() != 0)"
+        if name == "simd_enabled":
+            return "(kerna_simd_enabled() != 0)"
         self.error(f"internal: unhandled builtin '{name}'", expr)
 
     # ---- verifier ----

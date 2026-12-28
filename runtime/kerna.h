@@ -33,6 +33,17 @@
 #include <unistd.h>
 #endif
 
+/* v0.3.0: optional AVX2+FMA microkernels (compiled in with -march=native on
+ * AVX2 hosts, or explicitly with -mavx2 -mfma). Pure scalar fallback remains
+ * available at runtime via KERNA_SIMD=0 / KERNA_SIMD=scalar and at compile
+ * time via -DKERNA_NO_SIMD. */
+#if !defined(KERNA_NO_SIMD) && defined(__AVX2__) && defined(__FMA__)
+#define KERNA_HAS_AVX2 1
+#include <immintrin.h>
+#else
+#define KERNA_HAS_AVX2 0
+#endif
+
 #define KERNA_MAX_THREADS 32
 #define KERNA_RMS_EPS 1.0e-6f
 #define KERNA_SQRT1_2 0.70710678118654752440f
@@ -349,7 +360,36 @@ static void kerna_tensor_rand(KernaTensor *t, int32_t seed, float scale) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Parallel row helper                                                       */
+/* v0.3.0 SIMD dispatch + scalar reference kernels                           */
+/* ------------------------------------------------------------------------- */
+
+/* 1 = use AVX2+FMA microkernels when compiled in; KERNA_SIMD=0|scalar|off
+ * forces the v0.2.0 scalar kernels at runtime (used for honest A/B parity and
+ * benchmark comparison in the same binary). */
+static int g_kerna_simd_mode = -1;
+
+static int kerna_simd_available(void) {
+    return KERNA_HAS_AVX2 ? 1 : 0;
+}
+
+static int kerna_simd_enabled(void) {
+#if KERNA_HAS_AVX2
+    if (g_kerna_simd_mode < 0) {
+        const char *env = getenv("KERNA_SIMD");
+        int on = 1;
+        if (env && *env) {
+            if (strcmp(env, "0") == 0 || strcmp(env, "scalar") == 0 || strcmp(env, "off") == 0) on = 0;
+        }
+        g_kerna_simd_mode = on;
+    }
+    return g_kerna_simd_mode;
+#else
+    return 0;
+#endif
+}
+
+/* ------------------------------------------------------------------------- */
+/* Parallel row helper + GEMM (scalar reference = exact v0.2.0 kernel)       */
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -358,26 +398,139 @@ typedef struct {
     const KernaTensor *b;
 } KernaMatmulJob;
 
+static void kerna_matmul_rows_scalar(const float *restrict A, const float *restrict B,
+                                     float *restrict C, int N, int K, int r0, int r1) {
+    for (int i = r0; i < r1; ++i) {
+        float *restrict crow = C + (size_t)i * N;
+        const float *restrict arow = A + (size_t)i * K;
+        for (int j = 0; j < N; ++j) crow[j] = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float aik = arow[k];
+            const float *restrict brow = B + (size_t)k * N;
+            for (int j = 0; j < N; ++j) {
+                crow[j] += aik * brow[j];
+            }
+        }
+    }
+}
+
+#if KERNA_HAS_AVX2
+/* Cache-blocked 8-row x 8-col AVX2+FMA register-tiled f32 GEMM.
+ * C[i0..i0+7][0..N] += A[i0..i0+7][0..K] @ B[0..K][0..N].
+ * The 8x8 tile keeps 8 ymm accumulators (one per row) in registers; the A
+ * panel is packed per K-block into a contiguous [KC][8] L1 buffer so the
+ * broadcast loads are local, and the inner k loop uses vfmadd231ps. */
+#define KERNA_GEMM_MR 8
+#define KERNA_GEMM_NR 8
+#define KERNA_GEMM_KC 128
+
+static void kerna_matmul_rows_avx2(const float *restrict A, const float *restrict B,
+                                   float *restrict C, int N, int K, int r0, int r1) {
+    int i = r0;
+    for (; i + KERNA_GEMM_MR <= r1; i += KERNA_GEMM_MR) {
+        float *c0 = C + (size_t)(i + 0) * N;
+        float *c1 = C + (size_t)(i + 1) * N;
+        float *c2 = C + (size_t)(i + 2) * N;
+        float *c3 = C + (size_t)(i + 3) * N;
+        float *c4 = C + (size_t)(i + 4) * N;
+        float *c5 = C + (size_t)(i + 5) * N;
+        float *c6 = C + (size_t)(i + 6) * N;
+        float *c7 = C + (size_t)(i + 7) * N;
+        for (int j = 0; j < N; ++j) {
+            c0[j] = 0.0f; c1[j] = 0.0f; c2[j] = 0.0f; c3[j] = 0.0f;
+            c4[j] = 0.0f; c5[j] = 0.0f; c6[j] = 0.0f; c7[j] = 0.0f;
+        }
+        float ap[KERNA_GEMM_KC][KERNA_GEMM_MR];
+        for (int kb = 0; kb < K; kb += KERNA_GEMM_KC) {
+            int kc = K - kb;
+            if (kc > KERNA_GEMM_KC) kc = KERNA_GEMM_KC;
+            for (int kk = 0; kk < kc; ++kk) {
+                int k = kb + kk;
+                ap[kk][0] = A[(size_t)(i + 0) * K + k];
+                ap[kk][1] = A[(size_t)(i + 1) * K + k];
+                ap[kk][2] = A[(size_t)(i + 2) * K + k];
+                ap[kk][3] = A[(size_t)(i + 3) * K + k];
+                ap[kk][4] = A[(size_t)(i + 4) * K + k];
+                ap[kk][5] = A[(size_t)(i + 5) * K + k];
+                ap[kk][6] = A[(size_t)(i + 6) * K + k];
+                ap[kk][7] = A[(size_t)(i + 7) * K + k];
+            }
+            const float *bpanel = B + (size_t)kb * N;
+            int j = 0;
+            for (; j + KERNA_GEMM_NR <= N; j += KERNA_GEMM_NR) {
+                __m256 x0 = _mm256_loadu_ps(c0 + j);
+                __m256 x1 = _mm256_loadu_ps(c1 + j);
+                __m256 x2 = _mm256_loadu_ps(c2 + j);
+                __m256 x3 = _mm256_loadu_ps(c3 + j);
+                __m256 x4 = _mm256_loadu_ps(c4 + j);
+                __m256 x5 = _mm256_loadu_ps(c5 + j);
+                __m256 x6 = _mm256_loadu_ps(c6 + j);
+                __m256 x7 = _mm256_loadu_ps(c7 + j);
+                const float *bp = bpanel + j;
+                for (int kk = 0; kk < kc; ++kk) {
+                    __m256 bv = _mm256_loadu_ps(bp + (size_t)kk * N);
+                    if (kk + 8 < kc) _mm_prefetch((const char *)(bp + (size_t)(kk + 8) * N), _MM_HINT_T0);
+                    const float *av = ap[kk];
+                    x0 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 0), bv, x0);
+                    x1 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 1), bv, x1);
+                    x2 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 2), bv, x2);
+                    x3 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 3), bv, x3);
+                    x4 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 4), bv, x4);
+                    x5 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 5), bv, x5);
+                    x6 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 6), bv, x6);
+                    x7 = _mm256_fmadd_ps(_mm256_broadcast_ss(av + 7), bv, x7);
+                }
+                _mm256_storeu_ps(c0 + j, x0);
+                _mm256_storeu_ps(c1 + j, x1);
+                _mm256_storeu_ps(c2 + j, x2);
+                _mm256_storeu_ps(c3 + j, x3);
+                _mm256_storeu_ps(c4 + j, x4);
+                _mm256_storeu_ps(c5 + j, x5);
+                _mm256_storeu_ps(c6 + j, x6);
+                _mm256_storeu_ps(c7 + j, x7);
+            }
+            /* Column tail (N not a multiple of 8): scalar. */
+            for (; j < N; ++j) {
+                float s0 = c0[j], s1 = c1[j], s2 = c2[j], s3 = c3[j];
+                float s4 = c4[j], s5 = c5[j], s6 = c6[j], s7 = c7[j];
+                for (int kk = 0; kk < kc; ++kk) {
+                    float bv = bpanel[(size_t)kk * N + j];
+                    const float *av = ap[kk];
+                    s0 += av[0] * bv; s1 += av[1] * bv; s2 += av[2] * bv; s3 += av[3] * bv;
+                    s4 += av[4] * bv; s5 += av[5] * bv; s6 += av[6] * bv; s7 += av[7] * bv;
+                }
+                c0[j] = s0; c1[j] = s1; c2[j] = s2; c3[j] = s3;
+                c4[j] = s4; c5[j] = s5; c6[j] = s6; c7[j] = s7;
+            }
+        }
+    }
+    /* Row tail (M not a multiple of 8): scalar. */
+    if (i < r1) kerna_matmul_rows_scalar(A, B, C, N, K, i, r1);
+}
+#endif
+
 static void kerna_matmul_worker(void *argp, int tid, int nth) {
     KernaMatmulJob *job = (KernaMatmulJob *)argp;
     KernaTensor *C = job->out;
     const KernaTensor *A = job->a;
     const KernaTensor *B = job->b;
     int M = C->rows, N = C->cols, K = A->cols;
+#if KERNA_HAS_AVX2
+    if (kerna_simd_enabled()) {
+        int nb = (M + KERNA_GEMM_MR - 1) / KERNA_GEMM_MR;
+        int b0, b1;
+        kerna_split_range(nb, tid, nth, &b0, &b1);
+        int r0 = b0 * KERNA_GEMM_MR;
+        int r1 = b1 * KERNA_GEMM_MR;
+        if (r0 > M) r0 = M;
+        if (r1 > M) r1 = M;
+        if (r0 < r1) kerna_matmul_rows_avx2(A->d, B->d, C->d, N, K, r0, r1);
+        return;
+    }
+#endif
     int r0, r1;
     kerna_split_range(M, tid, nth, &r0, &r1);
-    for (int i = r0; i < r1; ++i) {
-        float *restrict crow = C->d + (size_t)i * N;
-        const float *restrict arow = A->d + (size_t)i * K;
-        for (int j = 0; j < N; ++j) crow[j] = 0.0f;
-        for (int k = 0; k < K; ++k) {
-            float aik = arow[k];
-            const float *restrict brow = B->d + (size_t)k * N;
-            for (int j = 0; j < N; ++j) {
-                crow[j] += aik * brow[j];
-            }
-        }
-    }
+    kerna_matmul_rows_scalar(A->d, B->d, C->d, N, K, r0, r1);
 }
 
 static void kerna_matmul(KernaCtx *ctx, KernaTensor *out, const KernaTensor *A, const KernaTensor *B) {
@@ -1105,10 +1258,24 @@ static void kerna_grad_rope(KernaTensor *dx, const KernaTensor *dy, int32_t peri
 
 /* Engram: deterministic multi-head n-gram hash conditional memory.
  * ids is a rank-1 tensor of token ids stored as f32 (their raw 32-bit pattern
- * is hashed). Heads 0..KERNA_ENGRAM_HEADS-1 use 1..4-token contexts ending at t.
- * out[t,:] = sigmoid(gate[:]) * mean_h table[hash(t,h) % rows, :]
+ * is hashed). Heads 0..H-1 use 1..H-token contexts ending at t (default H=4,
+ * overridable at runtime with KERNA_ENGRAM_HEADS=1..8; v0.3.0 RSI mutation
+ * knob). out[t,:] = sigmoid(gate[:]) * mean_h table[hash(t,h) % rows, :]
  */
 #define KERNA_ENGRAM_HEADS 4
+#define KERNA_ENGRAM_MAX_HEADS 8
+
+static int kerna_engram_heads(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KERNA_ENGRAM_HEADS");
+        int h = (env && *env) ? atoi(env) : KERNA_ENGRAM_HEADS;
+        if (h < 1) h = 1;
+        if (h > KERNA_ENGRAM_MAX_HEADS) h = KERNA_ENGRAM_MAX_HEADS;
+        cached = h;
+    }
+    return cached;
+}
 
 static inline uint64_t kerna_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -1137,14 +1304,15 @@ static void kerna_engram_lookup(KernaCtx *ctx, KernaTensor *out, const KernaTens
                                 const KernaTensor *table, const KernaTensor *gate) {
     (void)ctx;
     int T = ids->size, R = table->rows, De = table->cols;
-    float inv_h = 1.0f / (float)KERNA_ENGRAM_HEADS;
+    int Hn = kerna_engram_heads();
+    float inv_h = 1.0f / (float)Hn;
     for (int t = 0; t < T; ++t) {
-        int rows[KERNA_ENGRAM_HEADS];
-        for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
+        int rows[KERNA_ENGRAM_MAX_HEADS];
+        for (int h = 0; h < Hn; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
         float *orow = out->d + (size_t)t * De;
         for (int j = 0; j < De; ++j) {
             float acc = 0.0f;
-            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) acc += table->d[(size_t)rows[h] * De + j];
+            for (int h = 0; h < Hn; ++h) acc += table->d[(size_t)rows[h] * De + j];
             float g = gate->d[j];
             orow[j] = kerna_sigmoidf(g) * (acc * inv_h);
         }
@@ -1156,21 +1324,22 @@ static void kerna_grad_engram(KernaCtx *ctx, KernaTensor *dtable, KernaTensor *d
                               const KernaTensor *table, const KernaTensor *gate) {
     (void)ctx;
     int T = ids->size, R = table->rows, De = table->cols;
-    float inv_h = 1.0f / (float)KERNA_ENGRAM_HEADS;
+    int Hn = kerna_engram_heads();
+    float inv_h = 1.0f / (float)Hn;
     for (int t = 0; t < T; ++t) {
-        int rows[KERNA_ENGRAM_HEADS];
-        for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
+        int rows[KERNA_ENGRAM_MAX_HEADS];
+        for (int h = 0; h < Hn; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
         const float *dr = dout->d + (size_t)t * De;
         for (int j = 0; j < De; ++j) {
             float g = gate->d[j];
             float sg = kerna_sigmoidf(g);
             float embed = 0.0f;
-            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) embed += table->d[(size_t)rows[h] * De + j];
+            for (int h = 0; h < Hn; ++h) embed += table->d[(size_t)rows[h] * De + j];
             embed *= inv_h;
             float dj = dr[j];
             dgate->d[j] += dj * embed * sg * (1.0f - sg);
             float contrib = dj * sg * inv_h;
-            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) {
+            for (int h = 0; h < Hn; ++h) {
                 dtable->d[(size_t)rows[h] * De + j] += contrib;
             }
         }
@@ -1269,6 +1438,99 @@ typedef struct {
     const KernaQ8Slot *w;
 } KernaInt8Job;
 
+/* v0.2.0 scalar INT8 dot row (exact reference). */
+static void kerna_int8_row_scalar(const int8_t *restrict qx, const KernaQ8Slot *restrict W,
+                                  float *restrict orow, int K, int N, float sx) {
+    for (int j = 0; j < N; ++j) {
+        const int8_t *wrow = W->qt + (size_t)j * K;
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k) acc += (int32_t)qx[k] * (int32_t)wrow[k];
+        orow[j] = (float)acc * sx * W->scale[j];
+    }
+}
+
+#if KERNA_HAS_AVX2
+/* Horizontal sum of 8 int32 lanes. */
+static inline int32_t kerna_hsum_epi32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+/* Signed int8 x signed int8 -> int32 widening block accumulation (W8A8).
+ * 8 output columns share one converted x vector; each weight row (transposed
+ * [N][K]) is sign-extended to 16-bit and pairwise multiply-added with
+ * _mm256_madd_epi16 into 8 int32 lanes, then reduced once per column. The
+ * int32 sums are bit-exact with the scalar path (only the accumulation order
+ * differs), so INT8 AVX2 output matches scalar output exactly. */
+static void kerna_int8_row_avx2(const int8_t *restrict qx, const KernaQ8Slot *restrict W,
+                                float *restrict orow, int K, int N, float sx) {
+    int j = 0;
+    for (; j + 8 <= N; j += 8) {
+        const int8_t *w0 = W->qt + (size_t)(j + 0) * K;
+        const int8_t *w1 = W->qt + (size_t)(j + 1) * K;
+        const int8_t *w2 = W->qt + (size_t)(j + 2) * K;
+        const int8_t *w3 = W->qt + (size_t)(j + 3) * K;
+        const int8_t *w4 = W->qt + (size_t)(j + 4) * K;
+        const int8_t *w5 = W->qt + (size_t)(j + 5) * K;
+        const int8_t *w6 = W->qt + (size_t)(j + 6) * K;
+        const int8_t *w7 = W->qt + (size_t)(j + 7) * K;
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256();
+        __m256i a3 = _mm256_setzero_si256();
+        __m256i a4 = _mm256_setzero_si256();
+        __m256i a5 = _mm256_setzero_si256();
+        __m256i a6 = _mm256_setzero_si256();
+        __m256i a7 = _mm256_setzero_si256();
+        int k = 0;
+        for (; k + 16 <= K; k += 16) {
+            __m256i x16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qx + k)));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w0 + k)))));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w1 + k)))));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w2 + k)))));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w3 + k)))));
+            a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w4 + k)))));
+            a5 = _mm256_add_epi32(a5, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w5 + k)))));
+            a6 = _mm256_add_epi32(a6, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w6 + k)))));
+            a7 = _mm256_add_epi32(a7, _mm256_madd_epi16(x16, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w7 + k)))));
+        }
+        int32_t s0 = kerna_hsum_epi32(a0);
+        int32_t s1 = kerna_hsum_epi32(a1);
+        int32_t s2 = kerna_hsum_epi32(a2);
+        int32_t s3 = kerna_hsum_epi32(a3);
+        int32_t s4 = kerna_hsum_epi32(a4);
+        int32_t s5 = kerna_hsum_epi32(a5);
+        int32_t s6 = kerna_hsum_epi32(a6);
+        int32_t s7 = kerna_hsum_epi32(a7);
+        for (; k < K; ++k) {
+            int32_t xv = (int32_t)qx[k];
+            s0 += xv * (int32_t)w0[k]; s1 += xv * (int32_t)w1[k];
+            s2 += xv * (int32_t)w2[k]; s3 += xv * (int32_t)w3[k];
+            s4 += xv * (int32_t)w4[k]; s5 += xv * (int32_t)w5[k];
+            s6 += xv * (int32_t)w6[k]; s7 += xv * (int32_t)w7[k];
+        }
+        orow[j + 0] = (float)s0 * sx * W->scale[j + 0];
+        orow[j + 1] = (float)s1 * sx * W->scale[j + 1];
+        orow[j + 2] = (float)s2 * sx * W->scale[j + 2];
+        orow[j + 3] = (float)s3 * sx * W->scale[j + 3];
+        orow[j + 4] = (float)s4 * sx * W->scale[j + 4];
+        orow[j + 5] = (float)s5 * sx * W->scale[j + 5];
+        orow[j + 6] = (float)s6 * sx * W->scale[j + 6];
+        orow[j + 7] = (float)s7 * sx * W->scale[j + 7];
+    }
+    for (; j < N; ++j) {
+        const int8_t *wrow = W->qt + (size_t)j * K;
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k) acc += (int32_t)qx[k] * (int32_t)wrow[k];
+        orow[j] = (float)acc * sx * W->scale[j];
+    }
+}
+#endif
+
 static void kerna_int8_matmul_worker(void *argp, int tid, int nth) {
     KernaInt8Job *job = (KernaInt8Job *)argp;
     KernaTensor *O = job->out;
@@ -1294,12 +1556,13 @@ static void kerna_int8_matmul_worker(void *argp, int tid, int nth) {
         float inv = (sx > 0.0f) ? (1.0f / sx) : 0.0f;
         for (int k = 0; k < K; ++k) qx[k] = kerna_q8_round(xr[k] * inv);
         float *orow = O->d + (size_t)i * N;
-        for (int j = 0; j < N; ++j) {
-            const int8_t *wrow = W->qt + (size_t)j * K;
-            int32_t acc = 0;
-            for (int k = 0; k < K; ++k) acc += (int32_t)qx[k] * (int32_t)wrow[k];
-            orow[j] = (float)acc * sx * W->scale[j];
+#if KERNA_HAS_AVX2
+        if (kerna_simd_enabled()) {
+            kerna_int8_row_avx2(qx, W, orow, K, N, sx);
+            continue;
         }
+#endif
+        kerna_int8_row_scalar(qx, W, orow, K, N, sx);
     }
 }
 
@@ -1313,6 +1576,103 @@ static void kerna_int8_matmul(KernaCtx *ctx, KernaTensor *out, const KernaTensor
     } else {
         kerna_int8_matmul_worker(&job, 0, 1);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* v0.3.0 RSI primitives: Net2Net function-preserving width growth, copy      */
+/* ------------------------------------------------------------------------- */
+
+/* Duplicate hidden columns: dst [D, 2H] columns j and j+H both = src [D, H] col j. */
+static void kerna_net2net_dup_cols2(const KernaTensor *src, KernaTensor *dst, const char *who) {
+    int D = src->rows, H = src->cols;
+    if (dst->rows != D || dst->cols != 2 * H) {
+        fprintf(stderr, "%s: expected [%d,%d] -> [%d,%d] (got [%d,%d])\n",
+                who, D, H, D, 2 * H, dst->rows, dst->cols);
+        kerna_fatal("net2net_grow: incompatible weight shapes");
+    }
+    for (int i = 0; i < D; ++i) {
+        const float *s = src->d + (size_t)i * H;
+        float *d = dst->d + (size_t)i * (2 * H);
+        for (int j = 0; j < H; ++j) { d[j] = s[j]; d[j + H] = s[j]; }
+    }
+}
+
+/* Duplicate hidden rows with 1/2 scaling: dst [2H, D] rows j and j+H = 0.5*src [H, D] row j.
+ * With duplicated columns feeding an elementwise nonlinearity this preserves the
+ * layer output exactly (0.5*y + 0.5*y = y; halving is exact in binary f32). */
+static void kerna_net2net_dup_rows_half2(const KernaTensor *src, KernaTensor *dst, const char *who) {
+    int H = src->rows, D = src->cols;
+    if (dst->rows != 2 * H || dst->cols != D) {
+        fprintf(stderr, "%s: expected [%d,%d] -> [%d,%d] (got [%d,%d])\n",
+                who, H, D, 2 * H, D, dst->rows, dst->cols);
+        kerna_fatal("net2net_grow: incompatible weight shapes");
+    }
+    for (int j = 0; j < H; ++j) {
+        const float *s = src->d + (size_t)j * D;
+        float *d0 = dst->d + (size_t)j * D;
+        float *d1 = dst->d + (size_t)(j + H) * D;
+        for (int i = 0; i < D; ++i) { float v = 0.5f * s[i]; d0[i] = v; d1[i] = v; }
+    }
+}
+
+/* GELU/ReLU MLP width growth H -> 2H: (w1 [D,H], w2 [H,D]) -> (w1' [D,2H], w2' [2H,D]). */
+static void kerna_net2net_grow_mlp(const KernaTensor *src_w1, const KernaTensor *src_w2,
+                                   KernaTensor *dst_w1, KernaTensor *dst_w2) {
+    int D = src_w1->rows, H = src_w1->cols;
+    if (src_w2->rows != H || src_w2->cols != D) {
+        kerna_fatal("net2net_grow_mlp: w2 must be [H,D] matching w1 [D,H]");
+    }
+    kerna_net2net_dup_cols2(src_w1, dst_w1, "net2net_grow_mlp w1");
+    kerna_net2net_dup_rows_half2(src_w2, dst_w2, "net2net_grow_mlp w2");
+}
+
+/* SwiGLU width growth H -> 2H: (wg [D,H], wu [D,H], w2 [H,D]) -> ([D,2H],[D,2H],[2H,D]). */
+static void kerna_net2net_grow_swiglu(const KernaTensor *src_wg, const KernaTensor *src_wu,
+                                      const KernaTensor *src_w2,
+                                      KernaTensor *dst_wg, KernaTensor *dst_wu, KernaTensor *dst_w2) {
+    int D = src_wg->rows, H = src_wg->cols;
+    if (src_wu->rows != D || src_wu->cols != H || src_w2->rows != H || src_w2->cols != D) {
+        kerna_fatal("net2net_grow_swiglu: wg/wu must be [D,H] and w2 [H,D]");
+    }
+    kerna_net2net_dup_cols2(src_wg, dst_wg, "net2net_grow_swiglu wg");
+    kerna_net2net_dup_cols2(src_wu, dst_wu, "net2net_grow_swiglu wu");
+    kerna_net2net_dup_rows_half2(src_w2, dst_w2, "net2net_grow_swiglu w2");
+}
+
+/* Deterministic symmetric-breaking noise (Net2Net Net2WiderNet style). The exact
+ * growth above leaves the two duplicated halves identical, so they would receive
+ * identical gradients forever (no new capacity). After the invariance check,
+ * add zero-mean noise in [-scale, +scale] to the *duplicated* (second-half)
+ * columns only, which desynchronises the copies so training can specialise them. */
+static float kerna_noise_next(uint32_t *st) {
+    uint32_t x = *st;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *st = x;
+    float u = (float)(x >> 8) * (1.0f / 16777216.0f);
+    return u * 2.0f - 1.0f;
+}
+
+static void kerna_net2net_break_symmetry_cols2(KernaTensor *dst, float scale, int32_t seed) {
+    int D = dst->rows, H2 = dst->cols, H = H2 / 2;
+    if (H2 % 2 != 0) kerna_fatal("net2net_break_symmetry: width must be even");
+    uint32_t st = (uint32_t)seed;
+    if (st == 0) st = 0x9E3779B9u;
+    for (int i = 0; i < D; ++i) {
+        float *row = dst->d + (size_t)i * H2;
+        for (int j = H; j < H2; ++j) row[j] += scale * kerna_noise_next(&st);
+    }
+}
+
+static void kerna_net2net_break_symmetry_swiglu(KernaTensor *wgw, KernaTensor *wuw,
+                                                float scale, int32_t seed) {
+    if (wgw->rows != wuw->rows || wgw->cols != wuw->cols)
+        kerna_fatal("net2net_break_symmetry_swiglu: wg/wu wide shapes must match");
+    kerna_net2net_break_symmetry_cols2(wgw, scale, seed);
+    kerna_net2net_break_symmetry_cols2(wuw, scale, (int32_t)((uint32_t)seed * 31u + 7u));
+}
+
+static void kerna_net2net_break_symmetry_mlp(KernaTensor *w1w, float scale, int32_t seed) {
+    kerna_net2net_break_symmetry_cols2(w1w, scale, seed);
 }
 
 /* ------------------------------------------------------------------------- */

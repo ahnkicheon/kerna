@@ -109,15 +109,36 @@ SEED_LIST = [101, 202, 303, 404, 505]
 # ---------------------------------------------------------------------------
 # Parameter table helpers
 # ---------------------------------------------------------------------------
+def _h_gelu(cfg):
+    return cfg.get("hidden_gelu", H_GELU)
+
+
+def _h_swig(cfg):
+    return cfg.get("swiglu_hidden", H_SWIG)
+
+
+def _er(cfg):
+    return cfg.get("engram_rows", ER)
+
+
 def param_specs(cfg):
-    """Return ordered list of (name, shape, init_scale, init_seed_offset)."""
+    """Return ordered list of (name, shape, init_scale, init_seed_offset).
+
+    init_scale > 0   : rand(seed, scale)
+    init_scale == 0  : zeros()
+    init_scale < 0   : full(-init_scale)  (used for LayerScale init gamma)
+    v0.3.0 optional cfg keys: lr, layerscale (float init or None), early_exit
+    (list of confidence thresholds), engram_rows, engram_heads, swiglu_hidden,
+    hidden_gelu, title.
+    """
     specs = []
     specs.append(("emb", (V, D), 0.9, 3001))
     if cfg["eng"]:
-        specs.append(("etable", (ER, DE), 0.05, 3002))
+        specs.append(("etable", (_er(cfg), DE), 0.05, 3002))
         specs.append(("egate", (DE,), 0.0, 3003))
         specs.append(("ewE", (DE, D), 0.1, 3004))
     nsets = 1 if cfg["shared"] else cfg["k"]
+    ls_init = cfg.get("layerscale")
     for s in range(nsets):
         off = 100 * (s + 1)
         specs.append((f"wq{s}", (D, D), 0.15, 3100 + off))
@@ -125,12 +146,14 @@ def param_specs(cfg):
         specs.append((f"wv{s}", (D, D), 0.15, 3300 + off))
         specs.append((f"wo{s}", (D, D), 0.15, 3400 + off))
         if cfg["mlp"] == "gelu":
-            specs.append((f"w1_{s}", (D, H_GELU), 0.15, 3500 + off))
-            specs.append((f"w2_{s}", (H_GELU, D), 0.15, 3600 + off))
+            specs.append((f"w1_{s}", (D, _h_gelu(cfg)), 0.15, 3500 + off))
+            specs.append((f"w2_{s}", (_h_gelu(cfg), D), 0.15, 3600 + off))
         else:
-            specs.append((f"wg{s}", (D, H_SWIG), 0.15, 3800 + off))
-            specs.append((f"wu{s}", (D, H_SWIG), 0.15, 3900 + off))
-            specs.append((f"w2s{s}", (H_SWIG, D), 0.15, 4000 + off))
+            specs.append((f"wg{s}", (D, _h_swig(cfg)), 0.15, 3800 + off))
+            specs.append((f"wu{s}", (D, _h_swig(cfg)), 0.15, 3900 + off))
+            specs.append((f"w2s{s}", (_h_swig(cfg), D), 0.15, 4000 + off))
+        if ls_init is not None:
+            specs.append((f"ls{s}", (1, D), -float(ls_init), 0))
     specs.append(("whead", (D, V), 0.15, 3005))
     return specs
 
@@ -142,7 +165,7 @@ def param_count_active(cfg):
 
 
 def param_count_inactive(cfg):
-    return ER * DE if cfg["eng"] else 0
+    return _er(cfg) * DE if cfg["eng"] else 0
 
 
 def q8_weight_names(cfg):
@@ -172,9 +195,11 @@ def forward_macs(cfg):
         macs += 2 * T * T * D        # q k^T scores + probs v
         macs += T * D * D            # output projection
         if cfg["mlp"] == "gelu":
-            macs += T * D * H_GELU + T * H_GELU * D
+            hg = _h_gelu(cfg)
+            macs += T * D * hg + T * hg * D
         else:
-            macs += 2 * T * D * H_SWIG + T * H_SWIG * D  # gate, up, down
+            hs = _h_swig(cfg)
+            macs += 2 * T * D * hs + T * hs * D  # gate, up, down
     macs += T * D * V  # lm head
     return macs
 
@@ -220,6 +245,7 @@ def _names(cfg):
 def _emit_core(cfg, quant=False):
     """Emit Body lets for prelude -> core x k -> coda; returns (lines, last_id)."""
     lns = []
+    ls_init = cfg.get("layerscale")
     if quant:
         lns.append(f"    let x0 = int8_quant_eval(xoh, emb);")
     else:
@@ -257,13 +283,109 @@ def _emit_core(cfg, quant=False):
                 raise ValueError("int8_quant_eval path is implemented for GELU MLP arms only")
             lns.append(f"    let u{it} = swiglu(m{it}, wg{s}, wu{s});")
             lns.append(f"    let f{it} = matmul(u{it}, w2s{s});")
-        lns.append(f"    let h{it + 1} = add(a{it}, f{it});")
+        if ls_init is not None:
+            lns.append(f"    let fs{it} = mul(f{it}, ls{s});")
+            lns.append(f"    let h{it + 1} = add(a{it}, fs{it});")
+        else:
+            lns.append(f"    let h{it + 1} = add(a{it}, f{it});")
         prev = f"h{it + 1}"
     lns.append(f"    let hz = rmsnorm({prev});")
     if quant:
         lns.append(f"    let logits = int8_quant_eval(hz, whead);")
     else:
         lns.append(f"    let logits = matmul(hz, whead);")
+    return lns
+
+
+def _ee_macs(cfg):
+    """Matmul MAC accounting per sequence for early-exit saved-FLOPs reporting."""
+    fixed = T * V * D + (T * DE * D if cfg["eng"] else 0) + T * D * V
+    per = 3 * T * D * D + 2 * T * T * D + T * D * D
+    if cfg["mlp"] == "gelu":
+        per += T * D * _h_gelu(cfg) + T * _h_gelu(cfg) * D
+    else:
+        per += 2 * T * D * _h_swig(cfg) + T * _h_swig(cfg) * D
+    return fixed, per
+
+
+def _ee_source_lines(cfg, thrs):
+    """Emit the v0.3.0 adaptive early-exit evaluation block for a shared-core arm.
+
+    For each threshold it re-runs the held-out eval set, executing shared core
+    blocks one at a time and stopping as soon as the sequence confidence gate
+    seq_conf(logits) = min_t max_v softmax(logits)[t, v] >= thr (or after k).
+    """
+    if not cfg["shared"] or cfg["k"] < 2:
+        raise ValueError("early_exit evaluation requires a shared core with k >= 2")
+    fixed, per = _ee_macs(cfg)
+    inv_sqrt_d = 1.0 / math.sqrt(D)
+    k = cfg["k"]
+    lns = []
+    ls_init = cfg.get("layerscale")
+    for ti, thr in enumerate(thrs):
+        lns.append(f"    // ---- adaptive early exit: threshold #{ti} = {thr} ----")
+        lns.append(f"    let ee_thr_{ti}: f32 = {float(thr):.9g};")
+        lns.append(f"    let mut ee_ce_{ti}: f32 = 0.0;")
+        lns.append(f"    let mut ee_acc_{ti}: f32 = 0.0;")
+        lns.append(f"    let mut ee_lay_{ti}: f32 = 0.0;")
+        lns.append(f"    for e in 0..{NEVAL} {{")
+        lns.append("        arena {")
+        lns.append("            let ids: Tensor<f32, [16]> = zeros();")
+        lns.append("            let xoh: Tensor<f32, [16, 8]> = zeros();")
+        lns.append("            let tgt: Tensor<f32, [16, 8]> = zeros();")
+        lns.append(f"            make_batch({EVAL_BASE} + e, ids, xoh, tgt);")
+        lns.append("            let x0 = matmul(xoh, emb);")
+        if cfg["eng"]:
+            lns.append("            let ee0 = engram_lookup(ids, etable, egate);")
+            lns.append("            let ep = matmul(ee0, ewE);")
+            lns.append("            let h0 = add(x0, ep);")
+        else:
+            lns.append("            let h0 = x0;")
+        lns.append("            let mut hstate: Tensor<f32, [16, 32]> = zeros();")
+        lns.append("            tensor_copy(hstate, h0);")
+        lns.append(f"            for it in 0..{k} {{")
+        lns.append("                let nn = rmsnorm(hstate);")
+        lns.append("                let qq = rope(matmul(nn, wq0));")
+        lns.append("                let kq = rope(matmul(nn, wk0));")
+        lns.append("                let vv = matmul(nn, wv0);")
+        lns.append("                let kkt = transpose(kq);")
+        lns.append(f"                let sc = scale(matmul(qq, kkt), {inv_sqrt_d:.9f});")
+        lns.append("                let pp = softmax(sc);")
+        lns.append("                let cc = matmul(pp, vv);")
+        lns.append("                let aa = add(matmul(cc, wo0), hstate);")
+        lns.append("                let mm0 = rmsnorm(aa);")
+        if cfg["mlp"] == "gelu":
+            lns.append("                let uu = gelu(matmul(mm0, w1_0));")
+            lns.append("                let ff = matmul(uu, w2_0);")
+        else:
+            lns.append("                let uu = swiglu(mm0, wg0, wu0);")
+            lns.append("                let ff = matmul(uu, w2s0);")
+        if ls_init is not None:
+            lns.append("                let ffs = mul(ff, ls0);")
+            lns.append("                let hnext = add(aa, ffs);")
+        else:
+            lns.append("                let hnext = add(aa, ff);")
+        lns.append("                let hzz = rmsnorm(hnext);")
+        lns.append("                let lg = matmul(hzz, whead);")
+        lns.append("                let conf = ee_seq_conf(lg);")
+        lns.append(f"                if conf >= ee_thr_{ti} || it == {k - 1} {{")
+        lns.append("                    let ce = cross_entropy(lg, tgt);")
+        lns.append(f"                    ee_ce_{ti} = ee_ce_{ti} + tensor_at(ce, 0);")
+        lns.append(f"                    ee_acc_{ti} = ee_acc_{ti} + accuracy(lg, tgt);")
+        lns.append(f"                    ee_lay_{ti} = ee_lay_{ti} + i2f(it + 1);")
+        lns.append("                    break;")
+        lns.append("                }")
+        lns.append("                tensor_copy(hstate, hnext);")
+        lns.append("            }")
+        lns.append("        }")
+        lns.append("    }")
+        lns.append(f"    let ee_avg_{ti}: f32 = ee_lay_{ti} / {float(NEVAL)};")
+        lns.append(f"    let ee_saved_{ti}: f32 = ({float(k)} - ee_avg_{ti}) * {float(per)} / {float(fixed + k * per)} * 100.0;")
+        lns.append(f'    println("EE_{ti}_THR=", ee_thr_{ti});')
+        lns.append(f'    println("EE_{ti}_CE=", ee_ce_{ti} / {float(NEVAL)});')
+        lns.append(f'    println("EE_{ti}_ACC=", ee_acc_{ti} / {float(NEVAL)});')
+        lns.append(f'    println("EE_{ti}_AVG_LAYERS=", ee_avg_{ti});')
+        lns.append(f'    println("EE_{ti}_SAVED_PCT=", ee_saved_{ti});')
     return lns
 
 
@@ -275,8 +397,9 @@ def generate_source(arm_name, cfg, seed, steps):
     train_seed_base = TRAIN_BASE + (seed % 1000) * 50  # distinct stream per seed
 
     out = []
+    title = ARMS.get(arm_name, {}).get("title") or cfg.get("title") or arm_name
     out.append(f"// Auto-generated by harness/closed_loop.py -- arm={arm_name} seed={seed} steps={steps}")
-    out.append(f"// {ARMS[arm_name]['title']}")
+    out.append(f"// {title}")
     out.append("// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).")
     out.append("")
     out.append("fn make_batch(seed: i32, ids: Tensor<f32, [16]>, xoh: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) {")
@@ -310,6 +433,21 @@ def generate_source(arm_name, cfg, seed, steps):
     out.append("    return i2f(correct) / 16.0;")
     out.append("}")
     out.append("")
+    if cfg.get("early_exit") is not None:
+        out.append("fn ee_seq_conf(logits: Tensor<f32, [16, 8]>) -> f32 {")
+        out.append("    let p = softmax(logits);")
+        out.append("    let mut mn: f32 = 10.0;")
+        out.append("    for t in 0..16 {")
+        out.append("        let mut mx: f32 = 0.0;")
+        out.append("        for j in 0..8 {")
+        out.append("            let v = tensor_at(p, t * 8 + j);")
+        out.append("            if v > mx { mx = v; }")
+        out.append("        }")
+        out.append("        if mx < mn { mn = mx; }")
+        out.append("    }")
+        out.append("    return mn;")
+        out.append("}")
+        out.append("")
     # --- @grad loss function ---
     out.append(f"@grad({gp})")
     out.append(f"fn model_loss({_sig_params(cfg, with_data=True, with_tgt=True)}) -> Tensor<f32, [1]> {{")
@@ -332,7 +470,7 @@ def generate_source(arm_name, cfg, seed, steps):
         out.append("")
     # --- main ---
     out.append("fn main() -> i32 {")
-    out.append(f"    let lr: f32 = 0.006;")
+    out.append(f"    let lr: f32 = {float(cfg.get('lr', 0.006)):.9g};")
     out.append("    let beta1: f32 = 0.9;")
     out.append("    let beta2: f32 = 0.999;")
     out.append("    let eps: f32 = 0.00000001;")
@@ -341,6 +479,8 @@ def generate_source(arm_name, cfg, seed, steps):
         s = seed * 17 + off
         if scale == 0.0:
             out.append(f"    let {name}: {_tensor_decl(name, sh)} = zeros();")
+        elif scale < 0.0:
+            out.append(f"    let {name}: {_tensor_decl(name, sh)} = full({-scale:.9g});")
         else:
             out.append(f"    let {name}: {_tensor_decl(name, sh)} = rand({s}, {scale});")
     out.append("")
@@ -486,6 +626,9 @@ def generate_source(arm_name, cfg, seed, steps):
         out.append('    println("Q8_LOGIT_MAX_ABS=", logit_max_abs);')
         out.append('    println("Q8_CE_DIFF_MAX=", ce_diff_max);')
         out.append(f'    println("Q8_INFER_US=", (q8_infer_ms * 1000.0) / {float(INFER_ITERS)});')
+    if cfg.get("early_exit") is not None:
+        out.append("")
+        out.extend(_ee_source_lines(cfg, cfg["early_exit"]))
     out.append("    return 0;")
     out.append("}")
     out.append("")
@@ -566,6 +709,8 @@ def run_one(arm_name, cfg, seed, steps, runs_dir, cc, threads):
 
     env = dict(os.environ)
     env["KERNA_THREADS"] = str(threads)
+    if cfg.get("eng") and cfg.get("engram_heads"):
+        env["KERNA_ENGRAM_HEADS"] = str(cfg["engram_heads"])
     cmd = [KERNAC, "build", str(src_path), "-o", str(bin_path)]
     if cc:
         cmd += ["--cc", cc]
@@ -771,6 +916,36 @@ fn main() -> i32 {
     ok = rc == 0 and all(k in kv for k in ("F32_64_US", "Q8_64_US", "F32_128_US", "Q8_128_US"))
     return {"ok": ok, "run_id": "A4_q8_microbench", "dir": str(rdir), "kv": kv, "meta": meta,
             "wall_s": wall_s, "rss_mb": rss_mb}
+
+
+def write_ledger_md(ledger_path, ledger_md_path):
+    """Regenerate the human-readable ledger.md from an append-only ledger.jsonl."""
+    ledger_path = Path(ledger_path)
+    if not ledger_path.exists():
+        return
+    md_lines = ["# Kerna closed-loop ledger (auto-generated from harness/ledger.jsonl)", "",
+                "| id | parent | mutation | verdict | eval CE (mean±std) | acc % | params active (inactive table) | train MACs/step | infer MACs/seq | ms/step | infer µs |",
+                "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for ln in ledger_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        rr = rec.get("our_result", {})
+        md_lines.append(
+            f"| {rec.get('id')} | {rec.get('parent_id')} | {rec.get('mutation_type')} | {rec.get('verdict')} "
+            f"| {rr.get('eval_ce_mean', float('nan')):.4f}±{rr.get('eval_ce_std', 0):.4f} "
+            f"| {100*rr.get('eval_acc_mean', float('nan')):.1f} "
+            f"| {rr.get('params_active')} ({rr.get('params_inactive_table', 0)}) "
+            f"| {rr.get('train_macs_per_step')} | {rr.get('infer_macs_per_seq')} "
+            f"| {rr.get('ms_per_step_mean', float('nan')):.3f} | {rr.get('infer_us_mean', float('nan')):.1f} |"
+        )
+    md_lines += ["", "## Reasons", ""]
+    for ln in ledger_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        md_lines.append(f"- **{rec.get('id')} ({rec.get('verdict')})**: {rec.get('reason')}")
+    Path(ledger_md_path).write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
 
 def main():
@@ -1161,29 +1336,7 @@ def main():
 
     # ---- human-readable ledger.md (regenerated from ledger.jsonl) ----
     if ledger_path.exists():
-        md_lines = ["# Kerna closed-loop ledger (auto-generated from harness/ledger.jsonl)", "",
-                    "| id | parent | mutation | verdict | eval CE (mean±std) | acc % | params active (inactive table) | train MACs/step | infer MACs/seq | ms/step | infer µs |",
-                    "|---|---|---|---|---|---|---|---|---|---|---|"]
-        for ln in ledger_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            rec = json.loads(ln)
-            rr = rec.get("our_result", {})
-            md_lines.append(
-                f"| {rec.get('id')} | {rec.get('parent_id')} | {rec.get('mutation_type')} | {rec.get('verdict')} "
-                f"| {rr.get('eval_ce_mean', float('nan')):.4f}±{rr.get('eval_ce_std', 0):.4f} "
-                f"| {100*rr.get('eval_acc_mean', float('nan')):.1f} "
-                f"| {rr.get('params_active')} ({rr.get('params_inactive_table', 0)}) "
-                f"| {rr.get('train_macs_per_step')} | {rr.get('infer_macs_per_seq')} "
-                f"| {rr.get('ms_per_step_mean', float('nan')):.3f} | {rr.get('infer_us_mean', float('nan')):.1f} |"
-            )
-        md_lines += ["", "## Reasons", ""]
-        for ln in ledger_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            rec = json.loads(ln)
-            md_lines.append(f"- **{rec.get('id')} ({rec.get('verdict')})**: {rec.get('reason')}")
-        Path(args.ledger_md).write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        write_ledger_md(ledger_path, args.ledger_md)
         print(f"Wrote {args.ledger_md}")
 
     print("\n== Closed-loop summary ==")

@@ -1,0 +1,281 @@
+// Kerna v0.3.0 RSI primitive #1: Dynamic Layer Skipping / Adaptive Early-Exit.
+//
+// Architecture: prelude (token embedding + Engram conditional memory)
+//   -> shared transformer core block x K=4 (one weight set reused 4 times)
+//   -> coda (RMSNorm + LM head) -> cross-entropy -> AdamW.
+// Same tiny task as harness/closed_loop.py: previous-token copy, T=16, V=8,
+// D=32, SwiGLU hidden 42, Engram table 64x16, 150 AdamW steps (lr 0.004).
+// 8 fixed held-out seeds (70001..70008) are never used for training.
+//
+// Early-exit inference protocol (measured post-hoc on the trained model):
+//   run core blocks one at a time; after each block compute logits and the
+//   sequence confidence gate
+//        seq_conf(logits) = min_t max_v softmax(logits)[t, v]
+//   (the *least* confident token in the sequence must exceed `thr`).
+//   If seq_conf >= thr, stop and use the intermediate logits; otherwise
+//   continue to the next shared block. `thr = 2.0` never triggers early exit
+//   and is the full 4-layer reference. `thr = 0.0` always exits after layer 1.
+//
+// Outputs one line per threshold: EE_<i>_THR / _CE / _ACC / _AVG_LAYERS /
+// _SAVED_PCT (exact matmul-MAC accounting, excluding the Engram lookup).
+//
+// Build/run:  ./kernac build examples/rsi_early_exit.krn -o build/rsi_early_exit
+// Verify:     ./kernac verify-grad examples/rsi_early_exit.krn -o build/rsi_early_exit_verify
+
+fn make_batch(seed: i32, ids: Tensor<f32, [16]>, xoh: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) {
+    let mut st: i32 = seed;
+    st = st % 65536;
+    if st <= 0 { st = 1; }
+    let mut prev: i32 = 0;
+    for t in 0..16 {
+        st = (st * 25173 + 13849) % 65536;
+        let tok: i32 = (st / 256) % 8;
+        if t == 0 { prev = tok; }
+        tensor_set(ids, t, i2f(tok));
+        tensor_set(xoh, t * 8 + tok, 1.0);
+        tensor_set(tgt, t * 8 + prev, 1.0);
+        prev = tok;
+    }
+}
+
+fn accuracy(logits: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) -> f32 {
+    let mut correct: i32 = 0;
+    for t in 0..16 {
+        let mut best: f32 = -1000000000.0;
+        let mut bestj: i32 = 0;
+        for j in 0..8 {
+            let v = tensor_at(logits, t * 8 + j);
+            if v > best {
+                best = v;
+                bestj = j;
+            }
+        }
+        if tensor_at(tgt, t * 8 + bestj) > 0.5 { correct = correct + 1; }
+    }
+    return i2f(correct) / 16.0;
+}
+
+// Confidence gate: minimum over tokens of the max softmax probability.
+fn seq_conf(logits: Tensor<f32, [16, 8]>) -> f32 {
+    let p = softmax(logits);
+    let mut mn: f32 = 10.0;
+    for t in 0..16 {
+        let mut mx: f32 = 0.0;
+        for j in 0..8 {
+            let v = tensor_at(p, t * 8 + j);
+            if v > mx { mx = v; }
+        }
+        if mx < mn { mn = mx; }
+    }
+    return mn;
+}
+
+@grad(emb, etable, egate, ewE, wq, wk, wv, wo, wg, wu, w2s, whead)
+fn arch_loss(
+    ids: Tensor<f32, [16]>,
+    xoh: Tensor<f32, [16, 8]>,
+    tgt: Tensor<f32, [16, 8]>,
+    emb: Tensor<f32, [8, 32]>,
+    etable: Tensor<f32, [64, 16]>, egate: Tensor<f32, [16]>, ewE: Tensor<f32, [16, 32]>,
+    wq: Tensor<f32, [32, 32]>, wk: Tensor<f32, [32, 32]>,
+    wv: Tensor<f32, [32, 32]>, wo: Tensor<f32, [32, 32]>,
+    wg: Tensor<f32, [32, 42]>, wu: Tensor<f32, [32, 42]>, w2s: Tensor<f32, [42, 32]>,
+    whead: Tensor<f32, [32, 8]>
+) -> Tensor<f32, [1]> {
+    let x0 = matmul(xoh, emb);
+    let ee = engram_lookup(ids, etable, egate);
+    let ep = matmul(ee, ewE);
+    let h0 = add(x0, ep);
+
+    // core block 1
+    let n1 = rmsnorm(h0);
+    let q1 = rope(matmul(n1, wq));
+    let k1 = rope(matmul(n1, wk));
+    let v1 = matmul(n1, wv);
+    let kt1 = transpose(k1);
+    let sc1 = scale(matmul(q1, kt1), 0.176776695);
+    let pr1 = softmax(sc1);
+    let cx1 = matmul(pr1, v1);
+    let at1 = add(matmul(cx1, wo), h0);
+    let fn1 = rmsnorm(at1);
+    let sg1 = swiglu(fn1, wg, wu);
+    let ml1 = matmul(sg1, w2s);
+    let h1 = add(at1, ml1);
+
+    // core block 2 (shared weights)
+    let n2 = rmsnorm(h1);
+    let q2 = rope(matmul(n2, wq));
+    let k2 = rope(matmul(n2, wk));
+    let v2 = matmul(n2, wv);
+    let kt2 = transpose(k2);
+    let sc2 = scale(matmul(q2, kt2), 0.176776695);
+    let pr2 = softmax(sc2);
+    let cx2 = matmul(pr2, v2);
+    let at2 = add(matmul(cx2, wo), h1);
+    let fn2 = rmsnorm(at2);
+    let sg2 = swiglu(fn2, wg, wu);
+    let ml2 = matmul(sg2, w2s);
+    let h2 = add(at2, ml2);
+
+    // core block 3 (shared weights)
+    let n3 = rmsnorm(h2);
+    let q3 = rope(matmul(n3, wq));
+    let k3 = rope(matmul(n3, wk));
+    let v3 = matmul(n3, wv);
+    let kt3 = transpose(k3);
+    let sc3 = scale(matmul(q3, kt3), 0.176776695);
+    let pr3 = softmax(sc3);
+    let cx3 = matmul(pr3, v3);
+    let at3 = add(matmul(cx3, wo), h2);
+    let fn3 = rmsnorm(at3);
+    let sg3 = swiglu(fn3, wg, wu);
+    let ml3 = matmul(sg3, w2s);
+    let h3 = add(at3, ml3);
+
+    // core block 4 (shared weights)
+    let n4 = rmsnorm(h3);
+    let q4 = rope(matmul(n4, wq));
+    let k4 = rope(matmul(n4, wk));
+    let v4 = matmul(n4, wv);
+    let kt4 = transpose(k4);
+    let sc4 = scale(matmul(q4, kt4), 0.176776695);
+    let pr4 = softmax(sc4);
+    let cx4 = matmul(pr4, v4);
+    let at4 = add(matmul(cx4, wo), h3);
+    let fn4 = rmsnorm(at4);
+    let sg4 = swiglu(fn4, wg, wu);
+    let ml4 = matmul(sg4, w2s);
+    let h4 = add(at4, ml4);
+
+    let hout = rmsnorm(h4);
+    let logits = matmul(hout, whead);
+    let loss = cross_entropy(logits, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    let steps: i32 = 150;
+    let lr: f32 = 0.004;
+    let beta1: f32 = 0.9;
+    let beta2: f32 = 0.999;
+    let eps: f32 = 0.00000001;
+    let wd: f32 = 0.01;
+
+    let emb: Tensor<f32, [8, 32]> = rand(11, 0.9);
+    let etable: Tensor<f32, [64, 16]> = rand(12, 0.05);
+    let egate: Tensor<f32, [16]> = zeros();
+    let ewE: Tensor<f32, [16, 32]> = rand(13, 0.1);
+    let wq: Tensor<f32, [32, 32]> = rand(14, 0.15);
+    let wk: Tensor<f32, [32, 32]> = rand(15, 0.15);
+    let wv: Tensor<f32, [32, 32]> = rand(16, 0.15);
+    let wo: Tensor<f32, [32, 32]> = rand(17, 0.15);
+    let wg: Tensor<f32, [32, 42]> = rand(18, 0.15);
+    let wu: Tensor<f32, [32, 42]> = rand(19, 0.15);
+    let w2s: Tensor<f32, [42, 32]> = rand(20, 0.15);
+    let whead: Tensor<f32, [32, 8]> = rand(21, 0.15);
+
+    let mut last_loss: f32 = 0.0;
+    let mut watchdog_bad: i32 = 0;
+    let mut max_w_seen: f32 = 0.0;
+
+    let t0 = now_ms();
+    for step in 1..151 {
+        arena {
+            let ids: Tensor<f32, [16]> = zeros();
+            let xoh: Tensor<f32, [16, 8]> = zeros();
+            let tgt: Tensor<f32, [16, 8]> = zeros();
+            make_batch(1000 + step, ids, xoh, tgt);
+            let g = arch_loss_grad(ids, xoh, tgt, emb, etable, egate, ewE,
+                                   wq, wk, wv, wo, wg, wu, w2s, whead);
+            last_loss = g.loss;
+            let wmax = max_abs(wq);
+            if wmax > max_w_seen { max_w_seen = wmax; }
+            if !isfinite(g.loss) || !tensor_finite(g.d_wq) || wmax > 20.0 {
+                watchdog_bad = 1;
+                println("WATCHDOG_TRIGGERED step=", step);
+            }
+            if watchdog_bad == 0 {
+                adamw(emb, g.d_emb, lr, beta1, beta2, eps, wd, step);
+                adamw(etable, g.d_etable, lr, beta1, beta2, eps, wd, step);
+                adamw(egate, g.d_egate, lr, beta1, beta2, eps, wd, step);
+                adamw(ewE, g.d_ewE, lr, beta1, beta2, eps, wd, step);
+                adamw(wq, g.d_wq, lr, beta1, beta2, eps, wd, step);
+                adamw(wk, g.d_wk, lr, beta1, beta2, eps, wd, step);
+                adamw(wv, g.d_wv, lr, beta1, beta2, eps, wd, step);
+                adamw(wo, g.d_wo, lr, beta1, beta2, eps, wd, step);
+                adamw(wg, g.d_wg, lr, beta1, beta2, eps, wd, step);
+                adamw(wu, g.d_wu, lr, beta1, beta2, eps, wd, step);
+                adamw(w2s, g.d_w2s, lr, beta1, beta2, eps, wd, step);
+                adamw(whead, g.d_whead, lr, beta1, beta2, eps, wd, step);
+            }
+        }
+        if watchdog_bad == 1 { break; }
+    }
+    let train_ms = now_ms() - t0;
+    println("TRAIN_LOSS_LAST=", last_loss);
+    println("TRAIN_MS=", train_ms);
+    println("MS_PER_STEP=", train_ms / 150.0);
+    println("WATCHDOG_BAD=", watchdog_bad);
+    println("MAX_WEIGHT_ABS=", max_w_seen);
+
+    // ---- early-exit evaluation over confidence thresholds ----
+    // Matmul MAC accounting per sequence (T=16, D=32, V=8, H=42, DE=16):
+    //   fixed (prelude + coda) = T*V*D + T*DE*D + T*D*V = 16,384
+    //   per core block         = 3*T*D*D + 2*T*T*D + T*D*D + 2*T*D*H + T*H*D = 146,432
+    //   full 4 blocks          = 16,384 + 4*146,432 = 602,112
+    let thrs: [f32; 7] = [0.0, 0.5, 0.8, 0.9, 0.95, 0.99, 2.0];
+    for ti in 0..7 {
+        let thr = thrs[ti];
+        let mut ce_sum: f32 = 0.0;
+        let mut acc_sum: f32 = 0.0;
+        let mut layer_sum: f32 = 0.0;
+        for e in 0..8 {
+            arena {
+                let ids: Tensor<f32, [16]> = zeros();
+                let xoh: Tensor<f32, [16, 8]> = zeros();
+                let tgt: Tensor<f32, [16, 8]> = zeros();
+                make_batch(70001 + e, ids, xoh, tgt);
+                let x0 = matmul(xoh, emb);
+                let ee = engram_lookup(ids, etable, egate);
+                let ep = matmul(ee, ewE);
+                let h0 = add(x0, ep);
+                let mut hstate: Tensor<f32, [16, 32]> = zeros();
+                tensor_copy(hstate, h0);
+                for it in 0..4 {
+                    let n = rmsnorm(hstate);
+                    let q = rope(matmul(n, wq));
+                    let k = rope(matmul(n, wk));
+                    let v = matmul(n, wv);
+                    let kt = transpose(k);
+                    let sc = scale(matmul(q, kt), 0.176776695);
+                    let pr = softmax(sc);
+                    let cx = matmul(pr, v);
+                    let at = add(matmul(cx, wo), hstate);
+                    let fnx = rmsnorm(at);
+                    let sg = swiglu(fnx, wg, wu);
+                    let ml = matmul(sg, w2s);
+                    let hnext = add(at, ml);
+                    let hz = rmsnorm(hnext);
+                    let lg = matmul(hz, whead);
+                    let conf = seq_conf(lg);
+                    if conf >= thr || it == 3 {
+                        let ce = cross_entropy(lg, tgt);
+                        ce_sum = ce_sum + tensor_at(ce, 0);
+                        acc_sum = acc_sum + accuracy(lg, tgt);
+                        layer_sum = layer_sum + i2f(it + 1);
+                        break;
+                    }
+                    tensor_copy(hstate, hnext);
+                }
+            }
+        }
+        let avg_layers = layer_sum / 8.0;
+        let saved = (4.0 - avg_layers) * 146432.0 / 602112.0 * 100.0;
+        println("EE_", ti, "_THR=", thr);
+        println("EE_", ti, "_CE=", ce_sum / 8.0);
+        println("EE_", ti, "_ACC=", acc_sum / 8.0);
+        println("EE_", ti, "_AVG_LAYERS=", avg_layers);
+        println("EE_", ti, "_SAVED_PCT=", saved);
+    }
+    return 0;
+}

@@ -1,0 +1,98 @@
+// Kerna v0.3.0 GEMM microbenchmark: f32 matmul and INT8 W8A8 quant-eval on
+// square matrices 64, 256, 512, 1024 (single Kerna binary; uses only v0.2.0
+// builtins so the same emitted C compiles against the v0.2.0 runtime header).
+//
+// Timing is in-program CLOCK_MONOTONIC ms summed over REPS calls; the Python
+// driver (benchmarks/bench_gemm_v030.py) converts to ms/op and GFLOP/s or GOPS.
+// The same binary is run with KERNA_SIMD=scalar (v0.3.0 scalar kernel path,
+// identical to v0.2.0) and default (AVX2+FMA microkernels when compiled in).
+// *_CHK lines are tensor_sum() checksums printed to verify numerical parity
+// between scalar, AVX2 and the v0.2.0 runtime binary.
+//
+// Build:  ./kernac build benchmarks/gemm_microbench.krn -o build/gemm_microbench
+// Run:    KERNA_THREADS=4 ./build/gemm_microbench
+
+fn main() -> i32 {
+    let a64: Tensor<f32, [64, 64]> = rand(101, 0.5);
+    let b64: Tensor<f32, [64, 64]> = rand(102, 0.5);
+    let a256: Tensor<f32, [256, 256]> = rand(201, 0.5);
+    let b256: Tensor<f32, [256, 256]> = rand(202, 0.5);
+    let a512: Tensor<f32, [512, 512]> = rand(301, 0.5);
+    let b512: Tensor<f32, [512, 512]> = rand(302, 0.5);
+    let a1024: Tensor<f32, [1024, 1024]> = rand(401, 0.5);
+    let b1024: Tensor<f32, [1024, 1024]> = rand(402, 0.5);
+    let mut sink: f32 = 0.0;
+    let mut chk: f32 = 0.0;
+    let mut t: f64 = 0.0;
+
+    // ---- f32 matmul ----
+    arena {
+        let t0 = now_ms();
+        for r in 0..300 { let y = matmul(a64, b64); sink = sink + tensor_at(y, 0); if r == 299 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_64_REPS=300");
+    println("F32_64_MS=", t);
+    println("F32_64_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..100 { let y = matmul(a256, b256); sink = sink + tensor_at(y, 0); if r == 99 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_256_REPS=100");
+    println("F32_256_MS=", t);
+    println("F32_256_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..30 { let y = matmul(a512, b512); sink = sink + tensor_at(y, 0); if r == 29 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_512_REPS=30");
+    println("F32_512_MS=", t);
+    println("F32_512_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..8 { let y = matmul(a1024, b1024); sink = sink + tensor_at(y, 0); if r == 7 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("F32_1024_REPS=8");
+    println("F32_1024_MS=", t);
+    println("F32_1024_CHK=", chk);
+
+    // ---- INT8 W8A8 quant-eval (dynamic per-row activation quant + per-channel weight scale) ----
+    arena {
+        let t0 = now_ms();
+        for r in 0..300 { let y = int8_quant_eval(a64, b64); sink = sink + tensor_at(y, 0); if r == 299 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_64_REPS=300");
+    println("Q8_64_MS=", t);
+    println("Q8_64_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..100 { let y = int8_quant_eval(a256, b256); sink = sink + tensor_at(y, 0); if r == 99 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_256_REPS=100");
+    println("Q8_256_MS=", t);
+    println("Q8_256_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..30 { let y = int8_quant_eval(a512, b512); sink = sink + tensor_at(y, 0); if r == 29 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_512_REPS=30");
+    println("Q8_512_MS=", t);
+    println("Q8_512_CHK=", chk);
+    arena {
+        let t0 = now_ms();
+        for r in 0..8 { let y = int8_quant_eval(a1024, b1024); sink = sink + tensor_at(y, 0); if r == 7 { chk = tensor_sum(y); } }
+        t = now_ms() - t0;
+    }
+    println("Q8_1024_REPS=8");
+    println("Q8_1024_MS=", t);
+    println("Q8_1024_CHK=", chk);
+
+    println("SINK=", sink);
+    return 0;
+}

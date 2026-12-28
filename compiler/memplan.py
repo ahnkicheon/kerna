@@ -36,6 +36,10 @@ NO_ARENA_BUILTINS = {
     "print", "println", "assert", "now_ms", "sgd", "adamw",
     "tensor_sum", "tensor_at", "tensor_set", "i2f", "max_abs",
     "tensor_finite", "isfinite", "arena_peak",
+    # v0.3 primitives (no arena allocation)
+    "tensor_copy", "net2net_grow_mlp", "net2net_grow_swiglu",
+    "net2net_break_symmetry_mlp", "net2net_break_symmetry_swiglu",
+    "simd_available", "simd_enabled",
 }
 
 

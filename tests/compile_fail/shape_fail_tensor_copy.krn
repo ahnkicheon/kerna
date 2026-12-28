@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let dst: Tensor<f32, [4, 6]> = zeros();
+    let src: Tensor<f32, [4, 5]> = rand(1, 0.1);
+    tensor_copy(dst, src);
+    return 0;
+}

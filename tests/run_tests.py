@@ -7,6 +7,7 @@ Covers:
   3. finite-difference gradient verification (--verify-grad) on all ops + examples
   4. v0.2 primitives (swiglu/rope/engram/int8) + --print-mem-plan + arch_v2 example
   5. numerical parity against PyTorch (when TORCH_PYTHON / torch is available)
+  6. v0.3.0 SIMD/Net2Net checks: AVX2 vs scalar f32/INT8 parity + Net2Net invariance
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -47,13 +48,13 @@ def main():
     base_env["KERNA_THREADS"] = str(args.threads)
     results = {"cc": args.cc or base_env.get("KERNAC_CC", "auto"), "threads": args.threads,
                "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
-               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}}
+               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/5] general-purpose runtime test ==")
+        print("== [1/6] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -83,7 +84,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/5] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/6] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -98,6 +99,8 @@ def main():
             ("shape_fail_rope_odd.krn", "rope requires an even head dimension", 3),
             ("shape_fail_engram_gate.krn", "shape mismatch in engram_lookup", 5),
             ("shape_fail_q8.krn", "shape mismatch in int8_quant_eval", 4),
+            ("shape_fail_net2net.krn", "shape mismatch in net2net_grow_mlp", 6),
+            ("shape_fail_tensor_copy.krn", "shape mismatch in tensor_copy", 4),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -113,13 +116,15 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/5] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/6] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
             ("examples/mlp_train.krn", "MLP ReLU/AdamW example"),
             ("examples/transformer_block.krn", "Transformer block example"),
             ("examples/kerna_arch_v2.krn", "Kerna-Arch v2 (looped+SwiGLU+RoPE+Engram)"),
+            ("examples/rsi_early_exit.krn", "v0.3 RSI early-exit looped model (k=4)"),
+            ("examples/rsi_self_grow.krn", "v0.3 RSI Net2Net self-growth example (small+wide @grad)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -148,7 +153,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/5] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/6] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -285,7 +290,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/5] PyTorch numerical parity ==")
+        print("\n== [5/6] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -329,6 +334,74 @@ def main():
         if parity_skipped:
             print("SKIP: torch not available (set TORCH_PYTHON to a Python with torch)")
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
+
+        # 6) v0.3.0 SIMD/Net2Net checks
+        print("\n== [6/6] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        v3_src = ROOT / "tests" / "test_v3_ops.krn"
+        v3_bin = td / "test_v3_ops"
+        p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
+        v3_ok = False
+        v3_info = {}
+        if p.returncode != 0:
+            failures.append("v0.3 ops build")
+            print(p.stderr)
+        else:
+            def run_v3(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(v3_bin)], env=env)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_s, kv_scalar = run_v3({"KERNA_SIMD": "scalar"})
+            rc_a, kv_avx = run_v3({})
+            avx_available = kv_avx.get("SIMD_AVAILABLE") == "true"
+            checks = {}
+
+            def fv(kv, k):
+                return float(kv[k])
+
+            base_ok = (rc_s == 0 and rc_a == 0 and kv_scalar.get("SIMD_ENABLED") == "false"
+                       and kv_scalar.get("SIMD_AVAILABLE") == kv_avx.get("SIMD_AVAILABLE"))
+            checks["runs_ok"] = base_ok
+            if avx_available:
+                checks["avx_enabled"] = kv_avx.get("SIMD_ENABLED") == "true"
+            inv_keys = ["COPY_MAXDIFF", "MLP_GROW_MAXDIFF", "SWIGLU_GROW_MAXDIFF",
+                        "MLP_GROW_INVARIANT_ERR", "SWIGLU_GROW_INVARIANT_ERR"]
+            checks["copy_exact"] = abs(fv(kv_avx, "COPY_MAXDIFF")) < 1e-7
+            checks["mlp_grow_invariance"] = abs(fv(kv_avx, "MLP_GROW_MAXDIFF")) < 1e-5 and abs(fv(kv_avx, "MLP_GROW_INVARIANT_ERR")) < 1e-7
+            checks["swiglu_grow_invariance"] = abs(fv(kv_avx, "SWIGLU_GROW_MAXDIFF")) < 1e-5 and abs(fv(kv_avx, "SWIGLU_GROW_INVARIANT_ERR")) < 1e-7
+            checks["scalar_invariance"] = (abs(fv(kv_scalar, "MLP_GROW_MAXDIFF")) < 1e-5 and abs(fv(kv_scalar, "SWIGLU_GROW_MAXDIFF")) < 1e-5)
+
+            parity_keys = [k for k in kv_scalar if k.startswith(("MM", "Q8_"))]
+            max_f32_diff = 0.0
+            max_q8_diff = 0.0
+            for k in parity_keys:
+                a = float(kv_scalar[k]); b = float(kv_avx[k])
+                d = abs(a - b)
+                if k.startswith("Q8_"):
+                    max_q8_diff = max(max_q8_diff, d)
+                else:
+                    max_f32_diff = max(max_f32_diff, d)
+            checks["f32_parity_le_1e-4"] = max_f32_diff <= 1e-4
+            checks["int8_parity_near_exact"] = max_q8_diff <= 1e-5
+            v3_ok = all(checks.values())
+            v3_info = {"passed": v3_ok, "simd_available": avx_available, "checks": checks,
+                       "max_f32_abs_diff": max_f32_diff, "max_int8_abs_diff": max_q8_diff,
+                       "parity_keys": len(parity_keys), "scalar": kv_scalar, "avx": kv_avx}
+            results["v3"] = v3_info
+            bad = [k for k, v in checks.items() if not v]
+            print(f"{'PASS' if v3_ok else 'FAIL'}  test_v3_ops.krn: {sum(checks.values())}/{len(checks)} checks"
+                  f" (simd_available={avx_available}, f32 max|diff|={max_f32_diff:.3e}, int8 max|diff|={max_q8_diff:.3e})"
+                  + (f" failed={bad}" if bad else ""))
+            print(f"   Net2Net invariance: mlp={kv_avx.get('MLP_GROW_MAXDIFF')} swiglu={kv_avx.get('SWIGLU_GROW_MAXDIFF')} (tol 1e-5)")
+            if not v3_ok:
+                failures.append("v0.3 SIMD/Net2Net checks")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
         print("\n== SUMMARY ==")

@@ -25,6 +25,9 @@ tests/parity_mlp
 tests/verify_*
 harness/runs/*/model.bin
 harness/runs/*/microbench.bin
+harness/runs/*/verify.bin
+harness/runs/*/early_exit.bin
+harness/runs/*/*.bin
 harness/runs/*/build_error.txt
 
 # Local virtualenvs / toolchains / temp data

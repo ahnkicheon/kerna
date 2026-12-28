@@ -53,6 +53,10 @@ BUILTIN_NAMES = {
     # v0.2 primitives
     "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
     "tensor_set", "i2f", "max_abs", "tensor_finite", "isfinite", "arena_peak",
+    # v0.3 primitives (RSI: Net2Net growth, tensor copy, SIMD introspection)
+    "tensor_copy", "net2net_grow_mlp", "net2net_grow_swiglu",
+    "net2net_break_symmetry_mlp", "net2net_break_symmetry_swiglu",
+    "simd_available", "simd_enabled",
 }
 
 
@@ -897,6 +901,101 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return I64
+        # ---- v0.3 primitives ----
+        if name == "tensor_copy":
+            self.expect_args(expr, 2, name)
+            dst = self.infer_tensor_arg(args[0], "tensor_copy")
+            src = self.infer_tensor_arg(args[1], "tensor_copy")
+            if tuple(dst.shape) != tuple(src.shape):
+                self.error(f"shape mismatch in tensor_copy: {shape_str(dst.shape)} vs {shape_str(src.shape)} (must be identical)", expr)
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "net2net_grow_mlp":
+            self.expect_args(expr, 4, name)
+            w1s = self.infer_tensor_arg(args[0], "net2net_grow_mlp")
+            w2s = self.infer_tensor_arg(args[1], "net2net_grow_mlp")
+            w1d = self.infer_tensor_arg(args[2], "net2net_grow_mlp")
+            w2d = self.infer_tensor_arg(args[3], "net2net_grow_mlp")
+            for t in (w1s, w2s, w1d, w2d):
+                if len(t.shape) != 2:
+                    self.error(f"net2net_grow_mlp requires rank-2 tensors, got {t}", expr)
+            D, H = w1s.shape
+            exp = ((D, H), (H, D), (D, 2 * H), (2 * H, D))
+            got = (tuple(w1s.shape), tuple(w2s.shape), tuple(w1d.shape), tuple(w2d.shape))
+            if got != exp:
+                self.error(
+                    "shape mismatch in net2net_grow_mlp: expected w1 [D,H], w2 [H,D], w1_wide [D,2H], w2_wide [2H,D]; "
+                    f"got {shape_str(w1s.shape)}, {shape_str(w2s.shape)}, {shape_str(w1d.shape)}, {shape_str(w2d.shape)}",
+                    expr,
+                )
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "net2net_grow_swiglu":
+            self.expect_args(expr, 6, name)
+            wg = self.infer_tensor_arg(args[0], "net2net_grow_swiglu")
+            wu = self.infer_tensor_arg(args[1], "net2net_grow_swiglu")
+            w2 = self.infer_tensor_arg(args[2], "net2net_grow_swiglu")
+            wgd = self.infer_tensor_arg(args[3], "net2net_grow_swiglu")
+            wud = self.infer_tensor_arg(args[4], "net2net_grow_swiglu")
+            w2d = self.infer_tensor_arg(args[5], "net2net_grow_swiglu")
+            for t in (wg, wu, w2, wgd, wud, w2d):
+                if len(t.shape) != 2:
+                    self.error(f"net2net_grow_swiglu requires rank-2 tensors, got {t}", expr)
+            D, H = wg.shape
+            exp = tuple(tuple(x) for x in ((D, H), (D, H), (H, D), (D, 2 * H), (D, 2 * H), (2 * H, D)))
+            got = tuple(tuple(t.shape) for t in (wg, wu, w2, wgd, wud, w2d))
+            if got != exp:
+                self.error(
+                    "shape mismatch in net2net_grow_swiglu: expected wg/wu [D,H], w2 [H,D], wide wg/wu [D,2H], w2 [2H,D]; "
+                    f"got {shape_str(wg.shape)}, {shape_str(wu.shape)}, {shape_str(w2.shape)}, "
+                    f"{shape_str(wgd.shape)}, {shape_str(wud.shape)}, {shape_str(w2d.shape)}",
+                    expr,
+                )
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "net2net_break_symmetry_mlp":
+            self.expect_args(expr, 3, name)
+            w1w = self.infer_tensor_arg(args[0], "net2net_break_symmetry_mlp")
+            if len(w1w.shape) != 2 or w1w.shape[1] % 2 != 0:
+                self.error(f"net2net_break_symmetry_mlp requires a rank-2 wide weight with an even hidden width, got {w1w}", expr)
+            sc = self.infer_expr(args[1], expected=F32)
+            if not sc.is_float():
+                self.error(f"net2net_break_symmetry scale must be f32, got {sc}", args[1])
+            sd = self.infer_expr(args[2], expected=I32)
+            if sd != I32:
+                self.error(f"net2net_break_symmetry seed must be i32, got {sd}", args[2])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "net2net_break_symmetry_swiglu":
+            self.expect_args(expr, 4, name)
+            wgw = self.infer_tensor_arg(args[0], "net2net_break_symmetry_swiglu")
+            wuw = self.infer_tensor_arg(args[1], "net2net_break_symmetry_swiglu")
+            if tuple(wgw.shape) != tuple(wuw.shape) or len(wgw.shape) != 2 or wgw.shape[1] % 2 != 0:
+                self.error(f"net2net_break_symmetry_swiglu requires matching rank-2 wide wg/wu with an even hidden width, got {wgw} and {wuw}", expr)
+            sc = self.infer_expr(args[2], expected=F32)
+            if not sc.is_float():
+                self.error(f"net2net_break_symmetry scale must be f32, got {sc}", args[2])
+            sd = self.infer_expr(args[3], expected=I32)
+            if sd != I32:
+                self.error(f"net2net_break_symmetry seed must be i32, got {sd}", args[3])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name in ("simd_available", "simd_enabled"):
+            self.expect_args(expr, 0, name)
+            expr.type = BOOL
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return BOOL
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----
