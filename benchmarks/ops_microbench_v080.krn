@@ -1,0 +1,539 @@
+// Kerna v0.8.0 ops microbenchmark: same 8 op families x 4 row counts as v0.7.0
+// (sigmoid / silu / rmsnorm / swiglu, fwd isolated + @grad step), compiled
+// against the v0.7.0 runtime header (git commit 5c4d7d5) and the v0.8.0
+// working-tree runtime header by benchmarks/bench_ops_v080.py and run
+// interleaved. Headline: SWIGLU_STEP_S{64,128,256,512}_US (v0.8.0 row-blocked
+// parallel + AVX-512 SwiGLU backward); the other 7 families are unchanged-kernel
+// controls that should stay ~1.0x with identical SINK.
+//
+// Shapes: S rows x D=64 (S = 64,128,256,512); SwiGLU expands D=64 -> FF=128.
+//
+//   SIGMOID_S{S}_US     isolated sigmoid([S,64]) forward
+//   SILU_S{S}_US        isolated silu([S,64]) forward
+//   SILU_STEP_S{S}_US   silu loss step (silu fwd + static backward)
+//   SIGMOID_STEP_S{S}_US sigmoid loss step (sigmoid fwd + static backward)
+//   RMSNORM_S{S}_US     isolated rmsnorm([S,64]) forward
+//   RMSNORM_STEP_S{S}_US rmsnorm loss step (fwd + static backward)
+//   SWIGLU_FWD_S{S}_US  swiglu([S,64],[64,128],[64,128]) forward-only builtin
+//   SWIGLU_STEP_S{S}_US swiglu loss step (fwd + static backward)
+//
+// Timing is in-program CLOCK_MONOTONIC ms summed over REPS calls; the Python
+// driver converts to microseconds per call.
+//
+// Build: ./kernac build benchmarks/ops_microbench_v080.krn -o build/ops_microbench_v080
+// Run:   KERNA_THREADS=4 ./build/ops_microbench_v080
+
+// ------------------------------------------------------------------ S=64
+@grad(x)
+fn sig_loss_S64(x: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn silu_loss_S64(x: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rms_loss_S64(x: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn sw_loss_S64(x: Tensor<f32, [64, 64]>, wg: Tensor<f32, [64, 128]>,
+                wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [64, 128]>) -> Tensor<f32, [1]> {
+    let y = swiglu(x, wg, wu);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+// ------------------------------------------------------------------ S=128
+@grad(x)
+fn sig_loss_S128(x: Tensor<f32, [128, 64]>, tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn silu_loss_S128(x: Tensor<f32, [128, 64]>, tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rms_loss_S128(x: Tensor<f32, [128, 64]>, tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn sw_loss_S128(x: Tensor<f32, [128, 64]>, wg: Tensor<f32, [64, 128]>,
+                wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [128, 128]>) -> Tensor<f32, [1]> {
+    let y = swiglu(x, wg, wu);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+// ------------------------------------------------------------------ S=256
+@grad(x)
+fn sig_loss_S256(x: Tensor<f32, [256, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn silu_loss_S256(x: Tensor<f32, [256, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rms_loss_S256(x: Tensor<f32, [256, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn sw_loss_S256(x: Tensor<f32, [256, 64]>, wg: Tensor<f32, [64, 128]>,
+                wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [256, 128]>) -> Tensor<f32, [1]> {
+    let y = swiglu(x, wg, wu);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+// ------------------------------------------------------------------ S=512
+@grad(x)
+fn sig_loss_S512(x: Tensor<f32, [512, 64]>, tgt: Tensor<f32, [512, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn silu_loss_S512(x: Tensor<f32, [512, 64]>, tgt: Tensor<f32, [512, 64]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rms_loss_S512(x: Tensor<f32, [512, 64]>, tgt: Tensor<f32, [512, 64]>) -> Tensor<f32, [1]> {
+    let y = rmsnorm(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn sw_loss_S512(x: Tensor<f32, [512, 64]>, wg: Tensor<f32, [64, 128]>,
+                wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [512, 128]>) -> Tensor<f32, [1]> {
+    let y = swiglu(x, wg, wu);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    let mut sink: f32 = 0.0;
+    let mut t: f64 = 0.0;
+    // ================= S=64 =================
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..4000 {
+            let y = sigmoid(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_S64_US=", t * 1000.0 / 4000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..4000 {
+            let y = silu(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_S64_US=", t * 1000.0 / 4000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [64, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..400 {
+            let g = sig_loss_S64_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_STEP_S64_US=", t * 1000.0 / 400.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [64, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..400 {
+            let g = silu_loss_S64_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_STEP_S64_US=", t * 1000.0 / 400.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 1.5);
+        let t0 = now_ms();
+        for rr in 0..4000 {
+            let y = rmsnorm(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_S64_US=", t * 1000.0 / 4000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 1.5);
+        let tgt: Tensor<f32, [64, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..400 {
+            let g = rms_loss_S64_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_STEP_S64_US=", t * 1000.0 / 400.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let t0 = now_ms();
+        for rr in 0..400 {
+            let y = swiglu(x, wg, wu);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_FWD_S64_US=", t * 1000.0 / 400.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let tgt: Tensor<f32, [64, 128]> = rand(2005, 0.5);
+        let t0 = now_ms();
+        for rr in 0..200 {
+            let g = sw_loss_S64_grad(x, wg, wu, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_STEP_S64_US=", t * 1000.0 / 200.0);
+
+    // ================= S=128 =================
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..2000 {
+            let y = sigmoid(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_S128_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..2000 {
+            let y = silu(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_S128_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [128, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..200 {
+            let g = sig_loss_S128_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_STEP_S128_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [128, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..200 {
+            let g = silu_loss_S128_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_STEP_S128_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 1.5);
+        let t0 = now_ms();
+        for rr in 0..2000 {
+            let y = rmsnorm(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_S128_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 1.5);
+        let tgt: Tensor<f32, [128, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..200 {
+            let g = rms_loss_S128_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_STEP_S128_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let t0 = now_ms();
+        for rr in 0..200 {
+            let y = swiglu(x, wg, wu);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_FWD_S128_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let tgt: Tensor<f32, [128, 128]> = rand(2005, 0.5);
+        let t0 = now_ms();
+        for rr in 0..100 {
+            let g = sw_loss_S128_grad(x, wg, wu, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_STEP_S128_US=", t * 1000.0 / 100.0);
+
+    // ================= S=256 =================
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..1000 {
+            let y = sigmoid(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_S256_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..1000 {
+            let y = silu(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_S256_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [256, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..100 {
+            let g = sig_loss_S256_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_STEP_S256_US=", t * 1000.0 / 100.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [256, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..100 {
+            let g = silu_loss_S256_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_STEP_S256_US=", t * 1000.0 / 100.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 1.5);
+        let t0 = now_ms();
+        for rr in 0..1000 {
+            let y = rmsnorm(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_S256_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 1.5);
+        let tgt: Tensor<f32, [256, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..100 {
+            let g = rms_loss_S256_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_STEP_S256_US=", t * 1000.0 / 100.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let t0 = now_ms();
+        for rr in 0..100 {
+            let y = swiglu(x, wg, wu);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_FWD_S256_US=", t * 1000.0 / 100.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let tgt: Tensor<f32, [256, 128]> = rand(2005, 0.5);
+        let t0 = now_ms();
+        for rr in 0..50 {
+            let g = sw_loss_S256_grad(x, wg, wu, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_STEP_S256_US=", t * 1000.0 / 50.0);
+
+    // ================= S=512 =================
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..500 {
+            let y = sigmoid(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_S512_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 2.0);
+        let t0 = now_ms();
+        for rr in 0..500 {
+            let y = silu(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_S512_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [512, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..50 {
+            let g = sig_loss_S512_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SIGMOID_STEP_S512_US=", t * 1000.0 / 50.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 2.0);
+        let tgt: Tensor<f32, [512, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..50 {
+            let g = silu_loss_S512_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SILU_STEP_S512_US=", t * 1000.0 / 50.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 1.5);
+        let t0 = now_ms();
+        for rr in 0..500 {
+            let y = rmsnorm(x);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_S512_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 1.5);
+        let tgt: Tensor<f32, [512, 64]> = rand(2002, 0.5);
+        let t0 = now_ms();
+        for rr in 0..50 {
+            let g = rms_loss_S512_grad(x, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("RMSNORM_STEP_S512_US=", t * 1000.0 / 50.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let t0 = now_ms();
+        for rr in 0..50 {
+            let y = swiglu(x, wg, wu);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_FWD_S512_US=", t * 1000.0 / 50.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(2001, 0.4);
+        let wg: Tensor<f32, [64, 128]> = rand(2003, 0.15);
+        let wu: Tensor<f32, [64, 128]> = rand(2004, 0.15);
+        let tgt: Tensor<f32, [512, 128]> = rand(2005, 0.5);
+        let t0 = now_ms();
+        for rr in 0..25 {
+            let g = sw_loss_S512_grad(x, wg, wu, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("SWIGLU_STEP_S512_US=", t * 1000.0 / 25.0);
+
+    println("SINK=", sink);
+    return 0;
+}

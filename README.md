@@ -19,6 +19,26 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v0.8.0 (Phase 8)** parallelizes the last serial hotspot: **row-blocked
+> parallel + AVX-512 `kerna_grad_swiglu`** (per-thread `[K,N]` `dW` partial
+> panels, `rg=8` row groups reusing `Wg/Wu` and partial-panel loads, spin-then-
+> sleep barrier + parallel reduce; parity scalar-vs-SIMD **2.13e-07**,
+> 1T-vs-4T **2.24e-07**, `KERNA_NO_PTHREAD` **2.24e-07** over 62 keys), and
+> fixes a latent **StoreLoad lost-wakeup race** in the spin-then-sleep pool and
+> barriers (traced to a real intermittent 4-thread hang; 40/40 clean runs after).
+> Measured against the v0.7.0 runtime from git `5c4d7d5` (7 interleaved trials):
+> **SWIGLU_STEP 2.31× / 2.45× / 3.15× / 3.03×** at S=64/128/256/512 (the 7
+> unchanged-kernel control families 0.98–1.02×), end-to-end
+> `examples/kerna_arch_v8_attn4.krn` 0.3163 → **0.2949 ms/step (1.073×)**; a
+> **real T=64/128/256/512 `ATTN4` vs `GDN_3to1` crossover** (`ms/step` ratio
+> GDN/ATTN4 **1.061× / 0.959× / 0.894× / 0.778×** → crossover at **T=128**,
+> `infer_us` 1.031× / 0.957× / 0.639× / 0.815×, `arena_peak()` 4.50 / 8.32 /
+> 18.32 / 47.77 MB vs 3.93 / 6.59 / 12.49 / 26.64 MB, analytic KV
+> −65.6 / −70.3 / −72.7 / −73.8%); and promotes the ablation winner `ATTN4`
+> (100.0% acc / 0.0004 CE) as `examples/kerna_arch_v8_attn4.krn`; **11/11 test
+> sections PASS**. See
+> [v0.8.0 results](#v080--phase-8-row-blocked-parallel--avx-512-swiglu-backward-storeload-fence-fix-real-long-context-crossover--attn4-example-cpu-s0-tiny).
+>
 > **v0.7.0 (Phase 7)** wires the v0.6.0 fast-exp into the rest of the model and
 > closes the compute-match gap: new differentiable **`sigmoid(x)` / `silu(x)`**
 > builtins and **AVX-512 RMSNorm (fwd+bwd) + AVX-512 SwiGLU (fwd+bwd)** all reuse
@@ -223,6 +243,13 @@ python3 harness/arch_v5.py --seeds 101,202,303,404,505 --steps 1200 --threads 4 
 KERNAC_CC=/path/to/zig python3 benchmarks/bench_ops_v070.py --threads 4 --trials 7
 python3 harness/arch_v6.py --seeds 101,202,303,404,505 --steps 1200 --lat-steps 200 --threads 4  # GDN_3to1 vs ATTN4 -> ledger
 
+# 6h) v0.8.0: parallel SwiGLU backward, StoreLoad fence fix, v0.7 vs v0.8 bench, T=64..512 crossover
+./kernac verify-grad tests/grad_ops_v8.krn -o build/grad_ops_v8_verify --threads 4
+KERNAC_CC=/path/to/zig python3 benchmarks/bench_ops_v080.py --threads 4 --trials 7
+KERNAC_CC=/path/to/zig python3 harness/bench_longctx_v080.py --tlens 64,128,256,512 --trials 3 --threads 4
+./kernac check examples/kerna_arch_v8_attn4.krn --print-mem-plan
+./kernac build examples/kerna_arch_v8_attn4.krn -o build/kerna_arch_v8_attn4 && KERNA_THREADS=4 ./build/kerna_arch_v8_attn4
+
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
 nvcc -O2 -arch=native build/kerna_block.cu -o build/kerna_cuda_selftest
@@ -317,6 +344,21 @@ v0.7.0 numeric path: eval acc **94.53%**, CE **0.1318**);
 **0.357 ms/step**, **90.6 µs/seq** inference, `WATCHDOG_BAD=0`, KV saved
 37.5% / 73.8%).
 
+**v0.8.0 suite summary (`ALL_TESTS_PASSED`):** all **11/11** sections PASS —
+everything in v0.7.0 unchanged, plus new **`test_v8_ops.krn` 7/7** (62 parity
+keys: scalar vs AVX-512, **1-thread vs 4-thread**, and a `-DKERNA_NO_PTHREAD`
+build of the same emitted C — max normalized diff **2.134e-07** scalar-vs-SIMD,
+**2.242e-07** 1T-vs-4T, **2.242e-07** NO_PTHREAD, all values finite), new
+`tests/grad_ops_v8.krn` **4 `@grad` functions** max **2.488e-08** (parallel
+threshold shapes `[64,64]×[64,128]`, `[128,64]×[64,40]` N=40 tail,
+`[71,64]×[64,128]` uneven 71-row split, two-call accumulation), and the new
+`examples/kerna_arch_v8_attn4.krn` (verify-grad **4.608e-06**; runtime eval
+acc **100.0%**, CE **0.000402**, `WATCHDOG_BAD=0`, 1200 steps,
+`arena_peak()` **2,147,712 B == static plan**, KV full4 T=512 = 1,048,576 B).
+Gradient verification now covers **14 fixtures / 42 `@grad` functions**.
+(`examples/kerna_arch_v5_gdn.krn` under v0.8.0: eval acc 100%, CE 0.000556,
+0.334 ms/step, 91.7 µs/seq.)
+
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
 5 fixtures / 15 `@grad` functions.)
@@ -368,7 +410,7 @@ branch-ok
 All eighteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
 with exact file:line:col locations.
 
-### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (12 fixtures / 37 @grad functions)
+### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (14 fixtures / 42 @grad functions)
 
 | Fixture | `@grad` functions | Max absolute finite-difference error |
 |---|---:|---:|
@@ -383,6 +425,8 @@ with exact file:line:col locations.
 | `tests/grad_ops_v5.krn` (v0.5: `gdn_scan` ×3 incl. AVX-512 dh=16 + `gram_cos_loss` + chained gdn→gram) | 5 | **2.541e-04** |
 | `tests/grad_ops_v6.krn` (v0.6: cached RoPE fwd/bwd, AVX-512 fast-exp softmax, full attention block) | 4 | **6.066e-07** |
 | `examples/kerna_arch_v5_gdn.krn` (v0.5 3:1 GDN:attention hybrid, 47 params, 1120 samples) | 1 | **2.013e-05** |
+| `tests/grad_ops_v8.krn` (v0.8 parallel SwiGLU backward: par64, tail40, odd71, accum2) | 4 | **2.488e-08** |
+| `examples/kerna_arch_v8_attn4.krn` (v0.8 ATTN4 champion: 4 distinct full RoPE attn layers, 41 params, 976 samples) | 1 | **4.608e-06** |
 | `benchmarks/mlp_b64.krn` | 1 | 4.032e-07 |
 | `benchmarks/block_b32_d256.krn` | 1 | 1.216e-06 |
 
@@ -516,6 +560,28 @@ forward-only (`N=128`, `N=40` tail) and the static-autodiff gradients of
 | `rmsnorm` unit-RMS check | `sum(rmsnorm(x)²)` = 4096 ± 16 (`[64,64]`) and 592 ± 8 (`[16,37]`) |
 | `KERNA_NO_PTHREAD` build of the same emitted C (`-DKERNA_NO_PTHREAD`, no `-pthread`) | 87 keys, max abs diff **0.0** (bit-identical), `SIMD_LEVEL=512` |
 | `--verify-grad` on `tests/grad_ops_v7.krn` (8 `@grad` functions) | PASS, max abs err **3.171e-05** (rmsnorm), sigmoid 6.37e-06, silu 7.80e-07, swiglu 128 1.93e-07, swiglu tail40 1.52e-07, swiglu→rmsnorm→silu chain 1.98e-07 |
+
+### 9. v0.8.0 parity (`tests/test_v8_ops.krn`, `tests/grad_ops_v8.krn`) + `arch_v8_attn4` example — PASS
+
+`tests/test_v8_ops.krn` is built once and run four ways: `KERNA_SIMD=scalar`
+(4 threads), default AVX-512 (4 threads), default AVX-512 with
+`KERNA_THREADS=1`, and a `-DKERNA_NO_PTHREAD` build of the same emitted C.
+62 parity keys cover the parallel SwiGLU backward shapes and a serial control:
+`par128` `[64,64]×[64,128]` (M·K·N=524,288 → 4 threads, 16 rows/thread),
+`tail40` `[128,64]×[64,40]` (N=40: 2 AVX blocks + 8 scalar lanes), `odd71`
+`[71,64]×[64,128]` (18/18/18/17 uneven split, partial last row group),
+`accum2` (same `wg/wu/x` used by two swiglu ops → two kernel calls accumulate
+into the same adjoint slab), `small` `[8,32]×[32,40]` (serial `rg` path).
+
+| Check | Result |
+|---|---|
+| `test_v8_ops.krn` scalar vs AVX-512 (4T, 62 keys, normalized diff tol 1e-5) | max normalized diff **2.134e-07** (`ACCUM2_RATIO_DWG`), all values finite, `SIMD_LEVEL` 0 vs 512 |
+| same binary **1-thread vs 4-thread** (62 keys) | max normalized diff **2.242e-07** (`ACCUM2_RATIO_DWU`) |
+| `KERNA_NO_PTHREAD` build vs default (62 keys) | max abs diff **2.242e-07**, `SIMD_LEVEL=512` |
+| `--verify-grad` on `tests/grad_ops_v8.krn` (4 `@grad` functions, 72 samples each) | PASS, max abs err **2.488e-08**; par64 2.285e-08, tail40 1.025e-08, odd71 2.488e-08, accum2 1.830e-08 |
+| `--verify-grad` on `examples/kerna_arch_v8_attn4.krn` (41 params, 976 samples) | PASS, max abs err **4.608e-06** |
+| `examples/kerna_arch_v8_attn4.krn` runtime | eval acc **100.0%**, CE **0.000402**, `WATCHDOG_BAD=0`, 1200 steps, `arena_peak()` **2,147,712 B == static plan 2,147,712 B**, KV full4 T=512 = 1,048,576 B |
+| stress: T=256 4-thread model after the StoreLoad fence fix | **40/40** runs clean (intermittent all-sleep hang reproduced before the fix, traced to `MAIN dispatch seq=2602 sleepers=0` after `W2 condwait seen=2601`) |
 
 ---
 
@@ -1087,6 +1153,151 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 - `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
   record's config carries `engram_heads: 2` and the runner exported
   `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
+## v0.8.0 — Phase 8: row-blocked parallel + AVX-512 SwiGLU backward, StoreLoad fence fix, real long-context crossover & ATTN4 example (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI, zig
+0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
+[`benchmarks/ops_results_v080.json`](benchmarks/ops_results_v080.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v0_8_0_ops_microbench`,
+`v0_8_0_longctx_crossover`),
+[`harness/longctx_v080_results.json`](harness/longctx_v080_results.json).
+
+### Runtime changes (v0.8.0)
+
+| Change | What it does | Verified |
+|---|---|---|
+| **Row-blocked parallel + AVX-512 `kerna_grad_swiglu`** | M rows split across pool threads (`kerna_split_range`); each thread walks its rows in groups of `rg=8` (`rg*N <= 4096`) with private `dg/du` `[rg,N]` buffers; stage B `dx` keeps 8 fixed zmm accumulators so each `Wg/Wu` 16-wide block is loaded once per group; stage C loads/stores each thread-private `dWg/dWu` partial-panel block once per group (first row stores as init); per-thread `[K,N]` partial panels (no shared writes), then a one-shot spin-then-sleep barrier and a parallel reduce over disjoint flat slices add the partials into `dWg/dWu`. Parallel path when `M*K*N >= 200,000` (`KERNA_V8_GRAD_MIN_WORK`); `nth == 1` (`nth=1`, small shapes, `KERNA_NO_PTHREAD`) accumulates directly with the same `rg` blocking and is **bit-identical** to v0.7.0. Scalar tails kept for `N % 16 != 0`; `KERNA_SIMD=scalar` uses the same blocking with scalar loops | `test_v8_ops.krn` 62 keys: scalar vs AVX-512 **2.134e-07**, **1-thread vs 4-thread 2.242e-07**, NO_PTHREAD **2.242e-07** (tol 1e-5); `--verify-grad` `grad_ops_v8.krn` par64 **2.285e-08**, tail40 **1.025e-08**, odd71 **2.488e-08**, accum2 **1.830e-08**; independent double-precision C reference max rel err **1.85e-07** (4T) / 5.96e-07 (1T); deterministic over 20× repeats |
+| **Pool / barrier StoreLoad (Dekker) fence fix** | The spin-then-sleep pool and both spin-then-sleep barriers (`kerna_gemm512_barrier`, new `kerna_swiglu_grad_barrier`) publish `seq`/`ready` with a release store and then check `sleepers`. x86 TSO may reorder that later load ahead of the store becoming visible: a worker can increment `sleepers` yet still read the old `seq` and go to `cond_wait`, while the main thread saw `sleepers == 0` and skipped the broadcast — every thread asleep forever. Added `__atomic_thread_fence(__ATOMIC_SEQ_CST)` after the publish store and made the `sleepers` increment `__ATOMIC_SEQ_CST` | Traced a real intermittent hang on the T=256 4-thread model (all 4 threads in `futex_wait_queue`; `MAIN dispatch seq=2602 sleepers=0` right after `W2 condwait seen=2601`); after the fix **40/40** clean 4-thread runs (and the full 11-step suite, 7-trial ops bench and 24-run crossover all complete) |
+| **NEW official example `examples/kerna_arch_v8_attn4.krn`** | Promotes the v0.7.0 compute-matched ablation winner **`ATTN4`** (4 distinct full RoPE attention layers, single head D=64, qk^T/8; Engram 1024×16 prelude; SwiGLU FF=128; LayerScale(0.1); 166,416 dense params + 16,384 table; 8,355,840 train MACs/step at T=16; seed-101 init/train streams, 1200 AdamW steps on `mix_induction` T=16) | build + run: `EVAL_ACC=1` (100.0%), `EVAL_CE=0.000402`, `WATCHDOG_BAD=0`, `STEPS_DONE=1200`; `--verify-grad` **4.608e-06** (976 samples); `--print-mem-plan` peak **2,147,712 B == `arena_peak()`**; KV full4 T=512 = 1,048,576 B |
+| **NEW real long-context crossover bench `harness/bench_longctx_v080.py`** | Generates T-generic copies of `ATTN4` and `GDN_3to1` (same seed 101, D=64, 4 distinct layers) for T=64/128/256/512; runs 5 warmup + 200 measured fwd+bwd+AdamW steps and 200 forward-only inference reps per binary; both arms interleaved (order rotated) × 3 trials; reports `ms/step`, `infer_us`, `arena_peak()`, MACs and analytic KV bytes | 24 runs complete, `WATCHDOG_BAD=0`, `LAT_STEPS_DONE=200`; results in `harness/longctx_v080_results.json` (summary embedded in `benchmarks/results.json` as `v0_8_0_longctx_crossover`) |
+
+### v0.7.0 runtime vs v0.8.0 runtime — interleaved ops microbench (S = 64 … 512)
+
+Method: the identical microbenchmark source (`benchmarks/ops_microbench_v080.krn`,
+same 8 families as v0.7.0) is compiled twice with identical flags — **v0.7.0
+runtime** = `runtime/kerna.h` from git commit `5c4d7d5`, **v0.8.0 runtime** =
+current header — and the two binaries run **interleaved** (round-robin, order
+rotated per trial) for 7 trials; headline = min µs/call, medians in the JSON.
+Host load `loadavg 1min = 1.25 → 1.21` (per-trial values recorded). `SINK`
+checksum identical across v0.7.0, v0.8.0 and v0.8.0-scalar (`−9114.87109`, abs
+diff 0.0). The other 7 families are unchanged-kernel controls.
+
+**min µs/call (v0.7.0 → v0.8.0, speedup) — headline `SWIGLU_STEP`:**
+
+| S | v0.7.0 min / median | v0.8.0 min / median | Speedup |
+|---:|---:|---:|---:|
+| 64 | 78.98 / 81.09 | **34.20 / 44.21** | **2.31×** |
+| 128 | 155.19 / 159.30 | **63.32 / 75.15** | **2.45×** |
+| 256 | 303.66 / 318.02 | **96.54 / 134.88** | **3.15×** |
+| 512 | 581.20 / 612.67 | **191.98 / 239.08** | **3.03×** |
+
+**Control families (unchanged kernels; min µs/call v0.8.0 / ratio range over S=64..512):**
+SIGMOID 0.67 / 1.33 / 2.67 / 5.32 (1.00–1.01×), SILU 0.72 / 1.43 / 2.85 / 5.71
+(1.00×), SIGMOID_STEP 2.16 / 4.36 / 8.82 / 16.82 (0.99–1.01×), SILU_STEP 2.26 /
+4.63 / 9.33 / 17.70 (1.00–1.01×), RMSNORM 0.26 / 0.55 / 1.05 / 2.07 (1.00–1.01×),
+RMSNORM_STEP 1.47 / 3.01 / 6.09 / 11.19 (0.98–1.01×), SWIGLU_FWD 23.31 / 46.82 /
+24.13 / 48.13 (0.99–1.02×) — i.e. no regression outside the changed backward.
+
+**Honest notes on the v0.8.0 table:**
+
+- **SWIGLU_STEP 2.31–3.15×** is the whole `@grad` swiglu step (two forward
+  packed-B GEMMs + elementwise + mse + `kerna_grad_swiglu`). In an isolated
+  probe the serial v0.7.0 `kerna_grad_swiglu` cost 59 / 120 / 245 / 491 µs at
+  S=64..512 (~55–81% of the step); v0.8.0's kernel measured ~40 → 25 µs (4T
+  tight loop) at S=64 and ~330 µs (1T) → ~135 µs (4T) at S=512, so the
+  forward GEMMs are now the larger share at large S.
+- **Parallel scaling is bounded by the host, not the kernel**: the authoring
+  container's 4 vCPUs give perfect 4.0× scaling on pure register FMA, but a
+  private-buffer L1/L2 bandwidth probe slows each thread ~1.8× once ≥2 threads
+  stream memory, and the 4-thread backward kernel measures only ~2.3× wall over
+  1 thread (330 → ~140 µs at S=512; 41 → ~18–26 µs at S=64, noisy under host load).
+  The `min` over 7 interleaved trials filters spikes; medians are 25–40% higher.
+- **Threshold**: `M*K*N >= 200,000` → S≥64 is parallel, S=32 is borderline
+  (neutral in probes), the arch example's T=16 shape `[16,64]×[64,128]`
+  (131,072) and all v0.7 test shapes stay on the single-thread `rg` path.
+- **`@grad` shape**: the microbench `sw_loss_S{S}_grad` allocates fresh adjoint
+  slabs per call; production training (`examples/*.krn`) accumulates into the
+  same `dWg/dWu` across blocks/steps, which `test_v8_ops.krn` `accum2` covers.
+
+### End-to-end: `examples/kerna_arch_v8_attn4.krn` (1200 AdamW steps, `mix_induction` T=16)
+
+The identical example source is compiled against the v0.7.0 (commit `5c4d7d5`)
+and v0.8.0 headers and run interleaved for 7 trials (loadavg 1.25 → 1.21):
+
+| Metric | v0.7.0 (min / median) | v0.8.0 (min / median) | Ratio |
+|---|---:|---:|---:|
+| **MS_PER_STEP** (train step, 1200 steps) | 0.3163 / 0.3169 | **0.2949 / 0.2971** | **1.073×** |
+| TRAIN_MS (total) | 379.51 / 380.25 | **353.83 / 356.57** | 1.073× |
+| F32_INFER_US (forward-only, 200 reps) | 83.88 / 84.25 | 85.24 / 85.42 | 0.984× (unchanged kernel, noise) |
+| EVAL_CE (seed-101 trajectory) | 0.000402 | 0.000402 | identical |
+| EVAL_ACC | 100.0% | 100.0% | identical |
+| SINK | 1729.66 | 1729.66 | identical |
+
+At T=16 the SwiGLU backward rows are M=16 → below the parallel threshold, so
+this 7.3% gain is purely the `rg=8` blocking (4 weight/panel load passes instead
+of 16) on the single-thread path; because that path keeps row-order accumulation
+with the same FMA forms, the 1200-step trajectory is **bit-identical** to v0.7.0
+(CE/ACC/SINK identical). The parallel path is what the `SWIGLU_STEP` microbench
+and the T≥64 crossover runs below exercise.
+
+### Real long-context crossover: `ATTN4` vs `GDN_3to1` at T = 64, 128, 256, 512
+
+`harness/bench_longctx_v080.py` (seed 101; same architectures/params as
+`harness/arch_v6.py`; T-generic random-token training loop; 5 warmup + 200
+measured fwd+bwd+AdamW steps, then 200 forward-only inference reps; bins
+interleaved per T, order rotated, 3 trials; headline = min over trials; host
+loadavg 1.5–1.9 during the window; `WATCHDOG_BAD=0` all runs):
+
+| T | arm | ms/step (min) | infer µs (min) | arena_peak B | KV/state B | KV saved | MACs/step (train) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 64 | **`ATTN4`** | **1.121** | **282.5** | 4,498,176 | 131,072 | 0% | 38,141,952 |
+| 64 | `GDN_3to1` | 1.189 | 291.1 | 3,932,928 | 45,056 | **−65.6%** | 35,487,744 |
+| 128 | **`ATTN4`** | 2.464 | 605.2 | 8,320,256 | 262,144 | 0% | 88,866,816 |
+| 128 | `GDN_3to1` | **2.362** | **579.4** | 6,587,648 | 77,824 | **−70.3%** | 74,121,216 |
+| 256 | `ATTN4` | 4.195 | 1030.9 | 18,323,712 | 524,288 | 0% | 228,065,280 |
+| 256 | **`GDN_3to1`** | **3.749** | **658.8** | 12,486,912 | 143,360 | **−72.7%** | 160,825,344 |
+| 512 | `ATTN4` | 8.515 | 1750.4 | 47,767,808 | 1,048,576 | 0% | 657,457,152 |
+| 512 | **`GDN_3to1`** | **6.628** | **1426.9** | 26,644,736 | 274,432 | **−73.8%** | 371,982,336 |
+
+**Ratios `GDN_3to1 / ATTN4` (min):**
+
+| T | ms/step | infer µs | arena_peak | KV saved |
+|---:|---:|---:|---:|---:|
+| 64 | 1.061× (ATTN4 faster) | 1.031× | 0.874× | 65.6% |
+| 128 | **0.959× (GDN faster)** | **0.957×** | 0.792× | 70.3% |
+| 256 | **0.894×** | **0.639×** | 0.681× | 72.7% |
+| 512 | **0.778×** | **0.815×** | 0.558× | 73.8% |
+
+- **Crossover is at T=128** for both `ms/step` and `infer_us`: `GDN_3to1` loses
+  by ~6% at T=64, then wins 4% (T=128), 11% / 36% (T=256), 22% / 19% (T=512).
+- `arena_peak()` (real `arena_peak()` after the run) drops 13% at T=64 to 44%
+  at T=512: 47.8 MB → 26.6 MB at T=512 (full-attention activation slabs scale
+  with T², GDN state is constant).
+- Kv/state bytes are the analytic f32 per-sequence numbers (`attn_kv_bytes_per_layer = 2·T·D·4`,
+  `gdn_state_bytes = 3·H·dh·dh·4 = 12,288 B`): the analytic saving at T=16 is
+  37.5%, at T=64/128/256/512 it is 65.6% / 70.3% / 72.7% / 73.8% (v0.7.0 had
+  only measured T=64/T=128 latency; T=256/T=512 were analytic-only before).
+- These latency fixtures are single-seed random-token batches and the shared
+  host was loaded (loadavg 1.2–1.9, per-trial variance ~5–15%); treat the
+  ratios as indicative and read the per-trial raw data in
+  `harness/longctx_v080_results.json`. At T=16 the v0.7.0 5-seed training
+  numbers remain the accuracy reference (`ATTN4` 100.0% / 0.0006 CE vs
+  `GDN_3to1` 94.8% / 0.1678 CE → REJECT on CE/acc).
+- **MACs flip too**: `train_macs_per_step` `GDN_3to1 / ATTN4` is 1.026× at
+  T=16 (the compute-matched point) but **0.930× / 0.834× / 0.705× / 0.566×**
+  at T=64/128/256/512 — full attention's `2·T²·D` terms overtake the GDN scan
+  quickly. So at long context `GDN_3to1` is both cheaper per step and smaller
+  in memory; at T=16 it is neither (the v0.7.0 5-seed ablation REJECT).
+- Cross-window note: at T=64 both arms are ~10% faster per step than the
+  v0.7.0 latency runs (`LAT64_ATTN4` 1.253 → 1.121, `LAT64_GDN_3to1` 1.321 →
+  1.189 ms/step), consistent with the M=64 SwiGLU backward now taking the
+  parallel path in all 4 blocks (infer unchanged: forward-only kernel
+  identical). Absolute numbers across windows differ with host load; the
+  table's ratios are within-window (same process, interleaved).
 
 ---
 
@@ -1681,6 +1892,8 @@ kerna/
                              SwiGLU + multi-exit supervision + early exit on mix_induction task
     kern_arch_v5_gdn.krn     v0.5 3:1 GDN:full-attention hybrid: 3x fused gdn_scan + 1x RoPE attn
                              + Engram + LayerScale(0.1) + SwiGLU, 47 params, KV-savings printout
+    kern_arch_v8_attn4.krn   v0.8 ATTN4 champion: 4 distinct full RoPE attention layers (D=64, single head,
+                             qk^T/8) + Engram + LayerScale(0.1) + SwiGLU FF=128, 41 params, 100% acc / 0.0004 CE
   tests/
     run_tests.py             runs all checks below
     test_general.krn         general-purpose runtime output test
@@ -1696,6 +1909,8 @@ kerna/
     grad_ops_v6.krn          v0.6 cached-RoPE / fast-exp softmax / attention-block gradient verification
     test_v7_ops.krn          v0.7 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity (+ extreme inputs, tails, D=512)
     grad_ops_v7.krn          v0.7 sigmoid/silu/rmsnorm/swiglu gradient verification (incl. D=37/N=40 tails and chain)
+    test_v8_ops.krn          v0.8 parallel row-blocked SwiGLU backward parity: scalar vs AVX-512, 1T vs 4T, NO_PTHREAD
+    grad_ops_v8.krn          v0.8 parallel SwiGLU backward gradient verification (par64/tail40/odd71/accum2)
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
@@ -1708,6 +1923,9 @@ kerna/
     arch_v5.py               v0.6 5-seed paired ablation: V5_gdn (3:1 GDN hybrid) vs V4_loop4_LS -> ledger
     arch_v6.py               v0.7 compute-matched 5-seed paired ablation: GDN_3to1 vs ATTN4 (D=64, 4 distinct layers)
                              + T=64/T=128 latency runs + analytic KV bytes -> ledger
+    bench_longctx_v080.py    v0.8 real T=64/128/256/512 crossover bench for ATTN4 vs GDN_3to1 (ms/step, infer_us,
+                             arena_peak, KV bytes; interleaved trials) -> longctx_v080_results.json
+    longctx_v080_results.json v0.8 real long-context crossover raw results (24 runs, per-trial kv + latency summary)
     rsi_loop_v4.py           v0.4 RSI gens 4-6: >1 sigma screen -> automatic 5-seed confirmation -> ledger
     hypotheses/H-0001..5.yaml pre-registered claims, gates, falsification conditions
     ledger.jsonl ledger.md   append-only verdict ledger (A0-A4 + gen 1-3 + v0.4 arch + gen 4-6 records)
@@ -1716,6 +1934,7 @@ kerna/
     arch_v4_results.json     v0.4 champion ablation raw results (paired deltas, EE sweeps)
     arch_v5_results.json     v0.6 V5_gdn vs V4_loop4_LS 5-seed paired ablation (verdict TIE, KV accounting)
     arch_v6_results.json     v0.7 compute-matched GDN_3to1 vs ATTN4 ablation (verdict REJECT, latency, KV bytes)
+    runs/V8LONG_T<T>_<arm>_s101/  v0.8 long-context crossover runs (model.krn, meta.json, metrics.json, stdout)
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
@@ -1733,6 +1952,9 @@ kerna/
     ops_results_v070.json    v0.7.0 v0.6.0-vs-v0.7.0 interleaved ops microbench + arch_v5_gdn end-to-end raw (7 trials)
     ops_microbench_v070.krn  v0.7.0 microbench source (sigmoid/silu/rmsnorm/swiglu fwd + @grad step, S=64..512)
     bench_ops_v070.py        v0.7.0 bench driver (v0.6.0 runtime from git + compat shim vs v0.7.0, interleaved)
+    ops_results_v080.json    v0.8.0 v0.7.0-vs-v0.8.0 interleaved ops microbench + arch_v8_attn4 end-to-end raw (7 trials)
+    ops_microbench_v080.krn  v0.8.0 microbench source (same 8 families as v0.7.0; headline SWIGLU_STEP)
+    bench_ops_v080.py        v0.8.0 bench driver (v0.7.0 runtime from git commit 5c4d7d5 vs v0.8.0, interleaved)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
     gemm_microbench_v040.krn v0.4.0 extended microbench source (f32 + W8A8 + raw INT8 + cold pack)
@@ -1750,7 +1972,7 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
-- **Not production-ready:** v0.7.0 is a compact research/experimental language. It
+- **Not production-ready:** v0.8.0 is a compact research/experimental language. It
   lacks generics, modules, traits, closures, dynamic arrays, first-class strings,
   file I/O, packaging, IDE tooling, and many tensor ops (conv, embedding, >2-D, etc.).
 - **`@grad` is straight-line SSA only:** no differentiable control flow, loops, or
@@ -1780,6 +2002,26 @@ kerna/
   the cosine-Gram term (no Procrustes term) and is single-threaded. (v0.6.0
   replaces the scalar `gdn_scan` backward at `dh=16` with an AVX-512 path and
   caches/vectorizes `rope` + vectorizes `softmax` with a fast `expf`.)
+- **v0.8.0 wins and losses:** SWIGLU_STEP 2.31–3.15× (S=64..512) is against the
+  v0.7.0 runtime header from git (`5c4d7d5`) in one interleaved 7-trial window
+  (loadavg 1.25 → 1.21); the 7 unchanged-kernel families stay 0.98–1.02×.
+  The standalone backward kernel only scales ~2.3× wall on 4 vCPUs because the
+  host's multi-thread L1/L2 bandwidth slows each thread ~1.8× (pure-FMA scaling
+  is 4.0×); medians are 25–40% above mins. The parallel path needs
+  `M*K*N >= 200,000` (`KERNA_V8_GRAD_MIN_WORK`), so the T=16 arch example gains
+  1.073× purely from `rg=8` load blocking (bit-identical trajectory), and the
+  parallel dW-reduce changes float association by ~1 ulp (62-key parity
+  2.13–2.24e-07, tol 1e-5). `examples/kerna_arch_v8_attn4.krn` is single-seed
+  (101) S0-tiny; the 5-seed ablation numbers remain those of
+  `harness/arch_v6_results.json` (ATTN4 100.0% / 0.0006 CE). The T=64..512
+  crossover is a single-seed latency fixture on a loaded shared host (loadavg
+  1.2–1.9, per-trial variance ~5–15%) — crossover at T=128 is clear at T=256/512
+  (0.89×/0.78× ms/step, 0.64×/0.82× infer) but T=64/128 are within ~6%.
+  The StoreLoad fence fix (pool + both barriers) came from a traced real hang;
+  it is a robustness fix, not a perf claim (mfence per pool dispatch is
+  negligible: control families 1.00×). Long-context arena_peak/T² activation
+  growth means T=1024+ would exceed the default 64 MiB arena unless set via
+  `KERNA_ARENA_BYTES` (not tested).
 - **v0.7.0 wins and losses:** all ratios are within-window interleaved against the
   v0.6.0 runtime header from git (`loadavg 0.50 → 0.61`). sigmoid 9.1–9.2×,
   silu 8.7–8.8×, their steps 5.8–6.2×, SwiGLU forward-only 14.1–15.1×, SwiGLU
@@ -1928,6 +2170,12 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **검증 (v0.4.0):** `ALL_TESTS_PASSED`, 컴파일 실패 15/15, 유한차분 gradient **8 fixture / 19개 `@grad`**
     (`kerna_arch_v4` 6.02e-06), `test_ops_v2` 23/23, `test_v3_ops` 8/8, **`test_v4_ops` 5/5**
     (42개 패리티 키: f32·W8A8·raw INT8 최대차 모두 **0.0**, `simd_level` 0 vs 512), mem-plan 피크 243,584 B 일치.
+- **v0.8.0 (Phase 8) 추가:** **행블록 병렬 + AVX-512 `kerna_grad_swiglu`** — M행을 풀 스레드에 분할, 스레드별 `rg=8` 행 그룹(가변 `rg*N ≤ 4096`)과 사설 `dg/du` `[rg,N]` 버퍼, `dx`는 고정 zmm 누산기 8개로 `Wg/Wu` 16-wide 블록을 그룹당 1회 로드, `dWg/dWu`는 스레드별 `[K,N]` 부분 패널에 누적(공유 쓰기 0) 후 spin-then-sleep 배리어 + 평탄 슬라이스 병렬 축약으로 호출자 `dWg/dWu`에 합산. 병렬 임계 `M*K*N ≥ 200,000` (`KERNA_V8_GRAD_MIN_WORK`), `nth=1`/소형/`KERNA_NO_PTHREAD`는 같은 `rg` 블로킹으로 직접 누적(v0.7.0과 비트 동일), `N%16` 스칼라 테일 유지 · **풀/배리어 StoreLoad(데커) fence 수정** — `seq`/`ready` 공개 저장과 `sleepers` 검사 사이에 `__atomic_thread_fence(SEQ_CST)` + `sleepers` 증가를 `SEQ_CST`로(추적한 실제 4스레드 간헐 hang 수정, 수정 후 40/40 정상) · **공식 예제 `examples/kerna_arch_v8_attn4.krn`**(v0.7.0 소거 우승 `ATTN4`: 4층 독립 풀 RoPE 어텐션 D=64, 100% acc / 0.0004 CE, 41 파라미터, verify-grad 4.608e-06, arena 2,147,712 B = 정적 플랜) · **실측 장문맥 크로스오버 `harness/bench_longctx_v080.py`**(T=64/128/256/512, `ATTN4` vs `GDN_3to1`, 3회 interleaved, 실제 `ms/step`·`infer_us`·`arena_peak()`·해석적 KV).
+- **v0.8.0 실측 (CPU, 4 vCPU, loadavg 1.25→1.21, interleaved 7 trials min-of-7, v0.7.0 런타임=커밋 5c4d7d5 vs v0.8.0 런타임):**
+  - ops `SWIGLU_STEP`(µs/call, S=64/128/256/512): 78.98→**34.20 (2.31×)** / 155.19→**63.32 (2.45×)** / 303.66→**96.54 (3.15×)** / 581.20→**191.98 (3.03×)**. 나머지 7개 제어군(시그모이드·SiLU·RMSNorm·SwiGLU 순전파)은 **0.98–1.02×** (변경 않은 커널), SINK 3자 동일(−9114.87109). 병렬 확장은 호스트 메모리 대역 한계로 4스레드 ~2.3× 벽(순수 FMA는 4.0×), 1T 대비 330→~140 µs(S=512).
+  - 엔드투엔드 `kerna_arch_v8_attn4.krn`(1200스텝, T=16): MS_PER_STEP 0.3163→**0.2949 (1.073×)**, TRAIN_MS 379.5→**353.8**; F32_INFER_US 83.88→85.24(무변경 커널, 0.984× 노이즈); EVAL_CE **0.000402**·acc **100.0%**·SINK **1729.66** v0.7.0과 동일(비트 동일 궤적 — M=16은 병렬 임계 아래라 `rg=8` 로드 재사용만 적용).
+  - **실측 장문맥 크로스오버 (seed 101, 200스텝+추론 200회, T별 3회 interleaved min):** `GDN_3to1/ATTN4` `ms/step` 비 **1.061× / 0.959× / 0.894× / 0.778×** (T=64/128/256/512 → **T=128 크로스오버**), `infer_us` 비 **1.031× / 0.957× / 0.639× / 0.815×**, `arena_peak()` **4.50/8.32/18.32/47.77 MB vs 3.93/6.59/12.49/26.64 MB (비 0.874/0.792/0.681/0.558×)**, 해석적 KV/상태 **−65.6 / −70.3 / −72.7 / −73.8%**. (v0.7.0에서는 T=256/512 레이턴시 미측정, KV 바이트만 해석적이었음. T=64 `ATTN4` 스텝은 M=64 병렬 SwiGLU 역전파로 1.253→1.121 ms/step.)
+  - **검증 (v0.8.0):** `ALL_TESTS_PASSED` (**11/11 섹션**), 유한차분 gradient **14 fixture / 42 `@grad`** (`grad_ops_v8` 4개 최대 **2.488e-08**, `arch_v8` 4.608e-06), **`test_v8_ops` 7/7** (62 패리티 키: 스칼라 vs AVX-512 **2.134e-07**, **1스레드 vs 4스레드 2.242e-07**, **`-DKERNA_NO_PTHREAD` 2.242e-07**), mem-plan 피크 2,147,712 B 정확 일치, fence 수정 후 4스레드 T=256 모델 40/40 정상.
 - **v0.7.0 (Phase 7) 추가:** **`sigmoid(x)`·`silu(x)`** 원소별 미분 가능 빌트인(AVX-512 `kerna_exp512` 16-wide, 스칼라 `kerna_sigmoidf`는 `-x∈[−88,88]` 클램프로 `-ffast-math` NaN 방지) · **AVX-512 RMSNorm(순·역전파)**(16-wide float FMA 제곱합 + `vrsqrt14ps`/뉴턴 역RMS, 역전파는 16-wide `dx`; 스칼라 폴백은 double) · **AVX-512 SwiGLU(순·역전파)**(forward-only는 16열 게이트/업 블록 점곱 + `silu512`, 역전파는 `kerna_sigmoid512` `dg/du` + 16-wide `dx` FMA 축약 + 16-wide `dWg/dWu` 랭크1 업데이트; 스칼라 테일) · `KERNA_NO_PTHREAD` 단일스레드 빌드 비트 동일 · **등규모 5시드 페어링 소거** `harness/arch_v6.py`(`GDN_3to1` = 3 GDN + 1 RoPE attn vs `ATTN4` = 4층 독립 풀 RoPE attn, D=64, 파라미터 1.009×·MAC 1.026×, T=64/T=128 레이턴시 + 해석적 KV 바이트, 원장 기록).
 - **v0.7.0 실측 (CPU, 4 vCPU, loadavg 0.50→0.61, interleaved 7 trials min-of-7, v0.6.0 런타임=커밋 6ca7a61 vs v0.7.0 런타임):**
   - ops(µs/call, S=64/128/256/512): sigmoid 6.16→**0.67 (9.23×)** / 12.21→**1.34 (9.13×)** / 24.43→**2.66 (9.20×)** / 49.02→**5.34 (9.18×)**; silu **8.7–8.8×**; sigmoid/silu step **5.8–6.2×**; rmsnorm 0.299→**0.263 (1.14×)** / 0.601→0.556 (1.08×) / 1.203→1.050 (1.15×) / 2.400→2.088 (1.15×); rmsnorm step **1.37–1.43×**; swiglu forward-only 349→**23.3 (14.97×)** / 700→**46.4 (15.08×)** / 355→**25.2 (14.07×)** / 702→**47.9 (14.65×)**; swiglu step **1.19–1.29×**. SINK 체크섬 v0.6.0/v0.7.0/v0.7.0-스칼라 3자 동일(−9114.87109).
@@ -2030,4 +2278,6 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   오픈소스가 아닌 **source-available**로 취급해야 합니다. 법률 조언이 아닙니다.
 - **다음 단계:** Kaggle T4 x2(`f16/int8`)/TPU v5e-8(`bf16`, JAX 기준 구현)에서
   M 스케일 실측, Net2Net 폭 성장(2× 외 비율·깊이 성장)과 조기 종료 학습 인지(halting loss),
-  INT8 마이크로커널 행 블로킹(가중치 재사용), 그리고 RSI 루프를 더 많은 시드·제안 수로 확장.
+  INT8 마이크로커널 행 블로킹(가중치 재사용), RSI 루프를 더 많은 시드·제안 수로 확장.
+  v0.8.0 이후: `kerna_grad_swiglu`의 남은 병목(전방 GEMM 비중↑, `_mm512_reduce_add_ps`
+  왕복)과 장문맥 T≥1024(기본 64 MiB 아레나 초과) · T=128/256/512 크로스오버 다중 시드 재검증.

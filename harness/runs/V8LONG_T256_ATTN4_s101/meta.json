@@ -1,0 +1,44 @@
+{
+  "run_id": "V8LONG_T256_ATTN4_s101",
+  "arm": "ATTN4",
+  "blocks": [
+    "attn",
+    "attn",
+    "attn",
+    "attn"
+  ],
+  "seed": 101,
+  "steps": 200,
+  "T": 256,
+  "task": {
+    "name": "random_tokens_latency_T256",
+    "T": 256,
+    "V": 8
+  },
+  "threads": 4,
+  "cc": "zig",
+  "source_sha256": "9e08ea44c5b8c55a51393463463fb43aaf790be0b613649a9c436f40a91e4af7",
+  "params_active": 166416,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 228065280,
+  "infer_macs_per_seq": 76021760,
+  "kv_bytes": {
+    "T256": {
+      "T": 256,
+      "n_gdn": 0,
+      "n_attn": 4,
+      "gdn_state_bytes": 0,
+      "attn_kv_bytes_per_layer": 131072,
+      "total_bytes": 524288,
+      "full4_attn_bytes": 524288,
+      "saved_vs_full4_pct": 0.0
+    }
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "build_wall_s": 3.238864877001106,
+  "built_at": "2026-12-28T16:01:14.753855+00:00"
+}

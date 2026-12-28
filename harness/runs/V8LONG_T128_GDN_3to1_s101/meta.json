@@ -1,0 +1,44 @@
+{
+  "run_id": "V8LONG_T128_GDN_3to1_s101",
+  "arm": "GDN_3to1",
+  "blocks": [
+    "gdn",
+    "gdn",
+    "gdn",
+    "attn"
+  ],
+  "seed": 101,
+  "steps": 200,
+  "T": 128,
+  "task": {
+    "name": "random_tokens_latency_T128",
+    "T": 128,
+    "V": 8
+  },
+  "threads": 4,
+  "cc": "zig",
+  "source_sha256": "3af89a30cd6e7bde9bbb788e8e060d76dfbf668f96f2f15a91329b47932a26a2",
+  "params_active": 167952,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 74121216,
+  "infer_macs_per_seq": 24707072,
+  "kv_bytes": {
+    "T128": {
+      "T": 128,
+      "n_gdn": 3,
+      "n_attn": 1,
+      "gdn_state_bytes": 12288,
+      "attn_kv_bytes_per_layer": 65536,
+      "total_bytes": 77824,
+      "full4_attn_bytes": 262144,
+      "saved_vs_full4_pct": 70.31
+    }
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "build_wall_s": 2.3695015190005506,
+  "built_at": "2026-12-28T16:01:07.711014+00:00"
+}

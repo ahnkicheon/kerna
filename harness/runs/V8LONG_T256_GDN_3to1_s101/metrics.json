@@ -1,0 +1,11 @@
+{
+  "kv": {
+    "LAT_T": 256.0,
+    "LAT_STEPS_DONE": 200.0,
+    "LAT_TRAIN_MS": 851.958589,
+    "LAT_F32_INFER_US": 866.70395,
+    "WATCHDOG_BAD": 0.0,
+    "ARENA_PEAK_BYTES": 12486912.0,
+    "SINK": 1608.88477
+  }
+}

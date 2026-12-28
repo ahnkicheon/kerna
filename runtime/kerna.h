@@ -206,7 +206,7 @@ static void *kerna_worker_main(void *opaque) {
         if (cur == seen) {
             /* Slow path: block on the condvar until a job (or shutdown) arrives. */
             pthread_mutex_lock(&pool->mu);
-            __atomic_fetch_add(&pool->sleepers, 1, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&pool->sleepers, 1, __ATOMIC_SEQ_CST);
             while (!__atomic_load_n(&pool->shutdown, __ATOMIC_ACQUIRE) &&
                    __atomic_load_n(&pool->seq, __ATOMIC_ACQUIRE) == seen) {
                 pthread_cond_wait(&pool->cv_start, &pool->mu);
@@ -290,6 +290,13 @@ static void kerna_pool_run(KernaPool *pool, KernaTaskFn fn, void *arg) {
     pool->job_nthreads = nth;
     __atomic_store_n(&pool->done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&pool->seq, pool->seq + 1, __ATOMIC_RELEASE);
+    /* v0.8.0 StoreLoad fence: x86 may reorder the later sleepers load ahead
+     * of the seq store becoming visible. A worker could then increment
+     * sleepers and still read the OLD seq (StoreLoad), go to cond_wait, while
+     * the main thread saw sleepers==0 and skipped the broadcast -> both sleep
+     * forever. seq_cst fence + seq_cst sleepers increment close the Dekker
+     * window (verified with a traced T=256 4-thread run that hung before). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&pool->sleepers, __ATOMIC_ACQUIRE) > 0) {
         pthread_mutex_lock(&pool->mu);
         pthread_cond_broadcast(&pool->cv_start);
@@ -389,6 +396,7 @@ static void kerna_q8_cleanup_all(void);
 static void kerna_gemm_cleanup_all(void);
 static void kerna_v5_cleanup_all(void);
 static void kerna_v6_cleanup_all(void);
+static void kerna_v8_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
@@ -399,6 +407,7 @@ static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_gemm_cleanup_all();
     kerna_v5_cleanup_all();
     kerna_v6_cleanup_all();
+    kerna_v8_cleanup_all();
 }
 
 typedef struct {
@@ -700,6 +709,7 @@ static void kerna_gemm512_barrier(KernaGemm512Job *j) {
     int done = __atomic_add_fetch(&j->pack_done, 1, __ATOMIC_ACQ_REL);
     if (done >= j->nth) {
         __atomic_store_n(&j->pack_ready, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* v0.8.0: StoreLoad (Dekker) fence */
         if (__atomic_load_n(&j->sleepers, __ATOMIC_ACQUIRE) > 0) {
             pthread_mutex_lock(&g_kerna_gemm_bmu);
             pthread_cond_broadcast(&g_kerna_gemm_bcv);
@@ -715,7 +725,7 @@ static void kerna_gemm512_barrier(KernaGemm512Job *j) {
             continue;
         }
         pthread_mutex_lock(&g_kerna_gemm_bmu);
-        __atomic_fetch_add(&j->sleepers, 1, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&j->sleepers, 1, __ATOMIC_SEQ_CST);
         while (!__atomic_load_n(&j->pack_ready, __ATOMIC_ACQUIRE)) {
             pthread_cond_wait(&g_kerna_gemm_bcv, &g_kerna_gemm_bmu);
         }
@@ -1962,104 +1972,364 @@ static void kerna_swiglu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x,
  *   dg = dout * u * silu'(g),  du = dout * silu(g)
  *   dx += dg @ Wg^T + du @ Wu^T
  *   dWg += x^T @ dg,  dWu += x^T @ du
- * v0.7.0: with AVX-512 the dg/du elementwise pass uses kerna_sigmoid512, the
- * per-k dx dot is a 16-wide FMA reduction, and the dWg/dWu rank-1 updates
- * are 16-wide FMAs; N % 16 != 0 keeps a scalar tail, KERNA_SIMD=scalar runs
- * the unchanged v0.6.0 scalar kernel. */
+ * v0.7.0: AVX-512 dg/du elementwise (kerna_sigmoid512), 16-wide dx dots and
+ * 16-wide dWg/dWu rank-1 updates (scalar tail for N % 16 != 0).
+ *
+ * v0.8.0: row-blocked parallel backward + AVX-512.
+ *   - The M rows are split across the pool threads ([r0,r1) per thread);
+ *     every dx row is written only by its owning thread.
+ *   - Each thread walks its rows in groups of `rg` rows (8 for the usual
+ *     D=64 -> FF=128 shape; rg shrinks so rg*N <= 4096): dg/du for the
+ *     whole group live in a thread-private [rg,N] scratch pair, so each
+ *     Wg/Wu row and each thread-private dWg/dWu partial panel is streamed
+ *     once per `rg` rows instead of once per row.
+ *   - dWg/dWu partials accumulate into per-thread [K,N] panels (disjoint
+ *     writers -> zero race conditions). After a spin-then-sleep barrier the
+ *     panels are reduced in parallel over disjoint slices straight into the
+ *     caller's dWg/dWu (which are accumulated into, never reset).
+ *   - nth == 1 (no pool, small shapes, KERNA_NO_PTHREAD) accumulates
+ *     directly into dWg/dWu with the same rg blocking.
+ *   - KERNA_SIMD=scalar runs the same blocking with scalar loops; every
+ *     AVX-512 path keeps the scalar tail for N % 16 != 0. Each thread
+ *     accumulates in row order, so the only difference vs the v0.7.0
+ *     serial kernel is the association of the final partial-sum reduction
+ *     (~1 ulp; parity checked < 1e-5 in tests/test_v8_ops.krn). */
+
+#ifndef KERNA_V8_RG
+#define KERNA_V8_RG 8
+#endif
+#ifndef KERNA_V8_GROUP_MAX_FLOATS
+#define KERNA_V8_GROUP_MAX_FLOATS 4096
+#endif
+
+typedef struct {
+    KernaTensor *dx, *dWg, *dWu;
+    const KernaTensor *dout, *x, *wg, *wu, *gate, *up;
+    float *scratch;   /* [nth] * stride floats (thread-private group + dW panels) */
+    size_t stride;    /* 2*rg*N + (nth>1 ? 2*K*N : 0) floats per thread */
+    int M, K, N, rg, nth, spin_limit;
+    int arrive, ready, sleepers;   /* one-shot barrier state */
+} KernaSwiGLUGradJob;
+
+static float *g_kerna_v8_grad_scratch = NULL;
+static size_t g_kerna_v8_grad_scratch_cap = 0;
+
+static void kerna_v8_cleanup_all(void) {
+    free(g_kerna_v8_grad_scratch);
+    g_kerna_v8_grad_scratch = NULL;
+    g_kerna_v8_grad_scratch_cap = 0;
+}
+
+static long long kerna_v8_grad_min_work(void) {
+    static long long cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KERNA_V8_GRAD_MIN_WORK");
+        cached = (env && *env) ? atoll(env) : 200000LL;
+        if (cached < 1) cached = 1;
+    }
+    return cached;
+}
+
+#ifndef KERNA_NO_PTHREAD
+static pthread_mutex_t g_kerna_v8_bmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_kerna_v8_bcv = PTHREAD_COND_INITIALIZER;
+#endif
+
+/* One-shot barrier for the dW reduce phase (spin then sleep, same scheme as
+ * kerna_gemm512_barrier). Only reached when nth > 1 (i.e. with a pool). */
+static void kerna_swiglu_grad_barrier(KernaSwiGLUGradJob *j) {
+    if (j->nth <= 1) return;
+#ifndef KERNA_NO_PTHREAD
+    int done = __atomic_add_fetch(&j->arrive, 1, __ATOMIC_ACQ_REL);
+    if (done >= j->nth) {
+        __atomic_store_n(&j->ready, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* v0.8.0: StoreLoad (Dekker) fence */
+        if (__atomic_load_n(&j->sleepers, __ATOMIC_ACQUIRE) > 0) {
+            pthread_mutex_lock(&g_kerna_v8_bmu);
+            pthread_cond_broadcast(&g_kerna_v8_bcv);
+            pthread_mutex_unlock(&g_kerna_v8_bmu);
+        }
+        return;
+    }
+    int spins = 0;
+    while (!__atomic_load_n(&j->ready, __ATOMIC_ACQUIRE)) {
+        if (spins < j->spin_limit) {
+            kerna_cpu_pause();
+            ++spins;
+            continue;
+        }
+        pthread_mutex_lock(&g_kerna_v8_bmu);
+        __atomic_fetch_add(&j->sleepers, 1, __ATOMIC_SEQ_CST);
+        while (!__atomic_load_n(&j->ready, __ATOMIC_ACQUIRE)) {
+            pthread_cond_wait(&g_kerna_v8_bcv, &g_kerna_v8_bmu);
+        }
+        __atomic_fetch_sub(&j->sleepers, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_kerna_v8_bmu);
+        break;
+    }
+#endif
+}
+
+static void kerna_grad_swiglu_worker(void *argp, int tid, int nth) {
+    KernaSwiGLUGradJob *j = (KernaSwiGLUGradJob *)argp;
+    const int M = j->M, K = j->K, N = j->N, rg = j->rg;
+    const int parallel = (nth > 1);
+    int r0, r1;
+    kerna_split_range(M, tid, nth, &r0, &r1);
+    float *base = parallel ? (j->scratch + (size_t)tid * j->stride) : j->scratch;
+    float *dg = base;                                   /* [rg][N] private */
+    float *du = base + (size_t)rg * N;                  /* [rg][N] private */
+    float *pwg = parallel ? (base + (size_t)2 * rg * N) : j->dWg->d;
+    float *pwu = parallel ? (pwg + (size_t)K * N) : j->dWu->d;
+#if KERNA_HAS_AVX512
+    const int use_avx = (N >= 16 && kerna_simd_enabled());
+#endif
+    if (r0 >= r1) {
+        if (parallel) memset(pwg, 0, (size_t)2 * K * N * sizeof(float));
+    }
+    int first_group = 1;
+    for (int i0 = r0; i0 < r1; i0 += rg) {
+        int nr = r1 - i0;
+        if (nr > rg) nr = rg;
+        /* stage A: dg/du for the whole row group (private scratch) */
+        for (int rr = 0; rr < nr; ++rr) {
+            int i = i0 + rr;
+            const float *gr = j->gate->d + (size_t)i * N;
+            const float *ur = j->up->d + (size_t)i * N;
+            const float *dr = j->dout->d + (size_t)i * N;
+            float *dgr = dg + (size_t)rr * N;
+            float *dur = du + (size_t)rr * N;
+            int jj = 0;
+#if KERNA_HAS_AVX512
+            if (use_avx) {
+                const __m512 one = _mm512_set1_ps(1.0f);
+                for (; jj + 16 <= N; jj += 16) {
+                    __m512 g = _mm512_loadu_ps(gr + jj);
+                    __m512 u = _mm512_loadu_ps(ur + jj);
+                    __m512 d = _mm512_loadu_ps(dr + jj);
+                    __m512 sg = kerna_sigmoid512(g);
+                    __m512 silu = _mm512_mul_ps(g, sg);
+                    __m512 dsilu = _mm512_fmadd_ps(silu, _mm512_sub_ps(one, sg), sg);
+                    _mm512_storeu_ps(dgr + jj, _mm512_mul_ps(_mm512_mul_ps(d, u), dsilu));
+                    _mm512_storeu_ps(dur + jj, _mm512_mul_ps(d, silu));
+                }
+            }
+#endif
+            for (; jj < N; ++jj) {
+                float g = gr[jj];
+                float sg = kerna_sigmoidf(g);
+                float silu = g * sg;
+                float dsilu = sg + silu * (1.0f - sg);
+                dgr[jj] = dr[jj] * ur[jj] * dsilu;
+                dur[jj] = dr[jj] * silu;
+            }
+        }
+        /* stage B: dx rows. jj-block outer, row-group inner: each 16-wide
+         * Wg/Wu block is loaded once and FMA'd against all nr rows. */
+#if KERNA_HAS_AVX512
+        if (use_avx) {
+            /* nr <= KERNA_V8_RG (default 8): fixed register accumulators so
+             * the 16-wide Wg/Wu block is loaded once per row group. */
+            for (int k = 0; k < K; ++k) {
+                const float *wgr = j->wg->d + (size_t)k * N;
+                const float *wur = j->wu->d + (size_t)k * N;
+                __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+                __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+                int jj = 0;
+                for (; jj + 16 <= N; jj += 16) {
+                    __m512 wvg = _mm512_loadu_ps(wgr + jj);
+                    __m512 wvu = _mm512_loadu_ps(wur + jj);
+#define KERNA_V8_DX_ACC(r_) do { if (nr > (r_)) { \
+                    a##r_ = _mm512_fmadd_ps(_mm512_loadu_ps(dg + (size_t)(r_) * N + jj), wvg, a##r_); \
+                    a##r_ = _mm512_fmadd_ps(_mm512_loadu_ps(du + (size_t)(r_) * N + jj), wvu, a##r_); \
+                } } while (0)
+                    KERNA_V8_DX_ACC(0); KERNA_V8_DX_ACC(1); KERNA_V8_DX_ACC(2); KERNA_V8_DX_ACC(3);
+                    KERNA_V8_DX_ACC(4); KERNA_V8_DX_ACC(5); KERNA_V8_DX_ACC(6); KERNA_V8_DX_ACC(7);
+#undef KERNA_V8_DX_ACC
+                }
+#define KERNA_V8_DX_REDUCE(r_) do { if (nr > (r_)) { \
+                    float accf = _mm512_reduce_add_ps(a##r_); \
+                    for (int jt = jj; jt < N; ++jt) \
+                        accf += dg[(size_t)(r_) * N + jt] * wgr[jt] + du[(size_t)(r_) * N + jt] * wur[jt]; \
+                    j->dx->d[(size_t)(i0 + (r_)) * K + k] += accf; \
+                } } while (0)
+                KERNA_V8_DX_REDUCE(0); KERNA_V8_DX_REDUCE(1); KERNA_V8_DX_REDUCE(2); KERNA_V8_DX_REDUCE(3);
+                KERNA_V8_DX_REDUCE(4); KERNA_V8_DX_REDUCE(5); KERNA_V8_DX_REDUCE(6); KERNA_V8_DX_REDUCE(7);
+#undef KERNA_V8_DX_REDUCE
+            }
+        } else
+#endif
+        {
+            for (int k = 0; k < K; ++k) {
+                const float *wgr = j->wg->d + (size_t)k * N;
+                const float *wur = j->wu->d + (size_t)k * N;
+                for (int rr = 0; rr < nr; ++rr) {
+                    const float *dgr = dg + (size_t)rr * N;
+                    const float *dur = du + (size_t)rr * N;
+                    float accf = 0.0f;
+                    for (int jj = 0; jj < N; ++jj) accf += dgr[jj] * wgr[jj] + dur[jj] * wur[jj];
+                    j->dx->d[(size_t)(i0 + rr) * K + k] += accf;
+                }
+            }
+        }
+        /* stage C: thread-private dWg/dWu partials. jj-block outer, row-group
+         * inner: each partial panel block is loaded/stored once per group.
+         * The first row of the first group (parallel mode) initializes the
+         * partial with a store instead of adding. */
+        int init_row = (first_group && parallel) ? 1 : 0;
+#if KERNA_HAS_AVX512
+        if (use_avx) {
+            for (int k = 0; k < K; ++k) {
+                float *pwgr = pwg + (size_t)k * N;
+                float *pwur = pwu + (size_t)k * N;
+                int jj = 0;
+                for (; jj + 16 <= N; jj += 16) {
+                    __m512 gacc, uacc;
+                    int rr = 0;
+                    if (init_row) {
+                        __m512 xv = _mm512_set1_ps(j->x->d[(size_t)i0 * K + k]);
+                        gacc = _mm512_mul_ps(xv, _mm512_loadu_ps(dg + jj));
+                        uacc = _mm512_mul_ps(xv, _mm512_loadu_ps(du + jj));
+                        rr = 1;
+                    } else {
+                        gacc = _mm512_loadu_ps(pwgr + jj);
+                        uacc = _mm512_loadu_ps(pwur + jj);
+                    }
+                    for (; rr < nr; ++rr) {
+                        __m512 xv = _mm512_set1_ps(j->x->d[(size_t)(i0 + rr) * K + k]);
+                        gacc = _mm512_fmadd_ps(xv, _mm512_loadu_ps(dg + (size_t)rr * N + jj), gacc);
+                        uacc = _mm512_fmadd_ps(xv, _mm512_loadu_ps(du + (size_t)rr * N + jj), uacc);
+                    }
+                    _mm512_storeu_ps(pwgr + jj, gacc);
+                    _mm512_storeu_ps(pwur + jj, uacc);
+                }
+                for (; jj < N; ++jj) {
+                    float gacc, uacc;
+                    int rr = 0;
+                    if (init_row) {
+                        float xv = j->x->d[(size_t)i0 * K + k];
+                        gacc = xv * dg[jj];
+                        uacc = xv * du[jj];
+                        rr = 1;
+                    } else {
+                        gacc = pwgr[jj];
+                        uacc = pwur[jj];
+                    }
+                    for (; rr < nr; ++rr) {
+                        float xv = j->x->d[(size_t)(i0 + rr) * K + k];
+                        gacc += xv * dg[(size_t)rr * N + jj];
+                        uacc += xv * du[(size_t)rr * N + jj];
+                    }
+                    pwgr[jj] = gacc;
+                    pwur[jj] = uacc;
+                }
+            }
+        } else
+#endif
+        {
+            for (int k = 0; k < K; ++k) {
+                float *pwgr = pwg + (size_t)k * N;
+                float *pwur = pwu + (size_t)k * N;
+                int rr = 0;
+                if (init_row) {
+                    float xv = j->x->d[(size_t)i0 * K + k];
+                    for (int jj = 0; jj < N; ++jj) {
+                        pwgr[jj] = xv * dg[jj];
+                        pwur[jj] = xv * du[jj];
+                    }
+                    rr = 1;
+                }
+                for (; rr < nr; ++rr) {
+                    float xv = j->x->d[(size_t)(i0 + rr) * K + k];
+                    const float *dgr = dg + (size_t)rr * N;
+                    const float *dur = du + (size_t)rr * N;
+                    for (int jj = 0; jj < N; ++jj) {
+                        pwgr[jj] += xv * dgr[jj];
+                        pwur[jj] += xv * dur[jj];
+                    }
+                }
+            }
+        }
+        first_group = 0;
+    }
+    if (parallel) {
+        kerna_swiglu_grad_barrier(j);
+        /* parallel reduce of the nth partial panels into dWg/dWu: disjoint
+         * flat slices, scalar tail for K*N % 16 != 0. */
+        size_t total = (size_t)K * (size_t)N;
+        for (int arr = 0; arr < 2; ++arr) {
+            float *dst = (arr == 0) ? j->dWg->d : j->dWu->d;
+            size_t off = (arr == 0) ? 0 : total;
+            int s, e;
+            kerna_split_range((int)total, tid, nth, &s, &e);
+            size_t idx = (size_t)s, idxe = (size_t)e;
+#if KERNA_HAS_AVX512
+            if (kerna_simd_enabled()) {
+                for (; idx + 16 <= idxe; idx += 16) {
+                    __m512 acc = _mm512_loadu_ps(dst + idx);
+                    for (int t = 0; t < nth; ++t) {
+                        const float *p = j->scratch + (size_t)t * j->stride +
+                                         (size_t)2 * rg * N + off + idx;
+                        acc = _mm512_add_ps(acc, _mm512_loadu_ps(p));
+                    }
+                    _mm512_storeu_ps(dst + idx, acc);
+                }
+            }
+#endif
+            for (; idx < idxe; ++idx) {
+                float acc = dst[idx];
+                for (int t = 0; t < nth; ++t) {
+                    acc += j->scratch[(size_t)t * j->stride + (size_t)2 * rg * N + off + idx];
+                }
+                dst[idx] = acc;
+            }
+        }
+    }
+}
+
 static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, KernaTensor *dWu,
                               const KernaTensor *dout, const KernaTensor *x,
                               const KernaTensor *wg, const KernaTensor *wu,
                               const KernaTensor *gate, const KernaTensor *up) {
-    (void)ctx;
     int M = x->rows, K = x->cols, N = gate->cols;
-    float dg_stack[4096];
-    float du_stack[4096];
-    float *dg = dg_stack;
-    float *du = du_stack;
     if (N > 4096) kerna_fatal("swiglu gradient: hidden dim > 4096 unsupported");
-#if KERNA_HAS_AVX512
-    int use_avx = (N >= 16 && kerna_simd_enabled());
-#endif
-    for (int i = 0; i < M; ++i) {
-        const float *gr = gate->d + (size_t)i * N;
-        const float *ur = up->d + (size_t)i * N;
-        const float *dr = dout->d + (size_t)i * N;
-        int j = 0;
-#if KERNA_HAS_AVX512
-        if (use_avx) {
-            const __m512 one = _mm512_set1_ps(1.0f);
-            for (; j + 16 <= N; j += 16) {
-                __m512 g = _mm512_loadu_ps(gr + j);
-                __m512 u = _mm512_loadu_ps(ur + j);
-                __m512 d = _mm512_loadu_ps(dr + j);
-                __m512 sg = kerna_sigmoid512(g);
-                __m512 silu = _mm512_mul_ps(g, sg);
-                __m512 dsilu = _mm512_fmadd_ps(silu, _mm512_sub_ps(one, sg), sg);
-                _mm512_storeu_ps(dg + j, _mm512_mul_ps(_mm512_mul_ps(d, u), dsilu));
-                _mm512_storeu_ps(du + j, _mm512_mul_ps(d, silu));
-            }
-        }
-#endif
-        for (; j < N; ++j) {
-            float g = gr[j];
-            float sg = kerna_sigmoidf(g);
-            float silu = g * sg;
-            float dsilu = sg + silu * (1.0f - sg);
-            dg[j] = dr[j] * ur[j] * dsilu;
-            du[j] = dr[j] * silu;
-        }
-        const float *xrow = x->d + (size_t)i * K;
-        float *dxrow = dx->d + (size_t)i * K;
-#if KERNA_HAS_AVX512
-        if (use_avx) {
-            for (int k = 0; k < K; ++k) {
-                const float *wgr = wg->d + (size_t)k * N;
-                const float *wur = wu->d + (size_t)k * N;
-                __m512 acc = _mm512_setzero_ps();
-                int jj = 0;
-                for (; jj + 16 <= N; jj += 16) {
-                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(dg + jj), _mm512_loadu_ps(wgr + jj), acc);
-                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(du + jj), _mm512_loadu_ps(wur + jj), acc);
-                }
-                float accf = _mm512_reduce_add_ps(acc);
-                for (; jj < N; ++jj) accf += dg[jj] * wgr[jj] + du[jj] * wur[jj];
-                dxrow[k] += accf;
-                float xv = xrow[k];
-                __m512 vx = _mm512_set1_ps(xv);
-                float *dwgr = dWg->d + (size_t)k * N;
-                float *dwur = dWu->d + (size_t)k * N;
-                jj = 0;
-                for (; jj + 16 <= N; jj += 16) {
-                    _mm512_storeu_ps(dwgr + jj, _mm512_fmadd_ps(vx, _mm512_loadu_ps(dg + jj), _mm512_loadu_ps(dwgr + jj)));
-                    _mm512_storeu_ps(dwur + jj, _mm512_fmadd_ps(vx, _mm512_loadu_ps(du + jj), _mm512_loadu_ps(dwur + jj)));
-                }
-                for (; jj < N; ++jj) {
-                    dwgr[jj] += xv * dg[jj];
-                    dwur[jj] += xv * du[jj];
-                }
-            }
-            continue;
-        }
-#endif
-        /* dx row i: sum_j dg[j]*Wg[k,j] + du[j]*Wu[k,j] for each k. */
-        for (int k = 0; k < K; ++k) {
-            const float *wgr = wg->d + (size_t)k * N;
-            const float *wur = wu->d + (size_t)k * N;
-            float acc = 0.0f;
-            for (int jj = 0; jj < N; ++jj) acc += dg[jj] * wgr[jj] + du[jj] * wur[jj];
-            dxrow[k] += acc;
-        }
-        /* dWg[k,j] += x[i,k]*dg[j], dWu[k,j] += x[i,k]*du[j]. */
-        for (int k = 0; k < K; ++k) {
-            float xv = xrow[k];
-            float *dwgr = dWg->d + (size_t)k * N;
-            float *dwur = dWu->d + (size_t)k * N;
-            for (int jj = 0; jj < N; ++jj) {
-                dwgr[jj] += xv * dg[jj];
-                dwur[jj] += xv * du[jj];
-            }
-        }
+    int rg = KERNA_V8_RG;
+    if (rg > 8) rg = 8;   /* fixed 8-accumulator AVX-512 row-group path */
+    if (rg * N > KERNA_V8_GROUP_MAX_FLOATS) rg = KERNA_V8_GROUP_MAX_FLOATS / N;
+    if (rg < 1) rg = 1;
+    int nth = 1;
+    long long work = (long long)M * (long long)K * (long long)N;
+    if (ctx && ctx->pool && M > 1 && work >= kerna_v8_grad_min_work()) {
+        nth = ctx->threads;
+        if (nth > KERNA_MAX_THREADS) nth = KERNA_MAX_THREADS;
+        if (nth > M) nth = M;
+        if (nth < 1) nth = 1;
     }
+    KernaSwiGLUGradJob job;
+    job.dx = dx; job.dWg = dWg; job.dWu = dWu;
+    job.dout = dout; job.x = x; job.wg = wg; job.wu = wu; job.gate = gate; job.up = up;
+    job.M = M; job.K = K; job.N = N; job.rg = rg; job.nth = nth;
+    job.arrive = 0; job.ready = 0; job.sleepers = 0;
+#ifndef KERNA_NO_PTHREAD
+    job.spin_limit = kerna_pool_spin_limit();
+#else
+    job.spin_limit = 0;
+#endif
+    size_t per_thread = (size_t)2 * (size_t)rg * (size_t)N +
+                        (nth > 1 ? (size_t)2 * (size_t)K * (size_t)N : 0);
+    size_t need = (size_t)nth * per_thread;
+    if (need > g_kerna_v8_grad_scratch_cap) {
+        float *p = (float *)realloc(g_kerna_v8_grad_scratch, need * sizeof(float));
+        if (!p) kerna_fatal("could not allocate SwiGLU gradient scratch");
+        g_kerna_v8_grad_scratch = p;
+        g_kerna_v8_grad_scratch_cap = need;
+    }
+    job.scratch = g_kerna_v8_grad_scratch;
+    job.stride = per_thread;
+    if (nth > 1) kerna_pool_run(ctx->pool, kerna_grad_swiglu_worker, &job);
+    else kerna_grad_swiglu_worker(&job, 0, 1);
 }
 
 /* RoPE (interleaved pairs) over rank-2 [rows, dim]; positions = row % period.

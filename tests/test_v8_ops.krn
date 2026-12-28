@@ -1,0 +1,160 @@
+// v0.8.0 runtime test: row-blocked parallel + AVX-512 SwiGLU backward.
+//
+// The test runner builds this file once and runs it several ways:
+//   KERNA_SIMD=scalar (4 threads)  vs  default (AVX-512, 4 threads)
+//   default KERNA_THREADS=1        vs  default KERNA_THREADS=4
+//   -DKERNA_NO_PTHREAD build       vs  default
+// and compares every printed numeric value (normalized tolerance 1e-5).
+//
+// Fixtures (M*K*N >= 200,000 uses the parallel path):
+//   par128   : [64,64] x [64,128]       M*K*N = 524,288  (16 rows/thread, 2 groups)
+//   tail40   : [128,64] x [64,40]      M*K*N = 327,680  (N=40: 2 AVX blocks + 8 scalar lanes)
+//   odd71    : [71,64] x [64,128]      M*K*N = 581,632  (18/18/18/17 uneven row split)
+//   accum2   : [64,64] x [64,128] with wg/wu/x used twice -> dWg/dWu/dx
+//              accumulate across two kernel calls (verify-grad checks it against
+//              finite differences; here its keys are cross-config parity keys)
+//   small    : [8,32] x [32,40]        M*K*N = 10,240   (serial rg-blocked control)
+
+@grad(x, wg, wu)
+fn swiglu_par128_g(x: Tensor<f32, [64, 64]>, wg: Tensor<f32, [64, 128]>,
+                   wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [64, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_tail40_g(x: Tensor<f32, [128, 64]>, wg: Tensor<f32, [64, 40]>,
+                   wu: Tensor<f32, [64, 40]>, tgt: Tensor<f32, [128, 40]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_odd71_g(x: Tensor<f32, [71, 64]>, wg: Tensor<f32, [64, 128]>,
+                  wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [71, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_accum2_g(x: Tensor<f32, [64, 64]>, wg: Tensor<f32, [64, 128]>,
+                   wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [64, 128]>) -> Tensor<f32, [1]> {
+    let a = swiglu(x, wg, wu);
+    let b = swiglu(x, wg, wu);
+    let y = add(a, b);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_small_g(x: Tensor<f32, [8, 32]>, wg: Tensor<f32, [32, 40]>,
+                  wu: Tensor<f32, [32, 40]>, tgt: Tensor<f32, [8, 40]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- par128: [64,64] x [64,128] ----
+    let x1: Tensor<f32, [64, 64]> = rand(601, 0.4);
+    let wg1: Tensor<f32, [64, 128]> = rand(602, 0.15);
+    let wu1: Tensor<f32, [64, 128]> = rand(603, 0.15);
+    let tg1: Tensor<f32, [64, 128]> = rand(604, 0.5);
+    let g1 = swiglu_par128_g_grad(x1, wg1, wu1, tg1);
+    println("PAR128_LOSS=", g1.loss);
+    println("PAR128_DX_SUM=", tensor_sum(g1.d_x));
+    println("PAR128_DX_MA=", max_abs(g1.d_x));
+    println("PAR128_DX_0=", tensor_at(g1.d_x, 0));
+    println("PAR128_DX_MID=", tensor_at(g1.d_x, 2048));
+    println("PAR128_DX_LAST=", tensor_at(g1.d_x, 4095));
+    println("PAR128_DWG_SUM=", tensor_sum(g1.d_wg));
+    println("PAR128_DWG_MA=", max_abs(g1.d_wg));
+    println("PAR128_DWG_0=", tensor_at(g1.d_wg, 0));
+    println("PAR128_DWG_MID=", tensor_at(g1.d_wg, 4096));
+    println("PAR128_DWG_LAST=", tensor_at(g1.d_wg, 8191));
+    println("PAR128_DWG_SSQ=", tensor_sum(mul(g1.d_wg, g1.d_wg)));
+    println("PAR128_DWU_SUM=", tensor_sum(g1.d_wu));
+    println("PAR128_DWU_MA=", max_abs(g1.d_wu));
+    println("PAR128_DWU_0=", tensor_at(g1.d_wu, 0));
+    println("PAR128_DWU_MID=", tensor_at(g1.d_wu, 4096));
+    println("PAR128_DWU_LAST=", tensor_at(g1.d_wu, 8191));
+    println("PAR128_DWU_SSQ=", tensor_sum(mul(g1.d_wu, g1.d_wu)));
+
+    // ---- tail40: [128,64] x [64,40] (parallel, N=40 scalar tail) ----
+    let x2: Tensor<f32, [128, 64]> = rand(611, 0.4);
+    let wg2: Tensor<f32, [64, 40]> = rand(612, 0.15);
+    let wu2: Tensor<f32, [64, 40]> = rand(613, 0.15);
+    let tg2: Tensor<f32, [128, 40]> = rand(614, 0.5);
+    let g2 = swiglu_tail40_g_grad(x2, wg2, wu2, tg2);
+    println("TAIL40_LOSS=", g2.loss);
+    println("TAIL40_DX_SUM=", tensor_sum(g2.d_x));
+    println("TAIL40_DX_MA=", max_abs(g2.d_x));
+    println("TAIL40_DX_0=", tensor_at(g2.d_x, 0));
+    println("TAIL40_DX_LAST=", tensor_at(g2.d_x, 8191));
+    println("TAIL40_DWG_SUM=", tensor_sum(g2.d_wg));
+    println("TAIL40_DWG_MA=", max_abs(g2.d_wg));
+    println("TAIL40_DWG_0=", tensor_at(g2.d_wg, 0));
+    println("TAIL40_DWG_39=", tensor_at(g2.d_wg, 39));
+    println("TAIL40_DWG_LAST=", tensor_at(g2.d_wg, 2559));
+    println("TAIL40_DWG_SSQ=", tensor_sum(mul(g2.d_wg, g2.d_wg)));
+    println("TAIL40_DWU_SUM=", tensor_sum(g2.d_wu));
+    println("TAIL40_DWU_MA=", max_abs(g2.d_wu));
+    println("TAIL40_DWU_LAST=", tensor_at(g2.d_wu, 2559));
+
+    // ---- odd71: [71,64] x [64,128] (uneven 18/18/18/17 row split) ----
+    let x3: Tensor<f32, [71, 64]> = rand(621, 0.4);
+    let wg3: Tensor<f32, [64, 128]> = rand(622, 0.15);
+    let wu3: Tensor<f32, [64, 128]> = rand(623, 0.15);
+    let tg3: Tensor<f32, [71, 128]> = rand(624, 0.5);
+    let g3 = swiglu_odd71_g_grad(x3, wg3, wu3, tg3);
+    println("ODD71_LOSS=", g3.loss);
+    println("ODD71_DX_SUM=", tensor_sum(g3.d_x));
+    println("ODD71_DX_MA=", max_abs(g3.d_x));
+    println("ODD71_DX_0=", tensor_at(g3.d_x, 0));
+    println("ODD71_DX_LAST=", tensor_at(g3.d_x, 4543));
+    println("ODD71_DWG_SUM=", tensor_sum(g3.d_wg));
+    println("ODD71_DWG_MA=", max_abs(g3.d_wg));
+    println("ODD71_DWG_LAST=", tensor_at(g3.d_wg, 8191));
+    println("ODD71_DWU_SUM=", tensor_sum(g3.d_wu));
+    println("ODD71_DWU_MA=", max_abs(g3.d_wu));
+    println("ODD71_DWU_LAST=", tensor_at(g3.d_wu, 8191));
+
+    // ---- accum2: same wg/wu/x used by two swiglu ops in one @grad call ----
+    let g4 = swiglu_accum2_g_grad(x1, wg1, wu1, tg1);
+    println("ACCUM2_LOSS=", g4.loss);
+    println("ACCUM2_DX_SUM=", tensor_sum(g4.d_x));
+    println("ACCUM2_DWG_SUM=", tensor_sum(g4.d_wg));
+    println("ACCUM2_DWG_MA=", max_abs(g4.d_wg));
+    println("ACCUM2_DWG_SSQ=", tensor_sum(mul(g4.d_wg, g4.d_wg)));
+    println("ACCUM2_DWU_SUM=", tensor_sum(g4.d_wu));
+    println("ACCUM2_DWU_MA=", max_abs(g4.d_wu));
+    println("ACCUM2_DWU_SSQ=", tensor_sum(mul(g4.d_wu, g4.d_wu)));
+    // ratio of the two-use gradient to the single-use gradient (loss is
+    // mse(2*swiglu, tgt), so each branch adds its own contribution)
+    println("ACCUM2_RATIO_DWG=", tensor_sum(g4.d_wg) / tensor_sum(g1.d_wg));
+    println("ACCUM2_RATIO_DWU=", tensor_sum(g4.d_wu) / tensor_sum(g1.d_wu));
+
+    // ---- small: [8,32] x [32,40] serial control ----
+    let x5: Tensor<f32, [8, 32]> = rand(631, 0.4);
+    let wg5: Tensor<f32, [32, 40]> = rand(632, 0.15);
+    let wu5: Tensor<f32, [32, 40]> = rand(633, 0.15);
+    let tg5: Tensor<f32, [8, 40]> = rand(634, 0.5);
+    let g5 = swiglu_small_g_grad(x5, wg5, wu5, tg5);
+    println("SMALL_LOSS=", g5.loss);
+    println("SMALL_DX_SUM=", tensor_sum(g5.d_x));
+    println("SMALL_DX_MA=", max_abs(g5.d_x));
+    println("SMALL_DX_LAST=", tensor_at(g5.d_x, 255));
+    println("SMALL_DWG_SUM=", tensor_sum(g5.d_wg));
+    println("SMALL_DWG_39=", tensor_at(g5.d_wg, 39));
+    println("SMALL_DWG_LAST=", tensor_at(g5.d_wg, 1279));
+    println("SMALL_DWU_SUM=", tensor_sum(g5.d_wu));
+    println("SMALL_DWU_LAST=", tensor_at(g5.d_wu, 1279));
+    return 0;
+}

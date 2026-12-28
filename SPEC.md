@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.7.0)
+# Kerna Language Specification (v0.8.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.7.0, created with AI assistance. This document describes
+> Status: experimental v0.8.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -68,6 +68,39 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > bit-identical). `tests/test_v7_ops.krn` / `tests/grad_ops_v7.krn` cover
 > scalar-vs-AVX-512 parity (`<= 1e-5` normalized) and finite-difference
 > gradients (incl. `D=37`/`N=40` tails and `D=512`).
+
+> v0.8.0 adds Phase 8 runtime improvements (no new source-level builtins):
+> **row-blocked parallel + AVX-512 `kerna_grad_swiglu`**. The M rows are split
+> across the pool threads; each thread walks its rows in groups of `rg` rows
+> (8 for the usual `D=64 -> FF=128` shape, shrunk so `rg*N <= 4096`) with
+> thread-private `dg/du` `[rg,N]` buffers so each `Wg/Wu` row and each
+> thread-private `dWg/dWu` partial panel is loaded once per group instead of
+> once per row. `dx` rows are written only by their owning thread; `dWg/dWu`
+> accumulate into per-thread `[K,N]` panels and after a spin-then-sleep barrier
+> the partials are reduced in parallel (disjoint slices) straight into the
+> caller's `dWg/dWu`. Parallel path engages when `M*K*N >= 200,000`
+> (`KERNA_V8_GRAD_MIN_WORK` overrides); `nth == 1` keeps the same `rg` blocking
+> and accumulates directly. `KERNA_SIMD=scalar` runs the same blocking with
+> scalar loops, every AVX-512 path keeps its `N % 16 != 0` scalar tail, and the
+> result differs from the v0.7.0 serial kernel only in the association of the
+> final partial-sum reduction (~1 ulp; 62-key parity `2.13e-07` scalar-vs-SIMD,
+> `2.24e-07` 1T-vs-4T and `-DKERNA_NO_PTHREAD`).
+> Also fixes a latent **StoreLoad (Dekker) lost-wakeup race** in the
+> spin-then-sleep pool and both spin-then-sleep barriers: the `sleepers` load
+> after publishing `seq`/`ready` could be reordered before the store on x86
+> TSO, letting a worker increment `sleepers` yet read the old `seq` and sleep
+> while the main thread saw `sleepers == 0` and skipped the broadcast (all
+> threads asleep forever). A `__atomic_thread_fence(__ATOMIC_SEQ_CST)` after
+> the publish store plus `__ATOMIC_SEQ_CST` on the `sleepers` increment close
+> the window (reproduced intermittently with a traced T=256 4-thread model;
+> 40/40 clean runs after the fix). New example
+> `examples/kerna_arch_v8_attn4.krn` promotes the v0.7.0 ablation winner
+> `ATTN4` (4 distinct full RoPE attention layers, D=64: 100.0% acc / 0.0004 CE
+> on `mix_induction`), and `harness/bench_longctx_v080.py` measures the real
+> T=64/128/256/512 `ATTN4` vs `GDN_3to1` crossover (`ms/step`, `infer_us`,
+> `arena_peak()`, analytic KV bytes). `tests/test_v8_ops.krn` /
+> `tests/grad_ops_v8.krn` cover the parallel backward (parallel threshold
+> shapes, `N=40` tail, uneven 71-row split, two-call accumulation).
 
 ## 1. Source model
 
@@ -428,6 +461,12 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   to `KERNA_POOL_SPIN` iterations before sleeping, and sleeping workers are only
   woken through the mutex when the `sleepers` count is non-zero (v0.4.0's no-op
   job round trip cost ~22 µs on the authoring host; v0.5.0 ~0.8 µs).
+  **v0.8.0:** a `__atomic_thread_fence(__ATOMIC_SEQ_CST)` now sits between the
+  `seq` publish store and the `sleepers` check (and between `ready` and
+  `sleepers` in both spin-then-sleep barriers), with the `sleepers` increment
+  `__ATOMIC_SEQ_CST`: x86 TSO may reorder the later load ahead of the store,
+  which caused an intermittent all-threads-asleep lost wakeup. The same v0.8.0
+  change parallelizes `kerna_grad_swiglu` (see below).
   `rope`, `softmax`, `transpose` (32×32 tiled) and `scale` are row-parallel
   above 16,384 elements; `gdn_scan` / its backward parallelize over heads.
   **v0.6.0:** `rope` reads a precomputed `(period, D)` cos/sin table (forward
@@ -466,6 +505,35 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   explicit AVX-512 RMSNorm forward is only 1.08–1.15× faster in the isolated
   microbench (backward 1.37–1.43×, SwiGLU forward-only 14.1–15.1×, SwiGLU
   step 1.19–1.29×, sigmoid 9.1–9.2×, silu 8.7–8.8×).
+
+  **v0.8.0:** `kerna_grad_swiglu` is row-blocked parallel with a thread pool:
+  thread `tid` takes rows `[r0,r1)` (split via `kerna_split_range`), walks them
+  in groups of `rg` rows (`rg = 8` capped by `rg*N <= 4096`) holding `dg/du`
+  for the group in a thread-private scratch `[rg,N]` pair, and reuses loads of
+  each `Wg/Wu` 16-wide block and each `dWg/dWu` partial-panel block across the
+  whole row group (stage B `dx` fixed accumulators `a0..a7`; stage C panel
+  load/store once per group, first row stores as the partial init). Each
+  thread's `dWg/dWu` partials live in its own `[K,N]` panel (no shared writes);
+  a one-shot spin-then-sleep barrier, then a parallel reduce over disjoint
+  `[0,K*N)` slices, adds the partials into the caller's `dWg/dWu`. `nth == 1`
+  (small shapes, no pool, `KERNA_NO_PTHREAD`) accumulates directly into
+  `dWg/dWu` with the same `rg` blocking and is bit-identical to v0.7.0.
+  Parallel threshold `M*K*N >= 200,000` (`KERNA_V8_GRAD_MIN_WORK`). The
+  scratch is one lazily grown global (`kerna_v8_cleanup_all` frees it at
+  `kerna_ctx_free`). Measured SWIGLU_STEP (`@grad` swiglu fwd+bwd) v0.7.0 →
+  v0.8.0: **2.31× / 2.45× / 3.15× / 3.03×** at S=64/128/256/512 (`S=64`
+  78.98 → 34.20 µs, `S=512` 581.2 → 192.0 µs), all 7 unchanged-kernel control
+  families 0.98–1.02×; end-to-end `examples/kerna_arch_v8_attn4.krn` (T=16
+  step, the parallel path is not reached at M=16, gain is the rg-blocked
+  single-thread path) 0.3163 → 0.2949 ms/step (**1.073×**), inference
+  0.984× (unchanged kernel, noise). Real long-context crossover (seed 101,
+  200 steps + 200 inference reps, min of 3 interleaved trials): `GDN_3to1` vs
+  `ATTN4` `ms/step` ratio **1.061× / 0.959× / 0.894× / 0.778×** at
+  T=64/128/256/512 (crossover at T=128), `infer_us` ratio **1.031× / 0.957× /
+  0.639× / 0.815×**, `arena_peak()` ratio **0.874× / 0.792× / 0.681× /
+  0.558×** (ATTN4 4.50/8.32/18.32/47.77 MB vs GDN_3to1 3.93/6.59/12.49/
+  26.64 MB), analytic KV/state savings **65.6% / 70.3% / 72.7% / 73.8%**, and
+  train MACs ratio **0.930× / 0.834× / 0.705× / 0.566×** (vs 1.026× at T=16).
 - No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
   intrinsics in `runtime/kerna.h`.
 
@@ -479,7 +547,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.7.0
+## 8. Limits of v0.8.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -513,16 +581,24 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   ablation (`GDN_3to1` 3 GDN + 1 RoPE attn vs `ATTN4` 4 distinct full RoPE
   attention layers, both D=64, 0.99× params / 0.97× MACs) is a **REJECT** for
   the GDN hybrid: held-out CE 0.0006 (ATTN4) vs 0.1678 (GDN_3to1), accuracy
-  100% vs 94.8% (−5.2pp, acc gate failed), 0.325 vs 0.364 ms/step at T=16;
-  GDN_3to1 is also 1.05× slower at T=64 and only 0.96× (faster) at T=128; its
-  advantage is the analytic KV/state footprint (saves 37.5% / 65.6% / 70.3% /
-  73.8% at T=16 / 64 / 128 / 512). `sigmoid`/`silu` are approximations via
-  `kerna_exp512` (max rel err ~1e-7, clamped at ±88), and their gradients are
-  elementwise only. RMSNorm forward is float-accumulated in AVX-512 vs double
-  in the scalar fallback (parity `< 1e-5` normalized, measured 2.2e-07).
-  The `kerna_grad_swiglu` kernel is still serial (not row-parallel) and the
-  `dx`/`dW` FMA loops give only 1.19–1.29× over the auto-vectorized scalar
-  baseline at S=64–512.
+  100% vs 94.8% (−5.2pp, acc gate failed), 0.325 vs 0.364 ms/step at T=16.
+  **v0.8.0 measured the full T=64/128/256/512 crossover** (real binaries, seed
+  101, 200 steps, min of 3 interleaved trials, `harness/longctx_v080_results.json`):
+  `GDN_3to1`/`ATTN4` `ms/step` ratio 1.061× / 0.959× / 0.894× / 0.778× and
+  `infer_us` ratio 1.031× / 0.957× / 0.639× / 0.815× — the crossover is at
+  **T=128**; `arena_peak()` ratio 0.874× / 0.792× / 0.681× / 0.558×; analytic
+  KV/state savings 37.5% (T=16) / 65.6% / 70.3% / 72.7% / 73.8% (T=512). So
+  the hybrid is a long-context (>T=64) latency+memory option only. `sigmoid`/
+  `silu` are approximations via `kerna_exp512` (max rel err ~1e-7, clamped at
+  ±88), and their gradients are elementwise only. RMSNorm forward is
+  float-accumulated in AVX-512 vs double in the scalar fallback (parity
+  `< 1e-5` normalized, measured 2.2e-07). `kerna_grad_swiglu` (v0.8.0) is
+  row-blocked parallel with a parallel threshold `M*K*N >= 200,000`: shapes
+  below it (incl. the T=16 arch example, M=16) stay single-threaded; the
+  SWIGLU_STEP speedup vs v0.7.0 is 2.31–3.15× at S=64–512 on this 4-vCPU host
+  (parallel scaling itself is limited by the host's multi-thread memory
+  bandwidth: ~2.3× wall on the backward kernel at 4 threads), and the parallel
+  path's dW reduction changes float association by ~1 ulp (parity 2.2e-07).
 - No general KV-cache / GQA / sliding-window attention builtin; `gdn_scan` is
   the only state-compressing primitive (its state is reported analytically by
   `--print-mem-plan`, not allocated by a cache object).

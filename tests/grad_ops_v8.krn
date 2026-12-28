@@ -1,0 +1,50 @@
+// v0.8.0 finite-difference gradient verification for the row-blocked parallel
+// + AVX-512 SwiGLU backward (kerna_grad_swiglu):
+//   - [64,64] x [64,128]: M*K*N = 524,288 >= 200,000 -> 4-thread parallel path
+//     (16 rows/thread, 2 row groups of rg=8)
+//   - [128,64] x [64,40]: parallel with an N=40 scalar tail (2 AVX blocks +
+//     8 scalar lanes)
+//   - [71,64] x [64,128]: parallel with an uneven row split (18/18/18/17 rows)
+//     and a partial last row group
+//   - accum2: wg/wu/x used by two swiglu calls -> dWg/dWu/dx accumulate into
+//     the same adjoint slab from two kernel invocations
+// Run: kernac verify-grad tests/grad_ops_v8.krn -o build/grad_ops_v8_verify
+
+@grad(x, wg, wu)
+fn loss_swiglu_par64(x: Tensor<f32, [64, 64]>, wg: Tensor<f32, [64, 128]>,
+                     wu: Tensor<f32, [64, 128]>, target: Tensor<f32, [64, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_par_tail40(x: Tensor<f32, [128, 64]>, wg: Tensor<f32, [64, 40]>,
+                          wu: Tensor<f32, [64, 40]>, target: Tensor<f32, [128, 40]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(scale(u, 1.5), target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_par_odd71(x: Tensor<f32, [71, 64]>, wg: Tensor<f32, [64, 128]>,
+                         wu: Tensor<f32, [64, 128]>, target: Tensor<f32, [71, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_accum2(x: Tensor<f32, [64, 64]>, wg: Tensor<f32, [64, 128]>,
+                      wu: Tensor<f32, [64, 128]>, target: Tensor<f32, [64, 128]>) -> Tensor<f32, [1]> {
+    let a = swiglu(x, wg, wu);
+    let b = swiglu(x, wg, wu);
+    let y = add(a, b);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v0.8 gradient ops test binary");
+    return 0;
+}
