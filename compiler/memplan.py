@@ -28,6 +28,7 @@ TENSOR_RESULT_BUILTINS = {
     "matmul", "add", "sub", "mul", "mse_loss", "cross_entropy",
     "relu", "gelu", "rmsnorm", "softmax", "transpose", "scale",
     "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
+    "gdn_scan", "gram_cos_loss",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -337,9 +338,51 @@ class MemPlan:
 
         walk(self.program)
 
+    def _scan_gdn_layers(self):
+        """v0.5.0: analytic KV-savings report for fused gdn_scan call sites.
+
+        Per gdn_scan call the delta-rule state is H * dh * dh f32 values
+        (constant in sequence length T); full RoPE attention over the same
+        width would cache K and V: 2 * T * D f32 values per sequence.
+        """
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == "gdn_scan" and len(n.args) >= 5:
+                    qty = getattr(n.args[0], "type", None)
+                    wty = getattr(n.args[3], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(wty, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(wty.shape) == 2):
+                        sites += 1
+                        T, D = qty.shape
+                        H = wty.shape[1]
+                        if H > 0 and D % H == 0:
+                            dh = D // H
+                            key = (T, D, H)
+                            if key not in unique:
+                                state = H * dh * dh * 4
+                                kv = 2 * T * D * 4
+                                unique[key] = {
+                                    "T": T, "D": D, "H": H, "dh": dh,
+                                    "state_bytes": state, "attn_kv_bytes": kv,
+                                    "savings_pct": (1.0 - state / kv) * 100.0 if kv else 0.0,
+                                }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def compute(self):
         self._collect_decl_types()
         self._scan_engram_tables()
+        gdn_sites, gdn_shapes = self._scan_gdn_layers()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -364,6 +407,10 @@ class MemPlan:
             "adam_params": self.adam_params,
             "q8_heap": self.q8_heap,
             "q8_tensors": self.q8_tensors,
+            "gdn_call_sites": gdn_sites,
+            "gdn_shapes": gdn_shapes,
+            "gdn_state_bytes": sum(s["state_bytes"] for s in gdn_shapes),
+            "gdn_attn_kv_bytes": sum(s["attn_kv_bytes"] for s in gdn_shapes),
             "peak_arena": peak_arena,
             "grad_largest": largest,
             "baseline_rss": BASELINE_RSS_BYTES,
@@ -394,7 +441,23 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         f"  INT8 packed weights (malloc)    : {plan['q8_heap']:,} B "
         f"(int8 + per-channel f32 scales, {plan['q8_tensors']} quantized tensor(s))"
     )
-    lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")
+    if plan.get("gdn_shapes"):
+        lines.append("  KV cache / linear-attn state (analytic, per sequence, f32):")
+        for s in plan["gdn_shapes"]:
+            lines.append(
+                f"    - gdn_scan [T={s['T']}, D={s['D']}, H={s['H']}, dh={s['dh']}]: state {s['state_bytes']:,} B "
+                f"(constant in T) vs full RoPE attention KV {s['attn_kv_bytes']:,} B at T={s['T']} -> "
+                f"-{s['savings_pct']:.1f}%"
+            )
+        tot_state = plan["gdn_state_bytes"]
+        tot_kv = plan["gdn_attn_kv_bytes"]
+        pct = (1.0 - tot_state / tot_kv) * 100.0 if tot_kv else 0.0
+        lines.append(
+            f"    - total ({plan['gdn_call_sites']} gdn_scan call site(s), {len(plan['gdn_shapes'])} unique shape(s)): "
+            f"{tot_state:,} B GDN state vs {tot_kv:,} B full-attention KV per sequence -> -{pct:.1f}%"
+        )
+    else:
+        lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")
     if plan["grad_largest"] is not None:
         gname, ginfo = plan["grad_largest"]
         lines.append(f"  largest @grad call ({gname})")

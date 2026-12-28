@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.4.0)
+# Kerna Language Specification (v0.5.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.4.0, created with AI assistance. This document describes
+> Status: experimental v0.5.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -29,6 +29,18 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > correction, vectorized activation quantization) when compiled with
 > `__AVX512F__/__AVX512BW__/__AVX512VL__/__AVX512DQ__` (+ `__AVX512VNNI__` for
 > INT8), with the v0.3.0 AVX2 and exact scalar paths kept as fallbacks.
+>
+> v0.5.0 adds the Phase 5 runtime primitives and tuning: **`gdn_scan(q, k, v,
+> wb, wa)`** (fused Gated DeltaNet linear-attention delta-rule scan with
+> per-head L2-normalized q/k and per-head RMSNorm output; AVX-512 fast path for
+> `dh = D/H = 16`, scalar fallback for other head dims; static reverse-mode
+> backward and `--verify-grad`), **`gram_cos_loss(student_h, teacher_h)`** (PRH
+> cosine-Gram geometric alignment loss: column-center, L2-normalize rows, mean
+> squared difference of the two N×N cosine-Gram matrices; static backward), a
+> compile-time **KV-savings report** in `--print-mem-plan` for `gdn_scan` call
+> sites, a **spin-then-sleep work-sharing pool** and spin-then-sleep GEMM B-pack
+> barrier (`KERNA_POOL_SPIN`), a 64-wide + raw-fast-path AVX-512 INT8 activation
+> quantizer, and row-parallel `rope` / `softmax` / tiled `transpose` / `scale`.
 
 ## 1. Source model
 
@@ -172,6 +184,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `int8_gemm_raw(x, w)` | `[M, N]` | raw pre-quantized INT8 GEMM: `x:[M,K]` holds already-quantized signed int8 integers as f32 (-127..127), **no activation amax pass, sx = 1**; uses the same per-channel symmetric INT8 weight slot (packed VNNI layout when AVX-512 VNNI is compiled in) and the exact int32 accumulation + per-channel dequant `(float)acc * scale[j]`; inference-only (not allowed inside `@grad`); compile-time shape check identical to `int8_quant_eval` |
 | `simd_level()` | i32 | active kernel level at runtime: `0` scalar (`KERNA_SIMD=scalar` or no SIMD compile), `2` AVX2+FMA (v0.3.0 8x8 f32 / AVX2 INT8 kernels), `512` AVX-512 packed-B f32 GEMM plus AVX-512 VNNI INT8 when `__AVX512VNNI__` is available |
 
+#### v0.5.0 builtins (Phase 5: fused Gated DeltaNet scan, PRH cosine-Gram loss)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn_scan(q, k, v, wb, wa)` | `[T, H*D]` | fused Gated DeltaNet delta-rule linear-attention scan. `q, k, v:[T, H*D]` (identical rank-2 shapes; per head `dh = D/H`, `1 <= H`, `dh <= 64`), `wb, wa:[T, H]` gate **logits** (beta = sigmoid(wb) write gate, alpha = sigmoid(wa) decay gate). Per head over t = 0..T-1: `q_hat = q/max(‖q‖,1e-12)/sqrt(dh)`, `k_hat = k/max(‖k‖,1e-12)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀ k_hat_t`, `S_t = P_t + β_t k_hat_t err_tᵀ`, `o_t = S_tᵀ q_hat_t`, then a per-head RMSNorm (`eps = 1e-6`, no gain) written to the output. The delta-rule state `S` is `H·dh·dh` f32 (constant in T): 4,096 B per layer for H=4, dh=16, versus `2·T·D·4` B for full attention K/V at the same width. Forward uses an AVX-512 fast path when `dh == 16` and `KERNA_SIMD` is not scalar (the 16 state rows stay in zmm registers for the whole T loop); other `dh` use the exact scalar reference. Differentiable for all five inputs; `@grad` emits a fused reverse sweep (`kerna_grad_gdn_scan`, scalar, recomputes and stores `S_t, o_t, err_t, r_t` into a reusable heap scratch) |
+| `gram_cos_loss(student_h, teacher_h)` | `[1]` | PRH cosine-Gram geometric alignment loss (the relational term of `geo_align_loss` in arch-lab `distill_prh.py`). `student_h:[N, Ds]`, `teacher_h:[N, Dt]` — **widths may differ**; only the row count N must match. Each input is column-centered (mean over the N rows subtracted per dim), rows are L2-normalized (`max(‖x‖,1e-12)`), and the loss is `L = mean_{i,j} (Gs_ij − Gt_ij)²` over the two N×N cosine-Gram matrices (includes the diagonal, where both are 1). Differentiable for both inputs (static backward `kerna_grad_gram_cos`) |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
@@ -180,6 +199,10 @@ Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_THREADS=N` sets the pthread pool width (default = online CPUs).
 - `KERNA_PAR_MIN_WORK=MACs` sets the minimum work for a matmul to use the pool
   (default 2,000,000 MACs).
+- `KERNA_POOL_SPIN=N` sets the number of PAUSE iterations idle pool workers
+  spin on the job sequence number before blocking on the condvar (default
+  `4000`, ~86 µs on the authoring host; `0` = always block, the v0.4.0
+  behaviour). The GEMM B-pack barrier uses the same spin limit.
 - `KERNA_ARENA_BYTES=N` overrides the arena capacity.
 
 User functions cannot overload builtin names.
@@ -205,6 +228,11 @@ Other rules:
 - `transpose`: rank 2 only.
 - `relu/gelu/rmsnorm/softmax`: any rank 1/2 tensor; result same shape.
 - `mse_loss`: shapes must be identical; result `[1]`.
+- `gdn_scan`: `q`, `k`, `v` must be rank-2 with **identical** shapes `[T, D]`;
+  `wb`, `wa` must be rank-2 `[T, H]` with the same `T` and identical to each
+  other; `H >= 1`, `D % H == 0`, and per-head dim `D/H <= 64`; result `[T, D]`.
+- `gram_cos_loss`: both inputs rank-2 with the **same row count** `N`; column
+  counts may differ; result `[1]`.
 - `cross_entropy`: shapes must be identical rank-2 `[batch, classes]`; result `[1]`.
 - `sgd`/`adamw`: parameter and gradient shapes must be identical.
 - Function calls: argument count and exact types (including tensor shapes) must match
@@ -243,7 +271,7 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
 - Tensor expressions may be named variables or nested calls to the differentiable
   builtins: `matmul`, `add`, `sub`, `mul`, `relu`, `gelu`, `rmsnorm`, `softmax`,
   `transpose`, `scale`, `mse_loss`, `cross_entropy`, `swiglu`, `rope`,
-  `engram_lookup`. Nested calls are flattened
+  `engram_lookup`, `gdn_scan`, `gram_cos_loss`. Nested calls are flattened
   into an SSA DAG at compile time. `int8_quant_eval` is inference-only and is
   rejected inside `@grad`. `engram_lookup` accumulates sparse row updates into
   the table adjoint and a dense gradient for the gate; `swiglu` keeps two extra
@@ -286,8 +314,11 @@ prints a deterministic compile-time estimate that mirrors codegen's allocation
 sequence: persistent tensor state, Engram table bytes (inactive host RAM), AdamW
 optimizer state (2 x f32 moments, malloc), INT8 packed weight buffers (int8 +
 per-channel f32 scales, malloc), KV cache bytes (0 in v0.2.0), the largest
-`@grad` call's forward-activation and gradient-adjoint slab totals, the peak
-arena usage from an abstract simulation of every allocation (loop bodies and
+`@grad` call's forward-activation and gradient-adjoint slab totals, an analytic
+**KV / linear-attention state report** for every `gdn_scan` call site (per
+unique `[T, D, H]` shape: delta-rule state `H·dh·dh·4` B constant in T versus
+full RoPE attention K/V `2·T·D·4` B at the same T and the percentage saved),
+the peak arena usage from an abstract simulation of every allocation (loop bodies and
 `arena { }` blocks reset their bump mark), and an estimated total peak RSS
 (baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
 guessing: calling the builtin `arena_peak()` in the program prints the actual
@@ -330,8 +361,9 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   F/BW/VL/DQ (`-march=native` on a Zen4/Zen5 or Ice-Lake+ host) and the work is at
   least 65,536 MACs, `kerna_matmul` runs the packed-B cache-blocked kernel:
   `MC=64 / NC=128 / KC=256` blocking, B packed once per call into `[NC/32][KC][32]`
-  panels **cooperatively by the pool threads** behind a release/acquire condvar
-  barrier, A blocks packed per thread into `[MR=8][KC][8]` micro-panels, and an
+  panels **cooperatively by the pool threads** behind a spin-then-sleep
+  release/acquire barrier (v0.5.0: spins on an atomic flag for up to
+  `KERNA_POOL_SPIN` PAUSE iterations before blocking on the condvar), A blocks packed per thread into `[MR=8][KC][8]` micro-panels, and an
   8x32 FMA microkernel (2 zmm per row, 16 accumulators, `_mm512_fmadd_ps`,
   masked edge path for `mr<8` or `ncol<32`). Smaller shapes and AVX2-only hosts
   use the v0.3.0 cache-blocked 8x8 AVX2+FMA kernel (`KERNA_GEMM_KC=128`); the
@@ -355,7 +387,16 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   per-channel dequant, giving a like-for-like comparison with
   `torch._int_mm`.
 - Parallelism: a persistent pthread pool splits rows across `KERNA_THREADS` (default
-  = online CPUs). Operations parallelize only when estimated work
+  = online CPUs). v0.5.0 replaces the condvar-per-job wakeup with a
+  **spin-then-sleep** pool: the main thread publishes each job with an atomic
+  release store of the job sequence number, idle workers spin with PAUSE for up
+  to `KERNA_POOL_SPIN` iterations before sleeping, and sleeping workers are only
+  woken through the mutex when the `sleepers` count is non-zero (v0.4.0's no-op
+  job round trip cost ~22 µs on the authoring host; v0.5.0 ~0.8 µs).
+  `rope`, `softmax`, `transpose` (32×32 tiled) and `scale` are row-parallel
+  above 16,384 elements; `gdn_scan` / its backward parallelize over heads.
+  `int8_quantize_rows_vnni` packs 64 activations per two 32-byte stores and has
+  a dedicated raw-INT8 integer path (`cvttps + 128` only, no amax/round). Operations parallelize only when estimated work
   `rows*cols*inner >= KERNA_PAR_MIN_WORK` (default 2,000,000 MACs for matmul; small
   ops stay single-threaded to avoid synchronization overhead). The authoring
   container had no system `omp.h`, so the built-in pthread pool is the tested
@@ -373,7 +414,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.4.0
+## 8. Limits of v0.5.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -390,7 +431,16 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - `mse_loss`/`cross_entropy` produce `[1]`; no reduction axes.
 - `int8_quant_eval` covers matrix multiplications only (not SwiGLU); no int8
   KV cache; KL divergence is not computed by the runtime.
-- No KV-cache primitive or GQA/sliding-window attention builtin in v0.3.0.
+- `gdn_scan` is a single-sequence rank-2 builtin (`[T, D]`, batch packed along
+  rows is treated as one long sequence) with a scalar reverse-mode kernel (the
+  `dh == 16` AVX-512 fast path is forward-only), no short convolution, no
+  chunked parallel form, and a per-head RMSNorm without gain. `gram_cos_loss`
+  covers only the cosine-Gram relational term (no Procrustes residual term) and
+  is single-threaded; `rope`/`softmax` use scalar `expf`/double `sin/cos` per
+  row (parallel across rows, not vectorized).
+- No general KV-cache / GQA / sliding-window attention builtin; `gdn_scan` is
+  the only state-compressing primitive (its state is reported analytically by
+  `--print-mem-plan`, not allocated by a cache object).
 - The CPU backend is optimized for small/medium square GEMM and MLP/Transformer-block
   shapes on AVX-512-VNNI hosts; no claim is made that it beats MKL/PyTorch for
   large GEMMs, GPU workloads, or full LLM training. On the authoring host (v0.4.0,

@@ -1,0 +1,580 @@
+// Kerna v0.5.0 GDN vs full RoPE attention microbenchmark (T = 64, 128, 256, 512).
+//
+// Compares, for the same width D=64 and head layout H=4 (dh=16, AVX-512 fast path):
+//   GDN_SCAN_T{T}_US  isolated fused gdn_scan call (no projections), forward only
+//   GDN_STEP_T{T}_US  full GDN sublayer train step: @grad(x,wq,wk,wv,wbg,wag,wo)
+//                     = 5 input projections + gdn_scan + output projection + MSE,
+//                       forward + static reverse-mode backward
+//   ATTN_FWD_T{T}_US  full RoPE attention sublayer forward (q/k/v projections + rope
+//                     + scaled qk^T softmax + output projection)
+//   ATTN_STEP_T{T}_US full RoPE attention sublayer train step (forward + backward)
+//   KV_GDN_STATE_BYTES = H*dh*dh*4 = 4,096 B per GDN layer (constant in T)
+//   KV_ATTN_T{T}_BYTES = 2*T*D*4 (full-attention K/V cache for one layer at T)
+//
+// Timing is in-program CLOCK_MONOTONIC ms summed over REPS calls; the Python
+// driver (benchmarks/bench_gdn_v050.py) converts to microseconds per call and
+// compares against the PyTorch references (benchmarks/bench_gdn_pytorch.py:
+// naive Python-loop GDN scan and full attention, forward and forward+backward).
+//
+// Build: ./kernac build benchmarks/gdn_microbench.krn -o build/gdn_microbench
+// Run:   KERNA_THREADS=4 ./build/gdn_microbench
+
+// ------------------------------------------------------------------ T=64
+fn gdn_fwd_T64(x: Tensor<f32, [64, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+               wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+               wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [64, 64]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    return matmul(o, wo);
+}
+
+@grad(x, wq, wk, wv, wbg, wag, wo)
+fn gdn_loss_T64(x: Tensor<f32, [64, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                 wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+                 wo: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    let y = matmul(o, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn attn_fwd_T64(x: Tensor<f32, [64, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [64, 64]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return matmul(c, wo);
+}
+
+@grad(x, wq, wk, wv, wo)
+fn attn_loss_T64(x: Tensor<f32, [64, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                  wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>,
+                  tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+
+// ------------------------------------------------------------------ T=128
+fn gdn_fwd_T128(x: Tensor<f32, [128, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+               wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+               wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [128, 64]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    return matmul(o, wo);
+}
+
+@grad(x, wq, wk, wv, wbg, wag, wo)
+fn gdn_loss_T128(x: Tensor<f32, [128, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                 wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+                 wo: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    let y = matmul(o, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn attn_fwd_T128(x: Tensor<f32, [128, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [128, 64]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return matmul(c, wo);
+}
+
+@grad(x, wq, wk, wv, wo)
+fn attn_loss_T128(x: Tensor<f32, [128, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                  wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>,
+                  tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+
+// ------------------------------------------------------------------ T=256
+fn gdn_fwd_T256(x: Tensor<f32, [256, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+               wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+               wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [256, 64]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    return matmul(o, wo);
+}
+
+@grad(x, wq, wk, wv, wbg, wag, wo)
+fn gdn_loss_T256(x: Tensor<f32, [256, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                 wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+                 wo: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    let y = matmul(o, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn attn_fwd_T256(x: Tensor<f32, [256, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [256, 64]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return matmul(c, wo);
+}
+
+@grad(x, wq, wk, wv, wo)
+fn attn_loss_T256(x: Tensor<f32, [256, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                  wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>,
+                  tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+
+// ------------------------------------------------------------------ T=512
+fn gdn_fwd_T512(x: Tensor<f32, [512, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+               wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+               wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [512, 64]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    return matmul(o, wo);
+}
+
+@grad(x, wq, wk, wv, wbg, wag, wo)
+fn gdn_loss_T512(x: Tensor<f32, [512, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                 wv: Tensor<f32, [64, 64]>, wbg: Tensor<f32, [64, 4]>, wag: Tensor<f32, [64, 4]>,
+                 wo: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [512, 64]>) -> Tensor<f32, [1]> {
+    let q = matmul(x, wq);
+    let k = matmul(x, wk);
+    let v = matmul(x, wv);
+    let bg = matmul(x, wbg);
+    let ag = matmul(x, wag);
+    let o = gdn_scan(q, k, v, bg, ag);
+    let y = matmul(o, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn attn_fwd_T512(x: Tensor<f32, [512, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>) -> Tensor<f32, [512, 64]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return matmul(c, wo);
+}
+
+@grad(x, wq, wk, wv, wo)
+fn attn_loss_T512(x: Tensor<f32, [512, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                  wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>,
+                  tgt: Tensor<f32, [512, 64]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+
+fn main() -> i32 {
+    println("KV_GDN_STATE_BYTES=", 4 * 16 * 16 * 4);
+    println("KV_ATTN_T64_BYTES=", 2 * 64 * 64 * 4);
+    println("KV_ATTN_T128_BYTES=", 2 * 128 * 64 * 4);
+    println("KV_ATTN_T256_BYTES=", 2 * 256 * 64 * 4);
+    println("KV_ATTN_T512_BYTES=", 2 * 512 * 64 * 4);
+    let mut sink: f32 = 0.0;
+    let mut t: f64 = 0.0;
+    // ================= T=64 =================
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(1001, 0.3);
+        let gb: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let ga: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_scan(x, x, x, gb, ga);
+            sink = sink + tensor_at(o, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_SCAN_T64_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let y = gdn_fwd_T64(x, wq, wk, wv, wbg, wag, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_FWD_T64_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [64, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..300 {
+            let g = gdn_loss_T64_grad(x, wq, wk, wv, wbg, wag, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_STEP_T64_US=", t * 1000.0 / 300.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let y = attn_fwd_T64(x, wq, wk, wv, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_FWD_T64_US=", t * 1000.0 / 2000.0);
+
+    arena {
+        let x: Tensor<f32, [64, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [64, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..300 {
+            let g = attn_loss_T64_grad(x, wq, wk, wv, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_STEP_T64_US=", t * 1000.0 / 300.0);
+
+    // ================= T=128 =================
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(1001, 0.3);
+        let gb: Tensor<f32, [128, 4]> = rand(1005, 0.2);
+        let ga: Tensor<f32, [128, 4]> = rand(1006, 0.2);
+        let t0 = now_ms();
+        for r in 0..1000 {
+            let o = gdn_scan(x, x, x, gb, ga);
+            sink = sink + tensor_at(o, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_SCAN_T128_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..1000 {
+            let y = gdn_fwd_T128(x, wq, wk, wv, wbg, wag, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_FWD_T128_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [128, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..150 {
+            let g = gdn_loss_T128_grad(x, wq, wk, wv, wbg, wag, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_STEP_T128_US=", t * 1000.0 / 150.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..1000 {
+            let y = attn_fwd_T128(x, wq, wk, wv, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_FWD_T128_US=", t * 1000.0 / 1000.0);
+
+    arena {
+        let x: Tensor<f32, [128, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [128, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..150 {
+            let g = attn_loss_T128_grad(x, wq, wk, wv, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_STEP_T128_US=", t * 1000.0 / 150.0);
+
+    // ================= T=256 =================
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(1001, 0.3);
+        let gb: Tensor<f32, [256, 4]> = rand(1005, 0.2);
+        let ga: Tensor<f32, [256, 4]> = rand(1006, 0.2);
+        let t0 = now_ms();
+        for r in 0..500 {
+            let o = gdn_scan(x, x, x, gb, ga);
+            sink = sink + tensor_at(o, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_SCAN_T256_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..500 {
+            let y = gdn_fwd_T256(x, wq, wk, wv, wbg, wag, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_FWD_T256_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [256, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..60 {
+            let g = gdn_loss_T256_grad(x, wq, wk, wv, wbg, wag, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_STEP_T256_US=", t * 1000.0 / 60.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..500 {
+            let y = attn_fwd_T256(x, wq, wk, wv, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_FWD_T256_US=", t * 1000.0 / 500.0);
+
+    arena {
+        let x: Tensor<f32, [256, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [256, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..60 {
+            let g = attn_loss_T256_grad(x, wq, wk, wv, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_STEP_T256_US=", t * 1000.0 / 60.0);
+
+    // ================= T=512 =================
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(1001, 0.3);
+        let gb: Tensor<f32, [512, 4]> = rand(1005, 0.2);
+        let ga: Tensor<f32, [512, 4]> = rand(1006, 0.2);
+        let t0 = now_ms();
+        for r in 0..200 {
+            let o = gdn_scan(x, x, x, gb, ga);
+            sink = sink + tensor_at(o, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_SCAN_T512_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..200 {
+            let y = gdn_fwd_T512(x, wq, wk, wv, wbg, wag, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_FWD_T512_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wbg: Tensor<f32, [64, 4]> = rand(1005, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(1006, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [512, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..20 {
+            let g = gdn_loss_T512_grad(x, wq, wk, wv, wbg, wag, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("GDN_STEP_T512_US=", t * 1000.0 / 20.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let t0 = now_ms();
+        for r in 0..200 {
+            let y = attn_fwd_T512(x, wq, wk, wv, wo);
+            sink = sink + tensor_at(y, 0);
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_FWD_T512_US=", t * 1000.0 / 200.0);
+
+    arena {
+        let x: Tensor<f32, [512, 64]> = rand(1001, 0.3);
+        let wq: Tensor<f32, [64, 64]> = rand(1002, 0.1);
+        let wk: Tensor<f32, [64, 64]> = rand(1003, 0.1);
+        let wv: Tensor<f32, [64, 64]> = rand(1004, 0.1);
+        let wo: Tensor<f32, [64, 64]> = rand(1007, 0.1);
+        let tgt: Tensor<f32, [512, 64]> = rand(1008, 0.3);
+        let t0 = now_ms();
+        for r in 0..20 {
+            let g = attn_loss_T512_grad(x, wq, wk, wv, wo, tgt);
+            sink = sink + g.loss;
+        }
+        t = now_ms() - t0;
+    }
+    println("ATTN_STEP_T512_US=", t * 1000.0 / 20.0);
+
+    println("SINK=", sink);
+    return 0;
+}

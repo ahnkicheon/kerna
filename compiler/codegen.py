@@ -315,6 +315,11 @@ class Codegen:
             self.emit(f"kerna_rope(ctx, &{out}, &{args[0]}, {v.period_cname});")
         elif op == "engram_lookup":
             self.emit(f"kerna_engram_lookup(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]});")
+        elif op == "gdn_scan":
+            self.emit(
+                f"kerna_gdn_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]});")
+        elif op == "gram_cos_loss":
+            self.emit(f"kerna_gram_cos_loss(ctx, &{out}, &{args[0]}, &{args[1]});")
         else:
             self.error(f"internal: unsupported autodiff op {op}", v.node)
 
@@ -349,6 +354,12 @@ class Codegen:
         elif op == "engram_lookup":
             # ids (adjs[0]) is a non-differentiable integer token tensor: no adjoint update.
             self.emit(f"kerna_grad_engram(ctx, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]});")
+        elif op == "gdn_scan":
+            self.emit(
+                f"kerna_grad_gdn_scan(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{adjs[3]}, &{adjs[4]}, "
+                f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]});")
+        elif op == "gram_cos_loss":
+            self.emit(f"kerna_grad_gram_cos(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
         else:
             self.error(f"internal: unsupported autodiff backward op {op}", v.node)
 
@@ -662,6 +673,26 @@ class Codegen:
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_engram_lookup(ctx, &{tmp}, {self.addr(ids)}, {self.addr(table)}, {self.addr(gate)});")
+            return tmp
+        if name == "gdn_scan":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_scan(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(wb)}, {self.addr(wa)});")
+            return tmp
+        if name == "gram_cos_loss":
+            s = self.emit_expr(args[0])
+            t = self.emit_expr(args[1])
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, 1, 1);")
+            self.emit(f"kerna_gram_cos_loss(ctx, &{tmp}, {self.addr(s)}, {self.addr(t)});")
             return tmp
         if name == "int8_quant_eval":
             x = self.emit_expr(args[0])

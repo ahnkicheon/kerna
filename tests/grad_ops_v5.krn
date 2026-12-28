@@ -1,0 +1,55 @@
+// v0.5.0 finite-difference gradient verification for the new primitives:
+//   gdn_scan      (q, k, v, wb, wa) - fused Gated DeltaNet linear-attention scan
+//   gram_cos_loss (student_h, teacher_h) - PRH cosine-Gram alignment loss
+// including a chained graph (gdn_scan -> gram_cos_loss) and the AVX-512 dh=16 path.
+// Run: kernac verify-grad tests/grad_ops_v5.krn -o build/grad_ops_v5_verify
+
+@grad(q, k, v, wb, wa)
+fn loss_gdn_small(q: Tensor<f32, [5, 16]>, k: Tensor<f32, [5, 16]>, v: Tensor<f32, [5, 16]>,
+                  wb: Tensor<f32, [5, 4]>, wa: Tensor<f32, [5, 4]>,
+                  target: Tensor<f32, [5, 16]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let loss = mse_loss(scale(o, 0.25), target);
+    return loss;
+}
+
+@grad(q, k, v, wb, wa)
+fn loss_gdn_avx16(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
+                  wb: Tensor<f32, [4, 4]>, wa: Tensor<f32, [4, 4]>,
+                  target: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let r = rmsnorm(o);
+    let loss = mse_loss(r, target);
+    return loss;
+}
+
+@grad(q, k, v, wb, wa, wh)
+fn loss_gdn_chain(q: Tensor<f32, [5, 16]>, k: Tensor<f32, [5, 16]>, v: Tensor<f32, [5, 16]>,
+                  wb: Tensor<f32, [5, 4]>, wa: Tensor<f32, [5, 4]>,
+                  wh: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [5, 8]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let r = rmsnorm(o);
+    let logits = scale(matmul(r, wh), 0.2);
+    let loss = cross_entropy(logits, tgt);
+    return loss;
+}
+
+@grad(s, t)
+fn loss_gram(s: Tensor<f32, [6, 8]>, t: Tensor<f32, [6, 5]>) -> Tensor<f32, [1]> {
+    let g = gram_cos_loss(s, t);
+    return g;
+}
+
+@grad(q, k, v, wb, wa, tch)
+fn loss_gdn_to_gram(q: Tensor<f32, [6, 16]>, k: Tensor<f32, [6, 16]>, v: Tensor<f32, [6, 16]>,
+                    wb: Tensor<f32, [6, 4]>, wa: Tensor<f32, [6, 4]>,
+                    tch: Tensor<f32, [6, 7]>) -> Tensor<f32, [1]> {
+    let h = gdn_scan(q, k, v, wb, wa);
+    let g = gram_cos_loss(h, tch);
+    return g;
+}
+
+fn main() -> i32 {
+    println("v0.5 gradient ops test binary");
+    return 0;
+}

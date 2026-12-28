@@ -8,6 +8,9 @@ Covers:
   4. v0.2 primitives (swiglu/rope/engram/int8) + --print-mem-plan + arch_v2 example
   5. numerical parity against PyTorch (when TORCH_PYTHON / torch is available)
   6. v0.3.0 SIMD/Net2Net checks: AVX2 vs scalar f32/INT8 parity + Net2Net invariance
+  7. v0.4.0 AVX-512 packed-B f32 / VNNI INT8 W8A8 / raw INT8 parity + arch_v4
+  8. v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss + PyTorch parity
+     + KV-savings memplan + arch_v5_gdn example
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -48,13 +51,14 @@ def main():
     base_env["KERNA_THREADS"] = str(args.threads)
     results = {"cc": args.cc or base_env.get("KERNAC_CC", "auto"), "threads": args.threads,
                "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
-               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {}}
+               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {},
+               "v5": {}, "v5_parity": {}, "arch_v5": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/7] general-purpose runtime test ==")
+        print("== [1/8] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -84,7 +88,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/7] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/8] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -101,6 +105,9 @@ def main():
             ("shape_fail_q8.krn", "shape mismatch in int8_quant_eval", 4),
             ("shape_fail_net2net.krn", "shape mismatch in net2net_grow_mlp", 6),
             ("shape_fail_tensor_copy.krn", "shape mismatch in tensor_copy", 4),
+            ("shape_fail_gdn.krn", "shape mismatch in gdn_scan", 7),
+            ("shape_fail_gdn_gate.krn", "must be divisible by head count", 7),
+            ("shape_fail_gram.krn", "shape mismatch in gram_cos_loss", 4),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -116,7 +123,7 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/7] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/8] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
@@ -126,6 +133,8 @@ def main():
             ("examples/rsi_early_exit.krn", "v0.3 RSI early-exit looped model (k=4)"),
             ("examples/rsi_self_grow.krn", "v0.3 RSI Net2Net self-growth example (small+wide @grad)"),
             ("examples/kerna_arch_v4.krn", "v0.4 unified champion (Engram+looped k=4+LayerScale+SwiGLU+multi-exit)"),
+            ("tests/grad_ops_v5.krn", "v0.5 gdn_scan + gram_cos_loss ops (incl. chained + AVX-512 dh=16)"),
+            ("examples/kerna_arch_v5_gdn.krn", "v0.5 3:1 GDN:attn hybrid (gdn_scan+Engram+LayerScale+SwiGLU)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -154,7 +163,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/7] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/8] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -291,7 +300,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/7] PyTorch numerical parity ==")
+        print("\n== [5/8] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -337,7 +346,7 @@ def main():
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         # 6) v0.3.0 SIMD/Net2Net checks
-        print("\n== [6/7] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        print("\n== [6/8] v0.3.0 SIMD parity + Net2Net growth invariance ==")
         v3_src = ROOT / "tests" / "test_v3_ops.krn"
         v3_bin = td / "test_v3_ops"
         p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
@@ -404,7 +413,7 @@ def main():
                 failures.append("v0.3 SIMD/Net2Net checks")
 
         # 7) v0.4.0 AVX-512 packed-B f32 / VNNI INT8 parity + champion example
-        print("\n== [7/7] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
+        print("\n== [7/8] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
         v4_src = ROOT / "tests" / "test_v4_ops.krn"
         v4_bin = td / "test_v4_ops"
         p = run([KERNAC, "build", str(v4_src), "-o", str(v4_bin)], env=base_env)
@@ -488,6 +497,139 @@ def main():
                 print(pb.stderr)
             if not ex_ok:
                 failures.append("arch_v4 example runtime check")
+
+        # 8) v0.5.0 gdn_scan + gram_cos_loss parity, KV memplan report, arch_v5 example
+        print("\n== [8/8] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
+        v5_src = ROOT / "tests" / "test_v5_ops.krn"
+        v5_bin = td / "test_v5_ops"
+        p = run([KERNAC, "build", str(v5_src), "-o", str(v5_bin)], env=base_env)
+        v5_ok = False
+        if p.returncode != 0:
+            failures.append("v0.5 ops build")
+            print(p.stderr)
+        else:
+            def run_v5(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(v5_bin)], env=env)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_s, kv_scalar = run_v5({"KERNA_SIMD": "scalar"})
+            rc_d, kv_simd = run_v5({})
+            simd_available = kv_simd.get("SIMD_AVAILABLE", "true") == "true" and int(kv_simd.get("SIMD_LEVEL", "0")) >= 2
+            max_diff = 0.0
+            worst_key = ""
+            keys_checked = 0
+            for k in kv_scalar:
+                if k == "SIMD_LEVEL":
+                    continue
+                try:
+                    a = float(kv_scalar[k]); b = float(kv_simd[k])
+                except (KeyError, ValueError):
+                    continue
+                keys_checked += 1
+                dd = abs(a - b)
+                if dd > max_diff:
+                    max_diff = dd; worst_key = k
+            checks5 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and kv_scalar.get("SIMD_LEVEL") == "0",
+                "simd_level": (int(kv_simd.get("SIMD_LEVEL", "0")) in (2, 512)) if simd_available else True,
+                "gdn_scalar_vs_avx_le_1e-4": max_diff <= 1e-4,
+                "gram_self_zero": abs(float(kv_simd.get("GRAM_SELF", "1"))) < 1e-9,
+                "gram_fwd_positive": float(kv_simd.get("GRAM_FWD", "0")) > 0.0,
+            }
+            v5_ok = all(checks5.values())
+            results["v5"] = {"passed": v5_ok, "simd_level_scalar": kv_scalar.get("SIMD_LEVEL"),
+                             "simd_level_default": kv_simd.get("SIMD_LEVEL"),
+                             "keys_checked": keys_checked, "max_abs_diff": max_diff,
+                             "worst_key": worst_key, "checks": checks5,
+                             "gram_fwd": kv_simd.get("GRAM_FWD"), "gram_self": kv_simd.get("GRAM_SELF")}
+            bad = [k for k, v in checks5.items() if not v]
+            print(f"{'PASS' if v5_ok else 'FAIL'}  test_v5_ops.krn: {sum(checks5.values())}/{len(checks5)} checks "
+                  f"(simd_level scalar={kv_scalar.get('SIMD_LEVEL')} default={kv_simd.get('SIMD_LEVEL')}, "
+                  f"{keys_checked} parity keys, max|diff|={max_diff:.3e} worst={worst_key})"
+                  + (f" failed={bad}" if bad else ""))
+            if not v5_ok:
+                failures.append("v0.5 gdn/gram parity checks")
+
+        # PyTorch parity for v0.5 primitives (reuse torch found in step 5 if any)
+        v5_parity_ran = False
+        v5_parity_ok = False
+        for py in ([torch_py] if torch_py else []) + [sys.executable]:
+            if not py:
+                continue
+            chk = run([py, "-c", "import torch"])
+            if chk.returncode != 0:
+                continue
+            cmd = [py, str(ROOT / "tests" / "test_v5_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env)
+            v5_parity_ran = True
+            v5_parity_ok = (r.returncode == 0 and "V5_PARITY_PASS" in r.stdout)
+            last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "(no output)"
+            print(f"{'PASS' if v5_parity_ok else 'FAIL'}  v0.5 primitives PyTorch parity: {last}")
+            if not v5_parity_ok:
+                print(r.stdout[-2500:])
+                print(r.stderr[-1500:])
+                failures.append("v0.5 parity")
+            results["v5_parity"] = {"ran": True, "passed": v5_parity_ok, "python": py}
+            break
+        if not v5_parity_ran:
+            print("SKIP: torch not available for v0.5 parity")
+            results["v5_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
+
+        # --print-mem-plan KV-savings report + arch_v5_gdn example runtime check
+        mp5 = run([KERNAC, "check", str(ROOT / "examples" / "kerna_arch_v5_gdn.krn"), "--print-mem-plan"], env=base_env)
+        kv_report_ok = (mp5.returncode == 0 and "KV cache / linear-attn state" in mp5.stdout
+                        and "gdn_scan [T=16, D=64, H=4, dh=16]: state 4,096 B" in mp5.stdout
+                        and "-50.0%" in mp5.stdout)
+        m_peak5 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp5.stdout)
+        predicted_peak5 = int(m_peak5.group(1).replace(",", "")) if m_peak5 else -1
+        arch5_bin = td / "kerna_arch_v5_gdn"
+        pb5 = run([KERNAC, "build", str(ROOT / "examples" / "kerna_arch_v5_gdn.krn"), "-o", str(arch5_bin)], env=base_env)
+        arch5_ok = False
+        a5 = {}
+        if pb5.returncode == 0:
+            pr5 = run([str(arch5_bin)], env=base_env, timeout=300)
+            for ln in pr5.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    a5[k.strip()] = v.strip()
+            actual_peak5 = int(float(a5.get("ARENA_PEAK_BYTES", "-1")))
+            arch5_ok = (pr5.returncode == 0 and a5.get("WATCHDOG_BAD") == "0"
+                        and float(a5.get("EVAL_ACC", "0")) >= 0.5
+                        and abs(actual_peak5 - predicted_peak5) == 0 and predicted_peak5 > 0
+                        and float(a5.get("KV_SAVED_T512_PCT", "0")) > 70.0
+                        and abs(float(a5.get("KV_GDN_3LAYER_BYTES", "0")) - 12288.0) < 1e-3)
+            results["arch_v5"] = {"passed": arch5_ok, "eval_ce": float(a5.get("EVAL_CE", "nan")),
+                                  "eval_acc": float(a5.get("EVAL_ACC", "0")),
+                                  "ms_per_step": float(a5.get("MS_PER_STEP", "nan")),
+                                  "infer_us": float(a5.get("F32_INFER_US", "nan")),
+                                  "arena_peak_actual": actual_peak5,
+                                  "arena_peak_predicted": predicted_peak5,
+                                  "kv_saved_t16_pct": a5.get("KV_SAVED_T16_PCT"),
+                                  "kv_saved_t512_pct": a5.get("KV_SAVED_T512_PCT"),
+                                  "watchdog_bad": a5.get("WATCHDOG_BAD")}
+            print(f"{'PASS' if arch5_ok else 'FAIL'}  examples/kerna_arch_v5_gdn.krn: eval_acc={a5.get('EVAL_ACC')} "
+                  f"eval_ce={a5.get('EVAL_CE')} ms/step={a5.get('MS_PER_STEP')} infer_us={a5.get('F32_INFER_US')} "
+                  f"KV saved T16={a5.get('KV_SAVED_T16_PCT')}% T512={a5.get('KV_SAVED_T512_PCT')}% "
+                  f"arena_peak actual={actual_peak5} vs plan={predicted_peak5} watchdog_bad={a5.get('WATCHDOG_BAD')}")
+        else:
+            print("FAIL  build examples/kerna_arch_v5_gdn.krn")
+            print(pb5.stderr)
+        print(f"{'PASS' if kv_report_ok else 'FAIL'}  --print-mem-plan KV-savings report for arch_v5_gdn")
+        results["memplan_v5"] = {"passed": kv_report_ok, "predicted_arena_peak": predicted_peak5}
+        if not kv_report_ok:
+            failures.append("v0.5 KV memplan report")
+        if not arch5_ok:
+            failures.append("arch_v5 example runtime check")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

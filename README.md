@@ -19,6 +19,21 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v0.5.0 (Phase 5)** adds **`gdn_scan`** — a fused C11 **Gated DeltaNet**
+> linear-attention scan (per-head L2-normalized q/k, sigmoid write/decay gates,
+> delta-rule state, per-head RMSNorm output; AVX-512 fast path at `dh=16`,
+> static reverse-mode autodiff + `--verify-grad`, `--print-mem-plan`
+> KV-savings report) — and **`gram_cos_loss`** (PRH cosine-Gram geometric
+> alignment loss, differentiable, PyTorch-parity checked), closes the last
+> **INT8 W8A8 / raw INT8** speed gap with a spin-then-sleep pthread pool + GEMM
+> barrier and a 64-wide / raw-fast-path AVX-512 activation quantizer (in an
+> interleaved 9-trial window v0.5.0 beats `torch._int_mm` at **all four sizes
+> 64–1024** for both full W8A8 and raw INT8), and ships the **Kerna-Arch v5
+> 3:1 GDN:attention hybrid** example (`examples/kerna_arch_v5_gdn.krn`, Engram +
+> LayerScale(0.1) + SwiGLU + per-GDN-layer state 4,096 B constant in T). See
+> [v0.5.0 results](#v050--phase-5-fused-gdn-scan-prh-gram-loss--int8-poolquant-tuning-cpu-s0-tiny)
+> for the honest wins AND losses.
+>
 > **v0.4.0 (Phase 4)** replaces the GEMM core with a **packed-B cache-blocked
 > AVX-512 f32 GEMM** (8×32 FMA microkernel, cooperative B-panel packing +
 > blocking barrier, AVX2 fallback) and an **AVX-512 VNNI INT8 W8A8 GEMM**
@@ -53,7 +68,7 @@ small/medium CPU training loops.
 > `harness/ledger.jsonl`). See
 > [v0.2.0 closed-loop results](#v020--phase-2-primitives--closed-loop-results-cpu-s0-tiny).
 >
-> Honest framing: Kerna v0.4.0 is still an experimental compiler/language, not a
+> Honest framing: Kerna v0.5.0 is still an experimental compiler/language, not a
 > mature replacement for PyTorch, JAX, Mojo, C++, or CUDA. "Beats PyTorch" below
 > refers **only** to the measured v0.1.0 CPU cold-start, RSS, and small/medium f32
 > training-loop cases on one machine — PyTorch is far broader and wins on large
@@ -72,6 +87,7 @@ small/medium CPU training loops.
 | Tensor ops | ✅ `matmul`, `add`, `sub`, `mul` (+ broadcasting), `relu`, `gelu` (exact erf), `rmsnorm`, `softmax`, `transpose`, `scale`, `mse_loss`, `cross_entropy` (soft targets), `sgd`, `adamw`, `tensor_sum`, `tensor_at`, `tensor_set`, `i2f` |
 | v0.3.0 primitives | ✅ AVX2+FMA f32 GEMM (8×8 register tile, KC=128 blocking, scalar tail) and AVX2 INT8 W8A8 GEMM (`_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`), scalar fallback via `KERNA_SIMD=0|scalar`; `tensor_copy`, `net2net_grow_mlp`, `net2net_grow_swiglu`, `net2net_break_symmetry_mlp/swiglu`, `simd_available`, `simd_enabled`; runtime `KERNA_ENGRAM_HEADS=1..8` |
 | v0.4.0 primitives | ✅ **AVX-512 packed-B f32 GEMM** (MR=8 × NR=32 FMA microkernel, MC=64/NC=128/KC=256 blocking, cooperative B-panel packing + condvar barrier, masked edge kernel, AVX2 8×8 fallback below 65,536 MACs), **AVX-512 VNNI INT8 W8A8** (VNNI packed weights cached once per weight + `−128·Σw` bias correction + AVX-512 activation quantization; AVX2/scalar fallbacks), `int8_gemm_raw(x, w)` (raw pre-quantized INT8 GEMM), `simd_level()` (0 / 2 / 512) |
+| v0.5.0 primitives | ✅ **`gdn_scan(q, k, v, wb, wa)`** fused Gated DeltaNet linear-attention scan (delta-rule state `H×dh×dh` constant in T, per-head L2-normalized q/k + sigmoid gates + per-head RMSNorm; AVX-512 fast path at `dh = D/H = 16`, scalar fallback; static backward + `--verify-grad`), **`gram_cos_loss(student_h, teacher_h)`** (PRH cosine-Gram alignment loss, widths may differ; static backward), `--print-mem-plan` **KV-savings report**, spin-then-sleep pool + GEMM barrier (`KERNA_POOL_SPIN`), 64-wide/raw-fast-path AVX-512 activation quantizer, row-parallel `rope`/`softmax`/`transpose`/`scale` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -159,6 +175,13 @@ python3 harness/arch_v4.py --steps 1200 --threads 4 --emit-example   # 6 arms x 
 python3 harness/rsi_loop_v4.py --steps 600 --threads 4                # gens 4-6 -> ledger.jsonl
 TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v040.py --threads 4 --trials 7
 
+# 6e) v0.5.0: fused GDN scan + PRH gram loss + GDN-vs-attention + INT8 pool/quant bench
+./kernac check examples/kerna_arch_v5_gdn.krn --print-mem-plan      # includes the KV-savings report
+./kernac build examples/kerna_arch_v5_gdn.krn -o build/kerna_arch_v5_gdn && KERNA_THREADS=4 ./build/kerna_arch_v5_gdn
+./kernac verify-grad tests/grad_ops_v5.krn -o build/grad_ops_v5_verify --threads 4
+TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v050.py --threads 4 --trials 9
+TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gdn_v050.py --threads 4 --trials 7 --torch-trials 5
+
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
 nvcc -O2 -arch=native build/kerna_block.cu -o build/kerna_cuda_selftest
@@ -188,6 +211,28 @@ diff **0.0 / 0.0 / 0.0** vs scalar, `simd_level` 0 vs 512), static
 PyTorch parity PASS for both v0.1 MLP trajectory (`4.841e-08`) and v0.2
 primitives (max abs diff `6.0e-08`).
 
+**v0.5.0 suite summary (`ALL_TESTS_PASSED`):** general-purpose runtime PASS,
+compile-fail **18/18 PASS** (8 v0.1 + 5 v0.2 + 2 v0.3 + **3 v0.5** shape tests),
+finite-difference gradient verification PASS on **10 fixtures / 25 `@grad`
+functions** (new `tests/grad_ops_v5.krn` 5 functions max **2.541e-04**,
+`examples/kerna_arch_v5_gdn.krn` **2.013e-05**; worst overall still
+`tests/grad_ops.krn` `3.026e-05`), `test_ops_v2.krn` **23/23**, `test_v3_ops.krn`
+**8/8**, `test_v4_ops.krn` **5/5** (42 parity keys max abs diff **0.0 / 0.0 /
+0.0**), **new `test_v5_ops.krn` 5/5** (42 parity keys: `gdn_scan` scalar path
+vs AVX-512 `dh=16` path, forwards and gradients, max abs diff **3.8e-06**;
+`GRAM_SELF = 0`), PyTorch parity PASS for v0.1 MLP (`4.841e-08`), v0.2
+primitives (`6.0e-08`) and **new v0.5 primitives** (`tests/test_v5_parity.py`:
+42 metrics, gdn_scan forward **3.6e-07** / gradients **5.2e-08**,
+gram_cos_loss forward **1.5e-08** / gradients **5.9e-08**), static
+`--print-mem-plan` peak equals runtime `arena_peak()` exactly on both
+`examples/kerna_arch_v2.krn` (243,584 B) and `examples/kerna_arch_v5_gdn.krn`
+(**2,070,912 B**), and the **KV-savings report** is emitted
+(`gdn_scan [T=16, D=64, H=4, dh=16]: state 4,096 B ... vs full RoPE attention
+KV 8,192 B at T=16 -> -50.0%`). `examples/kerna_arch_v4.krn` runtime check PASS
+(eval acc 96.1%, CE 0.129); `examples/kerna_arch_v5_gdn.krn` runtime check PASS
+(eval acc **93.75%**, eval CE **0.260**, `WATCHDOG_BAD=0`, 0.50 ms/step,
+KV saved **37.5%** at T=16 and **73.8%** at T=512 for the 3:1 hybrid).
+
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
 5 fixtures / 15 `@grad` functions.)
@@ -213,7 +258,7 @@ branch-ok
 `examples/general_prime.krn` additionally prints primes below 50 and
 `prime_count=15`.
 
-### 2. Compile-fail shape / mutability tests — 15/15 PASS (8 v0.1 + 5 v0.2 + 2 v0.3)
+### 2. Compile-fail shape / mutability tests — 18/18 PASS (8 v0.1 + 5 v0.2 + 2 v0.3 + 3 v0.5)
 
 | Test | Compiler diagnostic (file:line:col) |
 |---|---|
@@ -232,11 +277,14 @@ branch-ok
 | `shape_fail_q8.krn` (v0.2) | `shape mismatch in int8_quant_eval: [4, 6] @ [5, 8] requires inner dimensions 6 == 5` |
 | `shape_fail_net2net.krn` (v0.3) | `shape mismatch in net2net_grow_mlp: expected w1 [D,H], w2 [H,D], w1_wide [D,2H], w2_wide [2H,D]; got [4, 6], [6, 4], [4, 9], [9, 4]` |
 | `shape_fail_tensor_copy.krn` (v0.3) | `shape mismatch in tensor_copy: [4, 6] vs [4, 5] (must be identical)` |
+| `shape_fail_gdn.krn` (v0.5) | `shape mismatch in gdn_scan: q/k/v must have identical shapes, got [4, 32], [4, 32], [4, 16]` |
+| `shape_fail_gdn_gate.krn` (v0.5) | `shape mismatch in gdn_scan: q width D=32 must be divisible by head count H=3 (gate shape [4, 3])` |
+| `shape_fail_gram.krn` (v0.5) | `shape mismatch in gram_cos_loss: student [4, 8] and teacher [5, 8] must have the same number of rows` |
 
-All fifteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
+All eighteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
 with exact file:line:col locations.
 
-### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (8 fixtures / 19 @grad functions)
+### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (10 fixtures / 25 @grad functions)
 
 | Fixture | `@grad` functions | Max absolute finite-difference error |
 |---|---:|---:|
@@ -248,6 +296,8 @@ with exact file:line:col locations.
 | `examples/rsi_early_exit.krn` (v0.3 shared core ×4 + SwiGLU + RoPE + Engram) | 1 | **6.110e-06** |
 | `examples/rsi_self_grow.krn` (v0.3 Net2Net example: small + wide `@grad`) | 2 | **3.971e-06** |
 | `examples/kerna_arch_v4.krn` (v0.4 champion: loop k=4 + LayerScale + multi-exit aux CE) | 1 | **6.020e-06** |
+| `tests/grad_ops_v5.krn` (v0.5: `gdn_scan` ×3 incl. AVX-512 dh=16 + `gram_cos_loss` + chained gdn→gram) | 5 | **2.541e-04** |
+| `examples/kerna_arch_v5_gdn.krn` (v0.5 3:1 GDN:attention hybrid, 47 params, 1120 samples) | 1 | **2.013e-05** |
 | `benchmarks/mlp_b64.krn` | 1 | 4.032e-07 |
 | `benchmarks/block_b32_d256.krn` | 1 | 1.216e-06 |
 
@@ -343,6 +393,25 @@ N tail 3), `130×70×100` (M = 2·64+2), `128×256×256` (multi-thread pool path
 | raw INT8 (`int8_gemm_raw`) vs scalar max abs diff | **0.0** |
 | `examples/kerna_arch_v4.krn` runtime | eval acc **96.1%**, CE **0.129**, `WATCHDOG_BAD=0`, EE saved 0 / 3.0 / 21.3% at thr 0.9 / 0.8 / 0.7 |
 | `--verify-grad` on `examples/kerna_arch_v4.krn` (multi-exit loss) | PASS, max abs err **6.02e-06** |
+
+### 7. v0.5.0 parity (`tests/test_v5_ops.krn`, `tests/test_v5_parity.py`) + `arch_v5_gdn` example — PASS
+
+`tests/test_v5_ops.krn` is built once and run twice in the same binary
+(`KERNA_SIMD=scalar` reference vs default AVX-512 `dh=16` path): 42 parity keys
+cover `gdn_scan` forward + static-autodiff gradients on both the `dh=8` scalar
+fixture (T=6, D=32, H=4) and the `dh=16` AVX-512 fixture (T=8, D=64, H=4), plus
+`gram_cos_loss` (student [5,8] vs teacher [5,12], different widths) forward,
+self-loss and gradients.
+
+| Check | Result |
+|---|---|
+| gdn_scan scalar vs AVX-512 dh=16 (forwards + gradients), 42 keys | max abs diff **3.80e-06** (`GDN_A_FWD_SUM`, tol 1e-4) |
+| `gram_cos_loss(s, s)` self-loss | **0** exactly |
+| `tests/test_v5_parity.py` vs PyTorch `2.16.0+cpu` (42 metrics) | gdn_scan fwd **3.6e-07**, grads (dq/dk/dv/dwb/dwa) **5.2e-08**, gram fwd **1.5e-08**, grads **5.9e-08** — `V5_PARITY_PASS` |
+| `--print-mem-plan` KV-savings report on `examples/kerna_arch_v5_gdn.krn` | `gdn_scan [T=16, D=64, H=4, dh=16]: state 4,096 B (constant in T) vs full RoPE attention KV 8,192 B at T=16 -> -50.0%`; 6 call sites, 1 unique shape |
+| `examples/kerna_arch_v5_gdn.krn` runtime (1200 steps, 4 threads) | eval acc **93.75%**, CE **0.2599** (bpb 0.375), train loss 0.243, `WATCHDOG_BAD=0`, **0.50 ms/step** (0.60 s total), 422 µs/seq inference |
+| `arena_peak()` vs static plan on `kerna_arch_v5_gdn.krn` | **2,070,912 B == 2,070,912 B** (exact) |
+| KV savings printed by the example (3:1 hybrid, 3 GDN + 1 attn, D=64) | **37.5%** at T=16, **73.8%** at T=512 |
 
 ---
 
@@ -917,6 +986,198 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 
 ---
 
+## v0.5.0 — Phase 5: fused GDN scan, PRH Gram loss & INT8 pool/quant tuning (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + **AVX-512
+VNNI**, zig 0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
+[`benchmarks/gemm_results_v050.json`](benchmarks/gemm_results_v050.json),
+[`benchmarks/gdn_results_v050.json`](benchmarks/gdn_results_v050.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v0_5_0_gemm_microbench`,
+`v0_5_0_gdn_microbench`).
+
+### New primitives and runtime changes (v0.5.0)
+
+| Primitive / change | What it does | Verified |
+|---|---|---|
+| `gdn_scan(q, k, v, wb, wa)` | fused C11 **Gated DeltaNet** delta-rule linear-attention scan over `q,k,v:[T, H·D]`, gate logits `wb,wa:[T, H]` → `[T, H·D]`. Per head `dh = D/H`: `q̂ = normalize(q)/√dh`, `k̂ = normalize(k)`, `β = σ(wb)`, `α = σ(wa)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀk̂_t`, `S_t = P_t + β_t k̂_t err_tᵀ`, `o_t = S_tᵀq̂_t`, then per-head RMSNorm (eps 1e-6, no gain). Delta-rule state `S` is `H·dh·dh` f32 — **constant in T** (4,096 B/layer at H=4, dh=16). Forward has an **AVX-512 fast path for `dh = 16`** (16 state rows stay in zmm registers across the whole T loop); other `dh` use the exact scalar path. Static reverse-mode kernel `kerna_grad_gdn_scan` (scalar; recomputes and stores `S_t,o_t,err_t,r_t` in a reusable heap scratch) | `test_v5_ops.krn` scalar vs AVX max abs diff **3.8e-06**; `test_v5_parity.py` fwd **3.6e-07**, grads **5.2e-08**; `verify-grad` on 5 `@grad` functions (`grad_ops_v5.krn`) + `arch_v5_gdn` **2.01e-05** |
+| `gram_cos_loss(student_h, teacher_h)` | PRH **cosine-Gram geometric alignment** loss — the relational term of arch-lab `distill_prh.py: geo_align_loss`. Inputs `[N, Ds]`, `[N, Dt]` (**widths may differ**); column-center, L2-normalize rows, `L = mean_{i,j} (Gs_ij − Gt_ij)²` over the two N×N cosine-Gram matrices. Differentiable for both inputs (`kerna_grad_gram_cos`) | `test_v5_parity.py`: fwd **1.5e-08**, grads **5.9e-08**; `verify-grad` `loss_gram` 4.34e-05, `loss_gdn_to_gram` 2.54e-04 |
+| `--print-mem-plan` KV-savings report | scans every `gdn_scan` call site, prints per unique `[T, D, H]` shape the delta-rule state bytes (constant in T) vs the full RoPE attention K/V bytes at the same T (`2·T·D·4`) and the % saved, plus totals | `arch_v5_gdn`: 4,096 B vs 8,192 B at T=16 → **−50.0%** per GDN layer; reported `total (6 call sites, 1 unique shape)`; static peak == `arena_peak()` exactly |
+| spin-then-sleep pool + GEMM barrier | v0.4.0's condvar-per-job wakeup cost **~22 µs per no-op job** (as much as a whole 256×256 INT8 GEMM). The pool now publishes jobs with an atomic release store of the sequence number; idle workers spin with PAUSE for up to `KERNA_POOL_SPIN` (default 4000 ≈ 86 µs) then block; sleeping workers are only woken through the mutex when `sleepers > 0`. The f32 GEMM B-pack barrier uses the same spin-then-sleep scheme. `KERNA_POOL_SPIN=0` restores sleep-only behaviour (for A/B) | no-op job round trip **22.3 → 0.78 µs**; 256×256 W8A8 **0.0205 → 0.0096 ms (2.13×)**, raw **2.23×**; `KERNA_POOL_SPIN=0` reproduces the old 0.0206 ms (pool gain column) |
+| 64-wide + raw-fast-path activation quantizer | `kerna_int8_quantize_rows_vnni` now packs 64 activations per two 32-byte stores, and `int8_gemm_raw` takes a dedicated integer path (`cvttps → +128` only: no amax, no reciprocal multiply, no round-half-away) | checksum parity vs scalar **0.0** (f32/raw) and **2.85e-05** (W8A8, unchanged 1-LSB row); `test_v4_ops.krn` 0.0 on all tail shapes |
+| row-parallel `rope` / `softmax` / `transpose` / `scale` | removes scalar-only bottlenecks that dominated the full-attention baseline at large T: `rope` rows in parallel (same double-precision math, bit-identical), `softmax` row-parallel, 32×32 tiled `transpose`, element-range `scale` (pool when ≥ 16,384 elements) | `test_ops_v2.krn` rope exact, `test_v4_ops` parity 0.0; at [512,64]/[512,512]: rope 150→40 µs, transpose 133→19 µs, softmax 415→110 µs |
+
+### v0.4.0 vs v0.5.0 vs PyTorch `_int_mm` — honest interleaved GEMM (9 trials)
+
+Method: the same microbenchmark source (`benchmarks/gemm_microbench_v040.krn`)
+is compiled twice with identical flags — `v0.4.0` = `runtime/kerna.h` from git
+commit `eecf83e`, `v0.5.0` = current runtime — and both binaries plus
+`v0.5.0` with `KERNA_POOL_SPIN=0` (`sleep-only pool`) run **interleaved**
+(round-robin, config order rotated per trial) for 9 trials; headline = min ms/op,
+medians recorded. Host load was low in this window (`loadavg_1min` **0.59 →
+0.86**, recorded in JSON), unlike the busy v0.4.0 window (4.46 → 6.01), so the
+v0.4.0 column here is faster than the v0.4.0 README table earlier — compare
+columns **within** the table. `torch 2.16.0+cpu`, 4 threads (`torch.mm` f32,
+`torch._int_mm` raw int8×int8→int32).
+
+**f32 matmul** (`2·N³` FLOPs per op):
+
+| Size | v0.4.0 ms | GFLOP/s | v0.5.0 ms | GFLOP/s | v0.5/v0.4 | PyTorch f32 ms | GFLOP/s | PyTorch ms / v0.5 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0040 | 129.9 | 0.0041 | 128.0 | 0.99× | 0.0109 | 48.1 | **2.66× (Kerna faster)** |
+| 256 | 0.0553 | 607.3 | **0.0399** | **840.4** | **1.38×** | 0.1225 | 273.9 | **3.07× (Kerna faster)** |
+| 512 | 0.2930 | 916.2 | **0.2762** | **971.7** | 1.06× | 0.8172 | 328.5 | **2.96× (Kerna faster)** |
+| 1024 | 2.1680 | 990.5 | 2.1730 | 988.3 | 1.00× | 6.5184 | 329.4 | **3.00× (Kerna faster)** |
+
+**INT8 — full W8A8 `int8_quant_eval` (activation quant + VNNI GEMM + dequant)** vs PyTorch `_int_mm` (raw — a handicap for Kerna):
+
+| Size | v0.4.0 ms | GOPS | v0.5.0 ms | GOPS | v0.5/v0.4 | sleep-pool ms | pool gain | PyTorch `_int_mm` ms | GOPS | PyTorch / v0.5 W8A8 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0010 | 519 | 0.0010 | 516 | 1.00× | 0.0010 | 1.00× | 0.0063 | 84 | **6.18× (Kerna faster)** |
+| 256 | 0.0205 | 1639 | **0.0096** | **3491** | **2.13×** | 0.0206 | **2.15×** | 0.0157 | 2142 | **1.63× (Kerna faster)** |
+| 512 | 0.0791 | 3395 | **0.0674** | **3985** | **1.17×** | 0.0799 | 1.19× | 0.0828 | 3242 | **1.23× (Kerna faster)** |
+| 1024 | 0.5231 | 4106 | **0.5071** | **4235** | 1.03× | 0.5220 | 1.03× | 0.6260 | 3430 | **1.23× (Kerna faster)** |
+
+**INT8 — raw pre-quantized `int8_gemm_raw`** vs PyTorch `_int_mm` (like-for-like):
+
+| Size | v0.4.0 ms | GOPS | v0.5.0 ms | GOPS | v0.5/v0.4 | sleep-pool ms | pool gain | PyTorch `_int_mm` ms | GOPS | PyTorch / v0.5 raw |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 0.0008 | 681 | **0.0007** | **793** | 1.16× | 0.0007 | 1.00× | 0.0063 | 84 | **9.49× (Kerna faster)** |
+| 256 | 0.0199 | 1686 | **0.0089** | **3763** | **2.23×** | 0.0205 | **2.30×** | 0.0157 | 2142 | **1.76× (Kerna faster)** |
+| 512 | 0.0775 | 3462 | **0.0653** | **4112** | **1.19×** | 0.0772 | 1.18× | 0.0828 | 3242 | **1.27× (Kerna faster)** |
+| 1024 | 0.5238 | 4100 | **0.5087** | **4222** | 1.03× | 0.5249 | 1.03× | 0.6260 | 3430 | **1.23× (Kerna faster)** |
+
+Checksum parity vs the v0.5.0 scalar reference: **f32 0.0**, **raw INT8 0.0**,
+**W8A8 2.85e-05** (the same 1-activation-LSB row of 1024 as v0.4.0; int32 sums
+exact). Cold first-call weight pack in v0.5.0: 0.011 / 0.059 / 0.228 / 1.014 ms
+at 64/256/512/1024.
+
+**Honest notes on the GEMM table:**
+
+- The **256×256 gap is closed from both sides**: the pool/barrier fix is worth
+  **2.15–2.30×** at 256 (sleep-pool column reproduces v0.4.0 almost exactly),
+  and the 64-wide / raw-fast-path quantizer adds ~16% raw at 64 (0.0008 →
+  0.0007 ms). v0.5.0 now beats `torch._int_mm` at **all four sizes** for both
+  full W8A8 (1.23–6.18×) and raw INT8 (1.23–9.49×) in this window — in v0.4.0's
+  own window W8A8 lost at 256/512/1024 (0.65/0.92/0.85×) and raw lost at 256
+  (0.68×).
+- **Medians agree** in this window: W8A8 median vs `_int_mm` median —
+  256: 0.0102 vs 0.0170 ms, 512: 0.0697 vs 0.0838 ms, 1024: 0.524 vs 0.630 ms;
+  raw median 256: 0.0121 vs 0.0170 ms. (The v0.4.0 table's medians were much
+  noisier because the host was loaded at 4.5–6.0.)
+- At 512/1024 the remaining v0.5.0 gain over v0.4.0 is small (1.03–1.19×) and
+  f32 is unchanged (0.99–1.38×, the 256 gain being the spin barrier). The
+  microkernel itself was not changed.
+- This remains a shared 4-vCPU host; the same binary's runtime was observed to
+  swing ~2× between runs when the host was contended (bimodal min timings), so
+  all comparisons here are within-window and interleaved.
+
+### `gdn_scan` vs full RoPE attention vs PyTorch naive scan (T = 64 … 512)
+
+Method: `benchmarks/gdn_microbench.krn` (Kerna, 7 trials, min µs/call) and
+`benchmarks/bench_gdn_pytorch.py` (naive Python-loop delta-rule scan as in
+arch-lab `M4` plus a full RoPE attention block; 5 trials, min µs/call), same
+shapes `D=64, H=4 (dh=16)`, batch = one sequence. Kerna metrics:
+`GDN scan` = isolated fused `gdn_scan` forward; `GDN fwd` = full GDN sublayer
+(5 projections + `gdn_scan` + output projection); `GDN step` = that sublayer's
+**train step** (forward + static reverse-mode backward through a `@grad`
+function, MSE loss); `ATTN fwd` / `ATTN step` = full RoPE attention sublayer
+(q/k/v projections, RoPE, softmax(qkᵀ/√D)v, output projection) forward and
+train step. Host load at end of window `loadavg 1min = 2.45`.
+
+**Kerna v0.5.0 (min µs/call):**
+
+| T | GDN scan fwd | GDN sublayer fwd | GDN step (fwd+bwd) | ATTN fwd | ATTN step (fwd+bwd) | GDN step / ATTN step | GDN state B/layer | full-attn KV B/layer | KV saved |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 8.3 | 29.0 | 260.0 | 68.2 | 220.1 | 1.18× | 4,096 | 32,768 | **−87.5%** |
+| 128 | 16.7 | 53.5 | 511.2 | 144.2 | 521.4 | 0.98× | 4,096 | 65,536 | **−93.8%** |
+| 256 | 8.8 | 78.4 | 673.0 | 148.8 | 834.6 | 0.81× | 4,096 | 131,072 | **−96.9%** |
+| 512 | 17.3 | 82.2 | 794.2 | 327.9 | 1586.5 | **0.50×** | 4,096 | 262,144 | **−98.4%** |
+
+(`gdn_scan` uses the 4-thread pool from T=256: work `T·H·dh² ≥ 200,000`, which
+is why T=256 is as fast as T=128.)
+
+**PyTorch reference (min µs/call) and Kerna speedups:**
+
+| T | PyTorch naive scan fwd | PyTorch scan step | PyTorch GDN sublayer step | PyTorch ATTN fwd | PyTorch ATTN step | Kerna scan speedup | Kerna GDN step speedup | Kerna ATTN step speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 1,586 | 9,077 | 9,099 | 83.9 | 277.0 | **190×** | **35.0×** | 1.26× |
+| 128 | 3,121 | 18,209 | 18,302 | 97.5 | 320.1 | **186×** | **35.8×** | 0.61× |
+| 256 | 6,301 | 37,942 | 37,545 | 206.1 | 622.2 | **712×** | **55.8×** | 0.75× |
+| 512 | 12,481 | 83,041 | 81,893 | 492.3 | 1,704 | **720×** | **103×** | 1.07× |
+
+**KV / state accounting (f32, per sequence; analytic):**
+
+| Layout (D=64, H=4, dh=16, no GQA) | T=16 | T=64 | T=128 | T=256 | T=512 |
+|---|---:|---:|---:|---:|---:|
+| 1 GDN layer (delta-rule state, constant) | 4,096 | 4,096 | 4,096 | 4,096 | 4,096 |
+| 1 full-attention layer (K + V cache) | 8,192 | 32,768 | 65,536 | 131,072 | 262,144 |
+| **3:1 hybrid** (3 GDN + 1 attn, `arch_v5_gdn`) | **20,480** | **45,056** | **77,824** | **143,360** | **274,432** |
+| 4 full-attention layers | 32,768 | 131,072 | 262,144 | 524,288 | 1,048,576 |
+| hybrid saved | **37.5%** | **65.6%** | **70.3%** | **72.7%** | **73.8%** |
+
+**Honest notes on the GDN table:**
+
+- The Python-loop scan from arch-lab `M4` (which cost it 6–7× wall time) is
+  **186–720× slower** than the fused C11 forward and **35–103× slower** for a
+  full sublayer train step — the scan bottleneck that made GDN unattractive in
+  Python disappears entirely.
+- Against Kerna's **own** full RoPE attention sublayer, the GDN step only wins
+  for `T ≥ 128` (0.98 → 0.50× by T=512); at T=64 it is 1.18× **slower**
+  (260 vs 220 µs). The forward is faster at every T (29 vs 68 µs at T=64,
+  4.0× at T=512), but the **GDN backward kernel is scalar** (the AVX-512 path
+  covers the forward only) while attention's backward is mostly matmuls, so at
+  small T the projection+backward cost dominates. Kerna's own backward matmuls
+  are also scalar (`kerna_grad_matmul_a/b`), which is why both "step" columns
+  are 3–5× the forward.
+- The Kerna attention sublayer is roughly **tied with PyTorch** (0.61–1.26×
+  slower/faster on step) — attention is not where Kerna wins; PyTorch's
+  `softmax` + `rope` are vectorized while Kerna's are row-parallel scalar
+  `expf`/double `sin/cos` (after the v0.5.0 parallelization: rope 150→40 µs,
+  transpose 133→19 µs, softmax 415→110 µs at T=512).
+- KV numbers are analytic proxies (f32), not a measured cache object: the
+  delta-rule state is `H·dh·dh·4` B regardless of T, vs `2·T·D·4` B for full
+  attention K/V. The 3:1 hybrid total here has **no GQA**; arch-lab `M4`
+  (GQA `n_kv=2`) reported −56.3% at T=64 and −72.7% at T=512 with a different
+  accounting — both point the same way (the longer T, the larger the saving).
+- This is S0-tiny headroom screening on one 4-vCPU host, not a language-model
+  perplexity result; `gdn_scan` has no short conv, no chunked parallel form and
+  no batched rank-3 input.
+
+### Kerna-Arch v5 (`examples/kerna_arch_v5_gdn.krn`) — 3:1 GDN : full-attention hybrid
+
+**Engram** (1024×16 table + Q-K-style gate) prelude → **3 × GDN blocks** (fused
+`gdn_scan`: q/k/v projections + write/decay gate projections `[D→H]` + output
+projection, per-head RMSNorm inside `gdn_scan`) → **1 × full RoPE attention
+block** (single head over D=64, scale 0.125) → RMSNorm + LM head. Every one of
+the **8 residual branches** is scaled by a learnable **LayerScale γ (init 0.1)**;
+FFN = **SwiGLU(D=64, d_ff=128)**. Width `D=64, H=4 (dh=16)`, T=16, V=8 — the same
+harder `mix_induction` task as v4, 1200 AdamW steps, lr 0.006, wd 0.01, single
+deterministic seed run (kernel example; the 5-seed ablation harness of v4 was
+not re-run for the hybrid). Parameters: **47 tensors, 167,952 dense + 16,384
+Engram table** (184,336 total; AdamW state 1.47 MB heap).
+
+| Metric | `kerna_arch_v5_gdn.krn` | (reference) `kerna_arch_v4.krn` |
+|---|---:|---:|
+| Held-out CE / accuracy (8 sequences) | 0.2599 / **93.75%** | 0.1289 / 96.1% |
+| Steps / train time / ms per step | 1200 / 0.60 s / **0.500 ms** | 1200 / 0.19 s / 0.158 ms |
+| Inference µs / sequence | 422 µs | 79.5 µs |
+| Peak arena (`arena_peak()` == static plan) | **2,070,912 B** | 528,896 B |
+| `--verify-grad` max abs err (1120 samples) | **2.01e-05** | 6.02e-06 |
+| Watchdog bad steps | 0 | 0 |
+| Analytic KV at T=16 / T=512 (3:1 hybrid, f32) | 20,480 B (−37.5%) / 274,432 B (−73.8%) | n/a (full attention) |
+
+**Honest reading:** the hybrid trains cleanly on the hard task (93.75% held-out
+accuracy, 0 watchdog trips, exact arena-plan match), but at this tiny budget and
+single seed it is **slightly worse** in loss than the v4 looped k=4 champion
+(0.260 vs 0.129) while costing **3.2× the time per step** (4.2× the active
+params; unshared 4-block model at 2× width). Its point is the **state/KV
+profile** (constant 4,096 B per GDN layer; 50% less KV per layer even at T=16,
+98.4% at T=512), not a ceiling-beating accuracy claim. A 5-seed paired ablation
+against `arch_v4` on the same task was **not** run.
+
+---
+
 ## Honest head-to-head CPU benchmarks
 
 Raw data: [`benchmarks/results.json`](benchmarks/results.json). Reproduce with
@@ -1052,6 +1313,8 @@ kerna/
     rsi_self_grow.krn        v0.3 RSI #2: Net2Net SwiGLU 32->64 self-growth standalone example
     kern_arch_v4.krn         v0.4 unified champion: Engram + looped k=4 + LayerScale(0.1) +
                              SwiGLU + multi-exit supervision + early exit on mix_induction task
+    kern_arch_v5_gdn.krn     v0.5 3:1 GDN:full-attention hybrid: 3x fused gdn_scan + 1x RoPE attn
+                             + Engram + LayerScale(0.1) + SwiGLU, 47 params, KV-savings printout
   tests/
     run_tests.py             runs all checks below
     test_general.krn         general-purpose runtime output test
@@ -1060,10 +1323,13 @@ kerna/
     test_ops_v2.krn          v0.2 primitive runtime + independent reference checks
     test_v3_ops.krn          v0.3 AVX2-vs-scalar parity + Net2Net growth invariance
     test_v4_ops.krn          v0.4 packed-B f32 / VNNI W8A8 / raw INT8 parity vs scalar (tail shapes)
+    test_v5_ops.krn          v0.5 gdn_scan (dh=8 scalar vs dh=16 AVX-512) + gram_cos_loss parity
+    grad_ops_v5.krn          v0.5 gdn_scan / gram_cos_loss finite-difference gradient verification
+    test_v5_parity.py        v0.5 primitives parity runner vs PyTorch (gdn_scan + gram_cos_loss)
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
-    compile_fail/            15 compile-time diagnostics tests (8 v0.1 + 5 v0.2 + 2 v0.3)
+    compile_fail/            18 compile-time diagnostics tests (8 v0.1 + 5 v0.2 + 2 v0.3 + 3 v0.5)
   harness/
     closed_loop.py           Tesla-style closed loop: generate .krn -> build -> run -> ledger
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
@@ -1081,6 +1347,12 @@ kerna/
     results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0 + v0_4_0 gemm microbenches)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
     gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
+    gemm_results_v050.json   v0.5.0 GEMM microbench raw (v0.4.0 vs v0.5.0 vs PyTorch, 9 interleaved trials)
+    bench_gemm_v050.py       v0.5.0 GEMM bench driver (v0.4.0 runtime from git vs v0.5.0 vs PyTorch)
+    gdn_results_v050.json    v0.5.0 GDN vs RoPE-attention vs PyTorch naive-scan raw (T=64..512)
+    gdn_microbench.krn       v0.5.0 GDN scan / GDN sublayer / attention sublayer microbench source
+    bench_gdn_v050.py        v0.5.0 GDN bench driver (Kerna + PyTorch reference, KV accounting)
+    bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
     gemm_microbench_v040.krn v0.4.0 extended microbench source (f32 + W8A8 + raw INT8 + cold pack)
     run_benchmarks.py        benchmark harness (wait4 RSS, warmup, medians)
@@ -1097,7 +1369,7 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
-- **Not production-ready:** v0.3.0 is a compact research/experimental language. It
+- **Not production-ready:** v0.5.0 is a compact research/experimental language. It
   lacks generics, modules, traits, closures, dynamic arrays, first-class strings,
   file I/O, packaging, IDE tooling, and many tensor ops (conv, embedding, >2-D, etc.).
 - **`@grad` is straight-line SSA only:** no differentiable control flow, loops, or
@@ -1114,6 +1386,23 @@ kerna/
   now **1.1–1.5×** with the AVX2 microkernel (vs PyTorch `torch._int_mm` which is
   still 2.5–10× faster at 256–1024); INT8 covers matmuls only (not SwiGLU), and
   there is no KV-cache/GQA/sliding-window primitive yet.
+- **v0.5.0 wins and losses:** GEMM numbers are from a quiet window
+  (loadavg 0.59–0.86) and compared within-window against the v0.4.0 runtime
+  header compiled from git; in v0.4.0's own busier window the same v0.4.0 code
+  measured 0.65–0.92× vs `_int_mm`, so the "v0.5.0 beats `_int_mm` at all
+  sizes" statement applies to this window only — the microkernel itself is
+  unchanged and at 512/1024 the v0.5.0 gain over v0.4.0 is 1.03–1.19×. The
+  256×256 gain (2.13–2.23×) is the spin-then-sleep pool (`KERNA_POOL_SPIN`,
+  default 4000 ≈ 86 µs of spin per idle worker; `0` restores sleep-only). The
+  host was observed to swing ~2× between runs when contended (bimodal mins).
+  `gdn_scan` is a rank-2 single-sequence builtin with an AVX-512 forward
+  (`dh=16` only) and a **scalar backward** kernel; `gram_cos_loss` implements
+  only the cosine-Gram term (no Procrustes term) and is single-threaded;
+  Kerna's `rope`/`softmax` remain scalar-per-row (`expf`/double trig),
+  row-parallel only. The `arch_v5_gdn` example is a single-seed S0-tiny run
+  (93.75% acc, CE 0.260, 0.50 ms/step) and is **not** paired-5-seed compared
+  against `arch_v4`; KV savings are analytic f32 byte counts (no GQA, no
+  measured cache object).
 - **v0.4.0 GEMM wins are AVX-512-VNNI-specific and measured on a shared host:** the
   packed-B f32 kernel (758.7 GFLOP/s at 1024, min-of-9, loadavg 4.5→6.0) and the
   VNNI W8A8 kernel (2,606 GOPS full W8A8, 3,590 GOPS raw INT8) beat v0.3.0 by
@@ -1219,6 +1508,36 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **검증 (v0.4.0):** `ALL_TESTS_PASSED`, 컴파일 실패 15/15, 유한차분 gradient **8 fixture / 19개 `@grad`**
     (`kerna_arch_v4` 6.02e-06), `test_ops_v2` 23/23, `test_v3_ops` 8/8, **`test_v4_ops` 5/5**
     (42개 패리티 키: f32·W8A8·raw INT8 최대차 모두 **0.0**, `simd_level` 0 vs 512), mem-plan 피크 243,584 B 일치.
+- **v0.5.0 (Phase 5) 추가:** **`gdn_scan(q, k, v, wb, wa)`** — Gated DeltaNet 델타룰 선형어텐션 스캔을 C11 융합 커널로 구현
+  (헤드별 q/k L2 정규화 + `q/√dh`, σ 쓰기/감쇠 게이트, 상태 `S_t = αS + βk(v−αSᵀk)ᵀ`, 헤드별 RMSNorm 출력;
+  `dh=D/H=16` 일 때 AVX-512 고속 경로, 그 외 스칼라는 정확 참조; 정적 역전파 + `--verify-grad`) ·
+  **`gram_cos_loss(student_h, teacher_h)`** — PRH 기하 정렬의 코사인-Gram 손실(열 중심화→행 L2 정규화→N×N 코사인-Gram 차이 제곱 평균,
+  학생·교사 차원 달라도 됨, 정적 역전파) · `--print-mem-plan` **KV 절감 리포트**(GDN 상태 `H·dh·dh·4` B 상수 vs 전체 어텐션 KV `2·T·D·4` B)
+  · **spin-then-sleep pthread 풀 + GEMM 배리어**(`KERNA_POOL_SPIN`, no-op 잡 왕복 22.3→0.78 µs; 256×256 INT8 2.13–2.23× 향상)
+  · 64-폭 + raw 정수 고속 경로 AVX-512 활성화 양자화기 · 행 병렬 `rope`/`softmax`/타일 `transpose`/`scale`.
+- **v0.5.0 실측 (CPU, 4 vCPU, 조용한 창 loadavg 0.59→0.86, interleaved 9 trials min-of-9):**
+  - f32 GEMM: 64 0.0041 ms·128 GFLOP/s (PyTorch 0.0109 대비 2.66×), 256 **0.0399·840** (v0.4 대비 1.38×, PyTorch 대비 3.07×),
+    512 **0.2762·972** (PyTorch 0.8172 대비 2.96×), 1024 2.1730·988 (PyTorch 6.5184·329 대비 3.00×).
+  - INT8 W8A8(전체 `int8_quant_eval`): 64 0.0010 ms·516 GOPS (**6.18×**), 256 **0.0096·3491** (v0.4 0.0205 대비 **2.13×**, PyTorch `_int_mm` 0.0157 대비 **1.63×**),
+    512 **0.0674·3985** (v0.4 대비 1.17×, PyTorch 0.0828 대비 1.23×), 1024 **0.5071·4235** (PyTorch 0.626 대비 1.23×).
+  - INT8 raw(`int8_gemm_raw`): 64 **0.0007 ms·793 GOPS** (**9.49×**), 256 **0.0089·3763** (v0.4 대비 **2.23×**, PyTorch 대비 **1.76×**),
+    512 **0.0653·4112** (PyTorch 대비 1.27×), 1024 **0.5087·4222** (PyTorch 대비 1.23×). → 이 창에서는 64–1024 전 구간에서 W8A8·raw 모두 PyTorch `_int_mm` 을 이김
+    (v0.4.0 표는 256–1024 W8A8 0.65/0.92/0.85×·raw 256 0.68× 패배, busy 창 loadavg 4.5→6.0 이었음). 체크섬 패리티 f32 0.0, raw 0.0, W8A8 2.85e-05(1024 1행 1 LSB, 기존과 동일).
+  - **`gdn_scan` vs 전체 RoPE 어텐션 vs PyTorch 순수 스캔** (D=64, H=4, dh=16, 단일 시퀀스, min µs/호출):
+    - Kerna `gdn_scan` 순전파: T=64 **8.3**, 128 16.7, 256 **8.8**(4스레드 풀 진입), 512 **17.3** µs;
+      GDN 서브레이어 step(정·역전파, 프로젝션 포함): 260 / 511 / 673 / **794** µs;
+      전체 RoPE 어텐션 서브레이어 step: 220 / 521 / 835 / **1586.5** µs → T≥128 에서 GDN 이 빠르고 T=512 에서 **2.0×** (T=64 는 1.18× 느림 — GDN 역전파가 스칼라).
+    - PyTorch 순수 루프 스캔 순전파: 1,586 / 3,121 / 6,301 / 12,481 µs → Kerna 가 **186–720×** 빠름;
+      PyTorch GDN 서브레이어 step: 9,099 / 18,302 / 37,545 / 81,893 µs → Kerna 가 **35–103×** 빠름.
+    - KV/상태(층당, f32): GDN 상태 **4,096 B (T 무관)** vs 전체 어텐션 KV 32,768 / 65,536 / 131,072 / 262,144 B → **−87.5 / −93.8 / −96.9 / −98.4%**.
+      3:1 하이브리드(3 GDN+1 어텐션, GQA 없음) 전체는 T=16 **20,480 B(−37.5%)**, T=512 **274,432 B(−73.8%)**.
+  - **`examples/kerna_arch_v5_gdn.krn`** (Engram 1024×16 + 3×GDN + 1×RoPE 어텐션 + LayerScale(0.1) ×8 잔차 + SwiGLU, D=64/H=4/dh=16,
+    47 텐서 167,952 dense + 16,384 표 = 184,336 파라미터, `mix_induction` 1200스텝 lr 0.006, 단일 시드):
+    eval CE **0.2599**, acc **93.75%**, watchdog 0, **0.500 ms/step**(0.60초), 추론 422 µs/seq, `arena_peak()` 2,070,912 B == 정적 플랜,
+    `--verify-grad` **2.01e-05**; v0.4 챔피언(96.1%·0.129·0.158 ms/step)보다 이 예산에선 정확도가 조금 낮고 3.2× 느리지만 KV 프로파일이 상수다.
+  - **검증 (v0.5.0):** `ALL_TESTS_PASSED`, 컴파일 실패 **18/18**, 유한차분 gradient **10 fixture / 25 `@grad`** (`grad_ops_v5` 최대 2.54e-04,
+    `arch_v5_gdn` 2.01e-05), `test_v5_ops` **5/5** (42키, 스칼라 vs AVX-512 dh=16 최대차 **3.8e-06**), PyTorch 패리티 v0.5 **V5_PARITY_PASS**
+    (gdn_scan 순전파 3.6e-07·역전파 5.2e-08, gram 1.5e-08·5.9e-08), mem-plan 피크 2,070,912 B 정확히 일치.
 - **v0.3.0 실측 (CPU S0-tiny, 4 vCPU, 공유 호스트 loadavg 4.3→6.2 기록):**
   - GEMM f32 (min-of-7, ms/op · GFLOP/s): 64 → **0.0046 ms·113.6** (v0.2.0 0.0126·41.6 대비 **2.73×**,
     PyTorch 0.0167·31.5 대비 3.61× 빠름); 256 → **0.1123·298.9** (v0.2 대비 **1.64×**, PyTorch 0.1444·232.3);

@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [4, 32]> = rand(1, 0.1);
+    let k: Tensor<f32, [4, 32]> = rand(2, 0.1);
+    let v: Tensor<f32, [4, 32]> = rand(3, 0.1);
+    let wb: Tensor<f32, [4, 3]> = zeros();
+    let wa: Tensor<f32, [4, 3]> = zeros();
+    let o = gdn_scan(q, k, v, wb, wa);
+    return 0;
+}

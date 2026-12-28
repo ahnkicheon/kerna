@@ -59,6 +59,8 @@ BUILTIN_NAMES = {
     "simd_available", "simd_enabled",
     # v0.4 primitives (raw pre-quantized INT8 GEMM, SIMD kernel level)
     "int8_gemm_raw", "simd_level",
+    # v0.5 primitives (fused Gated DeltaNet scan, PRH cosine-Gram alignment loss)
+    "gdn_scan", "gram_cos_loss",
 }
 
 
@@ -1004,6 +1006,62 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return I32
+        # ---- v0.5 primitives ----
+        if name == "gdn_scan":
+            self.expect_args(expr, 5, name)
+            q = self.infer_tensor_arg(args[0], "gdn_scan")
+            k = self.infer_tensor_arg(args[1], "gdn_scan")
+            v = self.infer_tensor_arg(args[2], "gdn_scan")
+            wb = self.infer_tensor_arg(args[3], "gdn_scan")
+            wa = self.infer_tensor_arg(args[4], "gdn_scan")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"gdn_scan requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in gdn_scan: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            T, D = q.shape
+            for ty, nm in ((wb, "wb"), (wa, "wa")):
+                if len(ty.shape) != 2:
+                    self.error(f"gdn_scan requires rank-2 gate tensors [T, H], got {nm}={ty}", expr)
+                if ty.shape[0] != T:
+                    self.error(
+                        f"shape mismatch in gdn_scan: gate {nm} {shape_str(ty.shape)} must have the same "
+                        f"row count T={T} as q {shape_str(q.shape)}", expr)
+            if tuple(wb.shape) != tuple(wa.shape):
+                self.error(
+                    "shape mismatch in gdn_scan: gate tensors wb "
+                    f"{shape_str(wb.shape)} and wa {shape_str(wa.shape)} must have identical shapes", expr)
+            H = wb.shape[1]
+            if H < 1 or D % H != 0:
+                self.error(
+                    f"shape mismatch in gdn_scan: q width D={D} must be divisible by head count "
+                    f"H={H} (gate shape {shape_str(wb.shape)})", expr)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"gdn_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            res = tensor_type((T, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gram_cos_loss":
+            self.expect_args(expr, 2, name)
+            s = self.infer_tensor_arg(args[0], "gram_cos_loss")
+            t = self.infer_tensor_arg(args[1], "gram_cos_loss")
+            if len(s.shape) != 2 or len(t.shape) != 2:
+                self.error(f"gram_cos_loss requires rank-2 tensors, got {s} and {t}", expr)
+            if s.shape[0] != t.shape[0]:
+                self.error(
+                    "shape mismatch in gram_cos_loss: student "
+                    f"{shape_str(s.shape)} and teacher {shape_str(t.shape)} must have the same number of rows", expr)
+            res = tensor_type((1,))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----

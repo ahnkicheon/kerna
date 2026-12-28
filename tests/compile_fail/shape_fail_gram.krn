@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let s: Tensor<f32, [4, 8]> = rand(1, 0.1);
+    let t: Tensor<f32, [5, 8]> = rand(2, 0.1);
+    let g = gram_cos_loss(s, t);
+    return 0;
+}

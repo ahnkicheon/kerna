@@ -1,0 +1,115 @@
+// v0.5.0 runtime test: fused Gated DeltaNet linear-attention scan (gdn_scan)
+// and PRH cosine-Gram geometric alignment loss (gram_cos_loss).
+//
+// The test runner builds this file once and runs it twice:
+//   KERNA_SIMD=scalar  (scalar reference gdn path)  vs  default (AVX-512 dh=16 fast path)
+// and compares every printed value (tolerance 1e-4). tests/test_v5_parity.py
+// additionally compares the forward values and the static-autodiff gradients
+// against PyTorch references on the same deterministic inputs.
+//
+// Fixtures:
+//   small gdn : T=6, D=32, H=4 (dh=8, scalar path) with MSE loss on rmsnorm(out)
+//   avx gdn   : T=8, D=64, H=4 (dh=16, AVX-512 fast path) with MSE loss on rmsnorm(out)
+//   gram      : student [5,8], teacher [5,12] (different widths), loss * 2.5
+
+@grad(q, k, v, wb, wa)
+fn gdn_small_loss(q: Tensor<f32, [6, 32]>, k: Tensor<f32, [6, 32]>, v: Tensor<f32, [6, 32]>,
+                  wb: Tensor<f32, [6, 4]>, wa: Tensor<f32, [6, 4]>,
+                  tgt: Tensor<f32, [6, 32]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let r = rmsnorm(o);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(q, k, v, wb, wa)
+fn gdn_avx_loss(q: Tensor<f32, [8, 64]>, k: Tensor<f32, [8, 64]>, v: Tensor<f32, [8, 64]>,
+                wb: Tensor<f32, [8, 4]>, wa: Tensor<f32, [8, 4]>,
+                tgt: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let r = rmsnorm(o);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(s, t)
+fn gram_loss(s: Tensor<f32, [5, 8]>, t: Tensor<f32, [5, 12]>, w: Tensor<f32, [1]>) -> Tensor<f32, [1]> {
+    let g = gram_cos_loss(s, t);
+    let l = mul(g, w);
+    return l;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- gdn_scan: small (dh=8, scalar path) ----
+    let q: Tensor<f32, [6, 32]> = rand(71, 0.5);
+    let k: Tensor<f32, [6, 32]> = rand(72, 0.5);
+    let v: Tensor<f32, [6, 32]> = rand(73, 0.5);
+    let wb: Tensor<f32, [6, 4]> = rand(74, 0.3);
+    let wa: Tensor<f32, [6, 4]> = rand(75, 0.3);
+    let tgt: Tensor<f32, [6, 32]> = rand(76, 0.5);
+    let o = gdn_scan(q, k, v, wb, wa);
+    println("GDN_S_FWD_SUM=", tensor_sum(o));
+    println("GDN_S_FWD_A0=", tensor_at(o, 0));
+    println("GDN_S_FWD_A1=", tensor_at(o, 1));
+    println("GDN_S_FWD_MID=", tensor_at(o, 97));
+    println("GDN_S_FWD_LAST=", tensor_at(o, 191));
+    println("GDN_S_FWD_MAX=", max_abs(o));
+    let gs = gdn_small_loss_grad(q, k, v, wb, wa, tgt);
+    println("GDN_S_LOSS=", gs.loss);
+    println("GDN_S_DQ_SUM=", tensor_sum(gs.d_q));
+    println("GDN_S_DK_SUM=", tensor_sum(gs.d_k));
+    println("GDN_S_DV_SUM=", tensor_sum(gs.d_v));
+    println("GDN_S_DWB_SUM=", tensor_sum(gs.d_wb));
+    println("GDN_S_DWA_SUM=", tensor_sum(gs.d_wa));
+    println("GDN_S_DQ_0=", tensor_at(gs.d_q, 0));
+    println("GDN_S_DQ_LAST=", tensor_at(gs.d_q, 191));
+    println("GDN_S_DK_17=", tensor_at(gs.d_k, 17));
+    println("GDN_S_DV_50=", tensor_at(gs.d_v, 50));
+    println("GDN_S_DWB_3=", tensor_at(gs.d_wb, 3));
+    println("GDN_S_DWA_10=", tensor_at(gs.d_wa, 10));
+
+    // ---- gdn_scan: AVX-512 dh=16 fast path ----
+    let q2: Tensor<f32, [8, 64]> = rand(81, 0.5);
+    let k2: Tensor<f32, [8, 64]> = rand(82, 0.5);
+    let v2: Tensor<f32, [8, 64]> = rand(83, 0.5);
+    let wb2: Tensor<f32, [8, 4]> = rand(84, 0.3);
+    let wa2: Tensor<f32, [8, 4]> = rand(85, 0.3);
+    let tgt2: Tensor<f32, [8, 64]> = rand(86, 0.5);
+    let o2 = gdn_scan(q2, k2, v2, wb2, wa2);
+    println("GDN_A_FWD_SUM=", tensor_sum(o2));
+    println("GDN_A_FWD_A0=", tensor_at(o2, 0));
+    println("GDN_A_FWD_A15=", tensor_at(o2, 15));
+    println("GDN_A_FWD_MID=", tensor_at(o2, 259));
+    println("GDN_A_FWD_LAST=", tensor_at(o2, 511));
+    println("GDN_A_FWD_MAX=", max_abs(o2));
+    let ga = gdn_avx_loss_grad(q2, k2, v2, wb2, wa2, tgt2);
+    println("GDN_A_LOSS=", ga.loss);
+    println("GDN_A_DQ_SUM=", tensor_sum(ga.d_q));
+    println("GDN_A_DK_SUM=", tensor_sum(ga.d_k));
+    println("GDN_A_DV_SUM=", tensor_sum(ga.d_v));
+    println("GDN_A_DWB_SUM=", tensor_sum(ga.d_wb));
+    println("GDN_A_DWA_SUM=", tensor_sum(ga.d_wa));
+    println("GDN_A_DQ_0=", tensor_at(ga.d_q, 0));
+    println("GDN_A_DV_33=", tensor_at(ga.d_v, 33));
+    println("GDN_A_DWB_5=", tensor_at(ga.d_wb, 5));
+
+    // ---- gram_cos_loss (student d=8, teacher d=12) ----
+    let s: Tensor<f32, [5, 8]> = rand(91, 0.6);
+    let t: Tensor<f32, [5, 12]> = rand(92, 0.6);
+    let w: Tensor<f32, [1]> = full(2.5);
+    let gl = gram_cos_loss(s, t);
+    println("GRAM_FWD=", tensor_at(gl, 0));
+    let gself = gram_cos_loss(s, s);
+    println("GRAM_SELF=", tensor_at(gself, 0));
+    let gg = gram_loss_grad(s, t, w);
+    println("GRAM_LOSS=", gg.loss);
+    println("GRAM_DS_SUM=", tensor_sum(gg.d_s));
+    println("GRAM_DT_SUM=", tensor_sum(gg.d_t));
+    println("GRAM_DS_0=", tensor_at(gg.d_s, 0));
+    println("GRAM_DS_37=", tensor_at(gg.d_s, 37));
+    println("GRAM_DT_0=", tensor_at(gg.d_t, 0));
+    println("GRAM_DT_LAST=", tensor_at(gg.d_t, 59));
+    return 0;
+}
