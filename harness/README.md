@@ -8,6 +8,12 @@ append-only ledger.
 harness/
   closed_loop.py          generates .krn per arm, compiles with kernac, runs,
                           aggregates seeds, appends verdict records
+  rsi_experiments.py      v0.3.0 RSI #1/#2: early-exit, Net2Net self-growth,
+                          LR + LayerScale sweep on A2_k2/A2_k4
+  rsi_loop.py             v0.3.0 RSI #3: 3-generation bounded mutation loop
+                          (propose -> build -> verify-grad -> train/eval -> keep/reject)
+  rsi_v030_results.json   early-exit / Net2Net / LR-sweep raw results
+  rsi_loop_summary.json   per-generation RSI loop proposals, verdicts, final parent
   hypotheses/H-000*.yaml  pre-registered claims, gates, falsification conditions
   ledger.jsonl            append-only, one JSON record per verdict
   ledger.md               human-readable table generated from ledger.jsonl
@@ -20,6 +26,10 @@ harness/
 ```bash
 export KERNAC_CC=/path/to/zig          # or gcc / clang
 python3 harness/closed_loop.py --seeds 5 --steps 150 --threads 4
+# v0.3.0 RSI experiments (early-exit, Net2Net self-growth, LR/LayerScale sweep)
+python3 harness/rsi_experiments.py --phases early_exit,net2net,lr_sweep --seeds 101,202,303
+# v0.3.0 3-generation automated mutation loop (appends to harness/ledger.jsonl)
+python3 harness/rsi_loop.py --seeds 101,202,303 --steps 150 --threads 4
 ```
 
 The task is a reproducible tiny sequence task (previous-token copy, T=16,
@@ -46,6 +56,12 @@ with our scale.
 | `reason` | evidence-based verdict explanation |
 | `run_paths` | per-run artifacts for audit |
 | `decided_at`, `git_commit`, `git_dirty` | timestamp and the commit that produced the measurement |
+
+v0.3.0 RSI loop records (`harness/rsi_loop.py`) use the same schema: ids
+`RSI_G<gen>_C<n>_<mutation>`, `mutation_type` in {`lr`, `engram_table_rows`,
+`engram_heads`, `swiglu_width`, `early_exit_threshold`}, `saved_flops_pct` filled
+from the measured early-exit MAC saving (or static MAC reduction), plus
+`verify_grad` evidence and paired `delta_ce_vs_parent` / `delta_sigma_vs_parent`.
 
 Phase 3 extensibility: an autonomous mutation loop only needs to emit configs
 with the same record fields (`parent_id`, `mutation_type`, `budget_flops`,
