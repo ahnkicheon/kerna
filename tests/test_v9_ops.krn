@@ -1,0 +1,266 @@
+// v0.9.0 runtime test: fused tiled online-softmax flash attention + RoPE
+// (flash_attn_rope) vs the reference RoPE attention pipeline:
+//   reference: c = softmax(scale * rope(q,period) @ rope(k,period)^T) @ v
+//
+// The test runner builds this file once and runs it several ways:
+//   KERNA_SIMD=scalar (4 threads)  vs  default (AVX-512, 4 threads)
+//   default KERNA_THREADS=1        vs  default KERNA_THREADS=4
+//   -DKERNA_NO_PTHREAD build       vs  default
+// and compares every printed numeric value (normalized tolerance 1e-5).
+//
+// Fixtures:
+//   F64    : T=64, D=64   default period=T, default scale=1/sqrt(D)=0.125
+//   F37    : T=37, D=64   partial query block (32+5) + partial key block (37)
+//   F4824  : T=48, D=24   D % 16 != 0 (scalar-tail GEMM paths + AVX score kernel)
+//   F32PS  : T=32, D=64   explicit period=16 and scale=0.25 (flash_attn_rope(q,k,v,16,0.25))
+//   F256   : T=256, D=64  parallel query-block split (work 4.19M >= 2M threshold)
+//   G64/G37/G4824 : gradient parity of the flash op vs the reference @grad path
+//   G256   : parallel-path gradient keys (also used for 1T-vs-4T parity)
+
+fn ref64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>) -> Tensor<f32, [64, 64]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+fn ref37(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>, v: Tensor<f32, [37, 64]>) -> Tensor<f32, [37, 64]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+fn ref4824(q: Tensor<f32, [48, 24]>, k: Tensor<f32, [48, 24]>, v: Tensor<f32, [48, 24]>) -> Tensor<f32, [48, 24]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.20412414523);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+fn ref32ps(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>, v: Tensor<f32, [32, 64]>) -> Tensor<f32, [32, 64]> {
+    let qr = rope(q, 16);
+    let kr = rope(k, 16);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.25);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+@grad(q, k, v)
+fn ref64_g(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn flash64_g(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn ref37_g(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>, v: Tensor<f32, [37, 64]>, tgt: Tensor<f32, [37, 64]>) -> Tensor<f32, [1]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn flash37_g(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>, v: Tensor<f32, [37, 64]>, tgt: Tensor<f32, [37, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn ref4824_g(q: Tensor<f32, [48, 24]>, k: Tensor<f32, [48, 24]>, v: Tensor<f32, [48, 24]>, tgt: Tensor<f32, [48, 24]>) -> Tensor<f32, [1]> {
+    let qr = rope(q);
+    let kr = rope(k);
+    let kt = transpose(kr);
+    let sc = scale(matmul(qr, kt), 0.20412414523);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn flash4824_g(q: Tensor<f32, [48, 24]>, k: Tensor<f32, [48, 24]>, v: Tensor<f32, [48, 24]>, tgt: Tensor<f32, [48, 24]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn flash256_g(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 64]>, v: Tensor<f32, [256, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- F64: T=64, D=64 default period / default scale ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(901, 0.4);
+        let k: Tensor<f32, [64, 64]> = rand(902, 0.4);
+        let v: Tensor<f32, [64, 64]> = rand(903, 0.4);
+        let r = ref64(q, k, v);
+        let f = flash_attn_rope(q, k, v);
+        println("F64_REF_SUM=", tensor_sum(r));
+        println("F64_FLASH_SUM=", tensor_sum(f));
+        println("F64_MAXDIFF=", max_abs(sub(r, f)));
+        println("F64_FLASH_MA=", max_abs(f));
+        println("F64_FLASH_0=", tensor_at(f, 0));
+        println("F64_FLASH_LAST=", tensor_at(f, 4095));
+    }
+
+    // ---- F37: T=37, D=64 partial query block + partial key block ----
+    arena {
+        let q: Tensor<f32, [37, 64]> = rand(911, 0.4);
+        let k: Tensor<f32, [37, 64]> = rand(912, 0.4);
+        let v: Tensor<f32, [37, 64]> = rand(913, 0.4);
+        let r = ref37(q, k, v);
+        let f = flash_attn_rope(q, k, v);
+        println("F37_REF_SUM=", tensor_sum(r));
+        println("F37_FLASH_SUM=", tensor_sum(f));
+        println("F37_MAXDIFF=", max_abs(sub(r, f)));
+        println("F37_FLASH_MA=", max_abs(f));
+        println("F37_FLASH_LAST=", tensor_at(f, 2367));
+    }
+
+    // ---- F4824: T=48, D=24 (D % 16 != 0 -> scalar-tail GEMM paths) ----
+    arena {
+        let q: Tensor<f32, [48, 24]> = rand(921, 0.4);
+        let k: Tensor<f32, [48, 24]> = rand(922, 0.4);
+        let v: Tensor<f32, [48, 24]> = rand(923, 0.4);
+        let r = ref4824(q, k, v);
+        let f = flash_attn_rope(q, k, v);
+        println("F4824_REF_SUM=", tensor_sum(r));
+        println("F4824_FLASH_SUM=", tensor_sum(f));
+        println("F4824_MAXDIFF=", max_abs(sub(r, f)));
+        println("F4824_FLASH_MA=", max_abs(f));
+    }
+
+    // ---- F32PS: T=32, D=64 explicit period=16, scale=0.25 ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(931, 0.4);
+        let k: Tensor<f32, [32, 64]> = rand(932, 0.4);
+        let v: Tensor<f32, [32, 64]> = rand(933, 0.4);
+        let r = ref32ps(q, k, v);
+        let f = flash_attn_rope(q, k, v, 16, 0.25);
+        println("F32PS_REF_SUM=", tensor_sum(r));
+        println("F32PS_FLASH_SUM=", tensor_sum(f));
+        println("F32PS_MAXDIFF=", max_abs(sub(r, f)));
+        println("F32PS_FLASH_MA=", max_abs(f));
+    }
+
+    // ---- G64: gradient parity vs reference attention (T=64, D=64) ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(941, 0.4);
+        let k: Tensor<f32, [64, 64]> = rand(942, 0.4);
+        let v: Tensor<f32, [64, 64]> = rand(943, 0.4);
+        let tgt: Tensor<f32, [64, 64]> = rand(944, 0.4);
+        let ga = ref64_g_grad(q, k, v, tgt);
+        let gb = flash64_g_grad(q, k, v, tgt);
+        println("G64_LOSS_REF=", ga.loss);
+        println("G64_LOSS_FLASH=", gb.loss);
+        println("G64_DQ_MAXDIFF=", max_abs(sub(ga.d_q, gb.d_q)));
+        println("G64_DK_MAXDIFF=", max_abs(sub(ga.d_k, gb.d_k)));
+        println("G64_DV_MAXDIFF=", max_abs(sub(ga.d_v, gb.d_v)));
+        println("G64_DQ_SUM=", tensor_sum(gb.d_q));
+        println("G64_DK_SUM=", tensor_sum(gb.d_k));
+        println("G64_DV_SUM=", tensor_sum(gb.d_v));
+        println("G64_DQ_MA=", max_abs(gb.d_q));
+    }
+
+    // ---- G37: gradient parity, tail blocks (T=37, D=64) ----
+    arena {
+        let q: Tensor<f32, [37, 64]> = rand(951, 0.4);
+        let k: Tensor<f32, [37, 64]> = rand(952, 0.4);
+        let v: Tensor<f32, [37, 64]> = rand(953, 0.4);
+        let tgt: Tensor<f32, [37, 64]> = rand(954, 0.4);
+        let ga = ref37_g_grad(q, k, v, tgt);
+        let gb = flash37_g_grad(q, k, v, tgt);
+        println("G37_DQ_MAXDIFF=", max_abs(sub(ga.d_q, gb.d_q)));
+        println("G37_DK_MAXDIFF=", max_abs(sub(ga.d_k, gb.d_k)));
+        println("G37_DV_MAXDIFF=", max_abs(sub(ga.d_v, gb.d_v)));
+        println("G37_DQ_SUM=", tensor_sum(gb.d_q));
+        println("G37_DK_SUM=", tensor_sum(gb.d_k));
+        println("G37_DV_SUM=", tensor_sum(gb.d_v));
+    }
+
+    // ---- G4824: gradient parity, D=24 scalar-tail GEMM paths (T=48) ----
+    arena {
+        let q: Tensor<f32, [48, 24]> = rand(961, 0.4);
+        let k: Tensor<f32, [48, 24]> = rand(962, 0.4);
+        let v: Tensor<f32, [48, 24]> = rand(963, 0.4);
+        let tgt: Tensor<f32, [48, 24]> = rand(964, 0.4);
+        let ga = ref4824_g_grad(q, k, v, tgt);
+        let gb = flash4824_g_grad(q, k, v, tgt);
+        println("G4824_DQ_MAXDIFF=", max_abs(sub(ga.d_q, gb.d_q)));
+        println("G4824_DK_MAXDIFF=", max_abs(sub(ga.d_k, gb.d_k)));
+        println("G4824_DV_MAXDIFF=", max_abs(sub(ga.d_v, gb.d_v)));
+        println("G4824_DQ_SUM=", tensor_sum(gb.d_q));
+        println("G4824_DK_SUM=", tensor_sum(gb.d_k));
+        println("G4824_DV_SUM=", tensor_sum(gb.d_v));
+    }
+
+    // ---- F256 / G256: parallel query-block split (4T runs the pool path) ----
+    arena {
+        let q: Tensor<f32, [256, 64]> = rand(971, 0.25);
+        let k: Tensor<f32, [256, 64]> = rand(972, 0.25);
+        let v: Tensor<f32, [256, 64]> = rand(973, 0.25);
+        let tgt: Tensor<f32, [256, 64]> = rand(974, 0.25);
+        let f = flash_attn_rope(q, k, v);
+        println("F256_FLASH_SUM=", tensor_sum(f));
+        println("F256_FLASH_MA=", max_abs(f));
+        println("F256_FLASH_0=", tensor_at(f, 0));
+        println("F256_FLASH_LAST=", tensor_at(f, 16383));
+        let g = flash256_g_grad(q, k, v, tgt);
+        println("G256_LOSS=", g.loss);
+        println("G256_DQ_SUM=", tensor_sum(g.d_q));
+        println("G256_DK_SUM=", tensor_sum(g.d_k));
+        println("G256_DV_SUM=", tensor_sum(g.d_v));
+        println("G256_DQ_MA=", max_abs(g.d_q));
+        println("G256_DK_MA=", max_abs(g.d_k));
+        println("G256_DV_MA=", max_abs(g.d_v));
+    }
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(981, 0.4);
+        let k: Tensor<f32, [64, 64]> = rand(982, 0.4);
+        let v: Tensor<f32, [64, 64]> = rand(983, 0.4);
+        let r = ref64(q, k, v);
+        let f = flash_attn_rope(q, k, v, 64, 0.125);
+        println("F64_EXPLICIT_MAXDIFF=", max_abs(sub(r, f)));
+    }
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

@@ -2,6 +2,7 @@
 
 from .ast import KernaError
 from .autodiff import build_plan
+from .memplan import MemPlan, auto_arena_bytes
 from .typesys import Type, I32, I64, F32, F64, BOOL, VOID, STRING
 
 
@@ -137,10 +138,14 @@ class Codegen:
                     self.emit_grad_function(item)
                     self.emit("")
         if include_main:
+            # v0.9.0: auto-sized static arena - compile-time peak from the
+            # static memory plan + small headroom (single aligned_alloc slab;
+            # overridable at runtime with KERNA_ARENA_MB).
+            arena_bytes = MemPlan(self.program, self.sema).compute()["auto_arena"]
             self.emit("int main(void) {")
             self.indent += 1
             self.emit("KernaCtx ctx;")
-            self.emit("kerna_ctx_init(&ctx, 64u * 1024u * 1024u);")
+            self.emit(f"kerna_ctx_init(&ctx, (size_t){arena_bytes}u);")
             self.emit("int rc = (int)kfn_main(&ctx);")
             self.emit("kerna_ctx_free(&ctx);")
             self.emit("return rc;")
@@ -258,6 +263,21 @@ class Codegen:
                     v.period_cname = pc
                 else:
                     v.period_cname = "0"
+            if v.op == "flash_attn_rope":
+                if v.period_expr is not None:
+                    pc = f"period{v.id}"
+                    pexpr = self.emit_expr(v.period_expr)
+                    self.emit(f"int32_t {pc} = (int32_t)({pexpr});")
+                    v.period_cname = pc
+                else:
+                    v.period_cname = "0"
+                if v.scale_expr is not None:
+                    sc = f"scale{v.id}"
+                    sexpr = self.emit_expr(v.scale_expr)
+                    self.emit(f"float {sc} = (float)({sexpr});")
+                    v.scale_cname = sc
+                else:
+                    v.scale_cname = "0.0f"
             if v.op == "swiglu":
                 v.gate_cname = f"s{v.id}_gate"
                 v.up_cname = f"s{v.id}_up"
@@ -313,6 +333,10 @@ class Codegen:
             self.emit(f"kerna_swiglu_fwd(ctx, &{out}, &{v.gate_cname}, &{v.up_cname}, &{args[0]}, &{args[1]}, &{args[2]});")
         elif op == "rope":
             self.emit(f"kerna_rope(ctx, &{out}, &{args[0]}, {v.period_cname});")
+        elif op == "flash_attn_rope":
+            self.emit(
+                f"kerna_flash_attn_rope(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, "
+                f"{v.period_cname}, {v.scale_cname});")
         elif op == "engram_lookup":
             self.emit(f"kerna_engram_lookup(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]});")
         elif op == "gdn_scan":
@@ -351,6 +375,11 @@ class Codegen:
             self.emit(f"kerna_grad_swiglu(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{v.gate_cname}, &{v.up_cname});")
         elif op == "rope":
             self.emit(f"kerna_grad_rope(&{adjs[0]}, &{out_adj}, {v.period_cname});")
+        elif op == "flash_attn_rope":
+            self.emit(
+                f"kerna_grad_flash_attn_rope(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, "
+                f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{v.var_cname}, "
+                f"{v.period_cname}, {v.scale_cname});")
         elif op == "engram_lookup":
             # ids (adjs[0]) is a non-differentiable integer token tensor: no adjoint update.
             self.emit(f"kerna_grad_engram(ctx, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]});")
@@ -665,6 +694,19 @@ class Codegen:
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_rope(ctx, &{tmp}, {self.addr(a)}, (int32_t)({period}));")
             return tmp
+        if name == "flash_attn_rope":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            period = self.emit_expr(args[3]) if len(args) > 3 else "0"
+            scale = self.emit_expr(args[4]) if len(args) > 4 else "0.0f"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_rope(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"(int32_t)({period}), (float)({scale}));")
+            return tmp
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])
             table = self.emit_expr(args[1])
@@ -737,6 +779,8 @@ class Codegen:
             return f"kerna_isfinite((double)({x}))"
         if name == "arena_peak":
             return "((int64_t)ctx->arena.peak)"
+        if name == "arena_cap":
+            return "((int64_t)ctx->arena.cap)"
         if name == "tensor_copy":
             dst = self.emit_expr(args[0])
             src = self.emit_expr(args[1])
@@ -781,7 +825,8 @@ class Codegen:
         vlines.append("")
         vlines.append("int main(void) {")
         vlines.append("    KernaCtx ctx;")
-        vlines.append("    kerna_ctx_init(&ctx, 128u * 1024u * 1024u);")
+        verifier_arena = MemPlan(self.program, self.sema).compute()["verifier_auto_arena"]
+        vlines.append(f"    kerna_ctx_init(&ctx, (size_t){verifier_arena}u);")
         if not grad_fns:
             vlines.append('    printf("NO_GRAD_FUNCTIONS\\n");')
             vlines.append("    kerna_ctx_free(&ctx);")

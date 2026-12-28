@@ -30,6 +30,7 @@ TENSOR_RESULT_BUILTINS = {
     "sigmoid", "silu",
     "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
     "gdn_scan", "gram_cos_loss",
+    "flash_attn_rope",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -37,7 +38,7 @@ TENSOR_RESULT_BUILTINS = {
 NO_ARENA_BUILTINS = {
     "print", "println", "assert", "now_ms", "sgd", "adamw",
     "tensor_sum", "tensor_at", "tensor_set", "i2f", "max_abs",
-    "tensor_finite", "isfinite", "arena_peak",
+    "tensor_finite", "isfinite", "arena_peak", "arena_cap",
     # v0.3 primitives (no arena allocation)
     "tensor_copy", "net2net_grow_mlp", "net2net_grow_swiglu",
     "net2net_break_symmetry_mlp", "net2net_break_symmetry_swiglu",
@@ -47,6 +48,22 @@ NO_ARENA_BUILTINS = {
 
 def round64(n):
     return (n + 63) & ~63
+
+
+# v0.9.0 auto-sized static arena: compiled default = static peak + small
+# headroom (max(64 KiB, peak/16)), rounded to 64 B, floor 1 MiB. Still one
+# aligned_alloc slab at startup (zero malloc in the hot step); KERNA_ARENA_MB
+# overrides it at runtime.
+ARENA_MIN_BYTES = 1 * 1024 * 1024
+ARENA_HEADROOM_MIN = 64 * 1024
+
+
+def auto_arena_bytes(peak):
+    headroom = max(ARENA_HEADROOM_MIN, int(peak) // 16)
+    total = round64(int(peak) + headroom)
+    if total < ARENA_MIN_BYTES:
+        total = ARENA_MIN_BYTES
+    return total
 
 
 def tdims(shape):
@@ -88,6 +105,7 @@ class MemPlan:
         self.engram_tables = 0
         self.grad_info = {}
         self._fn_cache = {}
+        self._fn_visiting = set()
         self._adam_names = self._scan_names("adamw", 0)
         self._q8_names = set()
         self._q8_names |= self._scan_names("int8_quant_eval", 1)
@@ -214,8 +232,17 @@ class MemPlan:
         fn = self.fn_decls.get(finfo.name)
         if fn is None:
             return 0, 0
-        ctx = _Ctx(0, 0, top=False)
-        self.walk_block(fn.body.stmts, ctx, in_main=False)
+        if key in self._fn_visiting:
+            # recursive call: count nothing beyond the active frame (same
+            # approximation as the top-level pass; recursion depth is unknown
+            # at compile time)
+            return 0, 0
+        self._fn_visiting.add(key)
+        try:
+            ctx = _Ctx(0, 0, top=False)
+            self.walk_block(fn.body.stmts, ctx, in_main=False)
+        finally:
+            self._fn_visiting.discard(key)
         res = (ctx.used, ctx.peak)
         self._fn_cache[key] = res
         return res
@@ -380,6 +407,24 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def verifier_peak(self):
+        """Peak arena bytes needed by the generated --verify-grad main():
+        every @grad function's parameter slabs + max(grad call, forward call)."""
+        best = 0
+        for item in self.program.items:
+            if item.kind != "FnDecl" or item.grad_params is None:
+                continue
+            finfo = item.fn_info
+            param_bytes = sum(tensor_arena_bytes(pty) for _, pty in finfo.params)
+            ginfo = self._grad_plan_info(item)
+            _, fwd_peak = self.callee_alloc(finfo)
+            # verifier keeps the grad call's slabs live (no restore before the
+            # finite-difference loop) and runs forward calls on top of them.
+            need = param_bytes + ginfo["total"] + fwd_peak
+            if need > best:
+                best = need
+        return best
+
     def compute(self):
         self._collect_decl_types()
         self._scan_engram_tables()
@@ -391,6 +436,7 @@ class MemPlan:
             peak_arena = ctx.peak
         else:
             peak_arena = 0
+        vpeak = self.verifier_peak()
         # Largest @grad call present in the program (for the breakdown lines).
         largest = None
         for name, info in self.grad_info.items():
@@ -413,6 +459,9 @@ class MemPlan:
             "gdn_state_bytes": sum(s["state_bytes"] for s in gdn_shapes),
             "gdn_attn_kv_bytes": sum(s["attn_kv_bytes"] for s in gdn_shapes),
             "peak_arena": peak_arena,
+            "auto_arena": auto_arena_bytes(peak_arena),
+            "verifier_peak": vpeak,
+            "verifier_auto_arena": auto_arena_bytes(vpeak),
             "grad_largest": largest,
             "baseline_rss": BASELINE_RSS_BYTES,
             "est_rss": est_rss,
@@ -467,9 +516,20 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         lines.append(f"    - total per call              : {ginfo['total']:,} B")
     lines.append(f"  peak arena usage (static sim)   : {plan['peak_arena']:,} B")
     lines.append(
+        f"  auto static arena (compiled)    : {plan['auto_arena']:,} B "
+        f"(peak + {plan['auto_arena'] - plan['peak_arena']:,} B headroom, floor 1 MiB)"
+    )
+    if plan.get("verifier_peak", 0) > 0:
+        lines.append(
+            f"  verifier auto arena (compiled)  : {plan['verifier_auto_arena']:,} B "
+            f"(verifier peak {plan['verifier_peak']:,} B + headroom)"
+        )
+    lines.append(
         f"  estimated total peak RSS        : ~{_mb(plan['est_rss']):.2f} MB "
         f"(baseline ~{_mb(plan['baseline_rss']):.1f} MB zig-cc C11 binary + arena peak + AdamW + INT8 buffers)"
     )
-    lines.append("  note: arena slab is 64 MiB virtual; only touched pages are resident.")
-    lines.append("        Run the binary and read arena_peak() to verify the static arena peak.")
+    lines.append("  note: one aligned_alloc slab of the compiled auto size at startup (virtual; pages")
+    lines.append("        touched on use); no malloc in the hot step. KERNA_ARENA_MB=N (or")
+    lines.append("        KERNA_ARENA_BYTES=N) overrides the compiled size at runtime; arena_peak()")
+    lines.append("        reports the actual high-water mark, arena_cap() the compiled/overridden slab.")
     return "\n".join(lines)

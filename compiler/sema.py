@@ -63,6 +63,8 @@ BUILTIN_NAMES = {
     "gdn_scan", "gram_cos_loss",
     # v0.7 primitives (AVX-512 fast-exp elementwise sigmoid / SiLU)
     "sigmoid", "silu",
+    # v0.9 primitives (fused tiled online-softmax flash attention + RoPE, arena introspection)
+    "flash_attn_rope", "arena_cap",
 }
 
 
@@ -907,6 +909,12 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return I64
+        if name == "arena_cap":
+            self.expect_args(expr, 0, name)
+            expr.type = I64
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return I64
         # ---- v0.3 primitives ----
         if name == "tensor_copy":
             self.expect_args(expr, 2, name)
@@ -1064,6 +1072,37 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return res
+        # ---- v0.9 primitives ----
+        if name == "flash_attn_rope":
+            if len(args) not in (3, 4, 5):
+                self.error(f"'flash_attn_rope' expects 3 to 5 arguments (q, k, v [, period [, scale]]), got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_rope")
+            k = self.infer_tensor_arg(args[1], "flash_attn_rope")
+            v = self.infer_tensor_arg(args[2], "flash_attn_rope")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_rope requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_rope: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            if q.shape[1] % 2 != 0:
+                self.error(f"flash_attn_rope requires an even head dimension (for RoPE), got dim={q.shape[1]} in {q}", expr)
+            if len(args) >= 4:
+                pt = self.infer_expr(args[3], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[3], I32):
+                        self.error(f"flash_attn_rope period must be i32, got {pt}", args[3])
+            if len(args) == 5:
+                st = self.infer_expr(args[4], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[4], F32):
+                        self.error(f"flash_attn_rope scale must be f32, got {st}", args[4])
+            expr.type = q
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = q, k, v
+            return q
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----

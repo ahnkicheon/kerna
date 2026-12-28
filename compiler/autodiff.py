@@ -13,6 +13,7 @@ TENSOR_OPS = {
     "swiglu", "rope", "engram_lookup",
     "gdn_scan", "gram_cos_loss",
     "sigmoid", "silu",
+    "flash_attn_rope",
 }
 
 
@@ -25,7 +26,8 @@ class SSAVal:
         self.inputs = inputs or []       # list[int] tensor input SSA ids
         self.node = node
         self.alpha_expr = alpha_expr     # AST for scale()
-        self.period_expr = None          # AST for rope(x, period)
+        self.period_expr = None          # AST for rope(x, period) / flash_attn_rope
+        self.scale_expr = None           # AST for flash_attn_rope(q,k,v,period,scale)
         self.arg_types = []
         self.var_cname = f"s{vid}"
         self.adj_cname = f"a{vid}"
@@ -71,12 +73,13 @@ def build_plan(fn, fn_info, sema):
                 err(f"unresolved tensor '{expr.name}' inside @grad function", expr)
             return plan.var_ssa[expr.name]
         if expr.kind != "Call" or getattr(expr, "target_kind", None) != "builtin" or expr.builtin not in TENSOR_OPS:
-            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gram_cos_loss) in tensor expressions; int8_quant_eval is inference-only", expr)
+            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gram_cos_loss, flash_attn_rope) in tensor expressions; int8_quant_eval is inference-only", expr)
         op = expr.builtin
         # All tensor operands must be simple names or nested tensor builtins.
         tensor_args = list(expr.args)
         alpha_expr = None
         period_expr = None
+        scale_expr = None
         if op == "scale":
             tensor_args = [expr.args[0]]
             alpha_expr = expr.args[1]
@@ -84,6 +87,12 @@ def build_plan(fn, fn_info, sema):
             tensor_args = [expr.args[0]]
             if len(expr.args) > 1:
                 period_expr = expr.args[1]
+        elif op == "flash_attn_rope":
+            tensor_args = list(expr.args[:3])
+            if len(expr.args) > 3:
+                period_expr = expr.args[3]
+            if len(expr.args) > 4:
+                scale_expr = expr.args[4]
         inputs = []
         atypes = []
         for a in tensor_args:
@@ -95,6 +104,7 @@ def build_plan(fn, fn_info, sema):
         v = plan.values[vid]
         v.arg_types = atypes
         v.period_expr = period_expr
+        v.scale_expr = scale_expr
         v.var_name = None
         return vid
 

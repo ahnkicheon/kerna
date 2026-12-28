@@ -2489,5 +2489,345 @@
       }
     },
     "loadavg_1min_end": 1.78
+  },
+  "v0_9_0_flash_bench": {
+    "date_utc": "2026-12-28T16:27:35Z",
+    "hardware": {
+      "cpu": "x86_64",
+      "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+      "logical_cpus": 4,
+      "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+    },
+    "threads": 4,
+    "trials": 3,
+    "seed": 101,
+    "lat_steps": 200,
+    "cc": "zig",
+    "git_commit": "79619769fa318e5fc5941cd76e59f8c4d8d4f3df",
+    "git_dirty": true,
+    "loadavg_1min_start": 0.63,
+    "loadavg_1min_end": 2.31,
+    "source": "harness/bench_longctx_v090.py",
+    "raw_file": "harness/longctx_v090_results.json",
+    "flash_file": "benchmarks/flash_results_v090.json",
+    "method": "Three arms generated from harness/arch_v6.generate_source (D=64, 4 distinct layers, SwiGLU FF=128, LayerScale(0.1), Engram 1024x16 prelude, seed-101 init stream): ATTN4 = reference rope->matmul(q,kT)->scale(0.125)->softmax->matmul(p,v); ATTN4_flash = the same model with each attention block replaced by flash_attn_rope(q_raw, k_raw, v) (fused tiled online-softmax, Br=32/Bc=64, RoPE inside); GDN_3to1 = unchanged v0.7/v0.8 3 GDN + 1 RoPE attention hybrid. Each binary runs 5 warmup + lat_steps measured forward+backward+AdamW steps on random-token batches, then 200 forward-only inference reps; ms/step = LAT_TRAIN_MS/LAT_STEPS_DONE, infer_us = LAT_F32_INFER_US, arena_peak = ARENA_PEAK_BYTES (runtime high-water mark), arena_cap = ARENA_CAP_BYTES (auto-sized compiled slab from --print-mem-plan). Arms run interleaved per T with rotated order; headline = min over trials, median recorded. KV bytes are analytic f32 per-sequence cache/state sizes (a6.kv_bytes). ATTN4_flash executes one extra score pass per layer in backward (+T*T*D MACs/layer = flash_extra_macs_per_step) because it recomputes block scores instead of storing the [T,T] matrix.",
+    "kv_bytes_analytic": {
+      "T512": {
+        "ATTN4": {
+          "T": 512,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 262144,
+          "total_bytes": 1048576,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 0.0
+        },
+        "ATTN4_flash": {
+          "T": 512,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 262144,
+          "total_bytes": 1048576,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 0.0
+        },
+        "GDN_3to1": {
+          "T": 512,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 262144,
+          "total_bytes": 274432,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 73.83
+        }
+      },
+      "T1024": {
+        "ATTN4": {
+          "T": 1024,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 524288,
+          "total_bytes": 2097152,
+          "full4_attn_bytes": 2097152,
+          "saved_vs_full4_pct": 0.0
+        },
+        "ATTN4_flash": {
+          "T": 1024,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 524288,
+          "total_bytes": 2097152,
+          "full4_attn_bytes": 2097152,
+          "saved_vs_full4_pct": 0.0
+        },
+        "GDN_3to1": {
+          "T": 1024,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 524288,
+          "total_bytes": 536576,
+          "full4_attn_bytes": 2097152,
+          "saved_vs_full4_pct": 74.41
+        }
+      }
+    },
+    "macs": {
+      "T512": {
+        "ATTN4": {
+          "forward_macs_per_seq": 219152384,
+          "train_macs_per_step_nominal": 657457152,
+          "flash_extra_macs_per_step": 0
+        },
+        "ATTN4_flash": {
+          "forward_macs_per_seq": 219152384,
+          "train_macs_per_step_nominal": 657457152,
+          "flash_extra_macs_per_step": 67108864
+        },
+        "GDN_3to1": {
+          "forward_macs_per_seq": 123994112,
+          "train_macs_per_step_nominal": 371982336,
+          "flash_extra_macs_per_step": 0
+        }
+      },
+      "T1024": {
+        "ATTN4": {
+          "forward_macs_per_seq": 706740224,
+          "train_macs_per_step_nominal": 2120220672,
+          "flash_extra_macs_per_step": 0
+        },
+        "ATTN4_flash": {
+          "forward_macs_per_seq": 706740224,
+          "train_macs_per_step_nominal": 2120220672,
+          "flash_extra_macs_per_step": 268435456
+        },
+        "GDN_3to1": {
+          "forward_macs_per_seq": 315097088,
+          "train_macs_per_step_nominal": 945291264,
+          "flash_extra_macs_per_step": 0
+        }
+      }
+    },
+    "latency": {
+      "T512": {
+        "ATTN4": {
+          "ok": true,
+          "ms_per_step_min": 8.322959005,
+          "ms_per_step_median": 8.323151155,
+          "infer_us_min": 1418.743965,
+          "infer_us_median": 1542.805155,
+          "arena_peak_bytes": 47767808.0,
+          "arena_cap_bytes": 50753344.0,
+          "memplan": {
+            "predicted_peak_arena": 47767808,
+            "predicted_auto_arena_cap": 50753344
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 50.921875,
+          "train_macs_per_step_nominal": 657457152,
+          "flash_extra_macs_per_step": 0,
+          "kv_bytes": {
+            "T": 512,
+            "n_gdn": 0,
+            "n_attn": 4,
+            "gdn_state_bytes": 0,
+            "attn_kv_bytes_per_layer": 262144,
+            "total_bytes": 1048576,
+            "full4_attn_bytes": 1048576,
+            "saved_vs_full4_pct": 0.0
+          },
+          "run_dir": "harness/runs/V9LONG_T512_ATTN4_s101"
+        },
+        "ATTN4_flash": {
+          "ok": true,
+          "ms_per_step_min": 5.512817569999999,
+          "ms_per_step_median": 5.654660365,
+          "infer_us_min": 1328.24407,
+          "infer_us_median": 1342.80837,
+          "arena_peak_bytes": 19456256.0,
+          "arena_cap_bytes": 20672320.0,
+          "memplan": {
+            "predicted_peak_arena": 19456256,
+            "predicted_auto_arena_cap": 20672320
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 25.11328125,
+          "train_macs_per_step_nominal": 657457152,
+          "flash_extra_macs_per_step": 67108864,
+          "kv_bytes": {
+            "T": 512,
+            "n_gdn": 0,
+            "n_attn": 4,
+            "gdn_state_bytes": 0,
+            "attn_kv_bytes_per_layer": 262144,
+            "total_bytes": 1048576,
+            "full4_attn_bytes": 1048576,
+            "saved_vs_full4_pct": 0.0
+          },
+          "run_dir": "harness/runs/V9LONG_T512_ATTN4_flash_s101"
+        },
+        "GDN_3to1": {
+          "ok": true,
+          "ms_per_step_min": 5.584531065,
+          "ms_per_step_median": 5.975930195,
+          "infer_us_min": 1089.730835,
+          "infer_us_median": 1479.53971,
+          "arena_peak_bytes": 26644736.0,
+          "arena_cap_bytes": 28310080.0,
+          "memplan": {
+            "predicted_peak_arena": 26644736,
+            "predicted_auto_arena_cap": 28310080
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 32.83984375,
+          "train_macs_per_step_nominal": 371982336,
+          "flash_extra_macs_per_step": 0,
+          "kv_bytes": {
+            "T": 512,
+            "n_gdn": 3,
+            "n_attn": 1,
+            "gdn_state_bytes": 12288,
+            "attn_kv_bytes_per_layer": 262144,
+            "total_bytes": 274432,
+            "full4_attn_bytes": 1048576,
+            "saved_vs_full4_pct": 73.83
+          },
+          "run_dir": "harness/runs/V9LONG_T512_GDN_3to1_s101"
+        },
+        "flash_vs_attn4": {
+          "ms_per_step_ratio": 0.6623626965707973,
+          "infer_us_ratio": 0.9362112564122872,
+          "arena_peak_ratio": 0.4073089558557931,
+          "arena_peak_saved_bytes": 28311552.0,
+          "arena_peak_saved_pct": 59.269104414420696
+        },
+        "gdn_vs_attn4": {
+          "ms_per_step_ratio": 0.67097904262716,
+          "infer_us_ratio": 0.7680954857841458,
+          "arena_peak_ratio": 0.5577969162830331,
+          "kv_bytes_saved_pct": 73.828125
+        },
+        "gdn_vs_flash": {
+          "ms_per_step_ratio": 1.0130085013859802,
+          "infer_us_ratio": 0.8204296632018844,
+          "arena_peak_ratio": 1.3694688227786476
+        }
+      },
+      "T1024": {
+        "ATTN4": {
+          "ok": true,
+          "ms_per_step_min": 25.36451989,
+          "ms_per_step_median": 28.429938404999998,
+          "infer_us_min": 4958.970155,
+          "infer_us_median": 5070.9756,
+          "arena_peak_bytes": 144404736.0,
+          "arena_cap_bytes": 153430080.0,
+          "memplan": {
+            "predicted_peak_arena": 144404736,
+            "predicted_auto_arena_cap": 153430080
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 143.96875,
+          "train_macs_per_step_nominal": 2120220672,
+          "flash_extra_macs_per_step": 0,
+          "kv_bytes": {
+            "T": 1024,
+            "n_gdn": 0,
+            "n_attn": 4,
+            "gdn_state_bytes": 0,
+            "attn_kv_bytes_per_layer": 524288,
+            "total_bytes": 2097152,
+            "full4_attn_bytes": 2097152,
+            "saved_vs_full4_pct": 0.0
+          },
+          "run_dir": "harness/runs/V9LONG_T1024_ATTN4_s101"
+        },
+        "ATTN4_flash": {
+          "ok": true,
+          "ms_per_step_min": 16.166493585,
+          "ms_per_step_median": 18.393309605,
+          "infer_us_min": 3787.795375,
+          "infer_us_median": 4553.98723,
+          "arena_peak_bytes": 37449984.0,
+          "arena_cap_bytes": 39790656.0,
+          "memplan": {
+            "predicted_peak_arena": 37449984,
+            "predicted_auto_arena_cap": 39790656
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 44.52734375,
+          "train_macs_per_step_nominal": 2120220672,
+          "flash_extra_macs_per_step": 268435456,
+          "kv_bytes": {
+            "T": 1024,
+            "n_gdn": 0,
+            "n_attn": 4,
+            "gdn_state_bytes": 0,
+            "attn_kv_bytes_per_layer": 524288,
+            "total_bytes": 2097152,
+            "full4_attn_bytes": 2097152,
+            "saved_vs_full4_pct": 0.0
+          },
+          "run_dir": "harness/runs/V9LONG_T1024_ATTN4_flash_s101"
+        },
+        "GDN_3to1": {
+          "ok": true,
+          "ms_per_step_min": 15.987234245,
+          "ms_per_step_median": 16.063661845,
+          "infer_us_min": 3594.54549,
+          "infer_us_median": 3690.96388,
+          "arena_peak_bytes": 64397568.0,
+          "arena_cap_bytes": 68422464.0,
+          "memplan": {
+            "predicted_peak_arena": 64397568,
+            "predicted_auto_arena_cap": 68422464
+          },
+          "steps_done": 200.0,
+          "watchdog_bad": 0.0,
+          "peak_rss_mb": 72.1875,
+          "train_macs_per_step_nominal": 945291264,
+          "flash_extra_macs_per_step": 0,
+          "kv_bytes": {
+            "T": 1024,
+            "n_gdn": 3,
+            "n_attn": 1,
+            "gdn_state_bytes": 12288,
+            "attn_kv_bytes_per_layer": 524288,
+            "total_bytes": 536576,
+            "full4_attn_bytes": 2097152,
+            "saved_vs_full4_pct": 74.41
+          },
+          "run_dir": "harness/runs/V9LONG_T1024_GDN_3to1_s101"
+        },
+        "flash_vs_attn4": {
+          "ms_per_step_ratio": 0.6373664337078055,
+          "infer_us_ratio": 0.7638270158131251,
+          "arena_peak_ratio": 0.25934041387673046,
+          "arena_peak_saved_bytes": 106954752.0,
+          "arena_peak_saved_pct": 74.06595861232695
+        },
+        "gdn_vs_attn4": {
+          "ms_per_step_ratio": 0.6302991073488835,
+          "infer_us_ratio": 0.7248572541570377,
+          "arena_peak_ratio": 0.44595191116169486,
+          "kv_bytes_saved_pct": 74.4140625
+        },
+        "gdn_vs_flash": {
+          "ms_per_step_ratio": 0.9889116746895364,
+          "infer_us_ratio": 0.9489809068685501,
+          "arena_peak_ratio": 1.7195619629637224
+        }
+      }
+    }
   }
 }

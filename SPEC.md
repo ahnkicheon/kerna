@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.8.0)
+# Kerna Language Specification (v0.9.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.8.0, created with AI assistance. This document describes
+> Status: experimental v0.9.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -101,6 +101,35 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > `arena_peak()`, analytic KV bytes). `tests/test_v8_ops.krn` /
 > `tests/grad_ops_v8.krn` cover the parallel backward (parallel threshold
 > shapes, `N=40` tail, uneven 71-row split, two-call accumulation).
+
+> v0.9.0 adds Phase 9: **auto-sized static arena** and the fused tiled
+> online-softmax flash attention + RoPE builtin **`flash_attn_rope(q, k, v [,
+> period [, scale]])`**. `kernac` now emits the compile-time static arena peak
+> from the `--print-mem-plan` simulation plus headroom `max(64 KiB, peak/16)`
+> (64 B rounded, 1 MiB floor) as the single `aligned_alloc` slab instead of the
+> fixed 64 MiB (`kerna_ctx_init(&ctx, <bytes>)`), so `T=1024` models run without
+> blowing up small binaries; the generated verifier gets its own auto size
+> (params + largest `@grad` call + forward call + headroom); runtime overrides
+> are `KERNA_ARENA_MB=N` (raise or lower) and `KERNA_ARENA_BYTES=N` (raise
+> only); new builtin `arena_cap()` reports the active slab capacity.
+> `flash_attn_rope` computes `softmax(scale · rope(q,period) @ rope(k,period)^T)
+> @ v` with Br=32 × Bc=64 blocks and an online `(m, l, O)` rescale — **no
+> [T, T] score/probability matrix is materialized** in forward or backward.
+> Scores use an AVX-512 4-row×4-zmm kernel (or scalar); online `m/l` are
+> accumulated in double with `kerna_exp512`; O/P@V, dQ, dK, dV are 16-wide
+> across D with scalar tails for `D % 16 != 0` and a full scalar fallback
+> (`KERNA_SIMD=scalar`); RoPE uses the v0.6.0 `(period, D)` cos/sin cache
+> tables and the backward applies the inverse rotation with `kerna_grad_rope`.
+> The static backward recomputes block scores in two passes per query block
+> (pass A row max/sum, pass B dQ/dK/dV), keeps per-thread `[T, D]` dK/dV
+> partials reduced in fixed tid order, and parallelizes query blocks when
+> `T >= 64` and `T²·D >= 2,000,000`. Auxiliary memory is cached heap scratch
+> O(T·D) (realloc-grown once, freed in `kerna_ctx_free`). New official example
+> `examples/kerna_arch_v9_flash.krn`, new tests `tests/test_v9_ops.krn` /
+> `tests/grad_ops_v9.krn`, and the T=512/T=1024 three-way bench
+> `harness/bench_longctx_v090.py` (`ATTN4` vs `ATTN4_flash` vs `GDN_3to1`).
+
+---
 
 ## 1. Source model
 
@@ -259,6 +288,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `sigmoid(x)` | same shape | elementwise `1/(1+exp(-x))`, rank-1 or rank-2 f32. AVX-512: 16-wide `1/(1+kerna_exp512(-x))` (`x < -88 -> 1/(1+e^88) ~ 6.05e-39`, `x > 88 -> 1`); scalar fallback clamps `-x` to `[-88, 88]` so `expf` cannot overflow under `-ffast-math`. Differentiable: `kerna_grad_sigmoid` accumulates `dy * s * (1-s)` (AVX-512 + scalar) |
 | `silu(x)` | same shape | elementwise `x * sigmoid(x)`; same AVX-512 fast-exp path and scalar fallback; differentiable: `kerna_grad_silu` accumulates `dy * (s + silu*(1-s))` |
 
+#### v0.9.0 builtins (fused tiled flash attention + RoPE, arena introspection)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_rope(q, k, v)` / `flash_attn_rope(q, k, v, period: i32)` / `flash_attn_rope(q, k, v, period: i32, scale: f32)` | same shape `[T, D]` | fused tiled online-softmax attention with RoPE: `out = softmax(scale · rope(q,period) @ rope(k,period)^T) @ v`. `q, k, v` identical rank-2 `[T, D]` shapes, `D` even; default `period = T`, default `scale = 1/sqrt(D)`. Block-tiled **Br=32 query rows × Bc=64 keys** online `(m, l, O)` rescale — the `[T, T]` score/probability matrices are never materialized (forward or backward). AVX-512 forward (4-row×4-zmm score kernel, 16-wide across D for O/P@V and gradients) + scalar fallback (`KERNA_SIMD=scalar` or `D % 16 != 0` tails); double-precision online `m/l` with `kerna_exp512`; RoPE via the v0.6.0 cached `(period, D)` cos/sin tables. Differentiable for all three inputs: static backward recomputes block scores in two passes per query block (pass A row max/sum; pass B `dP = dO·Vᵀ`, `dR = scale·P·(dP − delta)`, `dQ/dK/dV`), dK/dV use per-thread `[T, D]` partials reduced in fixed tid order, inverse RoPE via `kerna_grad_rope`. Query blocks parallel when `T >= 64` and `T²·D >= 2,000,000`; cached heap scratch O(T·D) grown on first use and freed in `kerna_ctx_free`; the arena only receives the `[T, D]` output slab. Executes 7·T²·D MACs per layer fwd+bwd (standard stored-P attention: 6·T²·D — one extra score pass) |
+| `arena_cap()` | i64 | active arena slab capacity in bytes: the compiler's auto size (`--print-mem-plan` peak + headroom) or the `KERNA_ARENA_MB` / `KERNA_ARENA_BYTES` override |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
@@ -271,7 +307,9 @@ Runtime environment knobs (v0.3.0/v0.4.0):
   spin on the job sequence number before blocking on the condvar (default
   `4000`, ~86 µs on the authoring host; `0` = always block, the v0.4.0
   behaviour). The GEMM B-pack barrier uses the same spin limit.
-- `KERNA_ARENA_BYTES=N` overrides the arena capacity.
+- `KERNA_ARENA_MB=N` (v0.9.0) overrides the compiler-computed auto arena
+  capacity (raises or lowers it; fractional values allowed).
+- `KERNA_ARENA_BYTES=N` overrides the arena capacity (raises only).
 
 User functions cannot overload builtin names.
 
@@ -394,11 +432,18 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 `examples/kerna_arch_v2.krn` (243,584 bytes).
 
 - A `KernaCtx` owns one contiguous arena slab (`aligned_alloc(64, capacity)`).
-  Default executable capacity: 64 MiB; verifier: 128 MiB. Environment variable
-  `KERNA_ARENA_BYTES` may raise it.
+  **v0.9.0 auto-sized default:** `kernac` computes the static plan peak with the
+  same simulation as `--print-mem-plan` and emits
+  `kerna_ctx_init(&ctx, <peak + headroom>)` — `headroom = max(64 KiB, peak/16)`
+  rounded to 64 B with a 1 MiB floor (still one `aligned_alloc` slab, zero
+  malloc in the hot step). Generated verifiers use params + largest `@grad`
+  call + forward call + headroom. Runtime override: `KERNA_ARENA_MB=N` sets the
+  capacity (raise or lower); `KERNA_ARENA_BYTES=N` still raises it.
+  `arena_cap()` reports the active slab and `arena_peak()` the high-water mark;
+  `--print-mem-plan` prints both the static peak and the compiled auto sizes.
 - `kerna_arena_alloc` is a 64-byte-aligned bump pointer; allocation does not call
   `malloc`, `calloc`, `free`, or `realloc`. Exhaustion is a hard runtime error with
-  a diagnostic.
+  a diagnostic naming `KERNA_ARENA_MB` / `KERNA_ARENA_BYTES`.
 - Every tensor value and adjoint slab is allocated from the arena. An explicit
   `arena { ... }` block saves a mark on entry and restores it on exit.
 - Every `for`/`while` loop body in generated C automatically saves/restores an arena
@@ -547,7 +592,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.8.0
+## 8. Limits of v0.9.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -601,7 +646,34 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   path's dW reduction changes float association by ~1 ulp (parity 2.2e-07).
 - No general KV-cache / GQA / sliding-window attention builtin; `gdn_scan` is
   the only state-compressing primitive (its state is reported analytically by
-  `--print-mem-plan`, not allocated by a cache object).
+  `--print-mem-plan`, not allocated by a cache object). **v0.9.0**
+  `flash_attn_rope` covers full (causal-free) single-head attention over one
+  rank-2 `[T, D]` sequence — no multi-head/batched layout, causal mask,
+  sliding window, or KV-cache object (its KV remains `2·T·D·4` B per layer,
+  the same as the standard pipeline; only the O(T²) activations are removed).
+  Its backward recomputes block scores twice (**7·T²·D** MACs/layer vs
+  6·T²·D), so it executes +10.2%/+12.7% MACs at T=512/1024 while still being
+  0.637–0.662× ms/step and 0.259–0.407× `arena_peak()` vs the standard
+  pipeline on this host (memory-bound standard path); at T=16 it is ~6%
+  slower (0.3118 vs 0.2942 ms/step). It is not bit-identical to the reference
+  pipeline: double online `m/l` + `kerna_exp512` give ~4e-8 forward parity
+  (gradients ~3e-11 vs the reference `@grad`). Auxiliary rotated Q/K and
+  per-thread dK/dV partials live in a cached heap scratch O(T·D) (realloc on
+  first use, freed in `kerna_ctx_free`; ≈0.66/3.67 MB forward/backward at
+  T=1024, D=64, 4 threads) — the first-call `realloc` is outside the warm
+  hot loop. The T=512/1024 three-way benchmark is a single-seed (101)
+  random-token latency fixture (min of 3 interleaved trials, loadavg
+  0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
+  flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
+  `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v0.9.0 auto arena caveats:** the compiled slab is the static-plan peak +
+  `max(64 KiB, peak/16)` (floor 1 MiB); the simulation is exact for the
+  tested programs (runtime `arena_peak()` == plan for every example and
+  benchmark build), but recursive functions that allocate tensors are only
+  counted through their first active frame and arena use that depends on
+  runtime data is bounded only by the static peak — raise the slab with
+  `KERNA_ARENA_MB` in those cases. `KERNA_ARENA_MB=0.01` on `test_v9_ops.krn`
+  fails cleanly with `arena exhausted` (exit 1), confirming the override.
 - The CPU backend is optimized for small/medium square GEMM and MLP/Transformer-block
   shapes on AVX-512-VNNI hosts; no claim is made that it beats MKL/PyTorch for
   large GEMMs, GPU workloads, or full LLM training. On the authoring host (v0.4.0,

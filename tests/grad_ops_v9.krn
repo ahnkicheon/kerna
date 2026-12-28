@@ -1,0 +1,65 @@
+// v0.9.0 finite-difference gradient verification for flash_attn_rope
+// (fused tiled online-softmax flash attention + RoPE):
+//   - loss_flash64   : T=64, D=64 default period=T, default scale=1/sqrt(D)
+//   - loss_flash_tail: T=37, D=64 partial query block (32+5) + partial key block
+//   - loss_flash_d24 : T=48, D=24 D % 16 != 0 -> scalar-tail GEMM paths
+//   - loss_flash_ps  : T=32, D=64 explicit period=16 and scale=0.25
+//   - loss_flash_256 : T=256, D=64 parallel query-block split (4 threads,
+//                      work 4.19M >= 2M threshold)
+//   - loss_flash_chain: flash output feeds two ops (add branches) so the
+//                      flash backward receives an accumulated dout
+// Run: kernac verify-grad tests/grad_ops_v9.krn -o build/grad_ops_v9_verify
+
+@grad(q, k, v)
+fn loss_flash64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>,
+                v: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_flash_tail(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>,
+                   v: Tensor<f32, [37, 64]>, tgt: Tensor<f32, [37, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_flash_d24(q: Tensor<f32, [48, 24]>, k: Tensor<f32, [48, 24]>,
+                  v: Tensor<f32, [48, 24]>, tgt: Tensor<f32, [48, 24]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_flash_ps(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>,
+                 v: Tensor<f32, [32, 64]>, tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 16, 0.25);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_flash_256(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 64]>,
+                  v: Tensor<f32, [256, 64]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_flash_chain(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>,
+                    v: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v);
+    let d = add(c, scale(c, 0.5));
+    let loss = mse_loss(d, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v0.9 flash attention gradient ops test binary");
+    return 0;
+}

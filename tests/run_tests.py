@@ -16,6 +16,10 @@ Covers:
      (fwd+bwd) scalar-vs-SIMD parity, plus KERNA_NO_PTHREAD single-threaded build parity
  11. v0.8.0 row-blocked parallel + AVX-512 SwiGLU backward: scalar-vs-SIMD,
      4-thread-vs-1-thread, KERNA_NO_PTHREAD parity + examples/kerna_arch_v8_attn4.krn
+ 12. v0.9.0 flash_attn_rope (fused tiled online-softmax flash attention + RoPE):
+     scalar-vs-SIMD, 1-thread-vs-4-thread, KERNA_NO_PTHREAD parity, reference
+     attention parity, auto-sized static arena (memplan == arena_cap, KERNA_ARENA_MB
+     override) + examples/kerna_arch_v9_flash.krn
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -81,13 +85,14 @@ def main():
                "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
                "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {},
                "v5": {}, "v5_parity": {}, "arch_v5": {}, "v6": {}, "v7": {}, "v7_nopthread": {},
-               "v8": {}, "v8_nopthread": {}, "arch_v8": {}, "memplan_v8": {}}
+               "v8": {}, "v8_nopthread": {}, "arch_v8": {}, "memplan_v8": {},
+               "v9": {}, "v9_nopthread": {}, "arch_v9": {}, "memplan_v9": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/11] general-purpose runtime test ==")
+        print("== [1/12] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -117,7 +122,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/11] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/12] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -152,7 +157,7 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/11] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/12] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
@@ -168,6 +173,8 @@ def main():
             ("tests/grad_ops_v8.krn", "v0.8 parallel row-blocked SwiGLU backward (par64/tail40/odd71/accum2)"),
             ("examples/kerna_arch_v5_gdn.krn", "v0.5 3:1 GDN:attn hybrid (gdn_scan+Engram+LayerScale+SwiGLU)"),
             ("examples/kerna_arch_v8_attn4.krn", "v0.8 ATTN4 champion (4 distinct full RoPE attn layers, D=64)"),
+            ("tests/grad_ops_v9.krn", "v0.9 flash_attn_rope fwd+bwd (64/tail37/d24/period-scale/256/chain)"),
+            ("examples/kerna_arch_v9_flash.krn", "v0.9 ATTN4-Flash example (4 flash_attn_rope layers, D=64)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -196,7 +203,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/11] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/12] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -333,7 +340,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/11] PyTorch numerical parity ==")
+        print("\n== [5/12] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -379,7 +386,7 @@ def main():
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         # 6) v0.3.0 SIMD/Net2Net checks
-        print("\n== [6/11] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        print("\n== [6/12] v0.3.0 SIMD parity + Net2Net growth invariance ==")
         v3_src = ROOT / "tests" / "test_v3_ops.krn"
         v3_bin = td / "test_v3_ops"
         p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
@@ -446,7 +453,7 @@ def main():
                 failures.append("v0.3 SIMD/Net2Net checks")
 
         # 7) v0.4.0 AVX-512 packed-B f32 / VNNI INT8 parity + champion example
-        print("\n== [7/11] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
+        print("\n== [7/12] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
         v4_src = ROOT / "tests" / "test_v4_ops.krn"
         v4_bin = td / "test_v4_ops"
         p = run([KERNAC, "build", str(v4_src), "-o", str(v4_bin)], env=base_env)
@@ -532,7 +539,7 @@ def main():
                 failures.append("arch_v4 example runtime check")
 
         # 8) v0.5.0 gdn_scan + gram_cos_loss parity, KV memplan report, arch_v5 example
-        print("\n== [8/11] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
+        print("\n== [8/12] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
         v5_src = ROOT / "tests" / "test_v5_ops.krn"
         v5_bin = td / "test_v5_ops"
         p = run([KERNAC, "build", str(v5_src), "-o", str(v5_bin)], env=base_env)
@@ -667,7 +674,7 @@ def main():
         results["passed"] = len(failures) == 0
         results["failures"] = failures
         # 9) v0.6.0 cached RoPE + AVX-512 fast-exp softmax + vectorized GDN backward
-        print("\n== [9/11] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
+        print("\n== [9/12] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
         v6_src = ROOT / "tests" / "test_v6_ops.krn"
         v6_bin = td / "test_v6_ops"
         p = run([KERNAC, "build", str(v6_src), "-o", str(v6_bin)], env=base_env)
@@ -731,7 +738,7 @@ def main():
                 failures.append("v0.6 ops parity checks")
 
         # 10) v0.7.0 AVX-512 fast-exp sigmoid/silu + AVX-512 RMSNorm + AVX-512 SwiGLU
-        print("\n== [10/11] v0.7.0 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity + KERNA_NO_PTHREAD ==")
+        print("\n== [10/12] v0.7.0 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity + KERNA_NO_PTHREAD ==")
         v7_src = ROOT / "tests" / "test_v7_ops.krn"
         v7_bin = td / "test_v7_ops"
         p = run([KERNAC, "build", str(v7_src), "-o", str(v7_bin)], env=base_env)
@@ -833,7 +840,7 @@ def main():
                 failures.append("v0.7 ops parity checks")
 
         # 11) v0.8.0 row-blocked parallel + AVX-512 SwiGLU backward
-        print("\n== [11/11] v0.8.0 parallel row-blocked SwiGLU backward parity + arch_v8_attn4 example ==")
+        print("\n== [11/12] v0.8.0 parallel row-blocked SwiGLU backward parity + arch_v8_attn4 example ==")
         v8_src = ROOT / "tests" / "test_v8_ops.krn"
         v8_bin = td / "test_v8_ops"
         p = run([KERNAC, "build", str(v8_src), "-o", str(v8_bin)], env=base_env)
@@ -974,6 +981,178 @@ def main():
         results["memplan_v8"] = {"passed": predicted_peak8 > 0, "predicted_arena_peak": predicted_peak8}
         if not arch8_ok:
             failures.append("arch_v8 example runtime check")
+
+        # 12) v0.9.0 fused tiled flash attention + auto-sized static arena
+        print("\n== [12/12] v0.9.0 flash_attn_rope parity (scalar/AVX, 1T/4T, NO_PTHREAD) + auto arena + arch_v9_flash example ==")
+        v9_src = ROOT / "tests" / "test_v9_ops.krn"
+        v9_bin = td / "test_v9_ops"
+        p = run([KERNAC, "build", str(v9_src), "-o", str(v9_bin)], env=base_env)
+        v9_ok = False
+        if p.returncode != 0:
+            failures.append("v0.9 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v9(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v9(ka, kb, skip=("SIMD_LEVEL", "SIMD_ENABLED", "SIMD_AVAILABLE")):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_scalar, _ = run_bin_v9(v9_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_simd, _ = run_bin_v9(v9_bin, {})
+            rc_1, kv_1t, _ = run_bin_v9(v9_bin, {"KERNA_THREADS": "1"})
+            max_diff, worst_key, keys_checked, nonfinite = compare_v9(kv_scalar, kv_simd)
+            max_diff_t, worst_key_t, keys_checked_t, nonfinite_t = compare_v9(kv_1t, kv_simd)
+            fwd_parity_keys = ["F64_MAXDIFF", "F37_MAXDIFF", "F4824_MAXDIFF",
+                               "F32PS_MAXDIFF", "F64_EXPLICIT_MAXDIFF"]
+            grad_parity_keys = [k for k in kv_simd if k.endswith("_MAXDIFF") and k.startswith("G")]
+            fwd_parity = max(float(kv_simd.get(k, "9")) for k in fwd_parity_keys)
+            grad_parity = max(float(kv_simd.get(k, "9")) for k in grad_parity_keys) if grad_parity_keys else 9.0
+            # --print-mem-plan auto arena vs the compiled ARENA_CAP printed by the binary
+            mp9 = run([KERNAC, "check", str(v9_src), "--print-mem-plan"], env=base_env)
+            m_auto9 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp9.stdout)
+            predicted_auto9 = int(m_auto9.group(1).replace(",", "")) if m_auto9 else -1
+            m_peak9 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp9.stdout)
+            predicted_peak9 = int(m_peak9.group(1).replace(",", "")) if m_peak9 else -1
+            actual_cap9 = int(float(kv_simd.get("ARENA_CAP", "-1")))
+            actual_peak9 = int(float(kv_simd.get("ARENA_PEAK", "-1")))
+            # KERNA_ARENA_MB override (raise to 8 MiB; and an intentionally tiny slab must fail cleanly)
+            rc_ov, kv_ov, _ = run_bin_v9(v9_bin, {"KERNA_ARENA_MB": "8"})
+            rc_small, _, err_small = run_bin_v9(v9_bin, {"KERNA_ARENA_MB": "0.01"})
+            checks9 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0 and rc_ov == 0,
+                "simd_levels": (kv_scalar.get("SIMD_LEVEL") == "0"
+                                and int(kv_simd.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e-5": max_diff <= 1e-5 and keys_checked > 0,
+                "threads1_vs_threads4_le_1e-5": max_diff_t <= 1e-5 and keys_checked_t > 0,
+                "all_values_finite": len(nonfinite) == 0 and len(nonfinite_t) == 0,
+                "forward_parity_vs_reference_le_1e-5": fwd_parity <= 1e-5,
+                "grad_parity_vs_reference_le_1e-5": grad_parity <= 1e-5,
+                "arena_auto_cap_matches_plan": (actual_cap9 == predicted_auto9 and predicted_auto9 > 0
+                                                and actual_cap9 <= 4 * 1024 * 1024
+                                                and actual_peak9 <= actual_cap9
+                                                and abs(actual_peak9 - predicted_peak9) == 0),
+                "arena_mb_override_8": (kv_ov.get("ARENA_CAP") == "8388608"
+                                        and kv_ov.get("ARENA_PEAK") == kv_simd.get("ARENA_PEAK")),
+                "arena_mb_too_small_fails": (rc_small != 0 and "arena exhausted" in err_small),
+            }
+            # KERNA_NO_PTHREAD build of the same emitted C
+            npt9_ok = False
+            npt9_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath = td / "test_v9_ops.c"
+                npt_bin = td / "test_v9_ops_nopthread"
+                pe = run([KERNAC, "build", str(v9_src), "--emit-c", str(cpath), "--emit-only"], env=base_env)
+                if pe.returncode == 0 and cpath.exists():
+                    cmd = compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                              "-ffast-math", "-w", "-DKERNA_NO_PTHREAD",
+                                              "-I", str(ROOT / "runtime"), str(cpath), "-o", str(npt_bin), "-lm"]
+                    pc = run(cmd, env=base_env)
+                    if pc.returncode != 0:
+                        npt9_info = {"error": (pc.stderr or pc.stdout)[-500:]}
+                    else:
+                        rc_n, kv_npt, _ = run_bin_v9(npt_bin, {})
+                        d_n, wk_n, cnt_n, nonfin_n = compare_v9(kv_simd, kv_npt)
+                        checks9["nopthread_parity_le_1e-5"] = (rc_n == 0 and d_n <= 1e-5
+                                                              and len(nonfin_n) == 0 and cnt_n > 0)
+                        npt9_ok = checks9["nopthread_parity_le_1e-5"]
+                        npt9_info = {"rc": rc_n, "keys_checked": cnt_n, "max_abs_diff": d_n,
+                                     "worst_key": wk_n, "simd_level": kv_npt.get("SIMD_LEVEL"),
+                                     "simd_enabled": kv_npt.get("SIMD_ENABLED")}
+            else:
+                npt9_info = {"error": "no C compiler found"}
+            v9_ok = all(checks9.values())
+            results["v9"] = {"passed": v9_ok, "simd_level_scalar": kv_scalar.get("SIMD_LEVEL"),
+                             "simd_level_default": kv_simd.get("SIMD_LEVEL"),
+                             "keys_checked": keys_checked, "max_abs_diff": max_diff,
+                             "worst_key": worst_key,
+                             "threads1_keys_checked": keys_checked_t, "threads1_max_abs_diff": max_diff_t,
+                             "threads1_worst_key": worst_key_t, "checks": checks9,
+                             "forward_parity_max": fwd_parity, "grad_parity_max": grad_parity,
+                             "arena_cap_actual": actual_cap9, "arena_cap_predicted": predicted_auto9,
+                             "arena_peak_actual": actual_peak9, "arena_peak_predicted": predicted_peak9,
+                             "arena_mb_8_cap": kv_ov.get("ARENA_CAP"),
+                             "arena_too_small_rc": rc_small}
+            results["v9_nopthread"] = {"passed": npt9_ok, **npt9_info}
+            bad = [k for k, v in checks9.items() if not v]
+            print(f"{'PASS' if v9_ok else 'FAIL'}  test_v9_ops.krn: {sum(checks9.values())}/{len(checks9)} checks "
+                  f"(simd_level scalar={kv_scalar.get('SIMD_LEVEL')} default={kv_simd.get('SIMD_LEVEL')}, "
+                  f"{keys_checked} parity keys, max norm|diff| scalar={max_diff:.3e} ({worst_key}), "
+                  f"1T-vs-4T={max_diff_t:.3e} ({worst_key_t}), fwd_vs_ref={fwd_parity:.3e}, grad_vs_ref={grad_parity:.3e})"
+                  + (f" failed={bad}" if bad else ""))
+            print(f"{'PASS' if npt9_ok else 'FAIL'}  KERNA_NO_PTHREAD v9 build parity: {npt9_info}")
+            if not v9_ok:
+                failures.append("v0.9 flash attention parity checks")
+
+        # examples/kerna_arch_v9_flash.krn: mem-plan + runtime check
+        mp9e = run([KERNAC, "check", str(ROOT / "examples" / "kerna_arch_v9_flash.krn"), "--print-mem-plan"], env=base_env)
+        m_peak9e = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp9e.stdout)
+        predicted_peak9e = int(m_peak9e.group(1).replace(",", "")) if m_peak9e else -1
+        m_auto9e = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp9e.stdout)
+        predicted_auto9e = int(m_auto9e.group(1).replace(",", "")) if m_auto9e else -1
+        arch9_bin = td / "kerna_arch_v9_flash"
+        pb9 = run([KERNAC, "build", str(ROOT / "examples" / "kerna_arch_v9_flash.krn"), "-o", str(arch9_bin)], env=base_env)
+        arch9_ok = False
+        a9 = {}
+        if pb9.returncode == 0:
+            pr9 = run([str(arch9_bin)], env=base_env, timeout=300)
+            for ln in pr9.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    a9[k.strip()] = v.strip()
+            actual_peak9 = int(float(a9.get("ARENA_PEAK_BYTES", "-1")))
+            actual_cap9e = int(float(a9.get("ARENA_CAP_BYTES", "-1")))
+            arch9_ok = (pr9.returncode == 0 and a9.get("WATCHDOG_BAD") == "0"
+                        and a9.get("STEPS_DONE") == "1200"
+                        and float(a9.get("EVAL_ACC", "0")) >= 0.95
+                        and float(a9.get("EVAL_CE", "9")) <= 0.01
+                        and abs(actual_peak9 - predicted_peak9e) == 0 and predicted_peak9e > 0
+                        and actual_cap9e == predicted_auto9e and predicted_auto9e >= predicted_peak9e
+                        and abs(float(a9.get("KV_FULL4_T512_BYTES", "0")) - 1048576.0) < 1e-3)
+            results["arch_v9"] = {"passed": arch9_ok, "eval_ce": float(a9.get("EVAL_CE", "nan")),
+                                  "eval_acc": float(a9.get("EVAL_ACC", "0")),
+                                  "ms_per_step": float(a9.get("MS_PER_STEP", "nan")),
+                                  "infer_us": float(a9.get("F32_INFER_US", "nan")),
+                                  "arena_peak_actual": actual_peak9,
+                                  "arena_peak_predicted": predicted_peak9e,
+                                  "arena_cap_actual": actual_cap9e,
+                                  "arena_cap_predicted": predicted_auto9e,
+                                  "watchdog_bad": a9.get("WATCHDOG_BAD")}
+            print(f"{'PASS' if arch9_ok else 'FAIL'}  examples/kerna_arch_v9_flash.krn: eval_acc={a9.get('EVAL_ACC')} "
+                  f"eval_ce={a9.get('EVAL_CE')} ms/step={a9.get('MS_PER_STEP')} infer_us={a9.get('F32_INFER_US')} "
+                  f"arena_peak actual={actual_peak9} vs plan={predicted_peak9e} "
+                  f"arena_cap actual={actual_cap9e} vs plan={predicted_auto9e} watchdog_bad={a9.get('WATCHDOG_BAD')}")
+        else:
+            print("FAIL  build examples/kerna_arch_v9_flash.krn")
+            print(pb9.stderr)
+        results["memplan_v9"] = {"passed": predicted_peak9e > 0 and predicted_auto9e > 0,
+                                 "predicted_arena_peak": predicted_peak9e,
+                                 "predicted_arena_cap": predicted_auto9e}
+        if not arch9_ok:
+            failures.append("arch_v9 example runtime check")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures
