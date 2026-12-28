@@ -1,0 +1,407 @@
+"""Compile-time static memory plan for Kerna programs (--print-mem-plan).
+
+The plan mirrors the arena/bump allocator behavior of compiler/codegen.py:
+
+  * every tensor value/temporary lives in the 64-byte-aligned bump arena
+  * every loop body and every `arena { }` block saves/restores an arena mark,
+    so their allocations do not grow the arena across iterations
+  * @grad calls allocate one forward slab per SSA value, adjoint slabs for every
+    SSA value (including parameters), and two extra [M, N] slabs per SwiGLU
+    (its gate/up tensors are kept for the backward pass)
+  * AdamW moment buffers (2 x f32) and INT8 packed weights (int8 + per-channel
+    f32 scales) are heap (malloc) allocations outside the arena
+
+The numbers are deterministic compile-time estimates, not runtime guesses.
+`arena_peak()` (runtime builtin) reports the actual arena high-water mark so
+the static plan can be validated against a real run.
+"""
+
+from .autodiff import build_plan
+
+# Measured baseline RSS of a minimal hello-world C11 binary built with the
+# authoring toolchain (zig cc 0.15.2, Linux x86_64): ~11.96 MB (libc/loader).
+# It is toolchain-dependent; the printed estimate labels it as a baseline.
+BASELINE_RSS_BYTES = int(12.0 * 1024 * 1024)
+
+TENSOR_RESULT_BUILTINS = {
+    "zeros", "ones", "full", "rand",
+    "matmul", "add", "sub", "mul", "mse_loss", "cross_entropy",
+    "relu", "gelu", "rmsnorm", "softmax", "transpose", "scale",
+    "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
+}
+
+# Builtins that emit a loop/control-flow internally but allocate nothing in
+# the arena (only stack scratch).
+NO_ARENA_BUILTINS = {
+    "print", "println", "assert", "now_ms", "sgd", "adamw",
+    "tensor_sum", "tensor_at", "tensor_set", "i2f", "max_abs",
+    "tensor_finite", "isfinite", "arena_peak",
+}
+
+
+def round64(n):
+    return (n + 63) & ~63
+
+
+def tdims(shape):
+    if len(shape) == 1:
+        return 1, shape[0]
+    return shape[0], shape[1]
+
+
+def tensor_arena_bytes(ty):
+    rows, cols = tdims(ty.shape)
+    return round64(rows * cols * 4)
+
+
+def tensor_elems(ty):
+    return ty.shape[0] if len(ty.shape) == 1 else ty.shape[0] * ty.shape[1]
+
+
+class _Ctx:
+    def __init__(self, used=0, peak=0, top=True):
+        self.used = used
+        self.peak = peak
+        self.top = top
+
+
+class MemPlan:
+    def __init__(self, program, sema):
+        self.program = program
+        self.sema = sema
+        self.fn_decls = {}
+        self.type_by_cname = {}
+        self.persistent_bytes = 0
+        self.persistent_tensors = 0
+        self.adam_heap = 0
+        self.adam_params = 0
+        self.q8_heap = 0
+        self.q8_tensors = 0
+        self.engram_table_bytes = 0
+        self.engram_entries = 0
+        self.engram_tables = 0
+        self.grad_info = {}
+        self._fn_cache = {}
+        self._adam_names = self._scan_names("adamw", 0)
+        self._q8_names = set()
+        self._q8_names |= self._scan_names("int8_quant_eval", 1)
+        self._q8_names |= self._scan_names("int8_dequant", 0)
+        for item in program.items:
+            if item.kind == "FnDecl":
+                self.fn_decls[item.name] = item
+                for (pname, pty), psym in zip(item.fn_info.params, item.fn_info.param_syms):
+                    self.type_by_cname[psym.cname] = (pname, pty)
+
+    # ---- generic AST scanning ----
+    def _scan_names(self, builtin_name, arg_index):
+        names = set()
+
+        def walk(n):
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == builtin_name:
+                    if len(n.args) > arg_index and n.args[arg_index].kind == "Ident":
+                        names.add(n.args[arg_index].name)
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return names
+
+    def _collect_decl_types(self):
+        def walk(n):
+            if hasattr(n, "kind"):
+                if n.kind == "VarDecl" and getattr(n, "sym", None) is not None and n.sym.type.kind == "tensor":
+                    self.type_by_cname[n.sym.cname] = (n.name, n.sym.type)
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+
+    # ---- grad function slab sizes ----
+    def _grad_plan_info(self, fn):
+        if fn.name in self.grad_info:
+            return self.grad_info[fn.name]
+        finfo = fn.fn_info
+        plan = build_plan(fn, finfo, self.sema)
+        fwd = 0
+        adj = 0
+        for v in plan.values:
+            b = tensor_arena_bytes(v.type)
+            if v.op != "param":
+                fwd += b
+                if v.op == "swiglu":
+                    fwd += 2 * b
+            adj += b
+        info = {"forward": fwd, "adjoint": adj, "total": fwd + adj, "plan": plan}
+        self.grad_info[fn.name] = info
+        return info
+
+    # ---- expression allocation: returns (total, peak) ----
+    def expr_alloc(self, e):
+        k = e.kind
+        if k in ("IntLit", "FloatLit", "BoolLit", "StrLit", "Ident"):
+            return 0, 0
+        if k == "Unary":
+            return self.expr_alloc(e.operand)
+        if k == "Binary":
+            at, ap = self.expr_alloc(e.left)
+            bt, bp = self.expr_alloc(e.right)
+            return at + bt, max(ap, at + bp)
+        if k == "Field":
+            return self.expr_alloc(e.base)
+        if k == "Index":
+            at, ap = self.expr_alloc(e.base)
+            bt, bp = self.expr_alloc(e.index)
+            return at + bt, max(ap, at + bp)
+        if k == "ArrayLit":
+            tot = 0
+            pk = 0
+            for el in e.elems:
+                t, p = self.expr_alloc(el)
+                pk = max(pk, tot + p)
+                tot += t
+            return tot, pk
+        if k == "StructInit":
+            tot = 0
+            pk = 0
+            for fi in e.fields:
+                t, p = self.expr_alloc(fi.value)
+                pk = max(pk, tot + p)
+                tot += t
+            return tot, pk
+        if k == "Call":
+            tot = 0
+            pk = 0
+            for a in e.args:
+                t, p = self.expr_alloc(a)
+                pk = max(pk, tot + p)
+                tot += t
+            tk = getattr(e, "target_kind", None)
+            if tk in ("user", "grad"):
+                callee = e.fn_info
+                ct, cp = self.callee_alloc(callee)
+                pk = max(pk, tot + cp)
+                return tot + ct, pk
+            name = getattr(e, "builtin", None)
+            if name in TENSOR_RESULT_BUILTINS:
+                size = tensor_arena_bytes(e.type)
+                pk = max(pk, tot + size)
+                return tot + size, pk
+            return tot, pk
+        return 0, 0
+
+    def callee_alloc(self, finfo):
+        key = finfo.name
+        if key in self._fn_cache:
+            return self._fn_cache[key]
+        if finfo.is_grad:
+            info = self._grad_plan_info(self.fn_decls[finfo.grad_of.name])
+            res = (info["total"], info["total"])
+            self._fn_cache[key] = res
+            return res
+        fn = self.fn_decls.get(finfo.name)
+        if fn is None:
+            return 0, 0
+        ctx = _Ctx(0, 0, top=False)
+        self.walk_block(fn.body.stmts, ctx, in_main=False)
+        res = (ctx.used, ctx.peak)
+        self._fn_cache[key] = res
+        return res
+
+    # ---- statement walker ----
+    def walk_block(self, stmts, ctx, in_main):
+        for st in stmts:
+            self.walk_stmt(st, ctx, in_main)
+
+    def walk_stmt(self, st, ctx, in_main):
+        k = st.kind
+        if k == "VarDecl":
+            tot, pk = self.expr_alloc(st.init)
+            ctx.used += tot
+            ctx.peak = max(ctx.peak, ctx.used, ctx.used - tot + pk)
+            ty = st.sym.type if getattr(st, "sym", None) is not None else None
+            if ty is not None and ty.kind == "tensor":
+                if in_main and ctx.top:
+                    self.persistent_bytes += tot
+                    self.persistent_tensors += 1
+                if st.name in self._adam_names:
+                    self.adam_heap += 2 * tensor_elems(ty) * 4
+                    self.adam_params += 1
+                if st.name in self._q8_names:
+                    rows, cols = tdims(ty.shape)
+                    self.q8_heap += rows * cols + cols * 4
+                    self.q8_tensors += 1
+            return
+        if k == "Assign":
+            t1, p1 = self.expr_alloc(st.target)
+            t2, p2 = self.expr_alloc(st.value)
+            ctx.peak = max(ctx.peak, ctx.used + p1, ctx.used + t1 + p2)
+            ctx.used += t1 + t2
+            ctx.peak = max(ctx.peak, ctx.used)
+            return
+        if k == "ExprStmt":
+            tot, pk = self.expr_alloc(st.expr)
+            ctx.peak = max(ctx.peak, ctx.used + pk)
+            ctx.used += tot
+            ctx.peak = max(ctx.peak, ctx.used)
+            return
+        if k == "If":
+            ct, cp = self.expr_alloc(st.cond)
+            base_used = ctx.used + ct
+            ctx.peak = max(ctx.peak, ctx.used + cp)
+            ends = []
+            for branch in (st.then, st.else_):
+                if branch is None:
+                    ends.append(base_used)
+                    continue
+                sub = _Ctx(base_used, ctx.peak, top=False)
+                if branch.kind == "If":
+                    self.walk_stmt(branch, sub, in_main)
+                else:
+                    self.walk_block(branch.stmts, sub, in_main)
+                ctx.peak = max(ctx.peak, sub.peak)
+                ends.append(sub.used)
+            ctx.used = max(ends)
+            return
+        if k == "While":
+            ct, cp = self.expr_alloc(st.cond)
+            ctx.peak = max(ctx.peak, ctx.used + cp)
+            ctx.used += ct
+            body = _Ctx(ctx.used, ctx.peak, top=False)
+            self.walk_block(st.body.stmts, body, in_main)
+            ctx.peak = max(ctx.peak, body.peak)
+            return
+        if k == "For":
+            st_t, st_p = self.expr_alloc(st.start)
+            en_t, en_p = self.expr_alloc(st.end)
+            ctx.peak = max(ctx.peak, ctx.used + st_p, ctx.used + st_t + en_p)
+            ctx.used += st_t + en_t
+            body = _Ctx(ctx.used, ctx.peak, top=False)
+            self.walk_block(st.body.stmts, body, in_main)
+            ctx.peak = max(ctx.peak, body.peak)
+            return
+        if k == "ArenaBlock":
+            body = _Ctx(ctx.used, ctx.peak, top=False)
+            self.walk_block(st.body.stmts, body, in_main)
+            ctx.peak = max(ctx.peak, body.peak)
+            return
+        if k == "Return":
+            if st.value is not None:
+                tot, pk = self.expr_alloc(st.value)
+                ctx.peak = max(ctx.peak, ctx.used + pk)
+                ctx.used += tot
+            return
+        # Break / Continue: arena restored by codegen; no allocation.
+        return
+
+    def _scan_engram_tables(self):
+        seen = set()
+
+        def walk(n):
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == "engram_lookup" and len(n.args) >= 2:
+                    arg = n.args[1]
+                    cname = None
+                    if arg.kind == "Ident" and getattr(arg, "sym", None) is not None:
+                        sym = arg.sym
+                        # Function parameters alias caller tensors: dedupe them by
+                        # (name, shape) so the same logical table passed to several
+                        # functions is counted once.
+                        if sym.kind == "param":
+                            cname = "param:" + sym.name + str(tuple(sym.type.shape))
+                        else:
+                            cname = sym.cname
+                    if cname and cname not in seen and (sym.kind == "param" or cname in self.type_by_cname):
+                        seen.add(cname)
+                        ty = sym.type if sym.kind == "param" else self.type_by_cname[cname][1]
+                        if ty.kind == "tensor" and len(ty.shape) == 2:
+                            elems = ty.shape[0] * ty.shape[1]
+                            self.engram_table_bytes += elems * 4
+                            self.engram_entries += elems
+                            self.engram_tables += 1
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+
+    def compute(self):
+        self._collect_decl_types()
+        self._scan_engram_tables()
+        main_fn = self.fn_decls.get("main")
+        if main_fn is not None:
+            ctx = _Ctx(0, 0, top=True)
+            self.walk_block(main_fn.body.stmts, ctx, in_main=True)
+            peak_arena = ctx.peak
+        else:
+            peak_arena = 0
+        # Largest @grad call present in the program (for the breakdown lines).
+        largest = None
+        for name, info in self.grad_info.items():
+            if largest is None or info["total"] > largest[1]["total"]:
+                largest = (name, info)
+        total_heap = self.adam_heap + self.q8_heap
+        est_rss = BASELINE_RSS_BYTES + peak_arena + total_heap
+        return {
+            "persistent_bytes": self.persistent_bytes,
+            "persistent_tensors": self.persistent_tensors,
+            "engram_table_bytes": self.engram_table_bytes,
+            "engram_entries": self.engram_entries,
+            "engram_tables": self.engram_tables,
+            "adam_heap": self.adam_heap,
+            "adam_params": self.adam_params,
+            "q8_heap": self.q8_heap,
+            "q8_tensors": self.q8_tensors,
+            "peak_arena": peak_arena,
+            "grad_largest": largest,
+            "baseline_rss": BASELINE_RSS_BYTES,
+            "est_rss": est_rss,
+        }
+
+
+def _mb(n):
+    return n / (1024.0 * 1024.0)
+
+
+def format_mem_plan(plan, filename, grad_info_all=None):
+    lines = []
+    lines.append("Kerna static memory plan (compile-time estimate, 64-byte aligned arena)")
+    lines.append(f"  source                          : {filename}")
+    l1 = f"  persistent tensor state (arena) : {plan['persistent_bytes']:,} B ({plan['persistent_tensors']} tensor decls)"
+    lines.append(l1)
+    if plan["engram_tables"]:
+        lines.append(
+            f"    - Engram table(s) [inactive]  : {plan['engram_table_bytes']:,} B "
+            f"({plan['engram_entries']:,} f32 entries, {plan['engram_tables']} table(s))"
+        )
+    lines.append(
+        f"  AdamW optimizer state (malloc)  : {plan['adam_heap']:,} B "
+        f"(2 x f32 moments, {plan['adam_params']} bound tensor(s))"
+    )
+    lines.append(
+        f"  INT8 packed weights (malloc)    : {plan['q8_heap']:,} B "
+        f"(int8 + per-channel f32 scales, {plan['q8_tensors']} quantized tensor(s))"
+    )
+    lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")
+    if plan["grad_largest"] is not None:
+        gname, ginfo = plan["grad_largest"]
+        lines.append(f"  largest @grad call ({gname})")
+        lines.append(f"    - forward activation slabs    : {ginfo['forward']:,} B")
+        lines.append(f"    - gradient adjoint slabs      : {ginfo['adjoint']:,} B")
+        lines.append(f"    - total per call              : {ginfo['total']:,} B")
+    lines.append(f"  peak arena usage (static sim)   : {plan['peak_arena']:,} B")
+    lines.append(
+        f"  estimated total peak RSS        : ~{_mb(plan['est_rss']):.2f} MB "
+        f"(baseline ~{_mb(plan['baseline_rss']):.1f} MB zig-cc C11 binary + arena peak + AdamW + INT8 buffers)"
+    )
+    lines.append("  note: arena slab is 64 MiB virtual; only touched pages are resident.")
+    lines.append("        Run the binary and read arena_peak() to verify the static arena peak.")
+    return "\n".join(lines)

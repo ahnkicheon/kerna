@@ -50,6 +50,9 @@ BUILTIN_NAMES = {
     "matmul", "add", "sub", "mul", "relu", "gelu", "rmsnorm", "softmax",
     "transpose", "scale", "mse_loss", "cross_entropy", "sgd", "adamw",
     "tensor_sum", "tensor_at",
+    # v0.2 primitives
+    "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
+    "tensor_set", "i2f", "max_abs", "tensor_finite", "isfinite", "arena_peak",
 }
 
 
@@ -764,6 +767,136 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return F32
+        # ---- v0.2 primitives ----
+        if name == "swiglu":
+            self.expect_args(expr, 3, name)
+            x = self.infer_tensor_arg(args[0], "swiglu")
+            wg = self.infer_tensor_arg(args[1], "swiglu")
+            wu = self.infer_tensor_arg(args[2], "swiglu")
+            if len(x.shape) != 2 or len(wg.shape) != 2 or len(wu.shape) != 2:
+                self.error(f"swiglu requires rank-2 tensors, got x={x}, w_gate={wg}, w_up={wu}", expr)
+            M, K = x.shape
+            Kg, N = wg.shape
+            if K != Kg:
+                self.error(f"shape mismatch in swiglu: x {shape_str(x.shape)} @ w_gate {shape_str(wg.shape)} requires inner dimensions {K} == {Kg}", expr)
+            if wu.shape != wg.shape:
+                self.error(f"shape mismatch in swiglu: w_gate {shape_str(wg.shape)} and w_up {shape_str(wu.shape)} must have identical shapes", expr)
+            res = tensor_type((M, N))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = x, wg, wu
+            return res
+        if name == "rope":
+            if len(args) not in (1, 2):
+                self.error(f"'rope' expects 1 or 2 argument(s), got {len(args)}", expr)
+            a = self.infer_tensor_arg(args[0], "rope")
+            if len(a.shape) != 2:
+                self.error(f"rope requires a rank-2 [positions, dim] tensor, got {a}", expr)
+            if a.shape[1] % 2 != 0:
+                self.error(f"rope requires an even head dimension, got dim={a.shape[1]} in {a}", expr)
+            if len(args) == 2:
+                pt = self.infer_expr(args[1], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[1], I32):
+                        self.error(f"rope period must be i32, got {pt}", args[1])
+            expr.type = a
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return a
+        if name == "engram_lookup":
+            self.expect_args(expr, 3, name)
+            ids = self.infer_tensor_arg(args[0], "engram_lookup")
+            table = self.infer_tensor_arg(args[1], "engram_lookup")
+            gate = self.infer_tensor_arg(args[2], "engram_lookup")
+            if len(ids.shape) != 1:
+                self.error(f"engram_lookup ids must be a rank-1 tensor of token ids, got {ids}", expr)
+            if len(table.shape) != 2:
+                self.error(f"engram_lookup table must be rank-2 [rows, dim], got {table}", expr)
+            if len(gate.shape) != 1 or gate.shape[0] != table.shape[1]:
+                self.error(f"shape mismatch in engram_lookup: gate {shape_str(gate.shape)} must match table width {table.shape[1]}", expr)
+            res = tensor_type((ids.shape[0], table.shape[1]))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = ids, table, gate
+            return res
+        if name in ("int8_quant_eval", "int8_dequant"):
+            if name == "int8_quant_eval":
+                self.expect_args(expr, 2, name)
+                a = self.infer_tensor_arg(args[0], name)
+                b = self.infer_tensor_arg(args[1], name)
+                if len(a.shape) != 2 or len(b.shape) != 2:
+                    self.error(f"int8_quant_eval requires rank-2 tensors, got {a} and {b}", expr)
+                M, K = a.shape
+                K2, N = b.shape
+                if K != K2:
+                    self.error(f"shape mismatch in int8_quant_eval: {shape_str(a.shape)} @ {shape_str(b.shape)} requires inner dimensions {K} == {K2}", expr)
+                res = tensor_type((M, N))
+            else:
+                self.expect_args(expr, 1, name)
+                a = self.infer_tensor_arg(args[0], name)
+                if len(a.shape) != 2:
+                    self.error(f"int8_dequant requires a rank-2 weight tensor, got {a}", expr)
+                res = tensor_type(a.shape)
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "tensor_set":
+            self.expect_args(expr, 3, name)
+            self.infer_tensor_arg(args[0], "tensor_set")
+            it = self.infer_expr(args[1], expected=I32)
+            if it != I32:
+                self.error(f"tensor_set index must be i32, got {it}", args[1])
+            vt = self.infer_expr(args[2], expected=F32)
+            if not vt.is_float():
+                if not self.coerce_literal(args[2], F32):
+                    self.error(f"tensor_set value must be f32, got {vt}", args[2])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "i2f":
+            self.expect_args(expr, 1, name)
+            t = self.infer_expr(args[0], expected=I32)
+            if t != I32:
+                self.error(f"i2f expects i32, got {t}", args[0])
+            expr.type = F32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return F32
+        if name == "max_abs":
+            self.expect_args(expr, 1, name)
+            self.infer_tensor_arg(args[0], "max_abs")
+            expr.type = F32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return F32
+        if name == "tensor_finite":
+            self.expect_args(expr, 1, name)
+            self.infer_tensor_arg(args[0], "tensor_finite")
+            expr.type = BOOL
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return BOOL
+        if name == "isfinite":
+            self.expect_args(expr, 1, name)
+            t = self.infer_expr(args[0], expected=F32)
+            if not t.is_float():
+                if not self.coerce_literal(args[0], F32):
+                    self.error(f"isfinite expects a float value, got {t}", args[0])
+            expr.type = BOOL
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return BOOL
+        if name == "arena_peak":
+            self.expect_args(expr, 0, name)
+            expr.type = I64
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return I64
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----

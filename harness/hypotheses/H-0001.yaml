@@ -1,0 +1,22 @@
+id: H-0001
+title: "A0 reference — plain Transformer block baseline (RMSNorm+RoPE+GELU MLP, f32, AdamW)"
+source_url: "local blueprint §7.2 A0"
+source_date: "2026-12-28"
+source_type: P
+claim: "A plain pre-RMSNorm Transformer block with RoPE attention and GELU MLP learns the synthetic previous-token copy task from random init in <=150 AdamW steps at tiny S0 scale."
+scale_tested_in_source: "S/M/B (blueprint), not this task"
+comparison_regime: "baseline reference for all paired deltas"
+prediction:
+  direction: "eval CE decreases from ln(8)=2.0794 nats toward 0; baseline acc > 12.5% random"
+  min_effect: "eval CE < 2.0 nats"
+  metric: "heldout_cross_entropy_nats"
+falsify_if: "watchdog fires (NaN/Inf/weight explosion) or eval CE >= 2.0 nats (no learning)"
+arms: [A0]
+baseline: null
+scale: "S0-tiny: T=16, V=8, D=32, GELU hidden=64, 150 steps, 5 seeds, 8 heldout examples"
+tokens: "150 steps x 16 tokens x 5 seeds = 12000 token predictions + 8x16x5 eval"
+seeds: [101, 202, 303, 404, 505]
+lr_sweep: "not performed at S0 (single lr=0.006 fixed for all arms; fairness caveat documented in README)"
+budget: {tpu_h: 0.0, t4_h: 0.0, cpu_h: 0.1}
+preregistered_at: "2026-12-28 onsite (committed with v0.2.0)"
+author: "Kerna closed_loop.py"

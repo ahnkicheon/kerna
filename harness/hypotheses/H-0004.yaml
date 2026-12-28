@@ -1,0 +1,24 @@
+id: H-0004
+title: "A3 — + SwiGLU FFN (gate/up/down, fused SwiGLU primitive) vs GELU MLP at iso-parameter parity"
+source_url: "https://arxiv.org/abs/2002.05202"
+source_date: "2020-02-13"
+source_type: P
+claim: "SwiGLU FFN matches or beats a GELU MLP of equal parameter count; at tiny S0 scale the effect may be within noise."
+scale_tested_in_source: "large LM pretraining"
+verified_gain_source: "GLU-variant perplexity improvement (source scale only)"
+our_scale: "S0-tiny CPU f32: SwiGLU hidden=42 (4032 params) vs GELU hidden=64 (4096 params, -1.6% for SwiGLU); paired vs A1 (k=1) and vs A2_k2 (k=2)"
+comparison_regime: "stored_params_parity (within 1.6%)"
+prediction:
+  direction: "SwiGLU eval CE <= GELU eval CE within noise"
+  min_effect: "ADOPT if CE gain >= 0.02 nats AND >= 2 sigma paired or acc gain >= +2pp; TIE if |delta| < 0.02 nats and |acc| < 2pp"
+  metric: "heldout_cross_entropy_nats"
+falsify_if: "SwiGLU loses to GELU MLP by >= 0.02 nats with >= 2 sigma paired"
+arms: [A3_swiglu, A3_swiglu_k2]
+baseline: A1
+scale: "S0-tiny"
+seeds: [101, 202, 303, 404, 505]
+lr_sweep: "none at S0 (lr=0.006 shared)"
+budget: {tpu_h: 0.0, t4_h: 0.0, cpu_h: 0.2}
+verdict_rule: "ADOPT/TIE/NEEDS_SCALE/REJECT per prediction block."
+preregistered_at: "2026-12-28 before the official 5-seed run"
+author: "Kerna closed_loop.py"

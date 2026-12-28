@@ -34,6 +34,11 @@ echo "== Kerna compiler/test suite on this VM's CPU =="
 export TORCH_PYTHON="${TORCH_PYTHON:-python3}"
 python3 tests/run_tests.py --threads "${KERNA_THREADS:-4}" --json-out "$OUT/tests.json"
 
+echo "== v0.2.0 closed-loop harness (A0..A4 ablations, CPU seconds) =="
+python3 harness/closed_loop.py --threads "${KERNA_THREADS:-4}" --seeds "${KERNA_HARNESS_SEEDS:-5}" \
+  --steps "${KERNA_HARNESS_STEPS:-150}" \
+  --runs-dir "$OUT/harness_runs" --ledger "$OUT/harness_ledger.jsonl" --ledger-md "$OUT/harness_ledger.md"
+
 echo "== Kerna vs PyTorch CPU benchmark =="
 python3 benchmarks/run_benchmarks.py --torch-python "$TORCH_PYTHON" \
   --threads "${KERNA_THREADS:-4}" --trials "${KERNA_TRIALS:-3}" \

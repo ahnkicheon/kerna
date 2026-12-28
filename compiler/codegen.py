@@ -40,6 +40,7 @@ class Codegen:
         self.mark = 0
         self.marks = []  # list[(kind, cname)], kind in {"loop", "arena"}
         self.adamw_names = set()
+        self.q8_names = set()
 
     # ---- helpers ----
     def emit(self, line=""):
@@ -64,6 +65,24 @@ class Codegen:
                 if n.kind == "Call" and getattr(n, "builtin", None) == "adamw":
                     if n.args and n.args[0].kind == "Ident":
                         names.add(n.args[0].name)
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(node if node is not None else self.program)
+        return names
+
+    def scan_q8_names(self, node=None):
+        names = set()
+
+        def walk(n):
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) in ("int8_quant_eval", "int8_dequant"):
+                    idx = 1 if n.builtin == "int8_quant_eval" else 0
+                    if len(n.args) > idx and n.args[idx].kind == "Ident":
+                        names.add(n.args[idx].name)
                 for v in n.__dict__.values():
                     walk(v)
             elif isinstance(n, (list, tuple)):
@@ -194,6 +213,7 @@ class Codegen:
     def emit_forward_function(self, fn):
         finfo = fn.fn_info
         self.adamw_names = self.scan_adamw_names(fn.body)
+        self.q8_names = self.scan_q8_names(fn.body)
         self.emit(self.sig_string(finfo) + " {")
         self.indent += 1
         self.tmp = 0
@@ -230,6 +250,22 @@ class Codegen:
                 aexpr = self.emit_expr(v.alpha_expr)
                 self.emit(f"float {alpha_c} = (float)({aexpr});")
                 v.alpha_cname = alpha_c
+            if v.op == "rope":
+                if v.period_expr is not None:
+                    pc = f"period{v.id}"
+                    pexpr = self.emit_expr(v.period_expr)
+                    self.emit(f"int32_t {pc} = (int32_t)({pexpr});")
+                    v.period_cname = pc
+                else:
+                    v.period_cname = "0"
+            if v.op == "swiglu":
+                v.gate_cname = f"s{v.id}_gate"
+                v.up_cname = f"s{v.id}_up"
+                self.emit(f"KernaTensor {v.var_cname} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit(f"KernaTensor {v.gate_cname} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit(f"KernaTensor {v.up_cname} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit_grad_forward_op(v, plan)
+                continue
             self.emit(f"KernaTensor {v.var_cname} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit_grad_forward_op(v, plan)
         # Adjoint slabs: all zeroed once per gradient evaluation, no runtime tape.
@@ -273,6 +309,12 @@ class Codegen:
             self.emit(f"kerna_cross_entropy(ctx, &{out}, &{args[0]}, &{args[1]});")
         elif op == "transpose":
             self.emit(f"kerna_transpose(ctx, &{out}, &{args[0]});")
+        elif op == "swiglu":
+            self.emit(f"kerna_swiglu_fwd(ctx, &{out}, &{v.gate_cname}, &{v.up_cname}, &{args[0]}, &{args[1]}, &{args[2]});")
+        elif op == "rope":
+            self.emit(f"kerna_rope(ctx, &{out}, &{args[0]}, {v.period_cname});")
+        elif op == "engram_lookup":
+            self.emit(f"kerna_engram_lookup(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]});")
         else:
             self.error(f"internal: unsupported autodiff op {op}", v.node)
 
@@ -300,6 +342,13 @@ class Codegen:
             self.emit(f"kerna_grad_mse(&{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
         elif op == "cross_entropy":
             self.emit(f"kerna_grad_cross_entropy(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
+        elif op == "swiglu":
+            self.emit(f"kerna_grad_swiglu(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{v.gate_cname}, &{v.up_cname});")
+        elif op == "rope":
+            self.emit(f"kerna_grad_rope(&{adjs[0]}, &{out_adj}, {v.period_cname});")
+        elif op == "engram_lookup":
+            # ids (adjs[0]) is a non-differentiable integer token tensor: no adjoint update.
+            self.emit(f"kerna_grad_engram(ctx, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]});")
         else:
             self.error(f"internal: unsupported autodiff backward op {op}", v.node)
 
@@ -405,6 +454,8 @@ class Codegen:
             self.emit(f"{self.ctype(ty)} {cname} = {val};")
         if ty.kind == "tensor" and stmt.name in self.adamw_names:
             self.emit(f"kerna_adamw_bind(ctx, &{cname});")
+        if ty.kind == "tensor" and stmt.name in self.q8_names:
+            self.emit(f"kerna_q8_bind(ctx, &{cname});")
 
     def emit_lvalue(self, expr):
         if expr.kind == "Ident":
@@ -586,6 +637,67 @@ class Codegen:
             a = self.emit_expr(args[0])
             idx = self.emit_expr(args[1])
             return f"kerna_tensor_at({self.addr(a)}, (int32_t)({idx}))"
+        if name == "swiglu":
+            x = self.emit_expr(args[0])
+            wg = self.emit_expr(args[1])
+            wu = self.emit_expr(args[2])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_swiglu(ctx, &{tmp}, {self.addr(x)}, {self.addr(wg)}, {self.addr(wu)});")
+            return tmp
+        if name == "rope":
+            a = self.emit_expr(args[0])
+            period = self.emit_expr(args[1]) if len(args) > 1 else "0"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_rope(ctx, &{tmp}, {self.addr(a)}, (int32_t)({period}));")
+            return tmp
+        if name == "engram_lookup":
+            ids = self.emit_expr(args[0])
+            table = self.emit_expr(args[1])
+            gate = self.emit_expr(args[2])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_engram_lookup(ctx, &{tmp}, {self.addr(ids)}, {self.addr(table)}, {self.addr(gate)});")
+            return tmp
+        if name == "int8_quant_eval":
+            x = self.emit_expr(args[0])
+            w = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_int8_matmul(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
+            return tmp
+        if name == "int8_dequant":
+            w = self.emit_expr(args[0])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_int8_dequant(ctx, &{tmp}, {self.addr(w)});")
+            return tmp
+        if name == "tensor_set":
+            t = self.emit_expr(args[0])
+            idx = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            self.emit(f"kerna_tensor_set({self.addr(t)}, (int32_t)({idx}), (float)({v}));")
+            return None
+        if name == "i2f":
+            x = self.emit_expr(args[0])
+            return f"((float)({x}))"
+        if name == "max_abs":
+            t = self.emit_expr(args[0])
+            return f"kerna_tensor_max_abs({self.addr(t)})"
+        if name == "tensor_finite":
+            t = self.emit_expr(args[0])
+            return f"kerna_tensor_finite({self.addr(t)})"
+        if name == "isfinite":
+            x = self.emit_expr(args[0])
+            return f"kerna_isfinite((double)({x}))"
+        if name == "arena_peak":
+            return "((int64_t)ctx->arena.peak)"
         self.error(f"internal: unhandled builtin '{name}'", expr)
 
     # ---- verifier ----

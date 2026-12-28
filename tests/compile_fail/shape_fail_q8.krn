@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [4, 6]> = rand(1, 0.1);
+    let w: Tensor<f32, [5, 8]> = rand(2, 0.1);
+    let y = int8_quant_eval(x, w);
+    return 0;
+}

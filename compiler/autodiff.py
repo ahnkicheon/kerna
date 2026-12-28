@@ -10,6 +10,7 @@ from .ast import KernaError
 TENSOR_OPS = {
     "matmul", "add", "sub", "mul", "relu", "gelu", "rmsnorm", "softmax",
     "transpose", "scale", "mse_loss", "cross_entropy",
+    "swiglu", "rope", "engram_lookup",
 }
 
 
@@ -22,6 +23,7 @@ class SSAVal:
         self.inputs = inputs or []       # list[int] tensor input SSA ids
         self.node = node
         self.alpha_expr = alpha_expr     # AST for scale()
+        self.period_expr = None          # AST for rope(x, period)
         self.arg_types = []
         self.var_cname = f"s{vid}"
         self.adj_cname = f"a{vid}"
@@ -67,14 +69,19 @@ def build_plan(fn, fn_info, sema):
                 err(f"unresolved tensor '{expr.name}' inside @grad function", expr)
             return plan.var_ssa[expr.name]
         if expr.kind != "Call" or getattr(expr, "target_kind", None) != "builtin" or expr.builtin not in TENSOR_OPS:
-            err("@grad functions support only tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, transpose, scale, mse_loss, cross_entropy) in tensor expressions", expr)
+            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup) in tensor expressions; int8_quant_eval is inference-only", expr)
         op = expr.builtin
         # All tensor operands must be simple names or nested tensor builtins.
         tensor_args = list(expr.args)
         alpha_expr = None
+        period_expr = None
         if op == "scale":
             tensor_args = [expr.args[0]]
             alpha_expr = expr.args[1]
+        elif op == "rope":
+            tensor_args = [expr.args[0]]
+            if len(expr.args) > 1:
+                period_expr = expr.args[1]
         inputs = []
         atypes = []
         for a in tensor_args:
@@ -85,6 +92,7 @@ def build_plan(fn, fn_info, sema):
         vid = add_val(expr.name if hasattr(expr, "name") else "", op, expr.type, inputs, expr, alpha_expr)
         v = plan.values[vid]
         v.arg_types = atypes
+        v.period_expr = period_expr
         v.var_name = None
         return vid
 

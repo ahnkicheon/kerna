@@ -1,0 +1,25 @@
+id: H-0003
+title: "A2 — + Looped shared core block k=2 / k=4 (prelude -> shared core x k -> coda)"
+source_url: "https://arxiv.org/abs/2510.25741 ; https://arxiv.org/abs/2611.03998"
+source_date: "2025-10 / 2026-11"
+source_type: P
+claim: "Repeating one shared-parameter core block k times increases effective depth at identical stored parameters; per the survey caveat (r^0.46) it should win at stored-param parity but not necessarily beat equal-train-FLOPs unrolled depth (distinct weights, k x stored params)."
+scale_tested_in_source: "Ouro ~1.4B; Dory1.0-4B k=1..4 (SWE-Bench 50.3->61.8 at source scale)"
+verified_gain_source: "Dory k=1->4 gain (source scale only; not claimed here)"
+our_scale: "S0-tiny CPU f32: T=16, V=8, D=32, steps=150, 5 seeds; A2_k2 and A2_k4 share A1's one weight set; controls A1_d2 / A1_d4 use k distinct blocks"
+comparison_regime: "THREE TABLES reported: (1) stored-param parity vs A1 (active params identical, k x train/infer FLOPs), (2) equal-train-FLOPs vs unrolled depth controls A1_d2/A1_d4 (2x/4x stored params), (3) inference FLOPs = k x A1 (infer_macs_per_seq reported)"
+prediction:
+  direction: "A2_k2 higher (worse) or equal vs equal-FLOPs control A1_d2; A2_k4 may underfit in 150 steps at same lr"
+  min_effect: "ADOPT only if CE gain >= 0.02 nats AND >= 2 sigma paired vs A1 AND not worse than A1_d{k} by > 0.01 nats"
+  metric: "heldout_cross_entropy_nats"
+falsify_if: "A2_k2/k4 is worse than A1 at stored-param parity"
+arms: [A2_k2, A2_k4]
+controls: [A1_d2, A1_d4]
+baseline: A1
+scale: "S0-tiny"
+seeds: [101, 202, 303, 404, 505]
+lr_sweep: "none at S0 (lr=0.006 shared; deeper looped stacks may need more steps/lr — noted as limitation)"
+budget: {tpu_h: 0.0, t4_h: 0.0, cpu_h: 0.3}
+verdict_rule: "ADOPT if beats A1 by gate AND does not lose to equal-FLOPs control; NEEDS_SCALE if beats stored-param baseline but loses to equal-FLOPs control; TIE within noise; REJECT if worse than A1."
+preregistered_at: "2026-12-28 before the official 5-seed run"
+author: "Kerna closed_loop.py"

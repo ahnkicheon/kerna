@@ -22,6 +22,7 @@ from compiler.ast import KernaError
 from compiler.parser import parse_source
 from compiler.sema import check_program
 from compiler.codegen import Codegen
+from compiler.memplan import MemPlan, format_mem_plan
 
 
 def load_program(path):
@@ -95,7 +96,15 @@ def cmd_check(args):
     nfn = sum(1 for x in program.items if x.kind == "FnDecl")
     nstruct = sum(1 for x in sema.structs.values() if not x.synthetic)
     print(f"OK: {args.file} ({nfn} functions, {ngrad} @grad, {nstruct} structs) - types and tensor shapes verified")
+    if getattr(args, "print_mem_plan", False):
+        print_mem_plan(args.file, program, sema)
     return 0
+
+
+def print_mem_plan(filename, program, sema):
+    plan = MemPlan(program, sema).compute()
+    print(format_mem_plan(plan, filename))
+    return plan
 
 
 def build_paths(args, verify):
@@ -114,6 +123,8 @@ def build_paths(args, verify):
 def cmd_build(args, force_verify=False):
     verify = bool(getattr(args, "verify_grad", False)) or force_verify
     program, sema = load_program(args.file)
+    if getattr(args, "print_mem_plan", False):
+        print_mem_plan(args.file, program, sema)
     cg = Codegen(program, sema)
     backend = args.backend
     out = build_paths(args, verify)
@@ -190,6 +201,7 @@ def main(argv=None):
 
     p_check = sub.add_parser("check", help="parse and type/shape-check a .krn file")
     p_check.add_argument("file")
+    p_check.add_argument("--print-mem-plan", action="store_true", help="print the compile-time static memory plan")
     p_check.set_defaults(func=cmd_check)
 
     for name, func, helptext in (
@@ -206,6 +218,7 @@ def main(argv=None):
         p.add_argument("--no-native", action="store_true", help="do not pass -march=native")
         p.add_argument("--no-fast-math", action="store_true", help="do not pass -ffast-math")
         p.add_argument("--threads", type=int, default=0, help="KERNA_THREADS for verify-grad run")
+        p.add_argument("--print-mem-plan", action="store_true", help="print the compile-time static memory plan")
         if name == "build":
             p.add_argument("--verify-grad", action="store_true", help="generate and run the gradient verifier")
         p.set_defaults(func=func)

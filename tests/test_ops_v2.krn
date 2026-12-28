@@ -1,0 +1,106 @@
+// v0.2 primitive runtime test: swiglu / rope / engram_lookup / int8_quant_eval /
+// int8_dequant / tensor_set / max_abs / tensor_finite / isfinite / arena_peak.
+// The test suite parses these printed values and checks them against independent
+// Python reference implementations (hash, RoPE rotation, SiLU gate).
+
+fn main() -> i32 {
+    // ---- SwiGLU: x=I2, wg=[[1,2],[3,4]], wu=I2 -> gate=x@wg, up=x@wu ----
+    let x: Tensor<f32, [2, 2]> = zeros();
+    tensor_set(x, 0, 1.0); tensor_set(x, 1, 0.0);
+    tensor_set(x, 2, 0.0); tensor_set(x, 3, 1.0);
+    let wg: Tensor<f32, [2, 2]> = zeros();
+    tensor_set(wg, 0, 1.0); tensor_set(wg, 1, 2.0);
+    tensor_set(wg, 2, 3.0); tensor_set(wg, 3, 4.0);
+    let wu: Tensor<f32, [2, 2]> = zeros();
+    tensor_set(wu, 0, 1.0); tensor_set(wu, 1, 0.0);
+    tensor_set(wu, 2, 0.0); tensor_set(wu, 3, 1.0);
+    let s = swiglu(x, wg, wu);
+    println("SWIGLU_00=", tensor_at(s, 0));
+    println("SWIGLU_01=", tensor_at(s, 1));
+    println("SWIGLU_10=", tensor_at(s, 2));
+    println("SWIGLU_11=", tensor_at(s, 3));
+
+    // ---- RoPE: [3,4], row0=[1,0,0,1], row1=[1,0,0,1], row2=[1,0,0,1] ----
+    let r: Tensor<f32, [3, 4]> = zeros();
+    for i in 0..3 {
+        tensor_set(r, i * 4 + 0, 1.0);
+        tensor_set(r, i * 4 + 1, 0.0);
+        tensor_set(r, i * 4 + 2, 0.0);
+        tensor_set(r, i * 4 + 3, 1.0);
+    }
+    let ro = rope(r);
+    println("ROPE_00=", tensor_at(ro, 0));
+    println("ROPE_01=", tensor_at(ro, 1));
+    println("ROPE_02=", tensor_at(ro, 2));
+    println("ROPE_03=", tensor_at(ro, 3));
+    println("ROPE_10=", tensor_at(ro, 4));
+    println("ROPE_11=", tensor_at(ro, 5));
+    println("ROPE_12=", tensor_at(ro, 6));
+    println("ROPE_13=", tensor_at(ro, 7));
+    let rob = rope(r, 2);
+    println("ROPEB_20=", tensor_at(rob, 8));
+    println("ROPEB_21=", tensor_at(rob, 9));
+    println("ROPEB_22=", tensor_at(rob, 10));
+    println("ROPEB_23=", tensor_at(rob, 11));
+
+    // ---- Engram: ids=[3,1,4], table 8x4, gate zeros -> sigmoid(0)=0.5 ----
+    let ids: Tensor<f32, [3]> = zeros();
+    tensor_set(ids, 0, 3.0); tensor_set(ids, 1, 1.0); tensor_set(ids, 2, 4.0);
+    let table: Tensor<f32, [8, 4]> = zeros();
+    for i in 0..8 {
+        for j in 0..4 {
+            tensor_set(table, i * 4 + j, i2f(i) * 0.25 + i2f(j) * 0.125 + 0.5);
+        }
+    }
+    let gate: Tensor<f32, [4]> = zeros();
+    let e1 = engram_lookup(ids, table, gate);
+    let e2 = engram_lookup(ids, table, gate);
+    println("ENGRAM_00=", tensor_at(e1, 0));
+    println("ENGRAM_01=", tensor_at(e1, 1));
+    println("ENGRAM_10=", tensor_at(e1, 4));
+    println("ENGRAM_11=", tensor_at(e1, 5));
+    println("ENGRAM_DET=", tensor_at(e1, 0) - tensor_at(e2, 0));
+    let ztable: Tensor<f32, [8, 4]> = zeros();
+    let ez = engram_lookup(ids, ztable, gate);
+    println("ENGRAM_ZERO_MAX=", max_abs(ez));
+    // Engram with learned gate: gate=[2,0,0,0] -> sigmoid(2)=0.880797 on col 0
+    let gate2: Tensor<f32, [4]> = zeros();
+    tensor_set(gate2, 0, 2.0);
+    let e3 = engram_lookup(ids, table, gate2);
+    println("ENGRAM_GATED_00=", tensor_at(e3, 0));
+
+    // ---- INT8 PTQ: x [2,4] rand, w [4,4] rand ----
+    let xq: Tensor<f32, [2, 4]> = rand(41, 0.7);
+    let wq: Tensor<f32, [4, 4]> = rand(42, 0.6);
+    let y32 = matmul(xq, wq);
+    let y8 = int8_quant_eval(xq, wq);
+    let wdq = int8_dequant(wq);
+    let y8d = matmul(xq, wdq);
+    let mut max_f32: f32 = 0.0;
+    let mut max_deq: f32 = 0.0;
+    for i in 0..8 {
+        let d1 = tensor_at(y32, i) - tensor_at(y8, i);
+        let mut a1 = d1;
+        if a1 < 0.0 { a1 = -a1; }
+        if a1 > max_f32 { max_f32 = a1; }
+        let d2 = tensor_at(y8d, i) - tensor_at(y8, i);
+        let mut a2 = d2;
+        if a2 < 0.0 { a2 = -a2; }
+        if a2 > max_deq { max_deq = a2; }
+    }
+    println("Q8_MAXDIFF_F32=", max_f32);
+    println("Q8_MAXDIFF_DEQ=", max_deq);
+    let y8b = int8_quant_eval(xq, wq);
+    let ddet = tensor_at(y8, 0) - tensor_at(y8b, 0);
+    println("Q8_DET=", ddet);
+    println("Q8_W_STDERR=", max_abs(wq) - max_abs(wdq));
+
+    // ---- watchdog helpers ----
+    let neg: Tensor<f32, [3]> = zeros();
+    tensor_set(neg, 0, 1.5); tensor_set(neg, 1, -2.5); tensor_set(neg, 2, 0.25);
+    println("MAX_ABS=", max_abs(neg));
+    println("FINITE_TRUE=", tensor_finite(neg));
+    println("ISFINITE_TRUE=", isfinite(1.5));
+    println("ARENA_PEAK=", arena_peak());
+    return 0;
+}

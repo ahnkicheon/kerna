@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [4, 6]> = rand(1, 0.1);
+    let wg: Tensor<f32, [6, 8]> = rand(2, 0.1);
+    let wu: Tensor<f32, [6, 9]> = rand(3, 0.1);
+    let y = swiglu(x, wg, wu);
+    return 0;
+}

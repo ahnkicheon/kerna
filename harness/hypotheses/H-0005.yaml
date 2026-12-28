@@ -1,0 +1,24 @@
+id: H-0005
+title: "A4 — + Symmetric per-channel INT8 PTQ (W8A8) inference vs f32 (accuracy drift, latency, packed bytes)"
+source_url: "https://arxiv.org/abs/2405.09673"
+source_date: "2024-05-15"
+source_type: P
+claim: "Per-channel symmetric INT8 weight quantization + dynamic per-row INT8 activation quantization (int8 x int8 -> int32 accumulate) preserves accuracy (CE drift <= 0.02 nats, accuracy drop <= 1.0pp) while shrinking packed weight bytes ~3.5-4x; CPU speedup at tiny matrices may be < 1.5x."
+scale_tested_in_source: "7B-70B GPU serving (INT8 PTQ near-lossless)"
+verified_gain_source: "INT8 PTQ accuracy preserved at large scale (source claim)"
+our_scale: "S0-tiny CPU f32: A1 weights quantized post-training; same trained f32 weights evaluated with f32 vs int8_quant_eval; 8 heldout examples x 5 seeds; plus 256x256 GEMM microbench (64/128 rows)"
+comparison_regime: "same trained weights, inference-only; packed weight bytes exact (K*N int8 + 4*N f32 scales); process RSS via wait4"
+prediction:
+  direction: "|CE drift| <= 0.02 nats, accuracy drop <= 1.0pp, packed ratio >= 3.5x, latency ratio uncertain (likely < 1.5x at tiny size)"
+  min_effect: "Blueprint §6.2 gate: acc drop <= 1.0pt, KL <= 0.05 (KL not computed in v0.2.0; logit MAE reported), RAM >= 4x, tok/s >= 1.5x"
+  metric: "q8 vs f32 eval CE, logit MAE/max, packed bytes ratio, f32/q8 latency ratio"
+falsify_if: "|CE drift| > 0.02 nats or accuracy drop > 1.0pp"
+arms: [A4_int8]
+baseline: A1
+scale: "S0-tiny + 256x256 GEMM microbench"
+seeds: [101, 202, 303, 404, 505]
+lr_sweep: "none (inference only)"
+budget: {tpu_h: 0.0, t4_h: 0.0, cpu_h: 0.1}
+verdict_rule: "ADOPT if accuracy-safe AND packed >= 3.5x AND measured speedup >= 1.5x; NEEDS_SCALE if accuracy-safe and packed >= 3.5x but speedup < 1.5x (needs S/M scale or AVX-VNNI/T4); REJECT if drift > gate."
+preregistered_at: "2026-12-28 before the official 5-seed run"
+author: "Kerna closed_loop.py"

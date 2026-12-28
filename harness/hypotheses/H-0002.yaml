@@ -1,0 +1,24 @@
+id: H-0002
+title: "A1 — + Engram deterministic multi-head n-gram hash conditional memory (table = inactive host RAM)"
+source_url: "https://arxiv.org/abs/2601.07372"
+source_date: "2026-01-12"
+source_type: P
+claim: "Adding a 4-head n-gram hash lookup table (heads: 1/2/3/4-gram contexts, 512 rows x 16 dim, sigmoid gate, projected residual) improves held-out CE on the previous-token copy task at equal active parameters."
+scale_tested_in_source: "27B, iso-param/iso-FLOPs"
+verified_gain_source: "MMLU +3.4, BBH +5.0, MQ-NIAH 84.2->97.0 (source scale only; not claimed here)"
+our_scale: "S0-tiny CPU f32: T=16, V=8, D=32, steps=150, 5 seeds, 8 heldout examples"
+comparison_regime: "stored_params_parity on active params (A1 active == A0 active); Engram table 512x16=8192 f32 (32 KiB) counted separately as inactive host RAM (NOT iso-total-memory)"
+prediction:
+  direction: "A1 eval CE lower than A0 on paired seeds"
+  min_effect: "held-out CE gain >= 0.02 nats AND >= 2 sigma paired, OR eval accuracy gain >= +2pp"
+  metric: "heldout_cross_entropy_nats / heldout accuracy"
+falsify_if: "paired CE delta >= 0 (arm worse or equal) with accuracy gain < +2pp"
+arms: [A1]
+baseline: A0
+scale: "S0-tiny"
+seeds: [101, 202, 303, 404, 505]
+lr_sweep: "none at S0 (lr=0.006 shared across arms)"
+budget: {tpu_h: 0.0, t4_h: 0.0, cpu_h: 0.1}
+verdict_rule: "ADOPT if (CE gain >= 0.02 nats and paired sigma >= 2) or acc gain >= +2pp; TIE if |delta CE| < 0.01 and |delta acc| < 2pp; NEEDS_SCALE if directionally better but below gate; REJECT if worse."
+preregistered_at: "2026-12-28 before the official 5-seed run"
+author: "Kerna closed_loop.py"

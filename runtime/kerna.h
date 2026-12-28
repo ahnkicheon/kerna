@@ -297,12 +297,14 @@ static void kerna_ctx_init(KernaCtx *ctx, size_t arena_bytes) {
 }
 
 static void kerna_adamw_cleanup_all(void);
+static void kerna_q8_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
     ctx->pool = NULL;
     kerna_arena_free(&ctx->arena);
     kerna_adamw_cleanup_all();
+    kerna_q8_cleanup_all();
 }
 
 typedef struct {
@@ -898,6 +900,419 @@ static void kerna_adamw(KernaCtx *ctx, KernaTensor *w, const KernaTensor *g,
 static void kerna_sgd(KernaCtx *ctx, KernaTensor *w, const KernaTensor *g, float lr) {
     (void)ctx;
     for (int i = 0; i < w->size; ++i) w->d[i] -= lr * g->d[i];
+}
+
+/* ------------------------------------------------------------------------- */
+/* v0.2 primitives: SwiGLU, RoPE, Engram n-gram memory, INT8 PTQ evaluation    */
+/* ------------------------------------------------------------------------- */
+
+/* Bit-level finiteness test: immune to -ffast-math NaN/Inf assumption folds. */
+static inline bool kerna_float_bits_finite(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return ((b >> 23) & 0xFFu) != 0xFFu;
+}
+
+static bool kerna_isfinite(double v) {
+    float f = (float)v;
+    return kerna_float_bits_finite(f);
+}
+
+static float kerna_tensor_max_abs(const KernaTensor *t) {
+    float m = 0.0f;
+    for (int i = 0; i < t->size; ++i) {
+        float v = t->d[i];
+        uint32_t b;
+        memcpy(&b, &v, sizeof(b));
+        b &= 0x7FFFFFFFu;
+        float a;
+        memcpy(&a, &b, sizeof(a));
+        if (a > m) m = a;
+    }
+    return m;
+}
+
+static bool kerna_tensor_finite(const KernaTensor *t) {
+    for (int i = 0; i < t->size; ++i) {
+        if (!kerna_float_bits_finite(t->d[i])) return false;
+    }
+    return true;
+}
+
+static void kerna_tensor_set(KernaTensor *t, int32_t idx, float v) {
+    if (idx < 0 || idx >= t->size) kerna_fatal("tensor_set index out of bounds");
+    t->d[idx] = v;
+}
+
+static inline float kerna_sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+/* SwiGLU forward (grad-plan form): gate = x@wg, up = x@wu, out = silu(gate)*up. */
+static void kerna_swiglu_fwd(KernaCtx *ctx, KernaTensor *out, KernaTensor *gate, KernaTensor *up,
+                             const KernaTensor *x, const KernaTensor *wg, const KernaTensor *wu) {
+    kerna_matmul(ctx, gate, x, wg);
+    kerna_matmul(ctx, up, x, wu);
+    int n = out->size;
+    const float *restrict g = gate->d;
+    const float *restrict u = up->d;
+    float *restrict o = out->d;
+    for (int i = 0; i < n; ++i) {
+        float gv = g[i];
+        o[i] = (gv * kerna_sigmoidf(gv)) * u[i];
+    }
+}
+
+/* SwiGLU forward-only (no workspace): fused gate/up dot products per output. */
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *x;
+    const KernaTensor *wg;
+    const KernaTensor *wu;
+} KernaSwiGLUJob;
+
+static void kerna_swiglu_worker(void *argp, int tid, int nth) {
+    KernaSwiGLUJob *job = (KernaSwiGLUJob *)argp;
+    KernaTensor *O = job->out;
+    const KernaTensor *X = job->x;
+    const KernaTensor *WG = job->wg;
+    const KernaTensor *WU = job->wu;
+    int M = O->rows, N = O->cols, K = X->cols;
+    int r0, r1;
+    kerna_split_range(M, tid, nth, &r0, &r1);
+    for (int i = r0; i < r1; ++i) {
+        const float *restrict xr = X->d + (size_t)i * K;
+        float *restrict orow = O->d + (size_t)i * N;
+        for (int j = 0; j < N; ++j) {
+            float ag = 0.0f, au = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                float xv = xr[k];
+                ag += xv * WG->d[(size_t)k * N + j];
+                au += xv * WU->d[(size_t)k * N + j];
+            }
+            orow[j] = (ag * kerna_sigmoidf(ag)) * au;
+        }
+    }
+}
+
+static void kerna_swiglu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x,
+                         const KernaTensor *wg, const KernaTensor *wu) {
+    KernaSwiGLUJob job;
+    job.out = out; job.x = x; job.wg = wg; job.wu = wu;
+    long long work = (long long)out->rows * out->cols * x->cols;
+    if (ctx->pool && out->rows > 1 && work >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_swiglu_worker, &job);
+    } else {
+        kerna_swiglu_worker(&job, 0, 1);
+    }
+}
+
+/* SwiGLU backward (accumulating into dx, dWg, dWu).
+ * out = silu(g)*u, g = x@Wg, u = x@Wu
+ *   dg = dout * u * silu'(g),  du = dout * silu(g)
+ *   dx += dg @ Wg^T + du @ Wu^T
+ *   dWg += x^T @ dg,  dWu += x^T @ du
+ */
+static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, KernaTensor *dWu,
+                              const KernaTensor *dout, const KernaTensor *x,
+                              const KernaTensor *wg, const KernaTensor *wu,
+                              const KernaTensor *gate, const KernaTensor *up) {
+    (void)ctx;
+    int M = x->rows, K = x->cols, N = gate->cols;
+    float dg_stack[4096];
+    float du_stack[4096];
+    float *dg = dg_stack;
+    float *du = du_stack;
+    if (N > 4096) kerna_fatal("swiglu gradient: hidden dim > 4096 unsupported");
+    for (int i = 0; i < M; ++i) {
+        const float *gr = gate->d + (size_t)i * N;
+        const float *ur = up->d + (size_t)i * N;
+        const float *dr = dout->d + (size_t)i * N;
+        for (int j = 0; j < N; ++j) {
+            float g = gr[j];
+            float sg = kerna_sigmoidf(g);
+            float silu = g * sg;
+            float dsilu = sg + silu * (1.0f - sg);
+            dg[j] = dr[j] * ur[j] * dsilu;
+            du[j] = dr[j] * silu;
+        }
+        /* dx row i: sum_j dg[j]*Wg[k,j] + du[j]*Wu[k,j] for each k. */
+        const float *xrow = x->d + (size_t)i * K;
+        float *dxrow = dx->d + (size_t)i * K;
+        for (int k = 0; k < K; ++k) {
+            const float *wgr = wg->d + (size_t)k * N;
+            const float *wur = wu->d + (size_t)k * N;
+            float acc = 0.0f;
+            for (int j = 0; j < N; ++j) acc += dg[j] * wgr[j] + du[j] * wur[j];
+            dxrow[k] += acc;
+        }
+        /* dWg[k,j] += x[i,k]*dg[j], dWu[k,j] += x[i,k]*du[j]. */
+        for (int k = 0; k < K; ++k) {
+            float xv = xrow[k];
+            float *dwgr = dWg->d + (size_t)k * N;
+            float *dwur = dWu->d + (size_t)k * N;
+            for (int j = 0; j < N; ++j) {
+                dwgr[j] += xv * dg[j];
+                dwur[j] += xv * du[j];
+            }
+        }
+    }
+}
+
+/* RoPE (interleaved pairs) over rank-2 [rows, dim]; positions = row % period. */
+static void kerna_rope(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x, int32_t period) {
+    (void)ctx;
+    int T = x->rows, D = x->cols;
+    int half = D / 2;
+    if (period <= 0) period = T;
+    double factor = exp(-2.0 * log(10000.0) / (double)D);
+    for (int i = 0; i < T; ++i) {
+        int pos = i % period;
+        const float *xr = x->d + (size_t)i * D;
+        float *yr = out->d + (size_t)i * D;
+        double invf = 1.0;
+        for (int p = 0; p < half; ++p) {
+            double theta = (double)pos * invf;
+            double c = cos(theta), s = sin(theta);
+            double x0 = (double)xr[2 * p], x1 = (double)xr[2 * p + 1];
+            yr[2 * p] = (float)(x0 * c - x1 * s);
+            yr[2 * p + 1] = (float)(x0 * s + x1 * c);
+            invf *= factor;
+        }
+    }
+}
+
+static void kerna_grad_rope(KernaTensor *dx, const KernaTensor *dy, int32_t period) {
+    int T = dy->rows, D = dy->cols;
+    int half = D / 2;
+    if (period <= 0) period = T;
+    double factor = exp(-2.0 * log(10000.0) / (double)D);
+    for (int i = 0; i < T; ++i) {
+        int pos = i % period;
+        const float *dr = dy->d + (size_t)i * D;
+        float *dxr = dx->d + (size_t)i * D;
+        double invf = 1.0;
+        for (int p = 0; p < half; ++p) {
+            double theta = (double)pos * invf;
+            double c = cos(theta), s = sin(theta);
+            double d0 = (double)dr[2 * p], d1 = (double)dr[2 * p + 1];
+            dxr[2 * p] += (float)(d0 * c + d1 * s);
+            dxr[2 * p + 1] += (float)(-d0 * s + d1 * c);
+            invf *= factor;
+        }
+    }
+}
+
+/* Engram: deterministic multi-head n-gram hash conditional memory.
+ * ids is a rank-1 tensor of token ids stored as f32 (their raw 32-bit pattern
+ * is hashed). Heads 0..KERNA_ENGRAM_HEADS-1 use 1..4-token contexts ending at t.
+ * out[t,:] = sigmoid(gate[:]) * mean_h table[hash(t,h) % rows, :]
+ */
+#define KERNA_ENGRAM_HEADS 4
+
+static inline uint64_t kerna_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t kerna_float_pattern(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return (uint64_t)b;
+}
+
+static inline int kerna_engram_row(const KernaTensor *ids, int t, int h, int rows) {
+    uint64_t x = 0xCBF29CE484222325ULL ^ ((uint64_t)(h + 1) * 0x9E3779B97F4A7C15ULL);
+    for (int d = 0; d <= h; ++d) {
+        int pos = t - d;
+        uint64_t bits = (pos >= 0) ? kerna_float_pattern(ids->d[pos]) : 0x7FC00000ULL;
+        x = kerna_splitmix64(x ^ (bits + 0x9E3779B97F4A7C15ULL + ((uint64_t)d << 32)));
+    }
+    return (int)(x % (uint64_t)rows);
+}
+
+static void kerna_engram_lookup(KernaCtx *ctx, KernaTensor *out, const KernaTensor *ids,
+                                const KernaTensor *table, const KernaTensor *gate) {
+    (void)ctx;
+    int T = ids->size, R = table->rows, De = table->cols;
+    float inv_h = 1.0f / (float)KERNA_ENGRAM_HEADS;
+    for (int t = 0; t < T; ++t) {
+        int rows[KERNA_ENGRAM_HEADS];
+        for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
+        float *orow = out->d + (size_t)t * De;
+        for (int j = 0; j < De; ++j) {
+            float acc = 0.0f;
+            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) acc += table->d[(size_t)rows[h] * De + j];
+            float g = gate->d[j];
+            orow[j] = kerna_sigmoidf(g) * (acc * inv_h);
+        }
+    }
+}
+
+static void kerna_grad_engram(KernaCtx *ctx, KernaTensor *dtable, KernaTensor *dgate,
+                              const KernaTensor *dout, const KernaTensor *ids,
+                              const KernaTensor *table, const KernaTensor *gate) {
+    (void)ctx;
+    int T = ids->size, R = table->rows, De = table->cols;
+    float inv_h = 1.0f / (float)KERNA_ENGRAM_HEADS;
+    for (int t = 0; t < T; ++t) {
+        int rows[KERNA_ENGRAM_HEADS];
+        for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) rows[h] = kerna_engram_row(ids, t, h, R);
+        const float *dr = dout->d + (size_t)t * De;
+        for (int j = 0; j < De; ++j) {
+            float g = gate->d[j];
+            float sg = kerna_sigmoidf(g);
+            float embed = 0.0f;
+            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) embed += table->d[(size_t)rows[h] * De + j];
+            embed *= inv_h;
+            float dj = dr[j];
+            dgate->d[j] += dj * embed * sg * (1.0f - sg);
+            float contrib = dj * sg * inv_h;
+            for (int h = 0; h < KERNA_ENGRAM_HEADS; ++h) {
+                dtable->d[(size_t)rows[h] * De + j] += contrib;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* INT8 post-training symmetric per-channel weight quantization (W8A8)        */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    const float *src;
+    int rows, cols;       /* weight shape [K, N] = [rows, cols] */
+    int8_t *qt;           /* transposed [N][K], row j contiguous over K */
+    float *scale;         /* per output channel j: amax_j / 127 */
+    size_t bytes;         /* packed weight bytes = K*N + 4*N */
+} KernaQ8Slot;
+
+typedef struct {
+    KernaQ8Slot slots[256];
+    int count;
+} KernaQ8Registry;
+
+static KernaQ8Registry g_kerna_q8 = { { { 0, 0, 0, 0, 0, 0 } }, 0 };
+
+static void kerna_q8_cleanup_all(void) {
+    for (int i = 0; i < g_kerna_q8.count; ++i) {
+        free(g_kerna_q8.slots[i].qt);
+        free(g_kerna_q8.slots[i].scale);
+        g_kerna_q8.slots[i].qt = NULL;
+        g_kerna_q8.slots[i].scale = NULL;
+    }
+    g_kerna_q8.count = 0;
+}
+
+static int8_t kerna_q8_round(float v) {
+    if (v >= 127.0f) return 127;
+    if (v <= -127.0f) return -127;
+    return (int8_t)(v >= 0.0f ? (int)(v + 0.5f) : (int)(v - 0.5f));
+}
+
+static KernaQ8Slot *kerna_q8_get(const KernaTensor *w) {
+    for (int i = 0; i < g_kerna_q8.count; ++i) {
+        if (g_kerna_q8.slots[i].src == w->d) return &g_kerna_q8.slots[i];
+    }
+    if (g_kerna_q8.count >= 256) kerna_fatal("too many INT8-quantized tensors (max 256)");
+    KernaQ8Slot *s = &g_kerna_q8.slots[g_kerna_q8.count++];
+    int K = w->rows, N = w->cols;
+    s->src = w->d;
+    s->rows = K;
+    s->cols = N;
+    s->qt = (int8_t *)malloc((size_t)K * (size_t)N);
+    s->scale = (float *)malloc((size_t)N * sizeof(float));
+    if (!s->qt || !s->scale) kerna_fatal("could not allocate INT8 weight buffer");
+    s->bytes = (size_t)K * (size_t)N + (size_t)N * 4u;
+    for (int j = 0; j < N; ++j) {
+        float amax = 0.0f;
+        for (int i = 0; i < K; ++i) {
+            float a = w->d[(size_t)i * N + j];
+            uint32_t b;
+            memcpy(&b, &a, 4); b &= 0x7FFFFFFFu;
+            memcpy(&a, &b, 4);
+            if (a > amax) amax = a;
+        }
+        float sc = amax / 127.0f;
+        s->scale[j] = sc;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        for (int i = 0; i < K; ++i) {
+            float v = w->d[(size_t)i * N + j] * inv;
+            s->qt[(size_t)j * K + i] = kerna_q8_round(v);
+        }
+    }
+    return s;
+}
+
+static void kerna_q8_bind(KernaCtx *ctx, const KernaTensor *w) {
+    (void)ctx;
+    (void)kerna_q8_get(w);
+}
+
+static void kerna_int8_dequant(KernaCtx *ctx, KernaTensor *out, const KernaTensor *w) {
+    (void)ctx;
+    KernaQ8Slot *s = kerna_q8_get(w);
+    int K = s->rows, N = s->cols;
+    for (int i = 0; i < K; ++i) {
+        float *orow = out->d + (size_t)i * N;
+        for (int j = 0; j < N; ++j) {
+            orow[j] = (float)s->qt[(size_t)j * K + i] * s->scale[j];
+        }
+    }
+}
+
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *x;
+    const KernaQ8Slot *w;
+} KernaInt8Job;
+
+static void kerna_int8_matmul_worker(void *argp, int tid, int nth) {
+    KernaInt8Job *job = (KernaInt8Job *)argp;
+    KernaTensor *O = job->out;
+    const KernaTensor *X = job->x;
+    const KernaQ8Slot *W = job->w;
+    int M = O->rows, N = O->cols, K = X->cols;
+    int r0, r1;
+    kerna_split_range(M, tid, nth, &r0, &r1);
+    int8_t qx_stack[4096];
+    int8_t *qx = qx_stack;
+    if (K > 4096) kerna_fatal("int8 matmul: inner dim > 4096 unsupported");
+    for (int i = r0; i < r1; ++i) {
+        const float *xr = X->d + (size_t)i * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float a = xr[k];
+            uint32_t b;
+            memcpy(&b, &a, 4); b &= 0x7FFFFFFFu;
+            memcpy(&a, &b, 4);
+            if (a > amax) amax = a;
+        }
+        float sx = amax / 127.0f;
+        float inv = (sx > 0.0f) ? (1.0f / sx) : 0.0f;
+        for (int k = 0; k < K; ++k) qx[k] = kerna_q8_round(xr[k] * inv);
+        float *orow = O->d + (size_t)i * N;
+        for (int j = 0; j < N; ++j) {
+            const int8_t *wrow = W->qt + (size_t)j * K;
+            int32_t acc = 0;
+            for (int k = 0; k < K; ++k) acc += (int32_t)qx[k] * (int32_t)wrow[k];
+            orow[j] = (float)acc * sx * W->scale[j];
+        }
+    }
+}
+
+static void kerna_int8_matmul(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x, const KernaTensor *w) {
+    KernaQ8Slot *s = kerna_q8_get(w);
+    KernaInt8Job job;
+    job.out = out; job.x = x; job.w = s;
+    long long work = (long long)out->rows * out->cols * x->cols;
+    if (ctx->pool && out->rows > 1 && work >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_int8_matmul_worker, &job);
+    } else {
+        kerna_int8_matmul_worker(&job, 0, 1);
+    }
 }
 
 /* ------------------------------------------------------------------------- */

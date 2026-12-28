@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [4, 5]> = rand(1, 0.1);
+    let y = rope(x);
+    return 0;
+}

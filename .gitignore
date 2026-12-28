@@ -13,13 +13,19 @@ __pycache__/
 examples/mlp_train
 examples/transformer_block
 examples/general_prime
+examples/kerna_arch_v2
 benchmarks/coldstart
 benchmarks/mlp_b32
 benchmarks/mlp_b64
 benchmarks/block_b16_d128
 benchmarks/block_b32_d256
 tests/test_general
+tests/test_ops_v2
 tests/parity_mlp
+tests/verify_*
+harness/runs/*/model.bin
+harness/runs/*/microbench.bin
+harness/runs/*/build_error.txt
 
 # Local virtualenvs / toolchains / temp data
 .venv/

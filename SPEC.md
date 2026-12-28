@@ -1,12 +1,17 @@
-# Kerna Language Specification (v0.1.0)
+# Kerna Language Specification (v0.2.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.1.0, created with AI assistance. This document describes
+> Status: experimental v0.2.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
+>
+> v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
+> `engram_lookup`, `int8_quant_eval` / `int8_dequant`, general-purpose
+> `tensor_set` / `i2f`, numerical-watchdog helpers (`max_abs`, `tensor_finite`,
+> `isfinite`, `arena_peak`) and the compile-time `--print-mem-plan` report.
 
 ## 1. Source model
 
@@ -115,6 +120,22 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `assert(cond: bool)` | void | aborts with message |
 | `now_ms()` | f64 | monotonic wall-clock milliseconds |
 
+#### v0.2.0 builtins (default lightweight primitives)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `swiglu(x, w_gate, w_up)` | `[M, N]` | fused `silu(x@w_gate) * (x@w_up)`; `x:[M,K]`, both weights `[K,N]` (identical shapes); differentiable for all three inputs |
+| `rope(x)` / `rope(x, period: i32)` | same shape | rotary position embedding, interleaved pairs (2p, 2p+1), base 10000; rank-2 `[positions, dim]` with even `dim`; position = `row % period` (default `period = rows`, enables `[B*H*T, d]` head-batched layout); differentiable |
+| `engram_lookup(ids, table, gate)` | `[T, dim]` | deterministic 4-head n-gram hash lookup: head h uses the last h+1 tokens ending at t (1/2/3/4-gram, splitmix64 over raw f32 bit patterns, missing positions padded with `0x7FC00000`); `out[t,:] = sigmoid(gate[:]) * mean_h table[hash(t,h) % rows, :]`; `ids:[T]` (rank-1 token ids stored as f32), `table:[rows,dim]`, `gate:[dim]`; differentiable for `table` and `gate` (`ids` is non-differentiable) |
+| `int8_quant_eval(x, w)` | `[M, N]` | inference-only W8A8 matmul: symmetric per-output-channel INT8 weight quantization (cached once per weight tensor in a heap registry) + dynamic per-row INT8 activation quantization, int8 x int8 -> int32 accumulation, FP32 rescale; `x:[M,K]`, `w:[K,N]`; not allowed inside `@grad` |
+| `int8_dequant(w)` | `[K, N]` | returns the dequantized f32 view of the INT8-quantized weight (for accuracy-drift checks) |
+| `tensor_set(t, idx: i32, v: f32)` | void | in-place flat-index write into a tensor (general-purpose; used for data construction) |
+| `i2f(x: i32)` | f32 | integer -> float conversion |
+| `max_abs(t)` | f32 | maximum absolute element (numerical watchdog) |
+| `tensor_finite(t)` | bool | bit-level NaN/Inf check of all elements (`-ffast-math` safe) |
+| `isfinite(x: f32)` | bool | bit-level NaN/Inf check of a scalar |
+| `arena_peak()` | i64 | runtime arena high-water mark in bytes (validates `--print-mem-plan`) |
+
 User functions cannot overload builtin names.
 
 ## 4. Compile-time shape checking
@@ -175,8 +196,12 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
   scalar-typed locals inside `@grad` functions are rejected with a diagnostic.
 - Tensor expressions may be named variables or nested calls to the differentiable
   builtins: `matmul`, `add`, `sub`, `mul`, `relu`, `gelu`, `rmsnorm`, `softmax`,
-  `transpose`, `scale`, `mse_loss`, `cross_entropy`. Nested calls are flattened
-  into an SSA DAG at compile time.
+  `transpose`, `scale`, `mse_loss`, `cross_entropy`, `swiglu`, `rope`,
+  `engram_lookup`. Nested calls are flattened
+  into an SSA DAG at compile time. `int8_quant_eval` is inference-only and is
+  rejected inside `@grad`. `engram_lookup` accumulates sparse row updates into
+  the table adjoint and a dense gradient for the gate; `swiglu` keeps two extra
+  `[M,N]` gate/up slabs per SSA value for the fused backward pass.
 - Every SSA value gets a forward slab and an adjoint slab in the current arena.
   Adjoint slabs are zeroed, the loss adjoint is seeded with `1.0`, and a generated
   reverse sweep calls fused gradient kernels in reverse SSA order, accumulating
@@ -207,6 +232,21 @@ and performs central finite differences with `eps = 1e-3` in f32:
   correctness for arbitrary inputs.
 
 ## 6. Arena memory model
+
+### `--print-mem-plan` (compile-time static memory plan)
+
+`kernac check <file> --print-mem-plan` (also accepted by `build` / `verify-grad`)
+prints a deterministic compile-time estimate that mirrors codegen's allocation
+sequence: persistent tensor state, Engram table bytes (inactive host RAM), AdamW
+optimizer state (2 x f32 moments, malloc), INT8 packed weight buffers (int8 +
+per-channel f32 scales, malloc), KV cache bytes (0 in v0.2.0), the largest
+`@grad` call's forward-activation and gradient-adjoint slab totals, the peak
+arena usage from an abstract simulation of every allocation (loop bodies and
+`arena { }` blocks reset their bump mark), and an estimated total peak RSS
+(baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
+guessing: calling the builtin `arena_peak()` in the program prints the actual
+arena high-water mark, and the test suite asserts it equals the static plan for
+`examples/kerna_arch_v2.krn` (243,584 bytes).
 
 - A `KernaCtx` owns one contiguous arena slab (`aligned_alloc(64, capacity)`).
   Default executable capacity: 64 MiB; verifier: 128 MiB. Environment variable
@@ -262,14 +302,20 @@ and performs central finite differences with `eps = 1e-3` in f32:
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.1.0
+## 8. Limits of v0.2.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
 - Tensor rank is limited to 1 or 2; only f32; no slicing, reshape, gather, conv,
-  embedding, or batched >2-D ops.
-- `@grad` functions are straight-line SSA; no differentiable control flow.
+  embedding, or batched >2-D ops. (Token embeddings are done as one-hot matmul;
+  `rope(x, period)` supports the `[B*H*T, d]` head-batched layout on rank 2.)
+- `@grad` functions are straight-line SSA; no differentiable control flow. The
+  shared-core looped block is unrolled in source (same weight variables reused
+  k times), so k is a compile-time constant.
 - `mse_loss`/`cross_entropy` produce `[1]`; no reduction axes.
+- `int8_quant_eval` covers matrix multiplications only (not SwiGLU); no int8
+  KV cache; KL divergence is not computed by the runtime.
+- No KV-cache primitive or GQA/sliding-window attention builtin in v0.2.0.
 - The CPU backend is optimized for small/medium MLP/Transformer-block shapes; no
   claim is made that it beats MKL/PyTorch for large GEMMs, GPU workloads, or full
   LLM training.

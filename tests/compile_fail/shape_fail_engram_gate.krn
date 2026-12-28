@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let ids: Tensor<f32, [4]> = zeros();
+    let table: Tensor<f32, [16, 8]> = rand(1, 0.1);
+    let gate: Tensor<f32, [7]> = zeros();
+    let y = engram_lookup(ids, table, gate);
+    return 0;
+}

@@ -5,7 +5,8 @@ Covers:
   1. general-purpose runtime test (recursion, structs, arrays, loops, arena)
   2. compile-fail tests (shape mismatch + mutability diagnostics)
   3. finite-difference gradient verification (--verify-grad) on all ops + examples
-  4. numerical parity against PyTorch (when TORCH_PYTHON / torch is available)
+  4. v0.2 primitives (swiglu/rope/engram/int8) + --print-mem-plan + arch_v2 example
+  5. numerical parity against PyTorch (when TORCH_PYTHON / torch is available)
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -16,8 +17,10 @@ Env:
 
 import argparse
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,13 +46,14 @@ def main():
         base_env["KERNAC_CC"] = args.cc
     base_env["KERNA_THREADS"] = str(args.threads)
     results = {"cc": args.cc or base_env.get("KERNAC_CC", "auto"), "threads": args.threads,
-               "general": {}, "compile_fail": [], "grad_verify": [], "parity": {}}
+               "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
+               "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/4] general-purpose runtime test ==")
+        print("== [1/5] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -79,7 +83,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/4] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/5] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -89,6 +93,11 @@ def main():
             ("shape_fail_grad_output.krn", "must return a scalar loss", 3),
             ("immutable_assign.krn", "cannot assign to immutable", 4),
             ("shape_fail_rank.krn", "requires rank-2 tensors", 5),
+            ("shape_fail_swiglu.krn", "shape mismatch in swiglu", 5),
+            ("shape_fail_swiglu_up.krn", "must have identical shapes", 5),
+            ("shape_fail_rope_odd.krn", "rope requires an even head dimension", 3),
+            ("shape_fail_engram_gate.krn", "shape mismatch in engram_lookup", 5),
+            ("shape_fail_q8.krn", "shape mismatch in int8_quant_eval", 4),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -104,11 +113,13 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/4] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/5] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
-            ("tests/grad_ops.krn", "all tensor ops"),
+            ("tests/grad_ops.krn", "all v0.1 tensor ops"),
+            ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
             ("examples/mlp_train.krn", "MLP ReLU/AdamW example"),
             ("examples/transformer_block.krn", "Transformer block example"),
+            ("examples/kerna_arch_v2.krn", "Kerna-Arch v2 (looped+SwiGLU+RoPE+Engram)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -136,8 +147,145 @@ def main():
                 print(r.stderr)
                 failures.append(f"grad verify {rel}")
 
-        # 4) PyTorch parity
-        print("\n== [4/4] PyTorch numerical parity ==")
+        # 4) v0.2 primitives + static memory plan + arch_v2 example
+        print("\n== [4/5] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        v2_ok = True
+        ops_src = ROOT / "tests" / "test_ops_v2.krn"
+        ops_bin = td / "test_ops_v2"
+        p = run([KERNAC, "build", str(ops_src), "-o", str(ops_bin)], env=base_env)
+        if p.returncode != 0:
+            failures.append("v0.2 ops build")
+            v2_ok = False
+            print(p.stderr)
+        else:
+            r = run([str(ops_bin)], env=base_env)
+            kv = {}
+            for ln in r.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    kv[k.strip()] = v.strip()
+
+            def fval(k):
+                return float(kv[k])
+
+            def silu(g):
+                return g / (1.0 + math.exp(-g))
+
+            checks = {}
+            # SwiGLU exact reference
+            checks["swiglu_00"] = abs(fval("SWIGLU_00") - silu(1.0)) < 1e-5
+            checks["swiglu_01"] = abs(fval("SWIGLU_01") - 0.0) < 1e-6
+            checks["swiglu_10"] = abs(fval("SWIGLU_10") - 0.0) < 1e-6
+            checks["swiglu_11"] = abs(fval("SWIGLU_11") - silu(4.0)) < 1e-5
+            # RoPE exact reference (interleaved pairs, base=10000)
+            def rope_row(xrow, pos):
+                d = len(xrow)
+                out = []
+                for p in range(d // 2):
+                    inv = 10000.0 ** (-2.0 * p / d)
+                    th = pos * inv
+                    c, s = math.cos(th), math.sin(th)
+                    x0, x1 = xrow[2 * p], xrow[2 * p + 1]
+                    out += [x0 * c - x1 * s, x0 * s + x1 * c]
+                return out
+            r1 = rope_row([1.0, 0.0, 0.0, 1.0], 1)
+            for idx, key in enumerate(["ROPE_10", "ROPE_11", "ROPE_12", "ROPE_13"]):
+                checks[key.lower()] = abs(fval(key) - r1[idx]) < 1e-5
+            checks["rope_00"] = abs(fval("ROPE_00") - 1.0) < 1e-6 and abs(fval("ROPE_03") - 1.0) < 1e-6
+            # rope(x, period=2): row 2 -> pos 0 -> identity
+            checks["ropeb_20"] = abs(fval("ROPEB_20") - 1.0) < 1e-6 and abs(fval("ROPEB_23") - 1.0) < 1e-6
+            # Engram independent reference (same splitmix64 hash as runtime)
+            M64 = (1 << 64) - 1
+
+            def splitmix64(x):
+                x = (x + 0x9E3779B97F4A7C15) & M64
+                x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
+                x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
+                return x ^ (x >> 31)
+
+            def fbits(v):
+                return struct.unpack("<I", struct.pack("<f", v))[0]
+
+            ids_t = [3.0, 1.0, 4.0]
+
+            def erow(t, h, rows=8):
+                x = (0xCBF29CE484222325 ^ (((h + 1) * 0x9E3779B97F4A7C15) & M64)) & M64
+                for d in range(h + 1):
+                    pos = t - d
+                    bits = fbits(ids_t[pos]) if pos >= 0 else 0x7FC00000
+                    x = splitmix64(x ^ ((bits + 0x9E3779B97F4A7C15 + (d << 32)) & M64))
+                return x % rows
+
+            table = [[i * 0.25 + j * 0.125 + 0.5 for j in range(4)] for i in range(8)]
+
+            def engram_ref(t, j, gate_j=0.0):
+                rows = [erow(t, h) for h in range(4)]
+                emb = sum(table[r][j] for r in rows) / 4.0
+                g = 1.0 / (1.0 + math.exp(-gate_j))
+                return g * emb
+
+            checks["engram_00"] = abs(fval("ENGRAM_00") - engram_ref(0, 0)) < 1e-5
+            checks["engram_01"] = abs(fval("ENGRAM_01") - engram_ref(0, 1)) < 1e-5
+            checks["engram_10"] = abs(fval("ENGRAM_10") - engram_ref(1, 0)) < 1e-5
+            checks["engram_11"] = abs(fval("ENGRAM_11") - engram_ref(1, 1)) < 1e-5
+            checks["engram_det"] = abs(fval("ENGRAM_DET")) < 1e-9
+            checks["engram_zero"] = abs(fval("ENGRAM_ZERO_MAX")) < 1e-9
+            checks["engram_gated"] = abs(fval("ENGRAM_GATED_00") - engram_ref(0, 0, 2.0)) < 1e-5
+            # INT8 checks (honest drift bounds on random 2x4 @ 4x4)
+            checks["q8_drift_f32"] = fval("Q8_MAXDIFF_F32") < 0.05
+            checks["q8_drift_deq"] = fval("Q8_MAXDIFF_DEQ") < 0.05
+            checks["q8_det"] = abs(fval("Q8_DET")) < 1e-9
+            checks["q8_wmax"] = abs(fval("Q8_W_STDERR")) < 1e-7
+            # watchdog helpers
+            checks["max_abs"] = abs(fval("MAX_ABS") - 2.5) < 1e-9
+            checks["finite_true"] = kv.get("FINITE_TRUE") == "true" and kv.get("ISFINITE_TRUE") == "true"
+            all_ok = all(checks.values())
+            v2_ok = v2_ok and all_ok
+            results["v2"] = {"passed": all_ok, "checks": checks,
+                             "q8_maxdiff_f32": fval("Q8_MAXDIFF_F32"),
+                             "q8_maxdiff_deq": fval("Q8_MAXDIFF_DEQ")}
+            if not all_ok:
+                failures.append("v0.2 ops runtime checks")
+            bad = [k for k, v in checks.items() if not v]
+            print(f"{'PASS' if all_ok else 'FAIL'}  test_ops_v2.krn: {sum(checks.values())}/{len(checks)} checks" + (f" (failed: {bad})" if bad else ""))
+
+        # --print-mem-plan + arena_peak validation on examples/kerna_arch_v2.krn
+        mp = run([KERNAC, "check", str(ROOT / "examples" / "kerna_arch_v2.krn"), "--print-mem-plan"], env=base_env)
+        mp_ok = mp.returncode == 0 and "peak arena usage (static sim)" in mp.stdout and "estimated total peak RSS" in mp.stdout
+        m_peak = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp.stdout)
+        predicted_peak = int(m_peak.group(1).replace(",", "")) if m_peak else -1
+        v2_bin = td / "kerna_arch_v2"
+        pb = run([KERNAC, "build", str(ROOT / "examples" / "kerna_arch_v2.krn"), "-o", str(v2_bin)], env=base_env)
+        arch_ok = False
+        arch_kv = {}
+        if pb.returncode == 0:
+            pr = run([str(v2_bin)], env=base_env)
+            for ln in pr.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    arch_kv[k.strip()] = v.strip()
+            actual_peak = int(float(arch_kv.get("ARENA_PEAK_BYTES", "-1")))
+            arch_ok = (pr.returncode == 0 and arch_kv.get("WATCHDOG_OK") == "true"
+                       and float(arch_kv.get("EVAL_ACC", "0")) > 0.5
+                       and actual_peak == predicted_peak and predicted_peak > 0)
+            results["arch_v2"] = {"passed": arch_ok, "eval_ce": float(arch_kv.get("EVAL_CE", "nan")),
+                                  "eval_acc": float(arch_kv.get("EVAL_ACC", "0")),
+                                  "arena_peak_actual": actual_peak, "arena_peak_predicted": predicted_peak,
+                                  "watchdog_ok": arch_kv.get("WATCHDOG_OK")}
+            print(f"{'PASS' if arch_ok else 'FAIL'}  arches/kerna_arch_v2.krn: eval_acc={arch_kv.get('EVAL_ACC')} "
+                  f"watchdog_ok={arch_kv.get('WATCHDOG_OK')} arena_peak actual={actual_peak} vs static plan={predicted_peak}")
+        else:
+            print("FAIL  build examples/kerna_arch_v2.krn")
+            print(pb.stderr)
+        results["memplan"] = {"passed": mp_ok and arch_ok, "predicted_arena_peak": predicted_peak}
+        if not mp_ok:
+            failures.append("print-mem-plan")
+        if not arch_ok:
+            failures.append("arch_v2 example / memplan validation")
+        print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
+
+        # 5) PyTorch parity
+        print("\n== [5/5] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -164,6 +312,19 @@ def main():
                 print(r.stderr)
                 failures.append("parity")
             results["parity"] = {"ran": True, "passed": parity_ok, "python": py}
+            # v0.2 primitives parity (swiglu / rope / engram / int8 PTQ)
+            cmd2 = [py, str(ROOT / "tests" / "test_v2_parity.py"), "--kernac", KERNAC,
+                    "--threads", str(args.threads)]
+            if args.cc:
+                cmd2 += ["--cc", args.cc]
+            r2 = run(cmd2, env=base_env)
+            v2p_ok = (r2.returncode == 0 and "V2_PARITY_PASS" in r2.stdout)
+            print("v0.2 primitives parity:", "V2_PARITY_PASS" if v2p_ok else "V2_PARITY_FAIL")
+            if not v2p_ok:
+                print(r2.stdout[-1500:])
+                print(r2.stderr[-1500:])
+                failures.append("v0.2 parity")
+            results["v2_parity"] = {"ran": True, "passed": v2p_ok, "python": py}
             break
         if parity_skipped:
             print("SKIP: torch not available (set TORCH_PYTHON to a Python with torch)")

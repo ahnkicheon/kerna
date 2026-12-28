@@ -1,0 +1,44 @@
+// v0.2 finite-difference gradient verification for the new primitives:
+// swiglu (x, w_gate, w_up), rope(x) / rope(x, period), engram_lookup(ids, table, gate).
+// Run: kernac verify-grad tests/grad_ops_v2.krn -o build/grad_ops_v2_verify
+
+@grad(x, wg, wu)
+fn loss_swiglu(x: Tensor<f32, [3, 4]>, wg: Tensor<f32, [4, 5]>, wu: Tensor<f32, [4, 5]>, target: Tensor<f32, [3, 5]>) -> Tensor<f32, [1]> {
+    let h = swiglu(x, wg, wu);
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(x, wg)
+fn loss_swiglu_chain(x: Tensor<f32, [3, 4]>, wg: Tensor<f32, [4, 5]>, wu: Tensor<f32, [4, 5]>, target: Tensor<f32, [3, 5]>) -> Tensor<f32, [1]> {
+    let h = swiglu(x, wg, wu);
+    let r = rmsnorm(h);
+    let loss = mse_loss(r, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_rope(x: Tensor<f32, [5, 6]>, target: Tensor<f32, [5, 6]>) -> Tensor<f32, [1]> {
+    let y = rope(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_rope_batched(x: Tensor<f32, [12, 6]>, target: Tensor<f32, [12, 6]>) -> Tensor<f32, [1]> {
+    let y = rope(x, 4);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(table, gate)
+fn loss_engram(ids: Tensor<f32, [5]>, table: Tensor<f32, [16, 8]>, gate: Tensor<f32, [8]>, target: Tensor<f32, [5, 8]>) -> Tensor<f32, [1]> {
+    let e = engram_lookup(ids, table, gate);
+    let loss = mse_loss(e, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v0.2 gradient ops test binary");
+    return 0;
+}
