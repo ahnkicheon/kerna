@@ -1,0 +1,78 @@
+{
+  "run_id": "V5_gdn_s202",
+  "arm": "V5_gdn",
+  "config": {
+    "arch": "kerna_arch_v5_gdn",
+    "gdn_blocks": 3,
+    "attn_blocks": 1,
+    "D": 64,
+    "H": 4,
+    "dh": 16,
+    "swiglu_hidden": 128,
+    "layerscale": 0.1,
+    "engram_rows": 1024,
+    "lr": 0.006,
+    "q8": false,
+    "task": "mix_induction"
+  },
+  "seed": 202,
+  "steps": 1200,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "b74410c4123ce8d7a1a07fc2af845b676c640ec849221376c9ff8522d12266da",
+  "task": {
+    "name": "mix_induction",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T14:52:28.467385+00:00",
+  "build_wall_s": 3.453925933999926,
+  "run_wall_s": 0.5573133669995514,
+  "peak_rss_mb": 20.78515625,
+  "returncode": 0,
+  "params_active": 167952,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 8577024,
+  "infer_macs_per_seq": 2859008,
+  "kv_bytes": {
+    "T16": {
+      "T": 16,
+      "gdn_3layers_bytes": 12288,
+      "attn_1layer_bytes": 8192,
+      "hybrid_total_bytes": 20480,
+      "full4_attn_bytes": 32768,
+      "saved_vs_full4_pct": 37.5
+    },
+    "T512": {
+      "T": 512,
+      "gdn_3layers_bytes": 12288,
+      "attn_1layer_bytes": 262144,
+      "hybrid_total_bytes": 274432,
+      "full4_attn_bytes": 1048576,
+      "saved_vs_full4_pct": 73.83
+    }
+  }
+}

@@ -1,0 +1,47 @@
+// v0.6.0 finite-difference gradient verification for the v0.6.0 cached RoPE
+// tables (forward + backward rotation) and AVX-512 fast-exp softmax, alone
+// and inside a full single-head attention block (rope -> qk^T -> scale ->
+// softmax -> pv) with D=16 / T=16 so every AVX-512 path is exercised.
+// Run: kernac verify-grad tests/grad_ops_v6.krn -o build/grad_ops_v6_verify
+
+@grad(x)
+fn loss_rope_avx(x: Tensor<f32, [8, 32]>, target: Tensor<f32, [8, 32]>) -> Tensor<f32, [1]> {
+    let y = rope(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_rope_avx_period(x: Tensor<f32, [12, 32]>, target: Tensor<f32, [12, 32]>) -> Tensor<f32, [1]> {
+    let y = rope(x, 5);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_softmax_avx(x: Tensor<f32, [8, 32]>, target: Tensor<f32, [8, 32]>) -> Tensor<f32, [1]> {
+    let y = softmax(x);
+    let loss = mse_loss(scale(y, 4.0), target);
+    return loss;
+}
+
+@grad(x, wq, wk, wv, wo)
+fn loss_attn_v6(x: Tensor<f32, [16, 16]>, wq: Tensor<f32, [16, 16]>, wk: Tensor<f32, [16, 16]>,
+                wv: Tensor<f32, [16, 16]>, wo: Tensor<f32, [16, 16]>,
+                target: Tensor<f32, [16, 16]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.25);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v0.6 gradient ops test binary");
+    return 0;
+}

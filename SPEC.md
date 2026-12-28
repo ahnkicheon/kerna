@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.5.0)
+# Kerna Language Specification (v0.6.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.5.0, created with AI assistance. This document describes
+> Status: experimental v0.6.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -41,6 +41,19 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > sites, a **spin-then-sleep work-sharing pool** and spin-then-sleep GEMM B-pack
 > barrier (`KERNA_POOL_SPIN`), a 64-wide + raw-fast-path AVX-512 INT8 activation
 > quantizer, and row-parallel `rope` / `softmax` / tiled `transpose` / `scale`.
+>
+> v0.6.0 adds Phase 6 runtime improvements (no new source-level builtins):
+> **AVX-512 vectorized `gdn_scan` backward for `dh = 16`** (the reverse sweep
+> keeps the 16 adjoint rows `dS` in zmm registers across T, mirrors the forward
+> recompute in zmm, scalar fallback for other `dh` / `KERNA_SIMD=scalar`), a
+> **precomputed RoPE cos/sin cache keyed by `(period, D)`** (forward and
+> backward tables, zero `sin/cos` calls in the hot loop, AVX-512 16-wide
+> rotation when `D % 16 == 0`, scalar fallback uses the same tables), and an
+> **AVX-512 Cody-Waite + degree-6 polynomial fast `expf` inside `softmax`**
+> (for rows with `D >= 16` and SIMD enabled; max relative error `1.18e-7` over
+> 4M points in `[-88, 88]`, inputs `< -88` flushed to 0, double-precision row
+> sum, scalar `expf` fallback). `tests/test_v6_ops.krn` / `tests/grad_ops_v6.krn`
+> cover parity (`<= 1e-4` vs scalar) and finite-difference gradients.
 
 ## 1. Source model
 
@@ -188,7 +201,7 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 
 | Signature (informal) | Result | Notes |
 |---|---|---|
-| `gdn_scan(q, k, v, wb, wa)` | `[T, H*D]` | fused Gated DeltaNet delta-rule linear-attention scan. `q, k, v:[T, H*D]` (identical rank-2 shapes; per head `dh = D/H`, `1 <= H`, `dh <= 64`), `wb, wa:[T, H]` gate **logits** (beta = sigmoid(wb) write gate, alpha = sigmoid(wa) decay gate). Per head over t = 0..T-1: `q_hat = q/max(‖q‖,1e-12)/sqrt(dh)`, `k_hat = k/max(‖k‖,1e-12)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀ k_hat_t`, `S_t = P_t + β_t k_hat_t err_tᵀ`, `o_t = S_tᵀ q_hat_t`, then a per-head RMSNorm (`eps = 1e-6`, no gain) written to the output. The delta-rule state `S` is `H·dh·dh` f32 (constant in T): 4,096 B per layer for H=4, dh=16, versus `2·T·D·4` B for full attention K/V at the same width. Forward uses an AVX-512 fast path when `dh == 16` and `KERNA_SIMD` is not scalar (the 16 state rows stay in zmm registers for the whole T loop); other `dh` use the exact scalar reference. Differentiable for all five inputs; `@grad` emits a fused reverse sweep (`kerna_grad_gdn_scan`, scalar, recomputes and stores `S_t, o_t, err_t, r_t` into a reusable heap scratch) |
+| `gdn_scan(q, k, v, wb, wa)` | `[T, H*D]` | fused Gated DeltaNet delta-rule linear-attention scan. `q, k, v:[T, H*D]` (identical rank-2 shapes; per head `dh = D/H`, `1 <= H`, `dh <= 64`), `wb, wa:[T, H]` gate **logits** (beta = sigmoid(wb) write gate, alpha = sigmoid(wa) decay gate). Per head over t = 0..T-1: `q_hat = q/max(‖q‖,1e-12)/sqrt(dh)`, `k_hat = k/max(‖k‖,1e-12)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀ k_hat_t`, `S_t = P_t + β_t k_hat_t err_tᵀ`, `o_t = S_tᵀ q_hat_t`, then a per-head RMSNorm (`eps = 1e-6`, no gain) written to the output. The delta-rule state `S` is `H·dh·dh` f32 (constant in T): 4,096 B per layer for H=4, dh=16, versus `2·T·D·4` B for full attention K/V at the same width. Forward uses an AVX-512 fast path when `dh == 16` and `KERNA_SIMD` is not scalar (the 16 state rows stay in zmm registers for the whole T loop); other `dh` use the exact scalar reference. Differentiable for all five inputs; `@grad` emits a fused reverse sweep (`kerna_grad_gdn_scan`, recomputes and stores `S_t, o_t, err_t, r_t` into a reusable heap scratch). **v0.6.0:** when `dh == 16` and SIMD is enabled the backward also has an AVX-512 fast path (forward recompute in zmm; the reverse sweep keeps the 16 adjoint rows `dS` in zmm across T); other `dh` and `KERNA_SIMD=scalar` use the exact scalar sweep |
 | `gram_cos_loss(student_h, teacher_h)` | `[1]` | PRH cosine-Gram geometric alignment loss (the relational term of `geo_align_loss` in arch-lab `distill_prh.py`). `student_h:[N, Ds]`, `teacher_h:[N, Dt]` — **widths may differ**; only the row count N must match. Each input is column-centered (mean over the N rows subtracted per dim), rows are L2-normalized (`max(‖x‖,1e-12)`), and the loss is `L = mean_{i,j} (Gs_ij − Gt_ij)²` over the two N×N cosine-Gram matrices (includes the diagonal, where both are 1). Differentiable for both inputs (static backward `kerna_grad_gram_cos`) |
 
 Runtime environment knobs (v0.3.0/v0.4.0):
@@ -395,6 +408,14 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   job round trip cost ~22 µs on the authoring host; v0.5.0 ~0.8 µs).
   `rope`, `softmax`, `transpose` (32×32 tiled) and `scale` are row-parallel
   above 16,384 elements; `gdn_scan` / its backward parallelize over heads.
+  **v0.6.0:** `rope` reads a precomputed `(period, D)` cos/sin table (forward
+  and backward layouts, 4×`period×D×4` B cached until the key changes) and
+  rotates 8 pairs per zmm with 2 `vpermps` + 1 FMA when `D % 16 == 0`;
+  `softmax` uses `kerna_exp512` (Cody-Waite ln2 hi/lo split + degree-6
+  polynomial + `vscalefps`, max rel error 1.18e-7, `< -88` flushed to 0) for
+  rows with `D >= 16` and SIMD enabled (double-precision sum, scalar tail for
+  `D % 16 != 0`); both fall back to the exact scalar paths under
+  `KERNA_SIMD=scalar`.
   `int8_quantize_rows_vnni` packs 64 activations per two 32-byte stores and has
   a dedicated raw-INT8 integer path (`cvttps + 128` only, no amax/round). Operations parallelize only when estimated work
   `rows*cols*inner >= KERNA_PAR_MIN_WORK` (default 2,000,000 MACs for matmul; small
@@ -414,7 +435,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.5.0
+## 8. Limits of v0.6.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -432,12 +453,19 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - `int8_quant_eval` covers matrix multiplications only (not SwiGLU); no int8
   KV cache; KL divergence is not computed by the runtime.
 - `gdn_scan` is a single-sequence rank-2 builtin (`[T, D]`, batch packed along
-  rows is treated as one long sequence) with a scalar reverse-mode kernel (the
-  `dh == 16` AVX-512 fast path is forward-only), no short convolution, no
-  chunked parallel form, and a per-head RMSNorm without gain. `gram_cos_loss`
-  covers only the cosine-Gram relational term (no Procrustes residual term) and
-  is single-threaded; `rope`/`softmax` use scalar `expf`/double `sin/cos` per
-  row (parallel across rows, not vectorized).
+  rows is treated as one long sequence) with AVX-512 fast paths for `dh == 16`
+  (v0.6.0 adds the vectorized reverse sweep; other `dh` and `KERNA_SIMD=scalar`
+  stay scalar), no short convolution, no chunked parallel form, and a per-head
+  RMSNorm without gain. `gram_cos_loss` covers only the cosine-Gram relational
+  term (no Procrustes residual term) and is single-threaded. `rope` has a
+  single-entry `(period, D)` cos/sin cache (rebuilt when T/period or D changes;
+  no multi-shape cache); `softmax`'s fast `expf` is an approximation (max
+  relative error 1.18e-7, not correctly rounded), is used only for rows with
+  `D >= 16` and SIMD enabled, and clamps `x > 88` / flushes `x < -88`.
+  The 5-seed `V5_gdn` vs `V4_loop4_LS` ablation on `mix_induction` (v0.6.0) is a
+  TIE and is not iso-param/iso-compute (V5 18.3× params, 4.75× MACs, 3.17×
+  slower per step); `gdn_scan` step is still 1.18× slower than full RoPE
+  attention at T=64 (0.57–0.95× for T>=128).
 - No general KV-cache / GQA / sliding-window attention builtin; `gdn_scan` is
   the only state-compressing primitive (its state is reported analytically by
   `--print-mem-plan`, not allocated by a cache object).

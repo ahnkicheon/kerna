@@ -1,0 +1,225 @@
+{
+  "date_utc": "2026-12-28T14:52:54Z",
+  "task": "mix_induction",
+  "task_description": "x[0..7]=random tokens, x[8..15]=x[0..7]; targets: t<8 -> x[t+1] (lookahead copy), t>=8 -> x[t-7] (induction successor after the previous occurrence of the current token)",
+  "steps": 1200,
+  "seeds": [
+    101,
+    202,
+    303,
+    404,
+    505
+  ],
+  "threads": 4,
+  "cc": "zig",
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "git_commit": "7524c04a81a2ba23db34ec8dca285ade5145ff7e",
+  "git_dirty": true,
+  "arms": {
+    "V5_gdn": {
+      "n_seeds": 5,
+      "seeds": [
+        101,
+        202,
+        303,
+        404,
+        505
+      ],
+      "all_valid": true,
+      "per_seed_eval_ce": [
+        0.377777964,
+        0.000587832241,
+        0.289780289,
+        0.201819465,
+        0.000575533952
+      ],
+      "per_seed_eval_acc": [
+        0.9296875,
+        1.0,
+        0.953125,
+        0.921875,
+        1.0
+      ],
+      "per_seed_ms_per_step": [
+        0.3714216525,
+        0.388053926667,
+        0.373577445,
+        0.373822535833,
+        0.375712510833
+      ],
+      "eval_ce_mean": 0.1741082168386,
+      "eval_ce_std": 0.17018535730364975,
+      "eval_acc_mean": 0.9609375,
+      "eval_acc_std": 0.03746743377588062,
+      "init_ce_mean": 2.251352644,
+      "train_ce_mean": 0.48670969920000007,
+      "ms_per_step_mean": 0.3765176141666,
+      "infer_us_mean": 409.990006,
+      "arena_peak_bytes_mean": 2070912.0,
+      "max_weight_abs_mean": 1.217849682,
+      "params_active": 167952,
+      "params_inactive_table": 16384,
+      "table_bytes": 65536,
+      "train_macs_per_step": 8577024,
+      "infer_macs_per_seq": 2859008,
+      "run_wall_s_mean": 0.5436182816001747,
+      "kv_bytes": {
+        "T16": {
+          "T": 16,
+          "gdn_3layers_bytes": 12288,
+          "attn_1layer_bytes": 8192,
+          "hybrid_total_bytes": 20480,
+          "full4_attn_bytes": 32768,
+          "saved_vs_full4_pct": 37.5
+        },
+        "T512": {
+          "T": 512,
+          "gdn_3layers_bytes": 12288,
+          "attn_1layer_bytes": 262144,
+          "hybrid_total_bytes": 274432,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 73.83
+        }
+      },
+      "config": {
+        "arch": "kerna_arch_v5_gdn",
+        "gdn_blocks": 3,
+        "attn_blocks": 1,
+        "D": 64,
+        "H": 4,
+        "dh": 16,
+        "swiglu_hidden": 128,
+        "layerscale": 0.1,
+        "engram_rows": 1024,
+        "lr": 0.006,
+        "q8": false,
+        "task": "mix_induction"
+      },
+      "run_paths": [
+        "harness/runs/V5_gdn_s101",
+        "harness/runs/V5_gdn_s202",
+        "harness/runs/V5_gdn_s303",
+        "harness/runs/V5_gdn_s404",
+        "harness/runs/V5_gdn_s505"
+      ]
+    },
+    "V4_loop4_LS": {
+      "n_seeds": 5,
+      "seeds": [
+        101,
+        202,
+        303,
+        404,
+        505
+      ],
+      "all_valid": true,
+      "per_seed_eval_ce": [
+        0.223133087,
+        0.119925961,
+        0.00110976934,
+        0.00255391747,
+        0.24529247
+      ],
+      "per_seed_eval_acc": [
+        0.9296875,
+        0.9609375,
+        1.0,
+        1.0,
+        0.9453125
+      ],
+      "per_seed_ms_per_step": [
+        0.118722500833,
+        0.118820635,
+        0.118123050833,
+        0.118167300833,
+        0.119158593333
+      ],
+      "eval_ce_mean": 0.11840304096200001,
+      "eval_ce_std": 0.11645853340546831,
+      "eval_acc_mean": 0.9671875,
+      "eval_acc_std": 0.031926276158910236,
+      "init_ce_mean": 2.1898726920000002,
+      "train_ce_mean": 0.402898407,
+      "ms_per_step_mean": 0.11859841616639999,
+      "infer_us_mean": 61.701378,
+      "arena_peak_bytes_mean": 523392.0,
+      "max_weight_abs_mean": 1.394945288,
+      "params_active": 9200,
+      "params_inactive_table": 16384,
+      "table_bytes": 65536,
+      "train_macs_per_step": 1806336,
+      "infer_macs_per_seq": 602112,
+      "run_wall_s_mean": 0.1578909047999332,
+      "config": {
+        "k": 4,
+        "shared": true,
+        "eng": true,
+        "mlp": "swiglu",
+        "q8": false,
+        "swiglu_hidden": 42,
+        "layerscale": 0.1,
+        "engram_rows": 1024,
+        "lr": 0.006,
+        "task": "mix_induction",
+        "title": "V4 champion core rerun under v0.6.0: Engram + SwiGLU(42) + looped k=4 + LayerScale(0.1)"
+      },
+      "run_paths": [
+        "harness/runs/V4_loop4_LS_v060_s101",
+        "harness/runs/V4_loop4_LS_v060_s202",
+        "harness/runs/V4_loop4_LS_v060_s303",
+        "harness/runs/V4_loop4_LS_v060_s404",
+        "harness/runs/V4_loop4_LS_v060_s505"
+      ],
+      "kv_bytes": {
+        "note": "v4_loop4_LS is full RoPE attention (no linear-attention state); one attention layer K/V cache = 2*T*D*4: T=16 -> 8,192 B (D=32), T=512 -> 262,144 B (D=32). It is looped k=4.",
+        "T16_1layer_attn_bytes": 4096,
+        "T512_1layer_attn_bytes": 131072,
+        "T16_4_iter_attn_bytes": 16384,
+        "T512_4_iter_attn_bytes": 524288,
+        "gdn_state_per_layer_bytes": 0
+      }
+    }
+  },
+  "paired": {
+    "V5_gdn_minus_V4_loop4_LS_ce": {
+      "mean": 0.0557051758766,
+      "std": 0.22669643799735595,
+      "sigma": 0.24572585422471308,
+      "per_seed": [
+        0.15464487700000001,
+        -0.119338128759,
+        0.28867051966,
+        0.19926554753,
+        -0.24471693604800002
+      ],
+      "n": 5,
+      "arm_ce_mean": 0.1741082168386,
+      "base_ce_mean": 0.11840304096200001,
+      "arm_acc_mean": 0.9609375,
+      "base_acc_mean": 0.9671875,
+      "acc_delta_pp": -0.6249999999999978
+    },
+    "V5_gdn_minus_V4_loop4_LS_ms_per_step": {
+      "mean": 0.25791919800019997,
+      "std": 0.006486955689469009,
+      "sigma": 39.7596669912373,
+      "per_seed": [
+        0.25269915166699997,
+        0.269233291667,
+        0.255454394167,
+        0.255655235,
+        0.2565539175
+      ],
+      "n": 5,
+      "arm_ms_mean": 0.3765176141666,
+      "base_ms_mean": 0.11859841616639999,
+      "ratio_arm_over_base": 3.174727170372372
+    }
+  },
+  "verdict": "TIE",
+  "reason": "V5_gdn (3 GDN + 1 RoPE attention, D=64, Engram+SwiGLU+LayerScale) vs V4_loop4_LS (looped k=4, D=32) on mix_induction, 5 paired seeds, 1200 steps: CE 0.1184 -> 0.1741 (delta +0.0557 nats, +0.25 paired sigma), acc 96.7% -> 96.1% (-0.6pp); ms/step 0.119 vs 0.377 (3.17x). V5_gdn is NOT iso-param/iso-compute: 167,952 vs 9,200 dense params (18.3x) and 8,577,024 vs 1,806,336 train MACs/step (4.75x). Analytic KV at T=16/T=512: V5 hybrid 20,480 B (-37.5% vs 4 full-attn layers) / 274,432 B (-73.8%); V4 one full-attn layer K/V 8,192 B (T=16) / 262,144 B (T=512) (D=32, looped k=4, no linear state). Gate: CE gain <= -0.02 nats & <= -2 sigma or acc gain >= +2pp -> FAIL; verdict TIE."
+}

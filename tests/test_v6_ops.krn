@@ -1,0 +1,128 @@
+// v0.6.0 runtime test: AVX-512 vectorized gdn_scan backward (dh=16), cached
+// RoPE cos/sin tables + AVX-512 rotation, and AVX-512 polynomial/Cody-Waite
+// fast-exp softmax.
+//
+// The test runner builds this file once and runs it twice:
+//   KERNA_SIMD=scalar  (scalar reference paths)  vs  default (AVX-512 paths)
+// and compares every printed numeric value (tolerance 1e-4).
+//
+// Fixtures:
+//   gdn16   : T=16, D=64, H=4 (dh=16 AVX-512 backward), MSE on rmsnorm(out)
+//   softmax : [64,64] normal, [16,37] non-multiple-of-16 tail, [17,23] extreme
+//             logits (scale 100) to exercise the -88 clamp / flush-to-zero guard
+//   rope    : [64,64] with default period=T and explicit period=8
+//   attn    : [64,64] single-head RoPE attention step gradients (rope+softmax bwd)
+
+@grad(q, k, v, wb, wa)
+fn gdn16_loss(q: Tensor<f32, [16, 64]>, k: Tensor<f32, [16, 64]>, v: Tensor<f32, [16, 64]>,
+              wb: Tensor<f32, [16, 4]>, wa: Tensor<f32, [16, 4]>,
+              tgt: Tensor<f32, [16, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let r = rmsnorm(o);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(x, wq, wk, wv, wo)
+fn attn_probe_loss(x: Tensor<f32, [64, 64]>, wq: Tensor<f32, [64, 64]>, wk: Tensor<f32, [64, 64]>,
+                   wv: Tensor<f32, [64, 64]>, wo: Tensor<f32, [64, 64]>,
+                   tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let q = rope(matmul(x, wq));
+    let k = rope(matmul(x, wk));
+    let v = matmul(x, wv);
+    let kt = transpose(k);
+    let sc = scale(matmul(q, kt), 0.125);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    let y = matmul(c, wo);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- gdn_scan dh=16 AVX-512 backward (T=16) ----
+    let q: Tensor<f32, [16, 64]> = rand(301, 0.4);
+    let k: Tensor<f32, [16, 64]> = rand(302, 0.4);
+    let v: Tensor<f32, [16, 64]> = rand(303, 0.4);
+    let wb: Tensor<f32, [16, 4]> = rand(304, 0.3);
+    let wa: Tensor<f32, [16, 4]> = rand(305, 0.3);
+    let tgt: Tensor<f32, [16, 64]> = rand(306, 0.4);
+    let o = gdn_scan(q, k, v, wb, wa);
+    println("GDN_FWD_SUM=", tensor_sum(o));
+    println("GDN_FWD_MAX=", max_abs(o));
+    let g = gdn16_loss_grad(q, k, v, wb, wa, tgt);
+    println("GDN_LOSS=", g.loss);
+    println("GDN_DQ_SUM=", tensor_sum(g.d_q));
+    println("GDN_DK_SUM=", tensor_sum(g.d_k));
+    println("GDN_DV_SUM=", tensor_sum(g.d_v));
+    println("GDN_DWB_SUM=", tensor_sum(g.d_wb));
+    println("GDN_DWA_SUM=", tensor_sum(g.d_wa));
+    println("GDN_DQ_MA=", max_abs(g.d_q));
+    println("GDN_DK_MA=", max_abs(g.d_k));
+    println("GDN_DV_MA=", max_abs(g.d_v));
+    println("GDN_DWB_MA=", max_abs(g.d_wb));
+    println("GDN_DWA_MA=", max_abs(g.d_wa));
+
+    // ---- softmax [64,64] (D=64, full AVX-512 rows) ----
+    let sx: Tensor<f32, [64, 64]> = rand(401, 2.0);
+    let sp = softmax(sx);
+    println("SM64_SUM=", tensor_sum(sp));
+    println("SM64_0=", tensor_at(sp, 0));
+    println("SM64_MID=", tensor_at(sp, 2048));
+    println("SM64_LAST=", tensor_at(sp, 4095));
+    println("SM64_MA=", max_abs(sp));
+
+    // ---- softmax [16,37] (D=37: 2 full blocks + 5-lane scalar tail) ----
+    let sxt: Tensor<f32, [16, 37]> = rand(402, 2.0);
+    let spt = softmax(sxt);
+    println("SM37_SUM=", tensor_sum(spt));
+    println("SM37_0=", tensor_at(spt, 0));
+    println("SM37_36=", tensor_at(spt, 36));
+    println("SM37_LAST=", tensor_at(spt, 591));
+
+    // ---- softmax [17,23] extreme logits (guard: exp underflow/flush) ----
+    let sxe0: Tensor<f32, [17, 23]> = rand(411, 200.0);
+    let sxe = scale(sxe0, 10.0);
+    let spe = softmax(sxe);
+    println("SMEX_FINITE=", tensor_finite(spe));
+    println("SMEX_SUM=", tensor_sum(spe));
+    println("SMEX_MA=", max_abs(spe));
+    println("SMEX_0=", tensor_at(spe, 0));
+    println("SMEX_LAST=", tensor_at(spe, 390));
+
+    // ---- rope [64,64] (default period=T and explicit period=8) ----
+    let rx: Tensor<f32, [64, 64]> = rand(403, 1.0);
+    let rp = rope(rx);
+    println("ROPE64_SUM=", tensor_sum(rp));
+    println("ROPE64_0=", tensor_at(rp, 0));
+    println("ROPE64_1=", tensor_at(rp, 1));
+    println("ROPE64_MID=", tensor_at(rp, 2048));
+    println("ROPE64_LAST=", tensor_at(rp, 4095));
+    let rp2 = rope(rx, 8);
+    println("ROPE8_SUM=", tensor_sum(rp2));
+    println("ROPE8_0=", tensor_at(rp2, 0));
+    println("ROPE8_LAST=", tensor_at(rp2, 4095));
+
+    // ---- full RoPE attention step gradients (rope + softmax backward) ----
+    let ax: Tensor<f32, [64, 64]> = rand(405, 0.3);
+    let wq: Tensor<f32, [64, 64]> = rand(406, 0.15);
+    let wk: Tensor<f32, [64, 64]> = rand(407, 0.15);
+    let wv: Tensor<f32, [64, 64]> = rand(408, 0.15);
+    let wo: Tensor<f32, [64, 64]> = rand(409, 0.15);
+    let at: Tensor<f32, [64, 64]> = rand(410, 0.3);
+    let ag = attn_probe_loss_grad(ax, wq, wk, wv, wo, at);
+    println("ATTN_LOSS=", ag.loss);
+    println("ATTN_DX_SUM=", tensor_sum(ag.d_x));
+    println("ATTN_DWQ_SUM=", tensor_sum(ag.d_wq));
+    println("ATTN_DWK_SUM=", tensor_sum(ag.d_wk));
+    println("ATTN_DWV_SUM=", tensor_sum(ag.d_wv));
+    println("ATTN_DWO_SUM=", tensor_sum(ag.d_wo));
+    println("ATTN_DX_MA=", max_abs(ag.d_x));
+    println("ATTN_DX_0=", tensor_at(ag.d_x, 0));
+    println("ATTN_DX_LAST=", tensor_at(ag.d_x, 4095));
+    return 0;
+}

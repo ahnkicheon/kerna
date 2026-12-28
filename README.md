@@ -19,6 +19,18 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v0.6.0 (Phase 6)** closes the three bottlenecks v0.5.0 flagged: the
+> **`gdn_scan` backward now has an AVX-512 `dh=16` fast path** (adjoint `dS`
+> stays in 16 zmm rows across the reverse T loop, parity `3.8e-06` vs scalar),
+> **`rope` uses a precomputed cos/sin cache + AVX-512 rotation** (21.7–51.8×
+> faster at T=64…512, zero `sin/cos` in the hot loop), **`softmax` uses a
+> guarded AVX-512 Cody-Waite + degree-6 polynomial `expf`** (max relative error
+> `1.18e-7`, 5.1–6.2× faster), and the **5-seed paired ablation** of the
+> Kerna-Arch v5 3:1 GDN hybrid vs `V4_loop4_LS` on `mix_induction` is logged
+> honestly (CE 0.1184 → 0.1741, acc 96.7% → 96.1%, **TIE**; V5 is 18.3× params /
+> 4.75× MACs / 3.17× slower per step). See
+> [v0.6.0 results](#v060--phase-6-avx-512-gdn-backward-cached-rope-fast-exp-softmax--5-seed-v5-gdn-hybrid-ablation-cpu-s0-tiny).
+>
 > **v0.5.0 (Phase 5)** adds **`gdn_scan`** — a fused C11 **Gated DeltaNet**
 > linear-attention scan (per-head L2-normalized q/k, sigmoid write/decay gates,
 > delta-rule state, per-head RMSNorm output; AVX-512 fast path at `dh=16`,
@@ -88,6 +100,7 @@ small/medium CPU training loops.
 | v0.3.0 primitives | ✅ AVX2+FMA f32 GEMM (8×8 register tile, KC=128 blocking, scalar tail) and AVX2 INT8 W8A8 GEMM (`_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`), scalar fallback via `KERNA_SIMD=0|scalar`; `tensor_copy`, `net2net_grow_mlp`, `net2net_grow_swiglu`, `net2net_break_symmetry_mlp/swiglu`, `simd_available`, `simd_enabled`; runtime `KERNA_ENGRAM_HEADS=1..8` |
 | v0.4.0 primitives | ✅ **AVX-512 packed-B f32 GEMM** (MR=8 × NR=32 FMA microkernel, MC=64/NC=128/KC=256 blocking, cooperative B-panel packing + condvar barrier, masked edge kernel, AVX2 8×8 fallback below 65,536 MACs), **AVX-512 VNNI INT8 W8A8** (VNNI packed weights cached once per weight + `−128·Σw` bias correction + AVX-512 activation quantization; AVX2/scalar fallbacks), `int8_gemm_raw(x, w)` (raw pre-quantized INT8 GEMM), `simd_level()` (0 / 2 / 512) |
 | v0.5.0 primitives | ✅ **`gdn_scan(q, k, v, wb, wa)`** fused Gated DeltaNet linear-attention scan (delta-rule state `H×dh×dh` constant in T, per-head L2-normalized q/k + sigmoid gates + per-head RMSNorm; AVX-512 fast path at `dh = D/H = 16`, scalar fallback; static backward + `--verify-grad`), **`gram_cos_loss(student_h, teacher_h)`** (PRH cosine-Gram alignment loss, widths may differ; static backward), `--print-mem-plan` **KV-savings report**, spin-then-sleep pool + GEMM barrier (`KERNA_POOL_SPIN`), 64-wide/raw-fast-path AVX-512 activation quantizer, row-parallel `rope`/`softmax`/`transpose`/`scale` |
+| v0.6.0 runtime improvements | ✅ **AVX-512 vectorized `gdn_scan` backward** (`dh=16`: forward recompute + reverse sweep keep the 16 state / adjoint rows in zmm registers across T; scalar fallback; scalar-vs-AVX parity `3.8e-06`), **precomputed RoPE cos/sin cache** (keyed by `(period, D)`; forward/backward tables; AVX-512 16-wide rotation; zero `sin/cos` in the hot loop) + **AVX-512 polynomial/Cody-Waite fast-exp `softmax`** (max rel err `1.18e-7`, underflow flush guard, scalar fallback); **5-seed paired ablation** `harness/arch_v5.py` (`V5_gdn` vs `V4_loop4_LS` on `mix_induction`, verdict TIE, logged to `harness/ledger.jsonl`) |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -182,6 +195,11 @@ TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v040.py --
 TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gemm_v050.py --threads 4 --trials 9
 TORCH_PYTHON=/path/to/python-with-torch python3 benchmarks/bench_gdn_v050.py --threads 4 --trials 7 --torch-trials 5
 
+# 6f) v0.6.0: AVX-512 GDN backward + cached RoPE + fast-exp softmax, v0.5 vs v0.6 bench, 5-seed ablation
+./kernac verify-grad tests/grad_ops_v6.krn -o build/grad_ops_v6_verify --threads 4
+KERNAC_CC=/path/to/zig python3 benchmarks/bench_gdn_v060.py --threads 4 --trials 7
+python3 harness/arch_v5.py --seeds 101,202,303,404,505 --steps 1200 --threads 4   # V5_gdn vs V4_loop4_LS -> ledger
+
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
 nvcc -O2 -arch=native build/kerna_block.cu -o build/kerna_cuda_selftest
@@ -232,6 +250,25 @@ KV 8,192 B at T=16 -> -50.0%`). `examples/kerna_arch_v4.krn` runtime check PASS
 (eval acc 96.1%, CE 0.129); `examples/kerna_arch_v5_gdn.krn` runtime check PASS
 (eval acc **93.75%**, eval CE **0.260**, `WATCHDOG_BAD=0`, 0.50 ms/step,
 KV saved **37.5%** at T=16 and **73.8%** at T=512 for the 3:1 hybrid).
+
+**v0.6.0 suite summary (`ALL_TESTS_PASSED`):** all 9 sections PASS — general
+runtime, compile-fail **18/18**, finite-difference gradient verification on
+**11 fixtures / 29 `@grad` functions** (new `tests/grad_ops_v6.krn` 4 functions
+max **6.066e-07** for cached-RoPE / fast-exp softmax / full attention;
+`tests/grad_ops_v5.krn` **2.541e-04**; `examples/kerna_arch_v5_gdn.krn`
+**2.013e-05**), `test_ops_v2.krn` **23/23**, `test_v3_ops.krn` **8/8**,
+`test_v4_ops.krn` **5/5**, `test_v5_ops.krn` **5/5** (42 keys max diff
+**3.8e-06**), PyTorch parity PASS for v0.1 MLP (`4.841e-08`), v0.2 primitives
+(`6.0e-08`) and v0.5 primitives (`V5_PARITY_PASS`), **new `test_v6_ops.krn`
+7/7** (43 parity keys scalar vs AVX-512: vectorized `gdn_scan` backward
+(T=16), cached RoPE, fast-exp softmax incl. D=37 tail and extreme-logit flush
+guard, full attention gradients — max abs diff **9.5e-06**), and
+`--print-mem-plan` peaks exact on `kerna_arch_v2` (243,584 B) and
+`kerna_arch_v5_gdn` (**2,070,912 B**). `examples/kerna_arch_v4.krn` runtime
+check PASS (under the v0.6.0 numeric path: eval acc **92.97%**, CE **0.252** —
+the tiny 1200-step trajectory is seed/numeric-sensitive; see the v0.6.0 notes);
+`examples/kerna_arch_v5_gdn.krn` PASS (eval acc **92.97%**, CE **0.378**,
+**0.371 ms/step**, `WATCHDOG_BAD=0`, KV saved 37.5% / 73.8%).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -284,7 +321,7 @@ branch-ok
 All eighteen fail during `kernac check` (exit code 1) **before** invoking a C compiler,
 with exact file:line:col locations.
 
-### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (10 fixtures / 25 @grad functions)
+### 3. Gradient verification (`--verify-grad`, tolerance 1e-3) — PASS (11 fixtures / 29 @grad functions)
 
 | Fixture | `@grad` functions | Max absolute finite-difference error |
 |---|---:|---:|
@@ -292,11 +329,12 @@ with exact file:line:col locations.
 | `tests/grad_ops_v2.krn` (swiglu / rope / engram) | 5 | **7.148e-06** |
 | `examples/mlp_train.krn` (ReLU MLP) | 1 | **7.240e-07** |
 | `examples/transformer_block.krn` (attention + MLP) | 1 | **1.520e-06** |
-| `examples/kerna_arch_v2.krn` (looped core + SwiGLU + RoPE + Engram) | 1 | **5.511e-06** |
-| `examples/rsi_early_exit.krn` (v0.3 shared core ×4 + SwiGLU + RoPE + Engram) | 1 | **6.110e-06** |
-| `examples/rsi_self_grow.krn` (v0.3 Net2Net example: small + wide `@grad`) | 2 | **3.971e-06** |
-| `examples/kerna_arch_v4.krn` (v0.4 champion: loop k=4 + LayerScale + multi-exit aux CE) | 1 | **6.020e-06** |
+| `examples/kerna_arch_v2.krn` (looped core + SwiGLU + RoPE + Engram) | 1 | **5.131e-06** |
+| `examples/rsi_early_exit.krn` (v0.3 shared core ×4 + SwiGLU + RoPE + Engram) | 1 | **4.130e-06** |
+| `examples/rsi_self_grow.krn` (v0.3 Net2Net example: small + wide `@grad`) | 2 | **5.432e-06** |
+| `examples/kerna_arch_v4.krn` (v0.4 champion: loop k=4 + LayerScale + multi-exit aux CE) | 1 | **4.896e-06** |
 | `tests/grad_ops_v5.krn` (v0.5: `gdn_scan` ×3 incl. AVX-512 dh=16 + `gram_cos_loss` + chained gdn→gram) | 5 | **2.541e-04** |
+| `tests/grad_ops_v6.krn` (v0.6: cached RoPE fwd/bwd, AVX-512 fast-exp softmax, full attention block) | 4 | **6.066e-07** |
 | `examples/kerna_arch_v5_gdn.krn` (v0.5 3:1 GDN:attention hybrid, 47 params, 1120 samples) | 1 | **2.013e-05** |
 | `benchmarks/mlp_b64.krn` | 1 | 4.032e-07 |
 | `benchmarks/block_b32_d256.krn` | 1 | 1.216e-06 |
@@ -409,7 +447,7 @@ self-loss and gradients.
 | `gram_cos_loss(s, s)` self-loss | **0** exactly |
 | `tests/test_v5_parity.py` vs PyTorch `2.16.0+cpu` (42 metrics) | gdn_scan fwd **3.6e-07**, grads (dq/dk/dv/dwb/dwa) **5.2e-08**, gram fwd **1.5e-08**, grads **5.9e-08** — `V5_PARITY_PASS` |
 | `--print-mem-plan` KV-savings report on `examples/kerna_arch_v5_gdn.krn` | `gdn_scan [T=16, D=64, H=4, dh=16]: state 4,096 B (constant in T) vs full RoPE attention KV 8,192 B at T=16 -> -50.0%`; 6 call sites, 1 unique shape |
-| `examples/kerna_arch_v5_gdn.krn` runtime (1200 steps, 4 threads) | eval acc **93.75%**, CE **0.2599** (bpb 0.375), train loss 0.243, `WATCHDOG_BAD=0`, **0.50 ms/step** (0.60 s total), 422 µs/seq inference |
+| `examples/kerna_arch_v5_gdn.krn` runtime (1200 steps, 4 threads) | eval acc **92.97%**, CE **0.3778** (v0.6.0 numeric path; v0.5.0 run was 93.75% / 0.2599), `WATCHDOG_BAD=0`, **0.371 ms/step** (0.45 s total, was 0.50 ms/step in v0.5.0), 409 µs/seq inference |
 | `arena_peak()` vs static plan on `kerna_arch_v5_gdn.krn` | **2,070,912 B == 2,070,912 B** (exact) |
 | KV savings printed by the example (3:1 hybrid, 3 GDN + 1 attn, D=64) | **37.5%** at T=16, **73.8%** at T=512 |
 
@@ -986,6 +1024,124 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 
 ---
 
+## v0.6.0 — Phase 6: AVX-512 GDN backward, cached RoPE, fast-exp softmax & 5-seed v5 GDN hybrid ablation (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI, zig
+0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
+[`benchmarks/gdn_results_v060.json`](benchmarks/gdn_results_v060.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v0_6_0_gdn_microbench`),
+[`harness/arch_v5_results.json`](harness/arch_v5_results.json).
+
+### Runtime changes (v0.6.0)
+
+| Change | What it does | Verified |
+|---|---|---|
+| **AVX-512 vectorized `gdn_scan` backward (`dh = 16`)** | mirrors the v0.5.0 forward fast path: the forward recompute keeps the 16 state rows `S[i]` in zmm registers (same math as `kerna_gdn_head16_avx512`) and stores `S_t, o_t, err_t, r_t`; the reverse sweep keeps the adjoint `dS` (16 zmm rows) in registers across the whole reverse T loop and computes `dqhat = S_t · do`, `dS`, `derr`, `dbeta`, `dkhat`, `dP`, `dalpha`, next `carry = α·dP`, the q/k L2 chain rule and the sigmoid gate logits entirely in 16-wide vectors. Other `dh` and `KERNA_SIMD=scalar` use the unchanged scalar kernel | `test_v5_ops.krn` scalar vs AVX diff **3.8e-06** (same as v0.5.0's forward-only diff); `test_v6_ops.krn` T=16 `dh=16` gradients scalar vs AVX max diff **9.5e-06**; `--verify-grad` `loss_gdn_avx16` **8.83e-05**, `loss_gdn_to_gram` **2.54e-04**, `arch_v5_gdn` **2.01e-05** — all PASS |
+| **Precomputed RoPE cos/sin cache + AVX-512 rotation** | single-entry cache keyed by `(period, D)` (period defaults to T, so the key captures `(T, D, period)`): four f32 tables per position — forward `fc=[c,s]`, `fs=[−s,c]` and backward `bc=[c,−s]`, `bs=[s,c]` — built once with double-precision `cos/sin` (4×`period×D×4` B: 16 KB at T=16,D=64, 512 KB at T=512,D=64), freed in `kerna_ctx_free`. Forward/backward workers do **zero `sin/cos` calls**; when `D % 16 == 0` and SIMD is enabled each zmm does 8 pairs with 2 `vpermps` + 1 FMA from the tables. Scalar fallback uses the same cached tables with float math (vs v0.5.0 double per-call trig: values agree to ~1e-6, rope test tolerance 1e-5/1e-6 PASS) | `test_v6_ops.krn` rope scalar vs AVX max diff **3.8e-06** on [64,64] sum; `grad_ops_v6` finite differences `loss_rope_avx` **3.51e-07**, `loss_rope_avx_period` **1.86e-07**; `test_ops_v2` rope reference 23/23 PASS; PyTorch v0.2 parity `V2_PARITY_PASS` |
+| **AVX-512 fast-exp `softmax` (Cody-Waite + polynomial)** | when `D >= 16` and SIMD is enabled, each softmax row runs 16-wide: vector max, `kerna_exp512` (range reduction `n = round(x·log2e)` via `vrndscaleps`, `r = x − n·ln2_hi − n·ln2_lo` with ln2 split `0.693145751953125 + 1.42860677e-6`, degree-6 Cephes polynomial `1.9875691500e-4 … 5.0000001201e-1`, scaling by `vscalefps 2^n`; inputs `< −88` are masked to exact 0, `> 88` clamped), double-precision sum (`cvtps2pd` two halves), mask-free tail for `D % 16 != 0` (scalar `expf` tail); `KERNA_SIMD=scalar` or `D < 16` keeps the exact scalar `expf` row | standalone sweep over **4,000,000 points** in [−88, 88]: max relative error **1.18e-7** (max abs **6.18e-8** on [−88, 0], at x=−65.15) — well below the 1e-6 target; `test_v6_ops.krn` 43 parity keys max diff **9.5e-06**, `SM64_SUM=64`, `SM37_SUM=16` (D=37 tail), extreme `scale(rand,10)×200` logits finite with row-sum 17; `grad_ops_v6` `loss_softmax_avx` **6.07e-07**, `loss_attn_v6` **8.88e-08** |
+
+### v0.5.0 runtime vs v0.6.0 runtime — interleaved microbench (T = 64 … 512)
+
+Method: the identical microbenchmark source (`benchmarks/gdn_microbench_v060.krn`)
+is compiled twice with identical flags — **v0.5.0 runtime** = `runtime/kerna.h`
+from git commit `7524c04`, **v0.6.0 runtime** = current header — and the two
+binaries run **interleaved** (round-robin, order rotated per trial) for 7
+trials; headline = min µs/call, medians in the JSON. Host load at the trial
+window `loadavg 1min = 0.27 → 1.09` (per-trial values recorded; the container
+went from quiet to lightly loaded during the window). Shapes D=64, H=4 (dh=16),
+one sequence. Scalar/v0.5/v0.6 `SINK` checksums are identical (`-10653.7441`).
+
+**GDN sublayer (min µs/call):**
+
+| T | scan fwd v0.5 | scan fwd v0.6 | GDN fwd v0.5 | GDN fwd v0.6 | GDN step v0.5 | GDN step v0.6 | **GDN step speedup** | ATTN step v0.5 | ATTN step v0.6 | **ATTN step speedup** | GDN step / ATTN step (v0.6) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 8.41 | 8.37 | 29.28 | 29.08 | 257.92 | **167.23** | **1.54×** | 219.24 | **141.89** | **1.55×** | 1.18× |
+| 128 | 16.80 | 16.71 | 53.74 | 53.65 | 509.64 | **338.73** | **1.50×** | 520.42 | **366.79** | **1.42×** | 0.92× |
+| 256 | 9.05 | 8.89 | 77.65 | 77.35 | 676.92 | **585.46** | **1.16×** | 833.42 | **618.27** | **1.35×** | 0.95× |
+| 512 | 17.54 | 17.40 | 83.49 | 81.95 | 824.07 | **622.80** | **1.32×** | 1582.24 | **1099.84** | **1.44×** | **0.57×** |
+
+**RoPE / softmax / full attention forward (min µs/call):**
+
+| T | rope v0.5 | rope v0.6 | **rope speedup** | softmax v0.5 | softmax v0.6 | **softmax speedup** | ATTN fwd v0.5 | ATTN fwd v0.6 | **ATTN fwd speedup** |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 18.05 | **0.36** | **50.0×** | 6.94 | **1.27** | **5.44×** | 68.37 | **26.86** | **2.55×** |
+| 128 | 36.64 | **0.71** | **51.8×** | 7.28 | **1.43** | **5.08×** | 143.56 | **56.79** | **2.53×** |
+| 256 | 19.37 | **0.77** | **25.2×** | 27.21 | **4.37** | **6.23×** | 147.46 | **87.59** | **1.68×** |
+| 512 | 38.91 | **1.79** | **21.7×** | 103.05 | **16.62** | **6.20×** | 323.12 | **161.88** | **2.00×** |
+
+(`rope` = isolated `rope([T,64])`; `softmax` = isolated `softmax([T,T])` attention
+score matrix; `GDN step` = 5 gate/qkv projections + `gdn_scan` + output
+projection + MSE forward + static reverse-mode backward; `ATTN step` = full
+RoPE attention sublayer train step. The 4-thread pool enters `rope`/`softmax`
+at ≥16,384 elements (T≥256 for rope [T,64], T≥128 for softmax [T,T]), which is
+why the v0.5.0 baseline itself is faster at T=256 than T=128 and why the
+rope/softmax speedups are smaller when both versions are already parallel.)
+
+**Honest notes on the v0.6.0 table:**
+
+- The GDN **forward** is untouched (`1.00–1.02×`), so the entire GDN-step gain
+  comes from the vectorized backward: **1.54× / 1.50× / 1.16× / 1.32×** at
+  64/128/256/512. At T=256/512 the projection and gradient-matmul work dominates
+  the scan fraction, so the speedup shrinks; at T=64 GDN step is still **1.18×
+  slower** than Kerna's own full RoPE attention step (167 vs 142 µs) — the
+  crossover is now T≥128 (0.92× at 128, 0.95× at 256, 0.57× at 512).
+- `rope` at T=64/128 runs single-threaded in both versions (size < 16,384) and
+  gains **~50×** purely from the cache + AVX-512 rotation; at T=256/512 both are
+  4-threaded and the gain is **21.7–25.2×** (still memory-bound: 0.77 / 1.79 µs).
+  `softmax` gains **5.1–6.2×** across all T (fast-exp is ~5 mixed-precision ops
+  per 16 lanes vs scalar libm `expf`). These are why the full ATTN forward is
+  **1.68–2.55×** faster and ATTN step **1.35–1.55×** faster.
+- The absolute GDN/ATTN numbers differ slightly from the v0.5.0 README table
+  (e.g. GDN step T=64 258 vs 260 µs, ATTN step T=64 219 vs 220 µs) because this
+  is a new, quieter measurement window (`loadavg 0.27 → 1.09` vs 2.45); every
+  comparison above is within-window and interleaved.
+- The tiny-task `arch_v4`/`arch_v5` example trajectories shift under the v0.6.0
+  numeric path (float cos/sin tables + fast-exp softmax change per-op results
+  by ~1e-6–1e-7): `examples/kerna_arch_v5_gdn.krn` moves 93.75% → 92.97% acc
+  (CE 0.260 → 0.378) while its step time drops 0.50 → 0.371 ms, and
+  `examples/kerna_arch_v4.krn` moves 96.1% → 93.0% (CE 0.129 → 0.252). The toy
+  1200-step optimization is chaotic (per-seed CE spans 0.0006–0.38); scalar
+  fallback on the same v0.6 binary lands at CE 0.0006 / 100% for `arch_v5_gdn`.
+  This is why the v5-vs-v4 ablation below **reruns both arms under the same
+  v0.6.0 runtime in the same window** instead of comparing across versions.
+
+### 5-seed paired ablation: `V5_gdn` (3:1 GDN hybrid) vs `V4_loop4_LS` on `mix_induction`
+
+`harness/arch_v5.py`: task `mix_induction` (T=16, V=8), 1200 AdamW steps, lr
+0.006, wd 0.01, seeds **[101,202,303,404,505]**, 8 fixed held-out eval seeds
+70001..70008, per-seed init stream `rand(seed*17 + offset)` (the V5 offsets
+reproduce `examples/kerna_arch_v5_gdn.krn` exactly at seed 101), train stream
+`1000 + (seed%1000)*50 + step`. Both arms are rebuilt and run under the v0.6.0
+runtime in one session.
+
+| Arm | Dense params (+8,192 table) | Train MACs/step | Held-out CE | Acc | ms/step | Infer µs/seq | Analytic KV T=16 / T=512 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`V5_gdn`** (3 GDN + 1 RoPE attn, D=64, Engram + SwiGLU + LayerScale 0.1) | 167,952 | 8,577,024 | 0.1741 ± 0.1702 | 96.1% ± 3.7pp | 0.377 | 410.0 | 20,480 B (−37.5% vs 4 full-attn layers) / 274,432 B (−73.8%) |
+| **`V4_loop4_LS`** (rerun under v0.6.0; Engram + SwiGLU(42) + looped k=4 + LayerScale 0.1, D=32) | 9,200 | 1,806,336 | **0.1184 ± 0.1165** | **96.7% ± 3.2pp** | **0.119** | **61.7** | one full-attn layer 8,192 B (T=16) / 262,144 B (T=512), looped k=4; no linear state |
+
+Per-seed held-out CE (seeds 101, 202, 303, 404, 505): `V5_gdn`
+**[0.3778, 0.0006, 0.2898, 0.2018, 0.0006]**; `V4_loop4_LS`
+**[0.2231, 0.1199, 0.0011, 0.0026, 0.2453]**.
+
+**Paired result:** CE delta **+0.0557 nats** (+0.25 paired σ, per-seed deltas
++0.155, −0.119, +0.289, +0.199, −0.245 — sign flips across seeds), acc
+**−0.6pp**, ms/step **3.17× slower** (0.377 vs 0.119). **Verdict: `TIE`**
+(logged to `harness/ledger.jsonl`, id `V5_gdn`): below the pre-registered gate
+(CE gain ≤ −0.02 nats & ≤ −2σ or acc gain ≥ +2pp), with no significant CE/acc
+separation — but the comparison is **confounded with scale**: `V5_gdn` has
+**18.3×** the dense params and **4.75×** the train MACs of `V4_loop4_LS`. The
+only clear advantage of the hybrid is the **KV/state profile** at long T vs a
+4-layer full-attention stack (3 GDN layers are constant 4,096 B each; at
+T=512 the hybrid is 274,432 B vs 1,048,576 B); note that `V4_loop4_LS` reuses
+one full-attention layer k=4 times (8,192 B at T=16 / 262,144 B at T=512 for a
+single-layer cache), so at T=16 the v5 hybrid actually stores **more** state
+than a single shared attention layer. Next step recorded in the ledger: a
+compute-matched control (v5 shrunk to the v4 budget, or v4 widened to the v5
+budget) before adopting GDN from this ablation alone.
+
+---
+
 ## v0.5.0 — Phase 5: fused GDN scan, PRH Gram loss & INT8 pool/quant tuning (CPU S0-tiny)
 
 All numbers below come from `kernac`-compiled native binaries on the same
@@ -1000,7 +1156,7 @@ VNNI**, zig 0.15.2 `zig cc`, `KERNA_THREADS=4`, f32, no GPU). Raw data:
 
 | Primitive / change | What it does | Verified |
 |---|---|---|
-| `gdn_scan(q, k, v, wb, wa)` | fused C11 **Gated DeltaNet** delta-rule linear-attention scan over `q,k,v:[T, H·D]`, gate logits `wb,wa:[T, H]` → `[T, H·D]`. Per head `dh = D/H`: `q̂ = normalize(q)/√dh`, `k̂ = normalize(k)`, `β = σ(wb)`, `α = σ(wa)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀk̂_t`, `S_t = P_t + β_t k̂_t err_tᵀ`, `o_t = S_tᵀq̂_t`, then per-head RMSNorm (eps 1e-6, no gain). Delta-rule state `S` is `H·dh·dh` f32 — **constant in T** (4,096 B/layer at H=4, dh=16). Forward has an **AVX-512 fast path for `dh = 16`** (16 state rows stay in zmm registers across the whole T loop); other `dh` use the exact scalar path. Static reverse-mode kernel `kerna_grad_gdn_scan` (scalar; recomputes and stores `S_t,o_t,err_t,r_t` in a reusable heap scratch) | `test_v5_ops.krn` scalar vs AVX max abs diff **3.8e-06**; `test_v5_parity.py` fwd **3.6e-07**, grads **5.2e-08**; `verify-grad` on 5 `@grad` functions (`grad_ops_v5.krn`) + `arch_v5_gdn` **2.01e-05** |
+| `gdn_scan(q, k, v, wb, wa)` | fused C11 **Gated DeltaNet** delta-rule linear-attention scan over `q,k,v:[T, H·D]`, gate logits `wb,wa:[T, H]` → `[T, H·D]`. Per head `dh = D/H`: `q̂ = normalize(q)/√dh`, `k̂ = normalize(k)`, `β = σ(wb)`, `α = σ(wa)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀk̂_t`, `S_t = P_t + β_t k̂_t err_tᵀ`, `o_t = S_tᵀq̂_t`, then per-head RMSNorm (eps 1e-6, no gain). Delta-rule state `S` is `H·dh·dh` f32 — **constant in T** (4,096 B/layer at H=4, dh=16). Forward has an **AVX-512 fast path for `dh = 16`** (16 state rows stay in zmm registers across the whole T loop); other `dh` use the exact scalar path. Static reverse-mode kernel `kerna_grad_gdn_scan` (scalar in v0.5.0; recomputes and stores `S_t,o_t,err_t,r_t` in a reusable heap scratch; v0.6.0 adds the AVX-512 `dh=16` backward) | `test_v5_ops.krn` scalar vs AVX max abs diff **3.8e-06**; `test_v5_parity.py` fwd **3.6e-07**, grads **5.2e-08**; `verify-grad` on 5 `@grad` functions (`grad_ops_v5.krn`) + `arch_v5_gdn` **2.01e-05** |
 | `gram_cos_loss(student_h, teacher_h)` | PRH **cosine-Gram geometric alignment** loss — the relational term of arch-lab `distill_prh.py: geo_align_loss`. Inputs `[N, Ds]`, `[N, Dt]` (**widths may differ**); column-center, L2-normalize rows, `L = mean_{i,j} (Gs_ij − Gt_ij)²` over the two N×N cosine-Gram matrices. Differentiable for both inputs (`kerna_grad_gram_cos`) | `test_v5_parity.py`: fwd **1.5e-08**, grads **5.9e-08**; `verify-grad` `loss_gram` 4.34e-05, `loss_gdn_to_gram` 2.54e-04 |
 | `--print-mem-plan` KV-savings report | scans every `gdn_scan` call site, prints per unique `[T, D, H]` shape the delta-rule state bytes (constant in T) vs the full RoPE attention K/V bytes at the same T (`2·T·D·4`) and the % saved, plus totals | `arch_v5_gdn`: 4,096 B vs 8,192 B at T=16 → **−50.0%** per GDN layer; reported `total (6 call sites, 1 unique shape)`; static peak == `arena_peak()` exactly |
 | spin-then-sleep pool + GEMM barrier | v0.4.0's condvar-per-job wakeup cost **~22 µs per no-op job** (as much as a whole 256×256 INT8 GEMM). The pool now publishes jobs with an atomic release store of the sequence number; idle workers spin with PAUSE for up to `KERNA_POOL_SPIN` (default 4000 ≈ 86 µs) then block; sleeping workers are only woken through the mutex when `sleepers > 0`. The f32 GEMM B-pack barrier uses the same spin-then-sleep scheme. `KERNA_POOL_SPIN=0` restores sleep-only behaviour (for A/B) | no-op job round trip **22.3 → 0.78 µs**; 256×256 W8A8 **0.0205 → 0.0096 ms (2.13×)**, raw **2.23×**; `KERNA_POOL_SPIN=0` reproduces the old 0.0206 ms (pool gain column) |
@@ -1125,8 +1281,8 @@ is why T=256 is as fast as T=128.)
 - Against Kerna's **own** full RoPE attention sublayer, the GDN step only wins
   for `T ≥ 128` (0.98 → 0.50× by T=512); at T=64 it is 1.18× **slower**
   (260 vs 220 µs). The forward is faster at every T (29 vs 68 µs at T=64,
-  4.0× at T=512), but the **GDN backward kernel is scalar** (the AVX-512 path
-  covers the forward only) while attention's backward is mostly matmuls, so at
+  4.0× at T=512), but the **GDN backward kernel is scalar** in v0.5.0 (the AVX-512 path
+  covered the forward only in that version; v0.6.0 vectorizes the backward at `dh=16`) while attention's backward is mostly matmuls, so at
   small T the projection+backward cost dominates. Kerna's own backward matmuls
   are also scalar (`kerna_grad_matmul_a/b`), which is why both "step" columns
   are 3–5× the forward.
@@ -1326,6 +1482,8 @@ kerna/
     test_v5_ops.krn          v0.5 gdn_scan (dh=8 scalar vs dh=16 AVX-512) + gram_cos_loss parity
     grad_ops_v5.krn          v0.5 gdn_scan / gram_cos_loss finite-difference gradient verification
     test_v5_parity.py        v0.5 primitives parity runner vs PyTorch (gdn_scan + gram_cos_loss)
+    test_v6_ops.krn          v0.6 AVX-512 gdn backward + cached RoPE + fast-exp softmax parity (incl. attention)
+    grad_ops_v6.krn          v0.6 cached-RoPE / fast-exp softmax / attention-block gradient verification
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
@@ -1335,12 +1493,14 @@ kerna/
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
     rsi_loop.py              v0.3 RSI #3: 3-generation bounded mutation loop -> ledger
     arch_v4.py               v0.4 champion ablation on the harder mix_induction task (6 arms x 5 seeds)
+    arch_v5.py               v0.6 5-seed paired ablation: V5_gdn (3:1 GDN hybrid) vs V4_loop4_LS -> ledger
     rsi_loop_v4.py           v0.4 RSI gens 4-6: >1 sigma screen -> automatic 5-seed confirmation -> ledger
     hypotheses/H-0001..5.yaml pre-registered claims, gates, falsification conditions
     ledger.jsonl ledger.md   append-only verdict ledger (A0-A4 + gen 1-3 + v0.4 arch + gen 4-6 records)
     rsi_v030_results.json    early-exit / Net2Net / LR-sweep raw results
     rsi_loop_summary.json    per-generation RSI loop proposals, verdicts, final parent
     arch_v4_results.json     v0.4 champion ablation raw results (paired deltas, EE sweeps)
+    arch_v5_results.json     v0.6 V5_gdn vs V4_loop4_LS 5-seed paired ablation (verdict TIE, KV accounting)
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
@@ -1352,6 +1512,9 @@ kerna/
     gdn_results_v050.json    v0.5.0 GDN vs RoPE-attention vs PyTorch naive-scan raw (T=64..512)
     gdn_microbench.krn       v0.5.0 GDN scan / GDN sublayer / attention sublayer microbench source
     bench_gdn_v050.py        v0.5.0 GDN bench driver (Kerna + PyTorch reference, KV accounting)
+    gdn_results_v060.json    v0.6.0 v0.5.0-vs-v0.6.0 interleaved GDN/RoPE/softmax/ATTN microbench raw (7 trials)
+    gdn_microbench_v060.krn  v0.6.0 microbench source (+ isolated rope and softmax [T,T] metrics)
+    bench_gdn_v060.py        v0.6.0 bench driver (v0.5.0 runtime from git commit vs v0.6.0, interleaved)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
     gemm_microbench_v040.krn v0.4.0 extended microbench source (f32 + W8A8 + raw INT8 + cold pack)
@@ -1369,7 +1532,7 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
-- **Not production-ready:** v0.5.0 is a compact research/experimental language. It
+- **Not production-ready:** v0.6.0 is a compact research/experimental language. It
   lacks generics, modules, traits, closures, dynamic arrays, first-class strings,
   file I/O, packaging, IDE tooling, and many tensor ops (conv, embedding, >2-D, etc.).
 - **`@grad` is straight-line SSA only:** no differentiable control flow, loops, or
@@ -1395,14 +1558,31 @@ kerna/
   256×256 gain (2.13–2.23×) is the spin-then-sleep pool (`KERNA_POOL_SPIN`,
   default 4000 ≈ 86 µs of spin per idle worker; `0` restores sleep-only). The
   host was observed to swing ~2× between runs when contended (bimodal mins).
-  `gdn_scan` is a rank-2 single-sequence builtin with an AVX-512 forward
-  (`dh=16` only) and a **scalar backward** kernel; `gram_cos_loss` implements
-  only the cosine-Gram term (no Procrustes term) and is single-threaded;
-  Kerna's `rope`/`softmax` remain scalar-per-row (`expf`/double trig),
-  row-parallel only. The `arch_v5_gdn` example is a single-seed S0-tiny run
-  (93.75% acc, CE 0.260, 0.50 ms/step) and is **not** paired-5-seed compared
-  against `arch_v4`; KV savings are analytic f32 byte counts (no GQA, no
-  measured cache object).
+  `gdn_scan` is a rank-2 single-sequence builtin; `gram_cos_loss` implements only
+  the cosine-Gram term (no Procrustes term) and is single-threaded. (v0.6.0
+  replaces the scalar `gdn_scan` backward at `dh=16` with an AVX-512 path and
+  caches/vectorizes `rope` + vectorizes `softmax` with a fast `expf`.)
+- **v0.6.0 wins and losses:** all comparisons are within-window interleaved
+  against the v0.5.0 runtime header from git (`loadavg 0.27 → 1.09`). GDN step is
+  1.16–1.54× faster and ATTN step 1.35–1.55× faster; rope 21.7–51.8× and softmax
+  5.1–6.2× faster. GDN step is still **1.18× slower** than Kerna's own full RoPE
+  attention step at T=64 (crossover T≥128), because the vectorized backward only
+  covers the scan and projection/gradient-matmul work dominates at larger T and
+  small T alike. The fast `expf` is validated to max relative error 1.18e-7 over
+  4M points in [−88,88] and flushes inputs < −88 to 0; softmax rows with D < 16
+  and `KERNA_SIMD=scalar` keep scalar `expf`. The 5-seed `V5_gdn` vs
+  `V4_loop4_LS` ablation on `mix_induction` is a **TIE** (CE +0.0557 nats,
+  +0.25 paired σ; acc −0.6pp) and is **not iso-param/iso-compute** (V5: 167,952
+  dense params, 8.58M train MACs/step, 0.377 ms/step vs V4: 9,200 params, 1.81M
+  MACs, 0.119 ms/step = 18.3× / 4.75× / 3.17×). V5's analytic KV advantage
+  (20,480 B at T=16, 274,432 B at T=512) is against 4 distinct full-attention
+  layers; V4's shared looped layer only needs a single-layer cache (8,192 /
+  262,144 B at D=32), so at T=16 V5 stores more state. All architectures remain
+  S0-tiny (T=16, V=8) on one synthetic task; the toy 1200-step trajectory is
+  chaotic under 1e-7 numeric changes (example files' single-seed acc/CE moved
+  under the v0.6.0 rope/softmax path), so both ablation arms were rerun under
+  the same v0.6.0 runtime in the same window. No measured KV-cache object, no
+  GQA, no short conv in `gdn_scan`.
 - **v0.4.0 GEMM wins are AVX-512-VNNI-specific and measured on a shared host:** the
   packed-B f32 kernel (758.7 GFLOP/s at 1024, min-of-9, loadavg 4.5→6.0) and the
   VNNI W8A8 kernel (2,606 GOPS full W8A8, 3,590 GOPS raw INT8) beat v0.3.0 by
@@ -1508,6 +1688,12 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **검증 (v0.4.0):** `ALL_TESTS_PASSED`, 컴파일 실패 15/15, 유한차분 gradient **8 fixture / 19개 `@grad`**
     (`kerna_arch_v4` 6.02e-06), `test_ops_v2` 23/23, `test_v3_ops` 8/8, **`test_v4_ops` 5/5**
     (42개 패리티 키: f32·W8A8·raw INT8 최대차 모두 **0.0**, `simd_level` 0 vs 512), mem-plan 피크 243,584 B 일치.
+- **v0.6.0 (Phase 6) 추가:** **AVX-512 `gdn_scan` 역전파(`dh=16`)**(순전파 재계산·역방향 모두 16개 상태/동반 `dS` 행을 zmm 레지스터에 유지, 스칼라 폴백, 스칼라 대비 패리티 3.8e-06) · **RoPE cos/sin 캐시 + AVX-512 회전**(`(period,D)` 키, 전·역방향 표 4장, 열 루프 sin/cos 0회) · **AVX-512 Cody-Waite + 6차 다항식 fast-exp `softmax`**(최대 상대오차 1.18e-7, −88 미만 0 플러시 가드, 스칼라 폴백) · **5시드 페어링 소거** `harness/arch_v5.py`(`V5_gdn` vs `V4_loop4_LS`, `mix_induction`, 원장 기록).
+- **v0.6.0 실측 (CPU, 4 vCPU, loadavg 0.27→1.09, interleaved 7 trials min-of-7, v0.5.0 런타임=커밋 7524c04 vs v0.6.0 런타임):**
+  - GDN step(정·역전파): T=64 257.9→**167.2 µs (1.54×)**, 128 509.6→**338.7 (1.50×)**, 256 676.9→**585.5 (1.16×)**, 512 824.1→**622.8 (1.32×)**; ATTN step: 219.2→**141.9 (1.55×)**, 520.4→**366.8 (1.42×)**, 833.4→**618.3 (1.35×)**, 1582.2→**1099.8 (1.44×)**. GDN step/ATTN step 비는 T=64 **1.18× 느림**, 128 **0.92×**, 256 0.95×, 512 **0.57×**.
+  - `rope`([T,64]): 18.05→**0.36** / 36.64→**0.71** / 19.37→**0.77** / 38.91→**1.79** µs → **50.0× / 51.8× / 25.2× / 21.7×**. `softmax`([T,T]): 6.94→**1.27** / 7.28→**1.43** / 27.21→**4.37** / 103.05→**16.62** µs → **5.44× / 5.08× / 6.23× / 6.20×**. ATTN fwd 68.4→**26.9** / 143.6→**56.8** / 147.5→**87.6** / 323.1→**161.9** µs (**2.55× / 2.53× / 1.68× / 2.00×**). fast-exp 오차: 4,000,000점 [−88,88] 최대 상대 **1.18e-7**, 최대 절대 6.18e-8.
+  - **5시드 페어링 소거(`V5_gdn` vs `V4_loop4_LS`, `mix_induction`, 1200스텝, 양 팔 모두 v0.6.0 런타임으로 같은 창에서 재실행):** `V5_gdn` CE **0.1741±0.1702**·acc **96.1%**·0.377 ms/step·167,952+16,384 파라미터·8,577,024 train MACs → `V4_loop4_LS` CE **0.1184±0.1165**·acc **96.7%**·**0.119 ms/step**·9,200+16,384 파라미터·1,806,336 MACs. 페어링 ΔCE **+0.0557 nats (+0.25σ)**, Δacc −0.6pp → 게이트 미달 **TIE**. V5는 파라미터 18.3×·MACs 4.75×·스텝 3.17× 느림(등규모 비교 아님). KV/상태(해석적 f32): V5 하이브리드 T=16 **20,480 B(−37.5%)** / T=512 **274,432 B(−73.8%)** vs 전체 4층 어텐션 32,768 / 1,048,576 B; 단 V4는 공유 어텐션 1층을 k=4로 재사용(1층 캐시 8,192 / 262,144 B)이라 T=16에서는 V5 상태가 더 큼.
+  - **검증 (v0.6.0):** `ALL_TESTS_PASSED` (9/9 섹션), 컴파일 실패 **18/18**, 유한차분 gradient **11 fixture / 29 `@grad`** (`grad_ops_v6` 최대 **6.07e-07**, `grad_ops_v5` 2.54e-04, `arch_v5_gdn` 2.01e-05), `test_v6_ops` **7/7** (43 패리티 키 스칼라 vs AVX-512 최대차 **9.5e-06**), `test_v5_ops` 5/5 (3.8e-06), PyTorch 패리티 PASS, mem-plan 피크 2,070,912 B 정확 일치. v0.6.0 수치 경로(float cos/sin 표 + fast-exp softmax)로 토이 1200스텝 궤적이 달라져 `arch_v5_gdn` 예제는 92.97%·CE 0.378·**0.371 ms/step**, `arch_v4` 예제는 93.0%·CE 0.252 (v0.5.0 때는 93.75%/0.260/0.50 ms, 96.1%/0.129).
 - **v0.5.0 (Phase 5) 추가:** **`gdn_scan(q, k, v, wb, wa)`** — Gated DeltaNet 델타룰 선형어텐션 스캔을 C11 융합 커널로 구현
   (헤드별 q/k L2 정규화 + `q/√dh`, σ 쓰기/감쇠 게이트, 상태 `S_t = αS + βk(v−αSᵀk)ᵀ`, 헤드별 RMSNorm 출력;
   `dh=D/H=16` 일 때 AVX-512 고속 경로, 그 외 스칼라는 정확 참조; 정적 역전파 + `--verify-grad`) ·

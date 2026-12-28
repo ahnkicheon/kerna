@@ -29,6 +29,7 @@
 | RSI_G5_C3_swiglu_x1p5 | RSI_G4_parent | swiglu_width | REJECT | 0.2024±0.1082 | 95.0 | 11216 (16384) | 2193408 | 731136 | nan | nan |
 | RSI_G6_C1_early_exit_0p7 | RSI_G4_parent | early_exit_threshold | REJECT | 0.2755±0.1347 | 93.9 | 9200 (16384) | 1806336 | 602112 | nan | nan |
 | RSI_G6_C2_swiglu_x0p75 | RSI_G4_parent | swiglu_width | REJECT | 0.8855±1.0347 | 66.9 | 8240 (16384) | 1622016 | 540672 | nan | nan |
+| V5_gdn | V4_loop4_LS | gdn_3to1_hybrid_attention | TIE | 0.1741±0.1702 | 96.1 | 167952 (16384) | 8577024 | 2859008 | 0.377 | 410.0 |
 
 ## Reasons
 
@@ -59,3 +60,4 @@
 - **RSI_G5_C3_swiglu_x1p5 (REJECT)**: 5-seed confirmation (n=5): below gate: 5-seed CE gain +0.0114 nats (-0.15 paired σ), acc -0.3pp. Parent CE 0.2138 → candidate 0.2024; verify-grad PASS (max err 3.71e-06).
 - **RSI_G6_C1_early_exit_0p7 (REJECT)**: 5-seed confirmation (n=5): EE CE 0.2751 vs parent full CE 0.2138 (Δ +0.0613, gate <= +0.02), EE acc 93.9%, avg layers 3.20/4, saved 19.5% inference MACs (gate >= 20%): REJECT.
 - **RSI_G6_C2_swiglu_x0p75 (REJECT)**: screen (3 seeds) below the >1σ trigger: CE 0.8855 vs parent 0.2366 (screen: CE gain -0.6489 nats (-0.56 paired σ), acc -27.9pp); no 5-seed confirmation run.
+- **V5_gdn (TIE)**: V5_gdn (3 GDN + 1 RoPE attention, D=64, Engram+SwiGLU+LayerScale) vs V4_loop4_LS (looped k=4, D=32) on mix_induction, 5 paired seeds, 1200 steps: CE 0.1184 -> 0.1741 (delta +0.0557 nats, +0.25 paired sigma), acc 96.7% -> 96.1% (-0.6pp); ms/step 0.119 vs 0.377 (3.17x). V5_gdn is NOT iso-param/iso-compute: 167,952 vs 9,200 dense params (18.3x) and 8,577,024 vs 1,806,336 train MACs/step (4.75x). Analytic KV at T=16/T=512: V5 hybrid 20,480 B (-37.5% vs 4 full-attn layers) / 274,432 B (-73.8%); V4 one full-attn layer K/V 8,192 B (T=16) / 262,144 B (T=512) (D=32, looped k=4, no linear state). Gate: CE gain <= -0.02 nats & <= -2 sigma or acc gain >= +2pp -> FAIL; verdict TIE.
