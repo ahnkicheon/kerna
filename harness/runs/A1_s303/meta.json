@@ -1,0 +1,54 @@
+{
+  "run_id": "A1_s303",
+  "arm": "A1",
+  "config": {
+    "k": 1,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "title": "A0 + Engram hash n-gram conditional memory (table inactive host RAM)"
+  },
+  "seed": 303,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "5b9589937dd4be6c647fe3dcf15e1cfb26fcf13b58b8c42fd24889a3fc53142e",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T11:42:51.905160+00:00",
+  "build_wall_s": 1.0254445090000104,
+  "run_wall_s": 0.01678876900001569,
+  "peak_rss_mb": 21.9296875,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 491520,
+  "infer_macs_per_seq": 163840
+}

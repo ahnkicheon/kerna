@@ -1,0 +1,54 @@
+{
+  "run_id": "A2_k4_s505",
+  "arm": "A2_k4",
+  "config": {
+    "k": 4,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "title": "A1 + looped shared core block x4 (stored-param parity)"
+  },
+  "seed": 505,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "1e76c6587e21cd67cf35002b7d28b837d535348171678c1adb2b7b1e2159b35c",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T11:43:11.852470+00:00",
+  "build_wall_s": 2.444179284000029,
+  "run_wall_s": 0.05851819700001215,
+  "peak_rss_mb": 21.9296875,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 1818624,
+  "infer_macs_per_seq": 606208
+}

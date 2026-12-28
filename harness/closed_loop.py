@@ -136,7 +136,9 @@ def param_specs(cfg):
 
 
 def param_count_active(cfg):
-    return sum(math.prod(sh) for _, sh, _, _ in param_specs(cfg))
+    # The Engram hash table is inactive host RAM and is counted separately
+    # (param_count_inactive); gate + projection params (ewE, egate) are active.
+    return sum(math.prod(sh) for name, sh, _, _ in param_specs(cfg) if name != "etable")
 
 
 def param_count_inactive(cfg):
@@ -576,14 +578,16 @@ def run_one(arm_name, cfg, seed, steps, runs_dir, cc, threads):
     (rdir / "stdout.txt").write_text(out, encoding="utf-8")
     (rdir / "stderr.txt").write_text(err, encoding="utf-8")
     kv = parse_kv(out)
+    cc_name = Path(cc).name if cc else os.environ.get("KERNAC_CC", "auto")
     meta = {
         "run_id": run_id, "arm": arm_name, "config": cfg, "seed": seed, "steps": steps,
-        "kernac_build_cmd": cmd[1:], "threads": threads,
+        "kernac_build_cmd": ["build", "model.krn", "-o", "model.bin"] + (["--cc", cc_name] if cc else []),
+        "threads": threads,
         "source_sha256": hashlib.sha256(src.encode()).hexdigest(),
         "task": {"name": "prev_token_copy", "T": T, "V": V, "eval_seeds": EVAL_SEEDS},
         "hardware": {"cpu": platform.processor() or "x86_64", "logical_cpus": os.cpu_count(),
                      "platform": platform.platform()},
-        "cc": cc or os.environ.get("KERNAC_CC", "auto"),
+        "cc": cc_name,
         "built_at": datetime.now(timezone.utc).isoformat(),
         "build_wall_s": b_wall, "run_wall_s": wall_s, "peak_rss_mb": rss_mb, "returncode": rc,
         "params_active": param_count_active(cfg),
@@ -759,6 +763,7 @@ fn main() -> i32 {
     kv = parse_kv(out)
     meta = {"run_id": "A4_q8_microbench", "kind": "gemm_microbench", "shape_a": [64, 256], "shape_b": [128, 256],
             "weight_shape": [256, 256], "threads": threads, "run_wall_s": wall_s, "peak_rss_mb": rss_mb,
+            "cc": Path(cc).name if cc else "auto",
             "f32_weight_bytes": 256 * 256 * 4, "q8_packed_weight_bytes": 256 * 256 + 256 * 4,
             "packed_ratio": (256 * 256 * 4) / (256 * 256 + 256 * 4)}
     (rdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -881,6 +886,7 @@ def main():
             da = paired_delta(results_by_arm[arm], results_by_arm[base_arm], "EVAL_ACC")
             out["baseline_arm"] = base_arm
             out["baseline_eval_ce_mean"] = b["eval_ce"]["mean"]
+            out["baseline_params_active"] = b["params_active"]
             out["delta_ce_mean"] = d["mean"]
             out["delta_ce_std"] = d["std"]
             out["delta_ce_sigma"] = d["sigma"] if math.isfinite(d["sigma"]) else ("inf" if d["sigma"] > 0 else "-inf")
@@ -948,7 +954,9 @@ def main():
         # or accuracy gain >= +2pp; TIE if |d| < 0.01 nats and |acc| < 2pp; else if gain>0 NEEDS_SCALE/REJECT.
         if (gain >= 0.02 and (isinstance(gain_sigma, float) and gain_sigma >= 2.0)) or acc_gain >= 2.0:
             verdict = "ADOPT"
-            reason = f"Engram improved held-out CE by {gain:.4f} nats ({gain_sigma:.1f} sigma, paired) and acc {acc_gain:+.1f}pp at equal active params; table ({r['params_inactive_table']} f32 = {r['table_bytes']} B) reported as inactive host RAM."
+            reason = (f"Engram improved held-out CE by {gain:.4f} nats ({gain_sigma:.1f} sigma paired) and acc {acc_gain:+.1f}pp vs A0; "
+                      f"active params {r['params_active']} vs {r['baseline_params_active']} (+{r['params_active'] - r['baseline_params_active']} = gate 16 + projection 512, +6.1% — not exactly iso-param); "
+                      f"inactive table {r['params_inactive_table']} f32 = {r['table_bytes']} B host RAM counted separately.")
         elif abs(d) < 0.01 and abs(acc_gain) < 2.0:
             verdict = "TIE"
             reason = f"Engram delta {d:+.4f} nats / {acc_gain:+.1f}pp within noise at this tiny scale."
@@ -957,14 +965,14 @@ def main():
             reason = f"Engram directionally helps ({gain:+.4f} nats, {gain_sigma:.1f} sigma) but below the pre-registered 2 sigma / 0.02 nats gate at S0; needs larger scale (Tables 1x/3x, more steps, NIAH task)."
         else:
             verdict = "REJECT"
-            reason = f"Engram worsened held-out CE by {-gain:.4f} nats ({acc_gain:+.1f}pp) at equal active params."
+            reason = f"Engram worsened held-out CE by {-gain:.4f} nats ({acc_gain:+.1f}pp) vs A0."
         r["inactive_memory_note"] = f"Engram table is inactive host RAM: {r['params_inactive_table']} f32 entries ({r['table_bytes']} B) vs {r['params_active']} active params; equal active-parameter parity, NOT iso-total-memory."
         records.append(make_record(
             "A1", "A0", "add_engram_hash_memory",
             "Hash n-gram conditional memory (Engram) improves small-scale held-out CE at equal active parameters",
             "arXiv:2601.07372 (DeepSeek Engram); blueprint §5.4, §7.2 A1",
             "27B, iso-param/iso-FLOPs", "MMLU +3.4, BBH +5.0, MQ-NIAH 84.2->97.0 (source scale only)", our_scale,
-            "stored_params_parity (active params equal; Engram table counted as inactive host RAM)",
+            "stored_params_parity on the transformer core (same core weights as A0); Engram adds 528 active params (egate 16 + ewE 512 = +6.1% active, NOT exact iso-param) plus an inactive 512x16 f32 table (32 KiB host RAM) counted separately (NOT iso-total-memory)",
             ARMS["A1"], r, verdict, reason, paths("A1") + paths("A0"),
             "If NEEDS_SCALE: rerun at larger T/D and with a dedicated NIAH recall task + table-size sweep (0.3x/1x/3x).", flops("A1"), 0.0, sha, dirty))
 

@@ -1,0 +1,22 @@
+{
+  "run_id": "A4_q8_microbench",
+  "kind": "gemm_microbench",
+  "shape_a": [
+    64,
+    256
+  ],
+  "shape_b": [
+    128,
+    256
+  ],
+  "weight_shape": [
+    256,
+    256
+  ],
+  "threads": 4,
+  "run_wall_s": 0.010693539000044439,
+  "peak_rss_mb": 22.1796875,
+  "f32_weight_bytes": 262144,
+  "q8_packed_weight_bytes": 66560,
+  "packed_ratio": 3.9384615384615387
+}

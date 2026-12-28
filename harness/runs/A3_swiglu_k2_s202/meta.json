@@ -1,0 +1,54 @@
+{
+  "run_id": "A3_swiglu_k2_s202",
+  "arm": "A3_swiglu_k2",
+  "config": {
+    "k": 2,
+    "shared": true,
+    "eng": true,
+    "mlp": "swiglu",
+    "q8": false,
+    "title": "A2_k2 with SwiGLU FFN instead of GELU MLP (iso-param)"
+  },
+  "seed": 202,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "995d4ce02bac6387aa010fb67a55b80f75ef86b12ed7c196ea7abb9bad0bba33",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T11:43:40.429854+00:00",
+  "build_wall_s": 1.3049656320000054,
+  "run_wall_s": 0.029185777999998663,
+  "peak_rss_mb": 21.9296875,
+  "returncode": 0,
+  "params_active": 9168,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 927744,
+  "infer_macs_per_seq": 309248
+}

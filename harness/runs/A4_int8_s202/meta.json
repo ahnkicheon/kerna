@@ -1,0 +1,70 @@
+{
+  "run_id": "A4_int8_s202",
+  "arm": "A4_int8",
+  "config": {
+    "k": 1,
+    "shared": true,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": true,
+    "title": "A1 f32 training + symmetric per-channel INT8 PTQ W8A8 inference"
+  },
+  "seed": 202,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "d8eafb965dc02cadb5facde34016d6798a6e54d0258307f82fc68ce5558294c0",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T11:43:46.924015+00:00",
+  "build_wall_s": 1.1413276920000044,
+  "run_wall_s": 0.02330664800001614,
+  "peak_rss_mb": 21.9296875,
+  "returncode": 0,
+  "params_active": 9232,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 491520,
+  "infer_macs_per_seq": 163840,
+  "q8": {
+    "quantized_weight_names": [
+      "emb",
+      "ewE",
+      "wq0",
+      "wk0",
+      "wv0",
+      "wo0",
+      "w1_0",
+      "w2_0",
+      "whead"
+    ],
+    "f32_weight_bytes": 36864,
+    "q8_packed_weight_bytes": 10400,
+    "packed_ratio": 3.5446153846153847
+  }
+}

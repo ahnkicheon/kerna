@@ -1,0 +1,54 @@
+{
+  "run_id": "A1_d2_s101",
+  "arm": "A1_d2",
+  "config": {
+    "k": 2,
+    "shared": false,
+    "eng": true,
+    "mlp": "gelu",
+    "q8": false,
+    "title": "Equal-train-FLOPs depth control for A2_k2: 2 distinct blocks"
+  },
+  "seed": 101,
+  "steps": 150,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "db3ad0853ea3ded5377df7dd21852d6e5155a16a2d8fe52d789d2a282a14f8db",
+  "task": {
+    "name": "prev_token_copy",
+    "T": 16,
+    "V": 8,
+    "eval_seeds": [
+      70001,
+      70002,
+      70003,
+      70004,
+      70005,
+      70006,
+      70007,
+      70008
+    ]
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T11:43:13.444299+00:00",
+  "build_wall_s": 1.5590687269999535,
+  "run_wall_s": 0.031483068,
+  "peak_rss_mb": 21.9296875,
+  "returncode": 0,
+  "params_active": 17424,
+  "params_inactive_table": 8192,
+  "train_macs_per_step": 933888,
+  "infer_macs_per_seq": 311296
+}
