@@ -1,0 +1,224 @@
+// v0.7.0 runtime test: AVX-512 fast-exp elementwise sigmoid/silu, AVX-512
+// RMSNorm (forward + backward), and AVX-512 SwiGLU forward (fused gate/up
+// dot products) + backward (16-wide FMA reductions / rank-1 updates).
+//
+// The test runner builds this file once and runs it twice:
+//   KERNA_SIMD=scalar  (scalar reference paths)  vs  default (AVX-512 paths)
+// and compares every printed numeric value (tolerance 1e-5). It also builds
+// the same emitted C with -DKERNA_NO_PTHREAD (single-threaded, no pthread)
+// and checks that the output agrees too.
+//
+// Fixtures:
+//   sigmoid/silu : [64,64] normal (scale 3.0), [16,37] tail rows,
+//                  [17,23] extreme logits (scale 200*10) for the +/-88 clamp
+//   rmsnorm      : [64,64] and [16,37] (D tail: 2 AVX blocks + 5 lanes)
+//   swiglu fwd   : x [16,64] wg/wu [64,128] (N=128) and tail N=40 ([8,32] x [32,40])
+//   gradients    : rmsnorm [32,64] + tail [12,37]; sigmoid [64,64]; silu [16,37];
+//                  swiglu [16,64]x[64,128] + tail [8,32]x[32,40]
+
+@grad(x)
+fn rmsnorm_loss_g(x: Tensor<f32, [32, 64]>, tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let r = rmsnorm(x);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rmsnorm_tail_loss_g(x: Tensor<f32, [12, 37]>, tgt: Tensor<f32, [12, 37]>) -> Tensor<f32, [1]> {
+    let r = rmsnorm(x);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(x)
+fn sigmoid_loss_g(x: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x)
+fn rmsnorm512_loss_g(x: Tensor<f32, [16, 512]>, tgt: Tensor<f32, [16, 512]>) -> Tensor<f32, [1]> {
+    let r = rmsnorm(x);
+    let loss = mse_loss(r, tgt);
+    return loss;
+}
+
+@grad(x)
+fn silu_loss_g(x: Tensor<f32, [16, 37]>, tgt: Tensor<f32, [16, 37]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_loss_g(x: Tensor<f32, [16, 64]>, wg: Tensor<f32, [64, 128]>,
+                 wu: Tensor<f32, [64, 128]>, tgt: Tensor<f32, [16, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn swiglu_tail_loss_g(x: Tensor<f32, [8, 32]>, wg: Tensor<f32, [32, 40]>,
+                      wu: Tensor<f32, [32, 40]>, tgt: Tensor<f32, [8, 40]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- sigmoid / silu [64,64] (16-wide blocks, no tail) ----
+    let sx: Tensor<f32, [64, 64]> = rand(501, 3.0);
+    println("SX64_0=", tensor_at(sx, 0));
+    let sg = sigmoid(sx);
+    println("SIG64_SUM=", tensor_sum(sg));
+    println("SIG64_0=", tensor_at(sg, 0));
+    println("SIG64_MID=", tensor_at(sg, 2048));
+    println("SIG64_LAST=", tensor_at(sg, 4095));
+    println("SIG64_MA=", max_abs(sg));
+    let sl = silu(sx);
+    println("SILU64_SUM=", tensor_sum(sl));
+    println("SILU64_0=", tensor_at(sl, 0));
+    println("SILU64_MID=", tensor_at(sl, 2048));
+    println("SILU64_LAST=", tensor_at(sl, 4095));
+    println("SILU64_MA=", max_abs(sl));
+
+    // ---- sigmoid / silu [16,37] (2 AVX blocks + 5-lane scalar tail) ----
+    let sxt: Tensor<f32, [16, 37]> = rand(502, 3.0);
+    let sgt = sigmoid(sxt);
+    println("SIG37_SUM=", tensor_sum(sgt));
+    println("SIG37_36=", tensor_at(sgt, 36));
+    println("SIG37_LAST=", tensor_at(sgt, 591));
+    let slt = silu(sxt);
+    println("SILU37_SUM=", tensor_sum(slt));
+    println("SILU37_36=", tensor_at(slt, 36));
+    println("SILU37_LAST=", tensor_at(slt, 591));
+
+    // ---- sigmoid / silu extreme inputs (clamp / flush guard) ----
+    let sxe0: Tensor<f32, [17, 23]> = rand(511, 200.0);
+    let sxe = scale(sxe0, 10.0);
+    let sge = sigmoid(sxe);
+    println("SIGEX_FINITE=", tensor_finite(sge));
+    println("SIGEX_SUM=", tensor_sum(sge));
+    println("SIGEX_MA=", max_abs(sge));
+    println("SIGEX_0=", tensor_at(sge, 0));
+    let sle = silu(sxe);
+    println("SILEX_FINITE=", tensor_finite(sle));
+    println("SILEX_SUM=", tensor_sum(sle));
+    println("SILEX_MA=", max_abs(sle));
+
+    // ---- rmsnorm [64,64] and [16,37] ----
+    let rx: Tensor<f32, [64, 64]> = rand(503, 1.5);
+    let rn = rmsnorm(rx);
+    println("RMS64_SUM=", tensor_sum(rn));
+    println("RMS64_SSQ=", tensor_sum(mul(rn, rn)));
+    println("RMS64_0=", tensor_at(rn, 0));
+    println("RMS64_MID=", tensor_at(rn, 2048));
+    println("RMS64_LAST=", tensor_at(rn, 4095));
+    println("RMS64_MA=", max_abs(rn));
+    let rxt: Tensor<f32, [16, 37]> = rand(504, 1.5);
+    let rnt = rmsnorm(rxt);
+    println("RMS37_SUM=", tensor_sum(rnt));
+    println("RMS37_SSQ=", tensor_sum(mul(rnt, rnt)));
+    println("RMS37_36=", tensor_at(rnt, 36));
+    println("RMS37_LAST=", tensor_at(rnt, 591));
+
+    // ---- rmsnorm [16,512] (32 AVX blocks, D=512) and its gradient ----
+    let rx5: Tensor<f32, [16, 512]> = rand(505, 3.0);
+    let rn5 = rmsnorm(rx5);
+    println("RMS512_SUM=", tensor_sum(rn5));
+    println("RMS512_0=", tensor_at(rn5, 0));
+    println("RMS512_LAST=", tensor_at(rn5, 8191));
+    let gt5: Tensor<f32, [16, 512]> = rand(506, 0.8);
+    let g0 = rmsnorm512_loss_g_grad(rx5, gt5);
+    println("RMS512G_LOSS=", g0.loss);
+    println("RMS512G_DX_SUM=", tensor_sum(g0.d_x));
+    println("RMS512G_DX_MA=", max_abs(g0.d_x));
+    println("RMS512G_DX_LAST=", tensor_at(g0.d_x, 8191));
+
+    // ---- swiglu forward-only (fused gate/up dots): N=128 and tail N=40 ----
+    let wx: Tensor<f32, [16, 64]> = rand(521, 0.4);
+    let wg: Tensor<f32, [64, 128]> = rand(522, 0.2);
+    let wu: Tensor<f32, [64, 128]> = rand(523, 0.2);
+    let sw = swiglu(wx, wg, wu);
+    println("SWF128_SUM=", tensor_sum(sw));
+    println("SWF128_0=", tensor_at(sw, 0));
+    println("SWF128_15=", tensor_at(sw, 15));
+    println("SWF128_MID=", tensor_at(sw, 1024));
+    println("SWF128_LAST=", tensor_at(sw, 2047));
+    println("SWF128_MA=", max_abs(sw));
+    let wxt: Tensor<f32, [8, 32]> = rand(524, 0.4);
+    let wgt: Tensor<f32, [32, 40]> = rand(525, 0.2);
+    let wut: Tensor<f32, [32, 40]> = rand(526, 0.2);
+    let swt = swiglu(wxt, wgt, wut);
+    println("SWF40_SUM=", tensor_sum(swt));
+    println("SWF40_39=", tensor_at(swt, 39));
+    println("SWF40_LAST=", tensor_at(swt, 319));
+
+    // ---- rmsnorm gradients [32,64] and tail [12,37] ----
+    let gx: Tensor<f32, [32, 64]> = rand(541, 0.8);
+    let gt: Tensor<f32, [32, 64]> = rand(542, 0.8);
+    let g1 = rmsnorm_loss_g_grad(gx, gt);
+    println("RMSG_LOSS=", g1.loss);
+    println("RMSG_DX_SUM=", tensor_sum(g1.d_x));
+    println("RMSG_DX_MA=", max_abs(g1.d_x));
+    println("RMSG_DX_0=", tensor_at(g1.d_x, 0));
+    println("RMSG_DX_LAST=", tensor_at(g1.d_x, 2047));
+    let gxt: Tensor<f32, [12, 37]> = rand(543, 0.8);
+    let gtt: Tensor<f32, [12, 37]> = rand(544, 0.8);
+    let g1t = rmsnorm_tail_loss_g_grad(gxt, gtt);
+    println("RMSGT_LOSS=", g1t.loss);
+    println("RMSGT_DX_SUM=", tensor_sum(g1t.d_x));
+    println("RMSGT_DX_36=", tensor_at(g1t.d_x, 36));
+    println("RMSGT_DX_LAST=", tensor_at(g1t.d_x, 443));
+
+    // ---- sigmoid / silu gradients ----
+    let gsx: Tensor<f32, [64, 64]> = rand(545, 2.0);
+    let gst: Tensor<f32, [64, 64]> = rand(546, 1.0);
+    let g2 = sigmoid_loss_g_grad(gsx, gst);
+    println("SIGG_LOSS=", g2.loss);
+    println("SIGG_DX_SUM=", tensor_sum(g2.d_x));
+    println("SIGG_DX_MA=", max_abs(g2.d_x));
+    println("SIGG_DX_0=", tensor_at(g2.d_x, 0));
+    println("SIGG_DX_LAST=", tensor_at(g2.d_x, 4095));
+    let gsxt: Tensor<f32, [16, 37]> = rand(547, 2.0);
+    let gstt: Tensor<f32, [16, 37]> = rand(548, 1.0);
+    let g3 = silu_loss_g_grad(gsxt, gstt);
+    println("SILUG_LOSS=", g3.loss);
+    println("SILUG_DX_SUM=", tensor_sum(g3.d_x));
+    println("SILUG_DX_MA=", max_abs(g3.d_x));
+    println("SILUG_DX_36=", tensor_at(g3.d_x, 36));
+    println("SILUG_DX_LAST=", tensor_at(g3.d_x, 591));
+
+    // ---- swiglu gradients [16,64]x[64,128] and tail [8,32]x[32,40] ----
+    let gwxt: Tensor<f32, [16, 128]> = rand(549, 0.5);
+    let g4 = swiglu_loss_g_grad(wx, wg, wu, gwxt);
+    println("SWG128_LOSS=", g4.loss);
+    println("SWG128_DX_SUM=", tensor_sum(g4.d_x));
+    println("SWG128_DX_MA=", max_abs(g4.d_x));
+    println("SWG128_DX_0=", tensor_at(g4.d_x, 0));
+    println("SWG128_DX_LAST=", tensor_at(g4.d_x, 1023));
+    println("SWG128_DWG_SUM=", tensor_sum(g4.d_wg));
+    println("SWG128_DWG_MA=", max_abs(g4.d_wg));
+    println("SWG128_DWG_0=", tensor_at(g4.d_wg, 0));
+    println("SWG128_DWG_LAST=", tensor_at(g4.d_wg, 8191));
+    println("SWG128_DWU_SUM=", tensor_sum(g4.d_wu));
+    println("SWG128_DWU_MA=", max_abs(g4.d_wu));
+    println("SWG128_DWU_LAST=", tensor_at(g4.d_wu, 8191));
+    let gwtt: Tensor<f32, [8, 40]> = rand(550, 0.5);
+    let g5 = swiglu_tail_loss_g_grad(wxt, wgt, wut, gwtt);
+    println("SWG40_LOSS=", g5.loss);
+    println("SWG40_DX_SUM=", tensor_sum(g5.d_x));
+    println("SWG40_DX_LAST=", tensor_at(g5.d_x, 255));
+    println("SWG40_DWG_SUM=", tensor_sum(g5.d_wg));
+    println("SWG40_DWG_39=", tensor_at(g5.d_wg, 39));
+    println("SWG40_DWG_LAST=", tensor_at(g5.d_wg, 1279));
+    println("SWG40_DWU_SUM=", tensor_sum(g5.d_wu));
+    println("SWG40_DWU_LAST=", tensor_at(g5.d_wu, 1279));
+    return 0;
+}

@@ -43,7 +43,7 @@ class Symbol:
         self.col = col
 
 
-TENSOR_UNARY = {"relu", "gelu", "rmsnorm", "softmax", "transpose"}
+TENSOR_UNARY = {"relu", "gelu", "rmsnorm", "softmax", "transpose", "sigmoid", "silu"}
 TENSOR_BINARY = {"matmul", "add", "sub", "mul", "mse_loss", "cross_entropy"}
 BUILTIN_NAMES = {
     "print", "println", "assert", "now_ms", "zeros", "ones", "full", "rand",
@@ -61,6 +61,8 @@ BUILTIN_NAMES = {
     "int8_gemm_raw", "simd_level",
     # v0.5 primitives (fused Gated DeltaNet scan, PRH cosine-Gram alignment loss)
     "gdn_scan", "gram_cos_loss",
+    # v0.7 primitives (AVX-512 fast-exp elementwise sigmoid / SiLU)
+    "sigmoid", "silu",
 }
 
 
@@ -697,7 +699,7 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type = a, b
             return res
-        if name in ("relu", "gelu", "rmsnorm", "softmax"):
+        if name in ("relu", "gelu", "rmsnorm", "softmax", "sigmoid", "silu"):
             self.expect_args(expr, 1, name)
             a = self.infer_tensor_arg(args[0], name)
             expr.type = a

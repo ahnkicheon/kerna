@@ -1,0 +1,414 @@
+{
+  "date_utc": "2026-12-28T15:15:57Z",
+  "task": "mix_induction",
+  "task_description": "x[0..7]=random tokens, x[8..15]=x[0..7]; targets: t<8 -> x[t+1] (lookahead copy), t>=8 -> x[t-7] (induction successor after the previous occurrence of the current token)",
+  "steps": 1200,
+  "seeds": [
+    101,
+    202,
+    303,
+    404,
+    505
+  ],
+  "threads": 4,
+  "cc": "zig",
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "git_commit": "6ca7a6159d082ff58af6a0ac87805374f6857609",
+  "git_dirty": true,
+  "arms": {
+    "GDN_3to1": {
+      "n_seeds": 5,
+      "seeds": [
+        101,
+        202,
+        303,
+        404,
+        505
+      ],
+      "all_valid": true,
+      "per_seed_eval_ce": [
+        0.000555811392,
+        0.000728618354,
+        0.324679136,
+        0.512394011,
+        0.000578709471
+      ],
+      "per_seed_eval_acc": [
+        1.0,
+        1.0,
+        0.90625,
+        0.8359375,
+        1.0
+      ],
+      "per_seed_ms_per_step": [
+        0.364310145,
+        0.356925279167,
+        0.3601320375,
+        0.369751111667,
+        0.368739578333
+      ],
+      "eval_ce_mean": 0.1677872572434,
+      "eval_ce_std": 0.23832882752183027,
+      "eval_acc_mean": 0.9484375,
+      "eval_acc_std": 0.07485337229377177,
+      "init_ce_mean": 2.251352644,
+      "train_ce_mean": 0.5715263968000001,
+      "ms_per_step_mean": 0.36397163033339996,
+      "infer_us_mean": 91.033184,
+      "arena_peak_bytes_mean": 2070912.0,
+      "max_weight_abs_mean": 1.1463232060000001,
+      "params_active": 167952,
+      "params_inactive_table": 16384,
+      "table_bytes": 65536,
+      "train_macs_per_step": 8577024,
+      "infer_macs_per_seq": 2859008,
+      "run_wall_s_mean": 0.45938495640039034,
+      "kv_bytes": {
+        "T16": {
+          "T": 16,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 8192,
+          "total_bytes": 20480,
+          "full4_attn_bytes": 32768,
+          "saved_vs_full4_pct": 37.5
+        },
+        "T64": {
+          "T": 64,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 32768,
+          "total_bytes": 45056,
+          "full4_attn_bytes": 131072,
+          "saved_vs_full4_pct": 65.62
+        },
+        "T128": {
+          "T": 128,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 65536,
+          "total_bytes": 77824,
+          "full4_attn_bytes": 262144,
+          "saved_vs_full4_pct": 70.31
+        },
+        "T512": {
+          "T": 512,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 262144,
+          "total_bytes": 274432,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 73.83
+        }
+      },
+      "run_paths": [
+        "harness/runs/GDN_3to1_s101",
+        "harness/runs/GDN_3to1_s202",
+        "harness/runs/GDN_3to1_s303",
+        "harness/runs/GDN_3to1_s404",
+        "harness/runs/GDN_3to1_s505"
+      ],
+      "config": {
+        "arch": "kerna_arch_gdn_3to1",
+        "blocks": [
+          "gdn",
+          "gdn",
+          "gdn",
+          "attn"
+        ],
+        "D": 64,
+        "H": 4,
+        "dh": 16,
+        "swiglu_hidden": 128,
+        "layerscale": 0.1,
+        "engram_rows": 1024,
+        "lr": 0.006,
+        "q8": false,
+        "task": "mix_induction"
+      }
+    },
+    "ATTN4": {
+      "n_seeds": 5,
+      "seeds": [
+        101,
+        202,
+        303,
+        404,
+        505
+      ],
+      "all_valid": true,
+      "per_seed_eval_ce": [
+        0.000402061123,
+        0.000462615222,
+        0.000401284284,
+        0.000690199144,
+        0.00104998564
+      ],
+      "per_seed_eval_acc": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "per_seed_ms_per_step": [
+        0.319060239167,
+        0.3275657975,
+        0.322819789167,
+        0.319245689167,
+        0.335540763333
+      ],
+      "eval_ce_mean": 0.0006012290826,
+      "eval_ce_std": 0.00027755977761730776,
+      "eval_acc_mean": 1.0,
+      "eval_acc_std": 0.0,
+      "init_ce_mean": 2.225110434,
+      "train_ce_mean": 0.189849031,
+      "ms_per_step_mean": 0.3248464556668,
+      "infer_us_mean": 85.594335,
+      "arena_peak_bytes_mean": 2147712.0,
+      "max_weight_abs_mean": 1.190932634,
+      "params_active": 166416,
+      "params_inactive_table": 16384,
+      "table_bytes": 65536,
+      "train_macs_per_step": 8355840,
+      "infer_macs_per_seq": 2785280,
+      "run_wall_s_mean": 0.41200532960028796,
+      "kv_bytes": {
+        "T16": {
+          "T": 16,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 8192,
+          "total_bytes": 32768,
+          "full4_attn_bytes": 32768,
+          "saved_vs_full4_pct": 0.0
+        },
+        "T64": {
+          "T": 64,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 32768,
+          "total_bytes": 131072,
+          "full4_attn_bytes": 131072,
+          "saved_vs_full4_pct": 0.0
+        },
+        "T128": {
+          "T": 128,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 65536,
+          "total_bytes": 262144,
+          "full4_attn_bytes": 262144,
+          "saved_vs_full4_pct": 0.0
+        },
+        "T512": {
+          "T": 512,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 262144,
+          "total_bytes": 1048576,
+          "full4_attn_bytes": 1048576,
+          "saved_vs_full4_pct": 0.0
+        }
+      },
+      "run_paths": [
+        "harness/runs/ATTN4_s101",
+        "harness/runs/ATTN4_s202",
+        "harness/runs/ATTN4_s303",
+        "harness/runs/ATTN4_s404",
+        "harness/runs/ATTN4_s505"
+      ],
+      "config": {
+        "arch": "kerna_arch_attn4",
+        "blocks": [
+          "attn",
+          "attn",
+          "attn",
+          "attn"
+        ],
+        "D": 64,
+        "H": 1,
+        "dh": 64,
+        "swiglu_hidden": 128,
+        "layerscale": 0.1,
+        "engram_rows": 1024,
+        "lr": 0.006,
+        "q8": false,
+        "task": "mix_induction"
+      }
+    }
+  },
+  "compute_match": {
+    "params_ratio_GDN_over_ATTN4": 1.0092298817421401,
+    "train_macs_ratio_GDN_over_ATTN4": 1.026470588235294
+  },
+  "paired": {
+    "GDN_3to1_minus_ATTN4_ce": {
+      "mean": 0.1671860281608,
+      "std": 0.23834921471373918,
+      "sigma": 0.7014330983284036,
+      "per_seed": [
+        0.00015375026899999998,
+        0.00026600313199999997,
+        0.324277851716,
+        0.511703811856,
+        -0.00047127616900000005
+      ],
+      "n": 5,
+      "arm_ce_mean": 0.1677872572434,
+      "base_ce_mean": 0.0006012290826,
+      "arm_acc_mean": 0.9484375,
+      "base_acc_mean": 1.0,
+      "acc_delta_pp": -5.156249999999996
+    },
+    "GDN_3to1_minus_ATTN4_ms_per_step": {
+      "mean": 0.039125174666599996,
+      "std": 0.008671787202786907,
+      "sigma": 4.511777532320684,
+      "per_seed": [
+        0.04524990583299998,
+        0.02935948166700003,
+        0.03731224833300001,
+        0.05050542249999995,
+        0.03319881499999999
+      ],
+      "n": 5,
+      "arm_ms_mean": 0.36397163033339996,
+      "base_ms_mean": 0.3248464556668,
+      "ratio_arm_over_base": 1.1204420549588243
+    }
+  },
+  "latency": {
+    "T64": {
+      "GDN_3to1": {
+        "ok": true,
+        "ms_per_step": 1.3213516749999998,
+        "infer_us": 297.96743,
+        "steps_done": 200.0,
+        "train_macs_per_step": 35487744,
+        "kv_bytes": {
+          "T": 64,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 32768,
+          "total_bytes": 45056,
+          "full4_attn_bytes": 131072,
+          "saved_vs_full4_pct": 65.62
+        },
+        "run_path": "harness/runs/LAT64_GDN_3to1_s101"
+      },
+      "ATTN4": {
+        "ok": true,
+        "ms_per_step": 1.253114125,
+        "infer_us": 282.150735,
+        "steps_done": 200.0,
+        "train_macs_per_step": 38141952,
+        "kv_bytes": {
+          "T": 64,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 32768,
+          "total_bytes": 131072,
+          "full4_attn_bytes": 131072,
+          "saved_vs_full4_pct": 0.0
+        },
+        "run_path": "harness/runs/LAT64_ATTN4_s101"
+      },
+      "ms_per_step_ratio_GDN_over_ATTN4": 1.0544543778085653,
+      "infer_us_ratio_GDN_over_ATTN4": 1.0560576069383623
+    },
+    "T128": {
+      "GDN_3to1": {
+        "ok": true,
+        "ms_per_step": 2.69506269,
+        "infer_us": 572.644315,
+        "steps_done": 200.0,
+        "train_macs_per_step": 74121216,
+        "kv_bytes": {
+          "T": 128,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 65536,
+          "total_bytes": 77824,
+          "full4_attn_bytes": 262144,
+          "saved_vs_full4_pct": 70.31
+        },
+        "run_path": "harness/runs/LAT128_GDN_3to1_s101"
+      },
+      "ATTN4": {
+        "ok": true,
+        "ms_per_step": 2.8201408850000003,
+        "infer_us": 695.43666,
+        "steps_done": 200.0,
+        "train_macs_per_step": 88866816,
+        "kv_bytes": {
+          "T": 128,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 65536,
+          "total_bytes": 262144,
+          "full4_attn_bytes": 262144,
+          "saved_vs_full4_pct": 0.0
+        },
+        "run_path": "harness/runs/LAT128_ATTN4_s101"
+      },
+      "ms_per_step_ratio_GDN_over_ATTN4": 0.9556482459208769,
+      "infer_us_ratio_GDN_over_ATTN4": 0.823431302859415
+    },
+    "T16": {
+      "GDN_3to1": {
+        "ms_per_step": 0.36397163033339996,
+        "infer_us": 91.033184,
+        "kv_bytes": {
+          "T": 16,
+          "n_gdn": 3,
+          "n_attn": 1,
+          "gdn_state_bytes": 12288,
+          "attn_kv_bytes_per_layer": 8192,
+          "total_bytes": 20480,
+          "full4_attn_bytes": 32768,
+          "saved_vs_full4_pct": 37.5
+        },
+        "train_macs_per_step": 8577024,
+        "source": "5-seed training runs (MS_PER_STEP mean)"
+      },
+      "ATTN4": {
+        "ms_per_step": 0.3248464556668,
+        "infer_us": 85.594335,
+        "kv_bytes": {
+          "T": 16,
+          "n_gdn": 0,
+          "n_attn": 4,
+          "gdn_state_bytes": 0,
+          "attn_kv_bytes_per_layer": 8192,
+          "total_bytes": 32768,
+          "full4_attn_bytes": 32768,
+          "saved_vs_full4_pct": 0.0
+        },
+        "train_macs_per_step": 8355840,
+        "source": "5-seed training runs (MS_PER_STEP mean)"
+      },
+      "ms_per_step_ratio_GDN_over_ATTN4": 1.1204420549588243,
+      "infer_us_ratio_GDN_over_ATTN4": 1.0635421608217412
+    }
+  },
+  "verdict": "REJECT",
+  "reason": "Compute-matched 5-seed paired ablation (seeds [101, 202, 303, 404, 505], 1200 AdamW steps, mix_induction T=16 V=8, both arms rerun under Kerna v0.7.0 runtime in one window). GDN_3to1 = 3 GDN + 1 RoPE attn (D=64, 4 distinct layers, Engram+SwiGLU128+LayerScale0.1): 167,952 dense params, 8,577,024 train MACs/step. ATTN4 = 4 distinct full RoPE attn layers (D=64, same prelude/MLP/LayerScale): 166,416 dense params, 8,355,840 train MACs/step. Match: params ratio 1.009x, train-MAC ratio 1.026x. CE 0.0006 (ATTN4) -> 0.1678 (GDN_3to1): delta +0.1672 nats (+0.70 paired sigma); acc 100.0% -> 94.8% (-5.2pp); ms/step T=16 0.325 vs 0.364 (1.12x). Latency T=64: GDN_3to1 1.321 vs ATTN4 1.253 ms/step (ratio 1.05x); T=128: GDN_3to1 2.695 vs ATTN4 2.820 ms/step (ratio 0.96x). Analytic KV/state (f32): GDN_3to1 20,480/45,056/77,824/274,432 B at T=16/64/128/512 vs ATTN4 32,768/131,072/262,144/1,048,576 B -> saves 37.5%/65.6%/70.3%/73.8%. Gate: CE gain <= -0.02 nats & <= -2 sigma or acc gain >= +2pp -> FAIL; verdict REJECT."
+}

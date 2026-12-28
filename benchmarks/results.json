@@ -1551,5 +1551,372 @@
       }
     ],
     "raw_file": "benchmarks/gdn_results_v060.json"
+  },
+  "v0_7_0_ops_microbench": {
+    "date_utc": "2026-12-28T15:12:00Z",
+    "hardware": {
+      "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+      "logical_cpus": 4,
+      "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+    },
+    "threads": 4,
+    "trials": 7,
+    "loadavg_1min_start": 0.5,
+    "loadavg_1min_end": 0.61,
+    "c_compiler": "zig",
+    "flags": "-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread -w -lm",
+    "v060_commit": "6ca7a6159d082ff58af6a0ac87805374f6857609",
+    "source": "benchmarks/ops_microbench_v070.krn",
+    "method": "Identical emitted C compiled against the v0.6.0 runtime header (git commit) and the v0.7.0 working-tree runtime header; both binaries run interleaved per trial (headline = min us/call over trials, medians recorded). Ops shapes: S rows x D=64, SwiGLU D=64 -> FF=128, S in {64,128,256,512}. SIGMOID/SILU/RMSNORM = isolated forward; *_STEP = forward + static reverse-mode backward of a mse_loss on that op; SWIGLU_FWD = forward-only swiglu(x,wg,wu) builtin (fused gate/up dots); SWIGLU_STEP = @grad swiglu fwd+bwd. v0.6.0 had no sigmoid()/silu() builtins, so the v0.6.0 header copy carries a 4-function scalar-reference shim (same scalar loops as v0.7.0's KERNA_SIMD=scalar fallback, calling v0.6.0 kerna_sigmoidf); its rmsnorm/swiglu kernels are the untouched v0.6.0 code. End-to-end = examples/kerna_arch_v5_gdn.krn: 1200 AdamW steps on mix_induction (T=16, D=64, 3 GDN + 1 attn, SwiGLU FF=128, 2 RMSNorm per block); its in-program TRAIN_MS/MS_PER_STEP/F32_INFER_US are compared per trial.",
+    "sink_parity": {
+      "ops_v060": -9114.87109,
+      "ops_v070": -9114.87109,
+      "ops_v070_scalar": -9114.87109,
+      "ops_v060_vs_v070_abs_diff": 0.0
+    },
+    "rows": [
+      {
+        "S": 64,
+        "D": 64,
+        "FF": 128,
+        "metrics": {
+          "SIGMOID": {
+            "v060_min": 6.159522,
+            "v060_median": 6.175397,
+            "v070_min": 0.667125,
+            "v070_median": 0.67069,
+            "speedup": 9.232935356942102
+          },
+          "SILU": {
+            "v060_min": 6.22557225,
+            "v060_median": 6.25669225,
+            "v070_min": 0.7174975,
+            "v070_median": 0.7211475,
+            "speedup": 8.676785981832689
+          },
+          "SIGMOID_STEP": {
+            "v060_min": 13.3368,
+            "v060_median": 13.3837225,
+            "v070_min": 2.158425,
+            "v070_median": 2.177225,
+            "speedup": 6.178949928767505
+          },
+          "SILU_STEP": {
+            "v060_min": 13.5789725,
+            "v060_median": 13.669575,
+            "v070_min": 2.258425,
+            "v070_median": 2.2655,
+            "speedup": 6.0125850980218525
+          },
+          "RMSNORM": {
+            "v060_min": 0.299015,
+            "v060_median": 0.302655,
+            "v070_min": 0.26304,
+            "v070_median": 0.2660525,
+            "speedup": 1.1367662712895377
+          },
+          "RMSNORM_STEP": {
+            "v060_min": 2.0046,
+            "v060_median": 2.028525,
+            "v070_min": 1.45975,
+            "v070_median": 1.477975,
+            "speedup": 1.3732488439801334
+          },
+          "SWIGLU_FWD": {
+            "v060_min": 349.3270775,
+            "v060_median": 354.57463,
+            "v070_min": 23.340675,
+            "v070_median": 23.4839975,
+            "speedup": 14.96645137726308
+          },
+          "SWIGLU_STEP": {
+            "v060_min": 93.265045,
+            "v060_median": 94.123695,
+            "v070_min": 78.227645,
+            "v070_median": 79.082195,
+            "speedup": 1.1922261625030386
+          }
+        }
+      },
+      {
+        "S": 128,
+        "D": 64,
+        "FF": 128,
+        "metrics": {
+          "SIGMOID": {
+            "v060_min": 12.205999,
+            "v060_median": 12.3136845,
+            "v070_min": 1.336745,
+            "v070_median": 1.3423,
+            "speedup": 9.131134958425129
+          },
+          "SILU": {
+            "v060_min": 12.4919845,
+            "v060_median": 12.5784595,
+            "v070_min": 1.428175,
+            "v070_median": 1.436985,
+            "speedup": 8.746816391548654
+          },
+          "SIGMOID_STEP": {
+            "v060_min": 26.380995,
+            "v060_median": 26.6846,
+            "v070_min": 4.35055,
+            "v070_median": 4.35575,
+            "speedup": 6.063829860592338
+          },
+          "SILU_STEP": {
+            "v060_min": 27.09075,
+            "v060_median": 27.1607,
+            "v070_min": 4.6456,
+            "v070_median": 4.65555,
+            "speedup": 5.831485706905459
+          },
+          "RMSNORM": {
+            "v060_min": 0.60089,
+            "v060_median": 0.60467,
+            "v070_min": 0.55633,
+            "v070_median": 0.55736,
+            "speedup": 1.0800963456941024
+          },
+          "RMSNORM_STEP": {
+            "v060_min": 4.14845,
+            "v060_median": 4.156945,
+            "v070_min": 3.02205,
+            "v070_median": 3.0648,
+            "speedup": 1.372727122317632
+          },
+          "SWIGLU_FWD": {
+            "v060_min": 699.946155,
+            "v060_median": 707.395105,
+            "v070_min": 46.406745,
+            "v070_median": 46.8888,
+            "speedup": 15.08285390410381
+          },
+          "SWIGLU_STEP": {
+            "v060_min": 183.57379,
+            "v060_median": 185.98899,
+            "v070_min": 153.19589,
+            "v070_median": 155.27409,
+            "speedup": 1.1982944842710859
+          }
+        }
+      },
+      {
+        "S": 256,
+        "D": 64,
+        "FF": 128,
+        "metrics": {
+          "SIGMOID": {
+            "v060_min": 24.426179,
+            "v060_median": 24.493469,
+            "v070_min": 2.65522,
+            "v070_median": 2.682739,
+            "speedup": 9.199305142323425
+          },
+          "SILU": {
+            "v060_min": 24.912048,
+            "v060_median": 25.025309,
+            "v070_min": 2.8583,
+            "v070_median": 2.86379,
+            "speedup": 8.715686946786551
+          },
+          "SIGMOID_STEP": {
+            "v060_min": 53.0763,
+            "v060_median": 53.8391,
+            "v070_min": 8.7878,
+            "v070_median": 8.8007,
+            "speedup": 6.039771046223173
+          },
+          "SILU_STEP": {
+            "v060_min": 54.36969,
+            "v060_median": 54.60289,
+            "v070_min": 9.3356,
+            "v070_median": 9.469,
+            "speedup": 5.823909550537727
+          },
+          "RMSNORM": {
+            "v060_min": 1.20292,
+            "v060_median": 1.20902,
+            "v070_min": 1.0503,
+            "v070_median": 1.06126,
+            "speedup": 1.1453108635627915
+          },
+          "RMSNORM_STEP": {
+            "v060_min": 8.3422,
+            "v060_median": 8.46379,
+            "v070_min": 6.0728,
+            "v070_median": 6.1086,
+            "speedup": 1.3736991173758397
+          },
+          "SWIGLU_FWD": {
+            "v060_min": 354.99188,
+            "v060_median": 355.73248,
+            "v070_min": 25.234,
+            "v070_median": 25.515,
+            "speedup": 14.067998731869698
+          },
+          "SWIGLU_STEP": {
+            "v060_min": 384.21858,
+            "v060_median": 395.84838,
+            "v070_min": 298.0968,
+            "v070_median": 330.24718,
+            "speedup": 1.288905415958843
+          }
+        }
+      },
+      {
+        "S": 512,
+        "D": 64,
+        "FF": 128,
+        "metrics": {
+          "SIGMOID": {
+            "v060_min": 49.014838,
+            "v060_median": 49.298138,
+            "v070_min": 5.336498,
+            "v070_median": 5.364318,
+            "speedup": 9.184832075267337
+          },
+          "SILU": {
+            "v060_min": 49.964956,
+            "v060_median": 50.147696,
+            "v070_min": 5.71276,
+            "v070_median": 5.75018,
+            "speedup": 8.746202536077133
+          },
+          "SIGMOID_STEP": {
+            "v060_min": 105.80118,
+            "v060_median": 107.7048,
+            "v070_min": 17.0194,
+            "v070_median": 17.1906,
+            "speedup": 6.216504694642584
+          },
+          "SILU_STEP": {
+            "v060_min": 107.95638,
+            "v060_median": 108.824,
+            "v070_min": 17.7698,
+            "v070_median": 18.256,
+            "speedup": 6.075272653603304
+          },
+          "RMSNORM": {
+            "v060_min": 2.39976,
+            "v060_median": 2.41272,
+            "v070_min": 2.0879,
+            "v070_median": 2.12128,
+            "speedup": 1.1493653910627906
+          },
+          "RMSNORM_STEP": {
+            "v060_min": 16.0718,
+            "v060_median": 16.3206,
+            "v070_min": 11.2044,
+            "v070_median": 11.539,
+            "speedup": 1.4344186212559351
+          },
+          "SWIGLU_FWD": {
+            "v060_min": 701.76896,
+            "v060_median": 719.92776,
+            "v070_min": 47.9078,
+            "v070_median": 48.8268,
+            "speedup": 14.648323655020684
+          },
+          "SWIGLU_STEP": {
+            "v060_min": 723.38196,
+            "v060_median": 745.10996,
+            "v070_min": 603.02796,
+            "v070_median": 636.14316,
+            "speedup": 1.199582785514622
+          }
+        }
+      }
+    ],
+    "end_to_end": {
+      "source": "examples/kerna_arch_v5_gdn.krn",
+      "keys": {
+        "MS_PER_STEP": {
+          "v060_min": 0.370674219167,
+          "v060_median": 0.376730210833,
+          "v070_min": 0.355830270833,
+          "v070_median": 0.3600287375,
+          "speedup": 1.0417163730877934
+        },
+        "TRAIN_MS": {
+          "v060_min": 444.809063,
+          "v060_median": 452.076253,
+          "v070_min": 426.996325,
+          "v070_median": 432.034485,
+          "speedup": 1.0417163730858807
+        },
+        "F32_INFER_US": {
+          "v060_min": 411.14493,
+          "v060_median": 412.943825,
+          "v070_min": 90.469595,
+          "v070_median": 91.240345,
+          "speedup": 4.544564723651079
+        },
+        "EVAL_CE": {
+          "v060_min": 0.377777964,
+          "v060_median": 0.377777964,
+          "v070_min": 0.000555811392,
+          "v070_median": 0.000555811392,
+          "speedup": null
+        },
+        "EVAL_ACC": {
+          "v060_min": 0.9296875,
+          "v060_median": 0.9296875,
+          "v070_min": 1.0,
+          "v070_median": 1.0,
+          "speedup": null
+        },
+        "INIT_CE": {
+          "v060_min": 2.2626214,
+          "v060_median": 2.2626214,
+          "v070_min": 2.2626214,
+          "v070_median": 2.2626214,
+          "speedup": null
+        },
+        "TRAIN_CE_MEAN": {
+          "v060_min": 0.480455071,
+          "v060_median": 0.480455071,
+          "v070_min": 0.199861556,
+          "v070_median": 0.199861556,
+          "speedup": null
+        },
+        "WATCHDOG_BAD": {
+          "v060_min": 0.0,
+          "v060_median": 0.0,
+          "v070_min": 0.0,
+          "v070_median": 0.0,
+          "speedup": null
+        },
+        "STEPS_DONE": {
+          "v060_min": 1200.0,
+          "v060_median": 1200.0,
+          "v070_min": 1200.0,
+          "v070_median": 1200.0,
+          "speedup": null
+        },
+        "SINK": {
+          "v060_min": 1357.86829,
+          "v060_median": 1357.86829,
+          "v070_min": 1581.64709,
+          "v070_median": 1581.64709,
+          "speedup": null
+        },
+        "ARENA_PEAK_BYTES": {
+          "v060_min": 2070912.0,
+          "v060_median": 2070912.0,
+          "v070_min": 2070912.0,
+          "v070_median": 2070912.0,
+          "speedup": null
+        },
+        "MAX_WEIGHT_ABS": {
+          "v060_min": 1.3889029,
+          "v060_median": 1.3889029,
+          "v070_min": 1.0504595,
+          "v070_median": 1.0504595,
+          "speedup": null
+        }
+      }
+    },
+    "raw_file": "benchmarks/ops_results_v070.json"
   }
 }

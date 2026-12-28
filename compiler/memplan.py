@@ -27,6 +27,7 @@ TENSOR_RESULT_BUILTINS = {
     "zeros", "ones", "full", "rand",
     "matmul", "add", "sub", "mul", "mse_loss", "cross_entropy",
     "relu", "gelu", "rmsnorm", "softmax", "transpose", "scale",
+    "sigmoid", "silu",
     "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
     "gdn_scan", "gram_cos_loss",
 }

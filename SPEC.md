@@ -1,11 +1,11 @@
-# Kerna Language Specification (v0.6.0)
+# Kerna Language Specification (v0.7.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
 standalone C11 translation unit and then to a native executable. There is no
 Python runtime, no garbage collector, and no runtime autograd tape.
 
-> Status: experimental v0.6.0, created with AI assistance. This document describes
+> Status: experimental v0.7.0, created with AI assistance. This document describes
 > what the current compiler actually implements (not a wish list).
 >
 > v0.2.0 adds the lightweight Phase 2 primitives: `swiglu`, `rope`,
@@ -54,6 +54,20 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > 4M points in `[-88, 88]`, inputs `< -88` flushed to 0, double-precision row
 > sum, scalar `expf` fallback). `tests/test_v6_ops.krn` / `tests/grad_ops_v6.krn`
 > cover parity (`<= 1e-4` vs scalar) and finite-difference gradients.
+>
+> v0.7.0 adds Phase 7 runtime improvements and two elementwise builtins:
+> **`sigmoid(x)`** and **`silu(x)`** (differentiable; AVX-512 16-wide using
+> `kerna_exp512`, scalar fallback), **AVX-512 RMSNorm** forward + backward
+> (16-wide float FMA sum + `vrsqrt14ps`/Newton inverse RMS; scalar fallback
+> keeps the double accumulator; parity `< 1e-5`), **AVX-512 SwiGLU**
+> (forward-only fused gate/up 16-column dot blocks + `silu512`; backward uses
+> `kerna_sigmoid512` for `dg/du`, 16-wide FMA reduction for `dx` and 16-wide
+> rank-1 updates for `dWg`/`dWu`), a clamped scalar `kerna_sigmoidf`
+> (`-x` clamped to `[-88, 88]`, preventing `-ffast-math` NaN on extreme
+> inputs), and `KERNA_NO_PTHREAD` single-threaded build parity (verified
+> bit-identical). `tests/test_v7_ops.krn` / `tests/grad_ops_v7.krn` cover
+> scalar-vs-AVX-512 parity (`<= 1e-5` normalized) and finite-difference
+> gradients (incl. `D=37`/`N=40` tails and `D=512`).
 
 ## 1. Source model
 
@@ -151,6 +165,7 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `matmul(a, b)` | `[M,N]` | requires `a: [M,K]`, `b: [K,N]`, rank 2 |
 | `add/sub/mul(a, b)` | broadcast shape | elementwise |
 | `relu(x)`, `gelu(x)`, `rmsnorm(x)`, `softmax(x)` | same shape | RMSNorm uses `eps=1e-6`, no gain/bias; GELU exact (erf) |
+| `sigmoid(x)`, `silu(x)` (v0.7.0) | same shape | elementwise `1/(1+exp(-x))` and `x*sigmoid(x)`; AVX-512 16-wide fast-exp, scalar fallback; differentiable (see v0.7.0 builtins) |
 | `transpose(x)` | `[N,M]` | rank 2 |
 | `scale(x, alpha: f32)` | same shape | `x*alpha` |
 | `mse_loss(pred, target)` | `[1]` | identical shapes |
@@ -203,6 +218,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 |---|---|---|
 | `gdn_scan(q, k, v, wb, wa)` | `[T, H*D]` | fused Gated DeltaNet delta-rule linear-attention scan. `q, k, v:[T, H*D]` (identical rank-2 shapes; per head `dh = D/H`, `1 <= H`, `dh <= 64`), `wb, wa:[T, H]` gate **logits** (beta = sigmoid(wb) write gate, alpha = sigmoid(wa) decay gate). Per head over t = 0..T-1: `q_hat = q/max(‖q‖,1e-12)/sqrt(dh)`, `k_hat = k/max(‖k‖,1e-12)`, `P_t = α_t S_{t-1}`, `err_t = v_t − P_tᵀ k_hat_t`, `S_t = P_t + β_t k_hat_t err_tᵀ`, `o_t = S_tᵀ q_hat_t`, then a per-head RMSNorm (`eps = 1e-6`, no gain) written to the output. The delta-rule state `S` is `H·dh·dh` f32 (constant in T): 4,096 B per layer for H=4, dh=16, versus `2·T·D·4` B for full attention K/V at the same width. Forward uses an AVX-512 fast path when `dh == 16` and `KERNA_SIMD` is not scalar (the 16 state rows stay in zmm registers for the whole T loop); other `dh` use the exact scalar reference. Differentiable for all five inputs; `@grad` emits a fused reverse sweep (`kerna_grad_gdn_scan`, recomputes and stores `S_t, o_t, err_t, r_t` into a reusable heap scratch). **v0.6.0:** when `dh == 16` and SIMD is enabled the backward also has an AVX-512 fast path (forward recompute in zmm; the reverse sweep keeps the 16 adjoint rows `dS` in zmm across T); other `dh` and `KERNA_SIMD=scalar` use the exact scalar sweep |
 | `gram_cos_loss(student_h, teacher_h)` | `[1]` | PRH cosine-Gram geometric alignment loss (the relational term of `geo_align_loss` in arch-lab `distill_prh.py`). `student_h:[N, Ds]`, `teacher_h:[N, Dt]` — **widths may differ**; only the row count N must match. Each input is column-centered (mean over the N rows subtracted per dim), rows are L2-normalized (`max(‖x‖,1e-12)`), and the loss is `L = mean_{i,j} (Gs_ij − Gt_ij)²` over the two N×N cosine-Gram matrices (includes the diagonal, where both are 1). Differentiable for both inputs (static backward `kerna_grad_gram_cos`) |
+
+#### v0.7.0 builtins (AVX-512 fast-exp elementwise sigmoid / SiLU)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `sigmoid(x)` | same shape | elementwise `1/(1+exp(-x))`, rank-1 or rank-2 f32. AVX-512: 16-wide `1/(1+kerna_exp512(-x))` (`x < -88 -> 1/(1+e^88) ~ 6.05e-39`, `x > 88 -> 1`); scalar fallback clamps `-x` to `[-88, 88]` so `expf` cannot overflow under `-ffast-math`. Differentiable: `kerna_grad_sigmoid` accumulates `dy * s * (1-s)` (AVX-512 + scalar) |
+| `silu(x)` | same shape | elementwise `x * sigmoid(x)`; same AVX-512 fast-exp path and scalar fallback; differentiable: `kerna_grad_silu` accumulates `dy * (s + silu*(1-s))` |
 
 Runtime environment knobs (v0.3.0/v0.4.0):
 
@@ -422,6 +444,28 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   ops stay single-threaded to avoid synchronization overhead). The authoring
   container had no system `omp.h`, so the built-in pthread pool is the tested
   work-sharing implementation; the generated code has no OpenMP dependency.
+
+  **v0.7.0:** `sigmoid` / `silu` (forward and backward), `rmsnorm` (forward and
+  backward) and `swiglu` (forward-only fused gate/up dot blocks and the
+  backward `dg/du`, `dx`, `dWg`/`dWu` loops) run 16-wide with AVX-512 when SIMD
+  is enabled: `kerna_sigmoid512` / `kerna_silu512` reuse `kerna_exp512`;
+  `kerna_rmsnorm` / `kerna_grad_rmsnorm` use float FMA sum-of-squares (or
+  `sum x²`, `sum dy·x`) with `_mm512_reduce_add_ps` and a `vrsqrt14ps` +
+  one-Newton inverse RMS (`rmsnorm` rows parallelize above
+  `size*8 >= KERNA_PAR_MIN_WORK`, same guard as unary ops; the backward stays
+  serial); `kerna_swiglu_worker` computes 16 output columns per block with two
+  zmm accumulators sweeping `k` and closes with `silu512(ag)*au`, while
+  `kerna_grad_swiglu` computes `dg/du` with `kerna_sigmoid512`, the per-`k` `dx`
+  dot as a 16-wide FMA reduction and the `dWg`/`dWu` rank-1 updates 16-wide
+  (scalar tails for `N % 16 != 0`). `KERNA_SIMD=scalar` keeps the exact scalar
+  loops (with the clamped `kerna_sigmoidf`); a `-DKERNA_NO_PTHREAD` build of
+  `tests/test_v7_ops.krn` produces bit-identical output (`max_abs_diff 0.0`).
+  Parity vs scalar on `test_v7_ops.krn`: 87 keys, max normalized diff
+  `2.16e-07` (tolerance `1e-5`). Note: the v0.6.0 scalar `rmsnorm` loop was
+  already auto-vectorized by clang (`-O3 -ffast-math -march=native`), so the
+  explicit AVX-512 RMSNorm forward is only 1.08–1.15× faster in the isolated
+  microbench (backward 1.37–1.43×, SwiGLU forward-only 14.1–15.1×, SwiGLU
+  step 1.19–1.29×, sigmoid 9.1–9.2×, silu 8.7–8.8×).
 - No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
   intrinsics in `runtime/kerna.h`.
 
@@ -435,7 +479,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v0.6.0
+## 8. Limits of v0.7.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -465,7 +509,20 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   The 5-seed `V5_gdn` vs `V4_loop4_LS` ablation on `mix_induction` (v0.6.0) is a
   TIE and is not iso-param/iso-compute (V5 18.3× params, 4.75× MACs, 3.17×
   slower per step); `gdn_scan` step is still 1.18× slower than full RoPE
-  attention at T=64 (0.57–0.95× for T>=128).
+  attention at T=64 (0.57–0.95× for T>=128). The **v0.7.0 compute-matched**
+  ablation (`GDN_3to1` 3 GDN + 1 RoPE attn vs `ATTN4` 4 distinct full RoPE
+  attention layers, both D=64, 0.99× params / 0.97× MACs) is a **REJECT** for
+  the GDN hybrid: held-out CE 0.0006 (ATTN4) vs 0.1678 (GDN_3to1), accuracy
+  100% vs 94.8% (−5.2pp, acc gate failed), 0.325 vs 0.364 ms/step at T=16;
+  GDN_3to1 is also 1.05× slower at T=64 and only 0.96× (faster) at T=128; its
+  advantage is the analytic KV/state footprint (saves 37.5% / 65.6% / 70.3% /
+  73.8% at T=16 / 64 / 128 / 512). `sigmoid`/`silu` are approximations via
+  `kerna_exp512` (max rel err ~1e-7, clamped at ±88), and their gradients are
+  elementwise only. RMSNorm forward is float-accumulated in AVX-512 vs double
+  in the scalar fallback (parity `< 1e-5` normalized, measured 2.2e-07).
+  The `kerna_grad_swiglu` kernel is still serial (not row-parallel) and the
+  `dx`/`dW` FMA loops give only 1.19–1.29× over the auto-vectorized scalar
+  baseline at S=64–512.
 - No general KV-cache / GQA / sliding-window attention builtin; `gdn_scan` is
   the only state-compressing primitive (its state is reported analytically by
   `--print-mem-plan`, not allocated by a cache object).

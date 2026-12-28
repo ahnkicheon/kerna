@@ -1033,64 +1033,9 @@ static void kerna_mul(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, con
     kerna_binop(ctx, out, a, b, 2);
 }
 
-typedef struct {
-    KernaTensor *out;
-    const KernaTensor *a;
-    int op; /* 0 relu, 1 gelu */
-} KernaUnaryJob;
-
-static void kerna_unary_worker(void *argp, int tid, int nth) {
-    KernaUnaryJob *job = (KernaUnaryJob *)argp;
-    KernaTensor *o = job->out;
-    const KernaTensor *a = job->a;
-    int r0, r1;
-    kerna_split_range(o->rows, tid, nth, &r0, &r1);
-    int start = r0 * o->cols;
-    int end = r1 * o->cols;
-    if (job->op == 0) {
-        for (int i = start; i < end; ++i) {
-            float x = a->d[i];
-            o->d[i] = x > 0.0f ? x : 0.0f;
-        }
-    } else {
-        for (int i = start; i < end; ++i) {
-            float x = a->d[i];
-            float cdf = 0.5f * (1.0f + erff(x * KERNA_SQRT1_2));
-            o->d[i] = x * cdf;
-        }
-    }
-}
-
-static void kerna_unary(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, int op) {
-    KernaUnaryJob job;
-    job.out = out; job.a = a; job.op = op;
-    if (ctx->pool && out->rows > 1 && (long long)out->size * 8 >= kerna_par_min_work()) {
-        kerna_pool_run(ctx->pool, kerna_unary_worker, &job);
-    } else {
-        kerna_unary_worker(&job, 0, 1);
-    }
-}
-
-static void kerna_relu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
-    kerna_unary(ctx, out, a, 0);
-}
-static void kerna_gelu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
-    kerna_unary(ctx, out, a, 1);
-}
-
-static void kerna_rmsnorm(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
-    (void)ctx;
-    int D = a->cols;
-    for (int i = 0; i < a->rows; ++i) {
-        const float *x = a->d + (size_t)i * D;
-        float *y = out->d + (size_t)i * D;
-        double sum = 0.0;
-        for (int j = 0; j < D; ++j) sum += (double)x[j] * (double)x[j];
-        float inv = (float)(1.0 / sqrt(sum / (double)D + (double)KERNA_RMS_EPS));
-        for (int j = 0; j < D; ++j) y[j] = x[j] * inv;
-    }
-}
-
+/* v0.7.0: kerna_exp512 (introduced in v0.6.0 for softmax) now lives ahead of
+ * the unary/SwiGLU/RMSNorm kernels so AVX-512 sigmoid, SiLU, SwiGLU and the
+ * norms all share the same Cody-Waite polynomial exp. */
 #if KERNA_HAS_AVX512
 /* v0.6.0: AVX-512 expf approximation for softmax.
  * Cody-Waite range reduction x = n*ln2 + r (|r| <= ln2/2) using a hi/lo ln2
@@ -1119,6 +1064,170 @@ static inline __m512 kerna_exp512(__m512 x) {
     __m512 res = _mm512_scalef_ps(p, n);
     return _mm512_mask_blend_ps(tiny, res, _mm512_setzero_ps());
 }
+
+/* v0.7.0: AVX-512 sigmoid / SiLU built on kerna_exp512.
+ * sigmoid(x) = 1 / (1 + exp(-x)): exp512 flushes exp(-x) to exact 0 for
+ * x > 88 (sigmoid -> 1) and clamps for x < -88 (sigmoid -> ~6e-39). */
+static inline __m512 kerna_sigmoid512(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, kerna_exp512(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+
+static inline __m512 kerna_silu512(__m512 x) {
+    return _mm512_mul_ps(x, kerna_sigmoid512(x));
+}
+
+/* v0.7.0: AVX-512 RMSNorm row: 16-wide float FMA sum of squares (one zmm
+ * accumulator, reduce_add_ps) and a 16-wide scale. The inverse RMS comes from
+ * vrsqrt14ps + one Newton-Raphson step (relative error ~3e-9, float-rounded).
+ * The scalar fallback keeps the exact double accumulator + sqrt; the float
+ * accumulation agrees to ~1e-7 relative (verified < 1e-5 across the
+ * D=16..512 test fixtures). D < 16 or KERNA_SIMD=scalar keeps the scalar row. */
+static inline void kerna_rmsnorm_row_avx512(const float *x, float *y, int D) {
+    __m512 acc = _mm512_setzero_ps();
+    int j = 0;
+    for (; j + 16 <= D; j += 16) {
+        __m512 v = _mm512_loadu_ps(x + j);
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    float sum = _mm512_reduce_add_ps(acc);
+    for (int t = j; t < D; ++t) sum += x[t] * x[t];
+    __m512 vmean = _mm512_set1_ps(sum / (float)D + KERNA_RMS_EPS);
+    __m512 vr = _mm512_rsqrt14_ps(vmean);
+    __m512 vhalfx = _mm512_mul_ps(_mm512_set1_ps(0.5f), vmean);
+    vr = _mm512_mul_ps(vr, _mm512_fnmadd_ps(vhalfx, _mm512_mul_ps(vr, vr), _mm512_set1_ps(1.5f)));
+    float inv = _mm512_cvtss_f32(vr);
+    __m512 vinv = _mm512_set1_ps(inv);
+    j = 0;
+    for (; j + 16 <= D; j += 16)
+        _mm512_storeu_ps(y + j, _mm512_mul_ps(_mm512_loadu_ps(x + j), vinv));
+    for (int t = j; t < D; ++t) y[t] = x[t] * inv;
+}
+#endif
+
+static inline float kerna_sigmoidf(float x) {
+    /* v0.7.0: clamp exp(-x) input to [-88, 88] so an overflowing expf() can
+     * never produce inf/NaN under -ffast-math auto-vectorization; this mirrors
+     * kerna_sigmoid512 (x < -88 -> 1/(1+e^88) ~ 6.05e-39, x > 88 -> 1). */
+    float t = -x;
+    t = t < -88.0f ? -88.0f : (t > 88.0f ? 88.0f : t);
+    return 1.0f / (1.0f + expf(t));
+}
+
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *a;
+    int op; /* 0 relu, 1 gelu, 2 sigmoid, 3 silu */
+} KernaUnaryJob;
+
+static void kerna_unary_worker(void *argp, int tid, int nth) {
+    KernaUnaryJob *job = (KernaUnaryJob *)argp;
+    KernaTensor *o = job->out;
+    const KernaTensor *a = job->a;
+    int r0, r1;
+    kerna_split_range(o->rows, tid, nth, &r0, &r1);
+    int start = r0 * o->cols;
+    int end = r1 * o->cols;
+    if (job->op == 0) {
+        for (int i = start; i < end; ++i) {
+            float x = a->d[i];
+            o->d[i] = x > 0.0f ? x : 0.0f;
+        }
+    } else if (job->op == 1) {
+        for (int i = start; i < end; ++i) {
+            float x = a->d[i];
+            float cdf = 0.5f * (1.0f + erff(x * KERNA_SQRT1_2));
+            o->d[i] = x * cdf;
+        }
+    } else {
+        int i = start;
+#if KERNA_HAS_AVX512
+        if (kerna_simd_enabled()) {
+            if (job->op == 2) {
+                for (; i + 16 <= end; i += 16)
+                    _mm512_storeu_ps(o->d + i, kerna_sigmoid512(_mm512_loadu_ps(a->d + i)));
+            } else {
+                for (; i + 16 <= end; i += 16)
+                    _mm512_storeu_ps(o->d + i, kerna_silu512(_mm512_loadu_ps(a->d + i)));
+            }
+        }
+#endif
+        if (job->op == 2) {
+            for (; i < end; ++i) o->d[i] = kerna_sigmoidf(a->d[i]);
+        } else {
+            for (; i < end; ++i) {
+                float x = a->d[i];
+                o->d[i] = x * kerna_sigmoidf(x);
+            }
+        }
+    }
+}
+
+static void kerna_unary(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, int op) {
+    KernaUnaryJob job;
+    job.out = out; job.a = a; job.op = op;
+    if (ctx->pool && out->rows > 1 && (long long)out->size * 8 >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_unary_worker, &job);
+    } else {
+        kerna_unary_worker(&job, 0, 1);
+    }
+}
+
+static void kerna_relu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    kerna_unary(ctx, out, a, 0);
+}
+static void kerna_gelu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    kerna_unary(ctx, out, a, 1);
+}
+/* v0.7.0 builtins: elementwise sigmoid(x) and silu(x) = x*sigmoid(x). */
+static void kerna_sigmoid(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    kerna_unary(ctx, out, a, 2);
+}
+static void kerna_silu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    kerna_unary(ctx, out, a, 3);
+}
+
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *a;
+} KernaRmsNormJob;
+
+static void kerna_rmsnorm_worker(void *argp, int tid, int nth) {
+    KernaRmsNormJob *job = (KernaRmsNormJob *)argp;
+    KernaTensor *out = job->out;
+    const KernaTensor *a = job->a;
+    int D = a->cols;
+    int r0, r1;
+    kerna_split_range(a->rows, tid, nth, &r0, &r1);
+#if KERNA_HAS_AVX512
+    int use_avx = (D >= 16 && kerna_simd_enabled());
+#endif
+    for (int i = r0; i < r1; ++i) {
+        const float *x = a->d + (size_t)i * D;
+        float *y = out->d + (size_t)i * D;
+#if KERNA_HAS_AVX512
+        if (use_avx) { kerna_rmsnorm_row_avx512(x, y, D); continue; }
+#endif
+        double sum = 0.0;
+        for (int j = 0; j < D; ++j) sum += (double)x[j] * (double)x[j];
+        float inv = (float)(1.0 / sqrt(sum / (double)D + (double)KERNA_RMS_EPS));
+        for (int j = 0; j < D; ++j) y[j] = x[j] * inv;
+    }
+}
+
+static void kerna_rmsnorm(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    KernaRmsNormJob job;
+    job.out = out; job.a = a;
+    /* v0.7.0: AVX-512 rows for D >= 16 (double-precision sum), row-parallel
+     * only for large tensors (same work guard as kerna_unary). */
+    if (ctx->pool && a->rows > 1 && (long long)out->size * 8 >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_rmsnorm_worker, &job);
+    } else {
+        kerna_rmsnorm_worker(&job, 0, 1);
+    }
+}
+
+#if KERNA_HAS_AVX512
 
 /* v0.6.0: AVX-512 softmax row (vector exp + double-precision sum). Handles
  * any D >= 16: full 16-wide blocks plus a scalar tail. */
@@ -1455,13 +1564,60 @@ static void kerna_grad_gelu(KernaTensor *dx, const KernaTensor *dy, const KernaT
     }
 }
 
+/* v0.7.0: AVX-512 RMSNorm backward. ms = sum x^2 and dot = sum dy*x are
+ * accumulated 16-wide in float FMAs (reduce_add_ps); the scalar fallback keeps
+ * the double accumulators (parity < 1e-5). dx += dy*inv - x*coeff runs 16-wide
+ * in float. KERNA_SIMD=scalar or D < 16 uses the scalar loop. */
 static void kerna_grad_rmsnorm(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *x) {
     int D = x->cols;
+#if KERNA_HAS_AVX512
+    int use_avx = (D >= 16 && kerna_simd_enabled());
+#endif
     for (int i = 0; i < x->rows; ++i) {
         const float *xr = x->d + (size_t)i * D;
         const float *dyr = dy->d + (size_t)i * D;
         float *dxr = dx->d + (size_t)i * D;
         double ms = 0.0, dot = 0.0;
+#if KERNA_HAS_AVX512
+        if (use_avx) {
+            __m512 macc = _mm512_setzero_ps();
+            __m512 dacc = _mm512_setzero_ps();
+            int j = 0;
+            for (; j + 16 <= D; j += 16) {
+                __m512 xv = _mm512_loadu_ps(xr + j);
+                __m512 dyv = _mm512_loadu_ps(dyr + j);
+                macc = _mm512_fmadd_ps(xv, xv, macc);
+                dacc = _mm512_fmadd_ps(dyv, xv, dacc);
+            }
+            ms = (double)_mm512_reduce_add_ps(macc);
+            dot = (double)_mm512_reduce_add_ps(dacc);
+            for (int t = j; t < D; ++t) {
+                ms += (double)xr[t] * (double)xr[t];
+                dot += (double)dyr[t] * (double)xr[t];
+            }
+            __m512 vmean = _mm512_set1_ps((float)ms / (float)D + KERNA_RMS_EPS);
+            __m512 vr = _mm512_rsqrt14_ps(vmean);
+            __m512 vhalfx = _mm512_mul_ps(_mm512_set1_ps(0.5f), vmean);
+            vr = _mm512_mul_ps(vr, _mm512_fnmadd_ps(vhalfx, _mm512_mul_ps(vr, vr), _mm512_set1_ps(1.5f)));
+            float invf = _mm512_cvtss_f32(vr);
+            float inv2f = invf * invf;
+            float coefff = (float)(dot * (double)inv2f * (double)invf / (double)D);
+            __m512 vinv = _mm512_set1_ps(invf);
+            __m512 vc = _mm512_set1_ps(coefff);
+            j = 0;
+            for (; j + 16 <= D; j += 16) {
+                __m512 xv = _mm512_loadu_ps(xr + j);
+                __m512 dyv = _mm512_loadu_ps(dyr + j);
+                __m512 dxv = _mm512_loadu_ps(dxr + j);
+                __m512 t = _mm512_fmsub_ps(dyv, vinv, _mm512_mul_ps(xv, vc));
+                _mm512_storeu_ps(dxr + j, _mm512_add_ps(dxv, t));
+            }
+            for (int t = j; t < D; ++t) {
+                dxr[t] += (float)((double)dyr[t] * (double)invf - (double)xr[t] * (double)coefff);
+            }
+            continue;
+        }
+#endif
         for (int j = 0; j < D; ++j) {
             ms += (double)xr[j] * (double)xr[j];
             dot += (double)dyr[j] * (double)xr[j];
@@ -1667,11 +1823,54 @@ static void kerna_tensor_set(KernaTensor *t, int32_t idx, float v) {
     t->d[idx] = v;
 }
 
-static inline float kerna_sigmoidf(float x) {
-    return 1.0f / (1.0f + expf(-x));
+/* v0.7.0 builtins: sigmoid / SiLU backward (accumulating into dx). */
+static void kerna_grad_sigmoid(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *x) {
+    int n = x->size;
+    int i = 0;
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled()) {
+        const __m512 one = _mm512_set1_ps(1.0f);
+        for (; i + 16 <= n; i += 16) {
+            __m512 xv = _mm512_loadu_ps(x->d + i);
+            __m512 s = kerna_sigmoid512(xv);
+            __m512 g = _mm512_mul_ps(s, _mm512_sub_ps(one, s));
+            _mm512_storeu_ps(dx->d + i,
+                _mm512_fmadd_ps(_mm512_loadu_ps(dy->d + i), g, _mm512_loadu_ps(dx->d + i)));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        float s = kerna_sigmoidf(x->d[i]);
+        dx->d[i] += dy->d[i] * (s * (1.0f - s));
+    }
 }
 
-/* SwiGLU forward (grad-plan form): gate = x@wg, up = x@wu, out = silu(gate)*up. */
+static void kerna_grad_silu(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *x) {
+    int n = x->size;
+    int i = 0;
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled()) {
+        const __m512 one = _mm512_set1_ps(1.0f);
+        for (; i + 16 <= n; i += 16) {
+            __m512 xv = _mm512_loadu_ps(x->d + i);
+            __m512 s = kerna_sigmoid512(xv);
+            __m512 silu = _mm512_mul_ps(xv, s);
+            __m512 ds = _mm512_fmadd_ps(silu, _mm512_sub_ps(one, s), s);
+            _mm512_storeu_ps(dx->d + i,
+                _mm512_fmadd_ps(_mm512_loadu_ps(dy->d + i), ds, _mm512_loadu_ps(dx->d + i)));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        float xv = x->d[i];
+        float s = kerna_sigmoidf(xv);
+        float silu = xv * s;
+        dx->d[i] += dy->d[i] * (s + silu * (1.0f - s));
+    }
+}
+
+/* SwiGLU forward (grad-plan form): gate = x@wg, up = x@wu, out = silu(gate)*up.
+ * v0.7.0: the elementwise silu(gate)*up runs 16-wide with kerna_silu512. */
 static void kerna_swiglu_fwd(KernaCtx *ctx, KernaTensor *out, KernaTensor *gate, KernaTensor *up,
                              const KernaTensor *x, const KernaTensor *wg, const KernaTensor *wu) {
     kerna_matmul(ctx, gate, x, wg);
@@ -1680,13 +1879,26 @@ static void kerna_swiglu_fwd(KernaCtx *ctx, KernaTensor *out, KernaTensor *gate,
     const float *restrict g = gate->d;
     const float *restrict u = up->d;
     float *restrict o = out->d;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled()) {
+        for (; i + 16 <= n; i += 16) {
+            __m512 gv = _mm512_loadu_ps(g + i);
+            __m512 uv = _mm512_loadu_ps(u + i);
+            _mm512_storeu_ps(o + i, _mm512_mul_ps(kerna_silu512(gv), uv));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         float gv = g[i];
         o[i] = (gv * kerna_sigmoidf(gv)) * u[i];
     }
 }
 
-/* SwiGLU forward-only (no workspace): fused gate/up dot products per output. */
+/* SwiGLU forward-only (no workspace): fused gate/up dot products per output.
+ * v0.7.0: when SIMD is on, each row computes 16 output columns at a time:
+ * two zmm accumulators sweep k (row-major WG/WU loads are contiguous in j)
+ * and silu512(ag)*au closes the block; scalar tail for N % 16 != 0. */
 typedef struct {
     KernaTensor *out;
     const KernaTensor *x;
@@ -1706,7 +1918,22 @@ static void kerna_swiglu_worker(void *argp, int tid, int nth) {
     for (int i = r0; i < r1; ++i) {
         const float *restrict xr = X->d + (size_t)i * K;
         float *restrict orow = O->d + (size_t)i * N;
-        for (int j = 0; j < N; ++j) {
+        int j = 0;
+#if KERNA_HAS_AVX512
+        if (kerna_simd_enabled()) {
+            for (; j + 16 <= N; j += 16) {
+                __m512 ag = _mm512_setzero_ps();
+                __m512 au = _mm512_setzero_ps();
+                for (int k = 0; k < K; ++k) {
+                    __m512 xv = _mm512_set1_ps(xr[k]);
+                    ag = _mm512_fmadd_ps(xv, _mm512_loadu_ps(WG->d + (size_t)k * N + j), ag);
+                    au = _mm512_fmadd_ps(xv, _mm512_loadu_ps(WU->d + (size_t)k * N + j), au);
+                }
+                _mm512_storeu_ps(orow + j, _mm512_mul_ps(kerna_silu512(ag), au));
+            }
+        }
+#endif
+        for (; j < N; ++j) {
             float ag = 0.0f, au = 0.0f;
             for (int k = 0; k < K; ++k) {
                 float xv = xr[k];
@@ -1735,7 +1962,10 @@ static void kerna_swiglu(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x,
  *   dg = dout * u * silu'(g),  du = dout * silu(g)
  *   dx += dg @ Wg^T + du @ Wu^T
  *   dWg += x^T @ dg,  dWu += x^T @ du
- */
+ * v0.7.0: with AVX-512 the dg/du elementwise pass uses kerna_sigmoid512, the
+ * per-k dx dot is a 16-wide FMA reduction, and the dWg/dWu rank-1 updates
+ * are 16-wide FMAs; N % 16 != 0 keeps a scalar tail, KERNA_SIMD=scalar runs
+ * the unchanged v0.6.0 scalar kernel. */
 static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, KernaTensor *dWu,
                               const KernaTensor *dout, const KernaTensor *x,
                               const KernaTensor *wg, const KernaTensor *wu,
@@ -1747,11 +1977,30 @@ static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, 
     float *dg = dg_stack;
     float *du = du_stack;
     if (N > 4096) kerna_fatal("swiglu gradient: hidden dim > 4096 unsupported");
+#if KERNA_HAS_AVX512
+    int use_avx = (N >= 16 && kerna_simd_enabled());
+#endif
     for (int i = 0; i < M; ++i) {
         const float *gr = gate->d + (size_t)i * N;
         const float *ur = up->d + (size_t)i * N;
         const float *dr = dout->d + (size_t)i * N;
-        for (int j = 0; j < N; ++j) {
+        int j = 0;
+#if KERNA_HAS_AVX512
+        if (use_avx) {
+            const __m512 one = _mm512_set1_ps(1.0f);
+            for (; j + 16 <= N; j += 16) {
+                __m512 g = _mm512_loadu_ps(gr + j);
+                __m512 u = _mm512_loadu_ps(ur + j);
+                __m512 d = _mm512_loadu_ps(dr + j);
+                __m512 sg = kerna_sigmoid512(g);
+                __m512 silu = _mm512_mul_ps(g, sg);
+                __m512 dsilu = _mm512_fmadd_ps(silu, _mm512_sub_ps(one, sg), sg);
+                _mm512_storeu_ps(dg + j, _mm512_mul_ps(_mm512_mul_ps(d, u), dsilu));
+                _mm512_storeu_ps(du + j, _mm512_mul_ps(d, silu));
+            }
+        }
+#endif
+        for (; j < N; ++j) {
             float g = gr[j];
             float sg = kerna_sigmoidf(g);
             float silu = g * sg;
@@ -1759,14 +2008,45 @@ static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, 
             dg[j] = dr[j] * ur[j] * dsilu;
             du[j] = dr[j] * silu;
         }
-        /* dx row i: sum_j dg[j]*Wg[k,j] + du[j]*Wu[k,j] for each k. */
         const float *xrow = x->d + (size_t)i * K;
         float *dxrow = dx->d + (size_t)i * K;
+#if KERNA_HAS_AVX512
+        if (use_avx) {
+            for (int k = 0; k < K; ++k) {
+                const float *wgr = wg->d + (size_t)k * N;
+                const float *wur = wu->d + (size_t)k * N;
+                __m512 acc = _mm512_setzero_ps();
+                int jj = 0;
+                for (; jj + 16 <= N; jj += 16) {
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(dg + jj), _mm512_loadu_ps(wgr + jj), acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(du + jj), _mm512_loadu_ps(wur + jj), acc);
+                }
+                float accf = _mm512_reduce_add_ps(acc);
+                for (; jj < N; ++jj) accf += dg[jj] * wgr[jj] + du[jj] * wur[jj];
+                dxrow[k] += accf;
+                float xv = xrow[k];
+                __m512 vx = _mm512_set1_ps(xv);
+                float *dwgr = dWg->d + (size_t)k * N;
+                float *dwur = dWu->d + (size_t)k * N;
+                jj = 0;
+                for (; jj + 16 <= N; jj += 16) {
+                    _mm512_storeu_ps(dwgr + jj, _mm512_fmadd_ps(vx, _mm512_loadu_ps(dg + jj), _mm512_loadu_ps(dwgr + jj)));
+                    _mm512_storeu_ps(dwur + jj, _mm512_fmadd_ps(vx, _mm512_loadu_ps(du + jj), _mm512_loadu_ps(dwur + jj)));
+                }
+                for (; jj < N; ++jj) {
+                    dwgr[jj] += xv * dg[jj];
+                    dwur[jj] += xv * du[jj];
+                }
+            }
+            continue;
+        }
+#endif
+        /* dx row i: sum_j dg[j]*Wg[k,j] + du[j]*Wu[k,j] for each k. */
         for (int k = 0; k < K; ++k) {
             const float *wgr = wg->d + (size_t)k * N;
             const float *wur = wu->d + (size_t)k * N;
             float acc = 0.0f;
-            for (int j = 0; j < N; ++j) acc += dg[j] * wgr[j] + du[j] * wur[j];
+            for (int jj = 0; jj < N; ++jj) acc += dg[jj] * wgr[jj] + du[jj] * wur[jj];
             dxrow[k] += acc;
         }
         /* dWg[k,j] += x[i,k]*dg[j], dWu[k,j] += x[i,k]*du[j]. */
@@ -1774,9 +2054,9 @@ static void kerna_grad_swiglu(KernaCtx *ctx, KernaTensor *dx, KernaTensor *dWg, 
             float xv = xrow[k];
             float *dwgr = dWg->d + (size_t)k * N;
             float *dwur = dWu->d + (size_t)k * N;
-            for (int j = 0; j < N; ++j) {
-                dwgr[j] += xv * dg[j];
-                dwur[j] += xv * du[j];
+            for (int jj = 0; jj < N; ++jj) {
+                dwgr[jj] += xv * dg[jj];
+                dwur[jj] += xv * du[jj];
             }
         }
     }

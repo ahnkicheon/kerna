@@ -1,0 +1,55 @@
+{
+  "run_id": "LAT64_ATTN4_s101",
+  "arm": "ATTN4",
+  "blocks": [
+    "attn",
+    "attn",
+    "attn",
+    "attn"
+  ],
+  "seed": 101,
+  "steps": 200,
+  "kernac_build_cmd": [
+    "build",
+    "model.krn",
+    "-o",
+    "model.bin",
+    "--cc",
+    "zig"
+  ],
+  "threads": 4,
+  "source_sha256": "7fc40ae2fb12da232fdce8feffc26971154dadb18380592b350390cc3a1901f3",
+  "task": {
+    "name": "random_tokens_latency_T64",
+    "T": 64,
+    "V": 8
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "cc": "zig",
+  "built_at": "2026-12-28T15:15:51.220174+00:00",
+  "build_wall_s": 2.189589478999551,
+  "run_wall_s": 0.31789928099897224,
+  "peak_rss_mb": 20.84375,
+  "returncode": 0,
+  "params_active": 166416,
+  "params_inactive_table": 16384,
+  "train_macs_per_step": 38141952,
+  "infer_macs_per_seq": 12713984,
+  "kv_bytes": {
+    "T64": {
+      "T": 64,
+      "n_gdn": 0,
+      "n_attn": 4,
+      "gdn_state_bytes": 0,
+      "attn_kv_bytes_per_layer": 32768,
+      "total_bytes": 131072,
+      "full4_attn_bytes": 131072,
+      "saved_vs_full4_pct": 0.0
+    }
+  },
+  "lat_steps_requested": 200
+}

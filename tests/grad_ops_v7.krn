@@ -1,0 +1,72 @@
+// v0.7.0 finite-difference gradient verification for the AVX-512 fast-exp
+// elementwise sigmoid / SiLU, AVX-512 RMSNorm (forward + backward), and the
+// AVX-512 SwiGLU forward/backward (16-wide gate/up dot products + fused
+// backward). Includes tail shapes (D=37 for rmsnorm, N=40 for swiglu) so the
+// scalar tails next to the 16-wide blocks are covered too.
+// Run: kernac verify-grad tests/grad_ops_v7.krn -o build/grad_ops_v7_verify
+
+@grad(x)
+fn loss_rmsnorm_avx(x: Tensor<f32, [8, 64]>, target: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let r = rmsnorm(x);
+    let loss = mse_loss(r, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_rmsnorm_tail(x: Tensor<f32, [6, 37]>, target: Tensor<f32, [6, 37]>) -> Tensor<f32, [1]> {
+    let r = rmsnorm(x);
+    let loss = mse_loss(r, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_sigmoid_avx(x: Tensor<f32, [8, 64]>, target: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let y = sigmoid(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x)
+fn loss_silu_avx(x: Tensor<f32, [8, 64]>, target: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(scale(y, 3.0), target);
+    return loss;
+}
+
+@grad(x)
+fn loss_silu_tail(x: Tensor<f32, [6, 37]>, target: Tensor<f32, [6, 37]>) -> Tensor<f32, [1]> {
+    let y = silu(x);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_avx128(x: Tensor<f32, [8, 64]>, wg: Tensor<f32, [64, 128]>,
+                      wu: Tensor<f32, [64, 128]>, target: Tensor<f32, [8, 128]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(u, target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_tail40(x: Tensor<f32, [8, 32]>, wg: Tensor<f32, [32, 40]>,
+                      wu: Tensor<f32, [32, 40]>, target: Tensor<f32, [8, 40]>) -> Tensor<f32, [1]> {
+    let u = swiglu(x, wg, wu);
+    let loss = mse_loss(scale(u, 2.0), target);
+    return loss;
+}
+
+@grad(x, wg, wu)
+fn loss_swiglu_chain(x: Tensor<f32, [8, 64]>, wg: Tensor<f32, [64, 128]>,
+                     wu: Tensor<f32, [64, 128]>, target: Tensor<f32, [8, 128]>) -> Tensor<f32, [1]> {
+    let y = swiglu(x, wg, wu);
+    let r = rmsnorm(y);
+    let s = silu(r);
+    let loss = mse_loss(s, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v0.7 gradient ops test binary");
+    return 0;
+}

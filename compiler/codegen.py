@@ -299,7 +299,7 @@ class Codegen:
         elif op in ("add", "sub", "mul"):
             cname = {"add": "kerna_add", "sub": "kerna_sub", "mul": "kerna_mul"}[op]
             self.emit(f"{cname}(ctx, &{out}, &{args[0]}, &{args[1]});")
-        elif op in ("relu", "gelu", "rmsnorm", "softmax", "transpose"):
+        elif op in ("relu", "gelu", "rmsnorm", "softmax", "transpose", "sigmoid", "silu"):
             self.emit(f"kerna_{op}(ctx, &{out}, &{args[0]});")
         elif op == "scale":
             self.emit(f"kerna_scale(ctx, &{out}, &{args[0]}, {v.alpha_cname});")
@@ -335,7 +335,7 @@ class Codegen:
             self.emit(f"kerna_grad_matmul_b(ctx, &{adjs[1]}, &{args[0]}, &{out_adj});")
         elif op in ("add", "sub", "mul"):
             self.emit(f"kerna_grad_{op}(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
-        elif op in ("relu", "gelu", "rmsnorm"):
+        elif op in ("relu", "gelu", "rmsnorm", "sigmoid", "silu"):
             self.emit(f"kerna_grad_{op}(&{adjs[0]}, &{out_adj}, &{args[0]});")
         elif op == "softmax":
             self.emit(f"kerna_grad_softmax(&{adjs[0]}, &{out_adj}, &{v.var_cname});")
@@ -609,7 +609,7 @@ class Codegen:
             cname = {"mse_loss": "kerna_mse_loss", "cross_entropy": "kerna_cross_entropy"}.get(name, "kerna_" + name)
             self.emit(f"{cname}(ctx, &{tmp}, {self.addr(a)}, {self.addr(b)});")
             return tmp
-        if name in ("relu", "gelu", "rmsnorm", "softmax", "transpose"):
+        if name in ("relu", "gelu", "rmsnorm", "softmax", "transpose", "sigmoid", "silu"):
             a = self.emit_expr(args[0])
             rows, cols = self.tdims(expr.type)
             tmp = self.fresh_tmp()

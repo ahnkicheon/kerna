@@ -12,6 +12,8 @@ Covers:
   8. v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss + PyTorch parity
      + KV-savings memplan + arch_v5_gdn example
   9. v0.6.0 AVX-512 vectorized gdn_scan backward + cached RoPE + fast-exp softmax parity
+ 10. v0.7.0 AVX-512 fast-exp sigmoid/silu + AVX-512 RMSNorm (fwd+bwd) + AVX-512 SwiGLU
+     (fwd+bwd) scalar-vs-SIMD parity, plus KERNA_NO_PTHREAD single-threaded build parity
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -25,6 +27,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -33,6 +36,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 KERNAC = str(ROOT / "kernac")
+
+
+def find_compiler(explicit=None):
+    cand = explicit or os.environ.get("KERNAC_CC")
+    if cand:
+        if os.path.sep in cand and Path(cand).exists():
+            return cand
+        w = shutil.which(cand)
+        if w:
+            return w
+        if Path(cand).exists():
+            return cand
+    for name in ("gcc", "clang", "cc", "zig"):
+        w = shutil.which(name)
+        if w:
+            return w
+    local = str(Path.home() / ".local/bin/zig")
+    return local if Path(local).exists() else None
+
+
+def compiler_cmd(cc):
+    return [cc, "cc"] if Path(cc).name.lower().startswith("zig") else [cc]
 
 
 def run(cmd, env=None, timeout=300):
@@ -53,13 +78,13 @@ def main():
     results = {"cc": args.cc or base_env.get("KERNAC_CC", "auto"), "threads": args.threads,
                "general": {}, "compile_fail": [], "grad_verify": [], "v2": {},
                "memplan": {}, "arch_v2": {}, "parity": {}, "v2_parity": {}, "v3": {}, "v4": {}, "arch_v4": {},
-               "v5": {}, "v5_parity": {}, "arch_v5": {}, "v6": {}}
+               "v5": {}, "v5_parity": {}, "arch_v5": {}, "v6": {}, "v7": {}, "v7_nopthread": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
         td = Path(td)
         # 1) general purpose
-        print("== [1/9] general-purpose runtime test ==")
+        print("== [1/10] general-purpose runtime test ==")
         src = ROOT / "tests" / "test_general.krn"
         outbin = td / "test_general"
         p = run([KERNAC, "build", str(src), "-o", str(outbin)], env=base_env)
@@ -89,7 +114,7 @@ def main():
                 failures.append("general output mismatch")
 
         # 2) compile-fail tests
-        print("\n== [2/9] compile-fail diagnostics (shape + mutability) ==")
+        print("\n== [2/10] compile-fail diagnostics (shape + mutability) ==")
         expected_fail = [
             ("shape_fail_matmul.krn", "shape mismatch in matmul", 5),
             ("shape_fail_add.krn", "shape mismatch in add", 5),
@@ -124,7 +149,7 @@ def main():
                 failures.append(f"compile-fail {fname}")
 
         # 3) gradient verification
-        print("\n== [3/9] finite-difference gradient verification (tolerance 1e-3) ==")
+        print("\n== [3/10] finite-difference gradient verification (tolerance 1e-3) ==")
         grad_targets = [
             ("tests/grad_ops.krn", "all v0.1 tensor ops"),
             ("tests/grad_ops_v2.krn", "v0.2 swiglu/rope/engram ops"),
@@ -136,6 +161,7 @@ def main():
             ("examples/kerna_arch_v4.krn", "v0.4 unified champion (Engram+looped k=4+LayerScale+SwiGLU+multi-exit)"),
             ("tests/grad_ops_v5.krn", "v0.5 gdn_scan + gram_cos_loss ops (incl. chained + AVX-512 dh=16)"),
             ("tests/grad_ops_v6.krn", "v0.6 cached RoPE tables + AVX-512 fast-exp softmax (incl. attention)"),
+            ("tests/grad_ops_v7.krn", "v0.7 AVX-512 sigmoid/silu/rmsnorm/swiglu fwd+bwd (incl. tail shapes)"),
             ("examples/kerna_arch_v5_gdn.krn", "v0.5 3:1 GDN:attn hybrid (gdn_scan+Engram+LayerScale+SwiGLU)"),
         ]
         for rel, label in grad_targets:
@@ -165,7 +191,7 @@ def main():
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
-        print("\n== [4/9] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
+        print("\n== [4/10] v0.2 primitives, --print-mem-plan, arch_v2 example ==")
         v2_ok = True
         ops_src = ROOT / "tests" / "test_ops_v2.krn"
         ops_bin = td / "test_ops_v2"
@@ -302,7 +328,7 @@ def main():
         print(f"{'PASS' if mp_ok else 'FAIL'}  --print-mem-plan (static plan lines present; peak={predicted_peak} B)")
 
         # 5) PyTorch parity
-        print("\n== [5/9] PyTorch numerical parity ==")
+        print("\n== [5/10] PyTorch numerical parity ==")
         torch_py = os.environ.get("TORCH_PYTHON")
         candidates = [torch_py] if torch_py else []
         candidates += [sys.executable]
@@ -348,7 +374,7 @@ def main():
             results["parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         # 6) v0.3.0 SIMD/Net2Net checks
-        print("\n== [6/9] v0.3.0 SIMD parity + Net2Net growth invariance ==")
+        print("\n== [6/10] v0.3.0 SIMD parity + Net2Net growth invariance ==")
         v3_src = ROOT / "tests" / "test_v3_ops.krn"
         v3_bin = td / "test_v3_ops"
         p = run([KERNAC, "build", str(v3_src), "-o", str(v3_bin)], env=base_env)
@@ -415,7 +441,7 @@ def main():
                 failures.append("v0.3 SIMD/Net2Net checks")
 
         # 7) v0.4.0 AVX-512 packed-B f32 / VNNI INT8 parity + champion example
-        print("\n== [7/9] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
+        print("\n== [7/10] v0.4.0 SIMD parity (packed-B f32, VNNI W8A8, raw INT8) + arch_v4 example ==")
         v4_src = ROOT / "tests" / "test_v4_ops.krn"
         v4_bin = td / "test_v4_ops"
         p = run([KERNAC, "build", str(v4_src), "-o", str(v4_bin)], env=base_env)
@@ -501,7 +527,7 @@ def main():
                 failures.append("arch_v4 example runtime check")
 
         # 8) v0.5.0 gdn_scan + gram_cos_loss parity, KV memplan report, arch_v5 example
-        print("\n== [8/9] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
+        print("\n== [8/10] v0.5.0 gdn_scan (scalar vs AVX-512 dh=16) + gram_cos_loss parity + arch_v5_gdn example ==")
         v5_src = ROOT / "tests" / "test_v5_ops.krn"
         v5_bin = td / "test_v5_ops"
         p = run([KERNAC, "build", str(v5_src), "-o", str(v5_bin)], env=base_env)
@@ -636,7 +662,7 @@ def main():
         results["passed"] = len(failures) == 0
         results["failures"] = failures
         # 9) v0.6.0 cached RoPE + AVX-512 fast-exp softmax + vectorized GDN backward
-        print("\n== [9/9] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
+        print("\n== [9/10] v0.6.0 AVX-512 GDN backward + cached RoPE + fast-exp softmax parity ==")
         v6_src = ROOT / "tests" / "test_v6_ops.krn"
         v6_bin = td / "test_v6_ops"
         p = run([KERNAC, "build", str(v6_src), "-o", str(v6_bin)], env=base_env)
@@ -698,6 +724,108 @@ def main():
                   + (f" failed={bad}" if bad else ""))
             if not v6_ok:
                 failures.append("v0.6 ops parity checks")
+
+        # 10) v0.7.0 AVX-512 fast-exp sigmoid/silu + AVX-512 RMSNorm + AVX-512 SwiGLU
+        print("\n== [10/10] v0.7.0 AVX-512 sigmoid/silu + RMSNorm + SwiGLU (fwd+bwd) parity + KERNA_NO_PTHREAD ==")
+        v7_src = ROOT / "tests" / "test_v7_ops.krn"
+        v7_bin = td / "test_v7_ops"
+        p = run([KERNAC, "build", str(v7_src), "-o", str(v7_bin)], env=base_env)
+        v7_ok = False
+        if p.returncode != 0:
+            failures.append("v0.7 ops build")
+            print(p.stderr)
+        else:
+            def run_bin(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            def compare_kv(ka, kb, skip=("SIMD_LEVEL", "SIMD_ENABLED", "SIMD_AVAILABLE")):
+                # normalized abs diff: |a-b| / max(1, |b|) so large aggregates
+                # (e.g. sum of squares ~4096) are judged relative to their scale
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_scalar = run_bin(v7_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_simd = run_bin(v7_bin, {})
+            simd_available = (kv_simd.get("SIMD_AVAILABLE", "true") == "true"
+                              and int(kv_simd.get("SIMD_LEVEL", "0")) >= 2)
+            max_diff, worst_key, keys_checked, nonfinite = compare_kv(kv_scalar, kv_simd)
+            checks7 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and kv_scalar.get("SIMD_LEVEL") == "0",
+                "simd_level": (int(kv_simd.get("SIMD_LEVEL", "0")) in (2, 512)) if simd_available else True,
+                "scalar_vs_simd_le_1e-5": max_diff <= 1e-5,
+                "all_values_finite": len(nonfinite) == 0,
+                "sigmoid_bounded": 0.0 < float(kv_simd.get("SIG64_MA", "0")) <= 1.0 + 1e-6
+                                  and abs(float(kv_simd.get("SIG64_SUM", "0")) - 2048.0) < 128.0,
+                "sigmoid_extreme_finite": (kv_simd.get("SIGEX_FINITE") == "true"
+                                           and kv_simd.get("SILEX_FINITE") == "true"),
+                "silu_identity": abs(float(kv_simd.get("SILU64_0", "0"))
+                                     - float(kv_simd.get("SX64_0", "0")) * float(kv_simd.get("SIG64_0", "0"))) < 1e-5,
+                "rmsnorm_unit_rms": abs(float(kv_simd.get("RMS64_SSQ", "0")) - 4096.0) < 16.0
+                                    and abs(float(kv_simd.get("RMS37_SSQ", "0")) - 592.0) < 8.0,
+            }
+            # KERNA_NO_PTHREAD: same emitted C compiled single-threaded without pthread
+            npt_ok = False
+            npt_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath = td / "test_v7_ops.c"
+                npt_bin = td / "test_v7_ops_nopthread"
+                pe = run([KERNAC, "build", str(v7_src), "--emit-c", str(cpath), "--emit-only"], env=base_env)
+                if pe.returncode == 0 and cpath.exists():
+                    cmd = compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                              "-ffast-math", "-w", "-DKERNA_NO_PTHREAD",
+                                              "-I", str(ROOT / "runtime"), str(cpath), "-o", str(npt_bin), "-lm"]
+                    pc = run(cmd, env=base_env)
+                    if pc.returncode != 0:
+                        npt_info = {"error": (pc.stderr or pc.stdout)[-500:]}
+                    else:
+                        rc_n, kv_npt = run_bin(npt_bin, {})
+                        d_n, wk_n, cnt_n, nonfin_n = compare_kv(kv_simd, kv_npt)
+                        checks7["nopthread_parity_le_1e-5"] = (rc_n == 0 and d_n <= 1e-5
+                                                             and len(nonfin_n) == 0 and cnt_n > 0)
+                        npt_ok = checks7["nopthread_parity_le_1e-5"]
+                        npt_info = {"rc": rc_n, "keys_checked": cnt_n, "max_abs_diff": d_n,
+                                    "worst_key": wk_n, "simd_level": kv_npt.get("SIMD_LEVEL"),
+                                    "simd_enabled": kv_npt.get("SIMD_ENABLED")}
+            else:
+                npt_info = {"error": "no C compiler found"}
+            v7_ok = all(checks7.values())
+            results["v7"] = {"passed": v7_ok, "simd_level_scalar": kv_scalar.get("SIMD_LEVEL"),
+                             "simd_level_default": kv_simd.get("SIMD_LEVEL"),
+                             "keys_checked": keys_checked, "max_abs_diff": max_diff,
+                             "worst_key": worst_key, "checks": checks7,
+                             "sig64_sum": kv_simd.get("SIG64_SUM"), "silu64_sum": kv_simd.get("SILU64_SUM"),
+                             "rms64_sum": kv_simd.get("RMS64_SUM"), "swf128_sum": kv_simd.get("SWF128_SUM")}
+            results["v7_nopthread"] = {"passed": npt_ok, **npt_info}
+            bad = [k for k, v in checks7.items() if not v]
+            print(f"{'PASS' if v7_ok else 'FAIL'}  test_v7_ops.krn: {sum(checks7.values())}/{len(checks7)} checks "
+                  f"(simd_level scalar={kv_scalar.get('SIMD_LEVEL')} default={kv_simd.get('SIMD_LEVEL')}, "
+                  f"{keys_checked} parity keys, max norm|diff|={max_diff:.3e} worst={worst_key})"
+                  + (f" failed={bad}" if bad else ""))
+            print(f"{'PASS' if npt_ok else 'FAIL'}  KERNA_NO_PTHREAD build parity: {npt_info}")
+            if not v7_ok:
+                failures.append("v0.7 ops parity checks")
 
         print("\n== SUMMARY ==")
         print("ALL_TESTS_PASSED" if not failures else "TESTS_FAILED: " + "; ".join(failures))
