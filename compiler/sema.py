@@ -1414,10 +1414,10 @@ class Sema:
                 pos_dims = (dh // 4) & ~1
             scale_f16 = 0
             if len(args) == 11:
-                if args[10].kind != "IntLit" or args[10].value not in (0, 1):
+                if args[10].kind != "IntLit" or args[10].value not in (0, 1, 2):
                     self.error(
                         "flash_attn_decode_gala_i84 scale_f16 (0 = f32 scales, 1 = packed IEEE fp16 base+stage "
-                        "scales) must be the integer literal 0 or 1", args[10])
+                        "scales, 2 = packed 8-bit E8M0 exponent-only scales) must be the integer literal 0, 1 or 2", args[10])
                 self.infer_expr(args[10], expected=I32)
                 scale_f16 = args[10].value
             if pos_dims % 2 != 0:
@@ -1433,7 +1433,13 @@ class Sema:
             sw_k = (ncont_k + 7) // 8
             ncont_v = hkv * dh
             sw_v = (ncont_v + 7) // 8
-            if scale_f16:
+            if scale_f16 == 2:
+                # v1.6.0: one-byte E8M0 scales (base bytes then stage bytes), packed into f32 words
+                nscale_k = (hkv + (hkv if ncont_k > 0 else 0) + 3) // 4
+                nscale_v = (2 * hkv + 3) // 4
+                row_words_k = DKV // 4 + sw_k + nscale_k
+                row_words_v = DKV // 4 + sw_v + nscale_v
+            elif scale_f16:
                 # v1.5.0: one packed f32 word per head holds both f16 scales
                 row_words_k = DKV // 4 + sw_k + hkv
                 row_words_v = DKV // 4 + sw_v + hkv
@@ -1441,6 +1447,12 @@ class Sema:
                 row_words_k = DKV // 4 + sw_k + hkv + (hkv if ncont_k > 0 else 0)
                 row_words_v = DKV // 4 + sw_v + hkv + hkv
             if kc.shape[1] != row_words_k:
+                if scale_f16 == 2:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: kcache width must be DKV/4 + "
+                        f"ceil(HKV*(dh-pos_dims)/8) + ceil((HKV(+HKV))/4) = {row_words_k} for scale_f16=2 "
+                        f"(one-byte E8M0 base+stage scales; DKV={DKV}, hkv={hkv}, dh={dh}, pos_dims={pos_dims}), "
+                        f"got {kc.shape[1]}", expr)
                 if scale_f16:
                     self.error(
                         f"shape mismatch in flash_attn_decode_gala_i84: kcache width must be DKV/4 + "
@@ -1452,6 +1464,12 @@ class Sema:
                     f"ceil(HKV*(dh-pos_dims)/8) + HKV (+ HKV stage scales) = {row_words_k} "
                     f"(DKV={DKV}, hkv={hkv}, dh={dh}, pos_dims={pos_dims}), got {kc.shape[1]}", expr)
             if vc.shape[1] != row_words_v:
+                if scale_f16 == 2:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: vcache width must be DKV/4 + "
+                        f"ceil(HKV*dh/8) + ceil(2*HKV/4) = {row_words_v} for scale_f16=2 "
+                        f"(one-byte E8M0 base+stage scales; DKV={DKV}, hkv={hkv}, dh={dh}), "
+                        f"got {vc.shape[1]}", expr)
                 if scale_f16:
                     self.error(
                         f"shape mismatch in flash_attn_decode_gala_i84: vcache width must be DKV/4 + "

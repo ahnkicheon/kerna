@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.5.0)
+# Kerna Language Specification (v1.6.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -271,6 +271,53 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > **18/18** (`ALL_TESTS_PASSED`, 34/34 compile-fail, 18 grad fixtures),
 > scalar-vs-AVX 7.98e-08 over 145 keys, 1T-vs-4T / NO_PTHREAD 0.0.
 
+> v1.6.0 adds Phase 16 (no syntax change beyond one more optional literal
+> value). **(1) F16C hardware f16 conversion**: the GALA f16 scale path uses
+> the single hardware instructions `_cvtss_sh` / `_cvtsh_ss` when the runtime
+> is compiled with F16C (`-march=native` on this host defines `__F16C__`);
+> the v1.5.0 software converter stays as the fallback and
+> `KERNA_F16C=0|scalar|off` forces it at runtime for a same-binary A/B. The
+> hardware and software converters are bit-identical for every finite/Inf
+> value (all 65,536 f16 patterns + 2M random f32; only NaN payloads differ).
+> The hardware/software decision is hoisted to one `int hw` per decode call
+> (a per-conversion branch cost ~37% in the hot loop); measured same-input
+> 1T decode: F16C is **1.09–1.18× faster** than the software path in the same
+> binary (dh=16 1.18×, dh=32 1.17×, dh=8 1.14×, dh=64 1.09×), so the
+> f16-scale arm is now **1.06–1.12×** of f32-scale GALA (v1.5.0 software was
+> 1.10–1.23×; 1.6–2.4× of f32 flash). **(2) packed 8-bit E8M0 exponent-only
+> scales (`scale_f16=2`)** on `flash_attn_decode_gala_i84`: one byte per
+> base/stage scale, value `2^(e−127)` with `e` the **ceiling** power-of-two
+> exponent of `amax/127` (range `2^-127..2^+127`; `e=254` max, `e=255`
+> reserved/NaN never stored; `e=0` = 2^-127, so the scale never underflows the
+> way binary16 did). Row widths `ROW_WK = DKV/4 +
+> ceil(HKV*(dh−pos_dims)/8) + ceil((HKV + (HKV if content > 0))/4)`,
+> `ROW_WV = DKV/4 + ceil(HKV*dh/8) + ceil(2*HKV/4)` → **100 / 192 / 376 /
+> 56 B/tok** at dh=16 / 32 / 64 / 8 (f16 108/200/384/64, f32-scale
+> 124/216/400/80; E8M0 saves **8 B/tok** vs f16 and **24 B/tok** vs f32-scale
+> at hkv=2, 16 B/tok when the key has no stage). The v1.5.0 underflow limit
+> is gone: at amplitude 1e-6 (where f16 collapses to rel L2 7.7%) E8M0 gives
+> **rel L2 5.70e-4** (f32-scale 2.13e-4); a PyTorch “clamp f16 to 2^-24”
+> fallback was compared and only reaches 3.49e-2. The honest cost:
+> power-of-two scales are ~1.86–2.17× the f32-scale rel L2 on normal inputs
+> (dh=16 5.10e-4 vs 2.20e-4; dh=32 5.14e-4 vs 2.44e-4; dh=64 5.88e-4 vs
+> 2.74e-4; dh=8 4.35e-4 vs 1.93e-4 — still 6–7× better than INT8 3.3–3.6e-3)
+> and E8M0 decode is **1.08–1.13× slower** than f32-scale GALA but
+> **0.97–1.07×** of the F16C f16 path (no longer clearly faster than f16 once
+> F16C landed). **(3) multi-block long-row softmax**: a single row (or fewer
+> rows than threads) with `D >= 16384` (AVX-512; 4096 on the scalar path) is
+> split into `nth` column blocks across the pool (3 passes + 2 internal spin
+> barriers; env `KERNA_SOFTMAX_LONG_MIN_D` overrides the threshold). Measured
+> min-of-51-reps in a loadavg 0.76–0.86 window: D=131072 30.3→**9.07 µs**
+> (3.34× at 4T, 2.00× at 2T), D=65536 14.8→5.40 µs (2.74×), D=32768
+> 7.43→3.61 µs (2.06×), D=24576 5.57→2.99 µs (1.86×), D=16384 3.74→2.46 µs
+> (1.52×); below the threshold the default run stays single-thread (D≤8192
+> 4T == 1T; forcing the long path at D=1024 costs 6.7×, at 4096 1.0× slower
+> than default, at 12288 it already wins 1.31×). AVX-512 row vs scalar is
+> 5.7–6.5×. **PyTorch parity 211/211** (max 1.91e-05), scalar-vs-AVX
+> 1.60e-07 over 213 keys, 1T-vs-4T / F16C-sw-vs-hw / NO_PTHREAD **0.0**,
+> tests **19/19** (`ALL_TESTS_PASSED`, 35/35 compile-fail, 18 grad fixtures),
+> `arena_peak()` 1,048,576 B == plan.
+
 ---
 
 ## 1. Source model
@@ -473,6 +520,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims [, scale_f16]]]]])` | `[1, DQ]` (same shape as `q_t`) | v1.5.0 extends the v1.3.0 builtin with an optional 11th **integer literal** `scale_f16` in `{0, 1}` (default `0` = the v1.3.0 f32-scale layout described above, byte-for-byte unchanged). **`scale_f16=1`**: per (row, kv head) one f32 word holds two IEEE binary16 values — low 16 bits base scale `s8`, high 16 bits stage scale `s4` (0 when `pos_dims = dh`, no key stage). `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + HKV`, `ROW_WV = DKV/4 + ceil(HKV*dh/8) + HKV`. Software f32↔f16 conversion is round-to-nearest-even (normal fast path; subnormal/Inf/NaN slow path; binary16 overflow saturates the scale to 65,504; no F16C intrinsic, so scalar and AVX-512 paths are bit-identical). The scale is **round-tripped through binary16 before quantizing** (`s8 = f16(amax/127)`, codes/residual computed against the stored scale; same for `s4`), so the decoder reads the exact scale the encoder used. AVX-512 fast path: general **16-dim chunks** for any `dh` multiple of 16 up to 256 (dh=16/32/64 = 1/2/4 chunks per head, base 16-int8 × s8 + masked 16-nibble stage × s4; value fully staged), `dh=8` 256-bit path, scalar fallback otherwise. `--print-mem-plan` prints a separate `scale_f16=1` line: `mixed 8b/4b KV cache (packed f16 scales) N B (K row a + V row b words; 1 base+stage f16 scale word per head) ... vs f32-scale gala M B -> x smaller (Y B/tok saved)`. Inference-only (`@grad` rejects it at build time, incl. the 11-arg form). Measured (PyTorch reference of the exact rules incl. `torch.float16` RNE cast, 143/143 parity, max abs diff 1.91e-05): rel L2 dh=16 **2.63e-4** / dh=32 **2.47e-4** / dh=64 **2.71e-4** / dh=8 **2.10e-4** (vs f32-scale 2.20e-4 / 2.44e-4 / 2.74e-4 / 1.93e-4 and INT8 3.51e-3 / 3.36e-3 / 3.63e-3 / 3.25e-3); cache **108 / 200 / 384 / 64 B/tok** (f32-scale 124 / 216 / 400 / 80; f16 saves 16 B/tok at hkv=2, 8 B/tok with no key stage); decode latency **1.10–1.23×** f32-scale GALA (1.10× dh=64, 1.20× dh=32, 1.23× dh=8/16) and 1.9–2.5× f32; underflow when `s8 = amax/127 < 2^-25` (input amplitude ~1e-6): rel L2 7.7% vs 0.021% f32-scale |
 | `examples/kerna_infer_v15_pipeline.krn` | executable example | v1.5.0 integration pipeline in one arena: GDN_3to1_flash prefill (3×`gdn_scan` + 1×`flash_attn_rope`, D=64, T0=8) → `sample_topk_topp` (S0=32) → GALA f16 KV cache warm through `flash_attn_decode_gala_i84(..., pos_dims=4, scale_f16=1)` at pos 0..7 (1,728 B cache, cross-checked vs f32 flash) → 6-token draft chain verified by 3×`gdn_verify_tree` (chain, 0 slots, equals `gdn_scan` 0.0) → chain decoded at pos 8..13 through the GALA f16 cache → `sample_topk_topp` (GEN=[17,1,1,19,2,3]). `arena_peak()` 904,384 B == `--print-mem-plan` peak, `arena_cap()` 1,048,576 B == auto plan |
 
+#### v1.6.0 additions (F16C conversion, E8M0 scales, long-row multi-block softmax)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims [, scale_f16]]]]])` | `[1, DQ]` | v1.6.0 extends the 11th literal `scale_f16` to `{0, 1, 2}` (0 = v1.3.0 f32 scales, 1 = v1.5.0 packed IEEE binary16 scales, **2 = packed 8-bit E8M0 exponent-only scales**). Format 1 now converts f16↔f32 with the F16C hardware instructions `_cvtss_sh` / `_cvtsh_ss` when compiled with F16C (`-march=native` / `-mf16c`), software fallback (bit-identical on all finite/Inf values) and `KERNA_F16C=0|scalar|off` runtime switch; the decision is hoisted to one `int hw` per decode call. Format 2 stores one **byte** per base/stage scale: `e = E + (mantissa != 0)` of `amax/127` (f32 biased exponent `E`, ceiling power of two, clamped `[0,254]`; `a = 0` → `e = 0` → `2^-127`), `s = 2^(e−127)`, inverse exact by exponent `254−e`; base scale bytes `[0, HKV)` then stage scale bytes `[HKV, HKV + (NC>0 ? HKV : 0))`, little-endian inside f32 words at `row[DKVW+SW..]`. Row widths `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + ceil((HKV + (NC>0 ? HKV : 0))/4)`, `ROW_WV = DKV/4 + ceil(HKV*dh/8) + ceil(2*HKV/4)`. Codes/residual use the stored power-of-two scale exactly (base clamp ±127, stage clamp ±7; ceiling choice means no clipping). `--print-mem-plan` prints a `scale_f16=2` line: `mixed 8b/4b KV cache (packed 8-bit E8M0 scales) N B (K row a + V row b words; one-byte exponent-only base+stage scales, range 2^-127..2^127) ... vs f16 gala M B -> x smaller (Y B/tok saved)`. Inference-only (`@grad` rejects all forms). Measured (PyTorch reference of the exact rules, 211/211 parity across E8M0 + F16C f16 + softmax, max 1.91e-05): E8M0 rel L2 dh=16 **5.10e-4** / dh=32 **5.14e-4** / dh=64 **5.88e-4** / dh=8 **4.35e-4** / dh=16 pd=16 **5.37e-4** (f32-scale 2.20e-4 / 2.44e-4 / 2.74e-4 / 1.93e-4 / 2.53e-4; f16 2.63e-4 / 2.47e-4 / 2.71e-4 / 2.10e-4 / 2.88e-4; INT8 3.51e-3 / 3.36e-3 / 3.63e-3 / 3.25e-3); cache **100 / 192 / 376 / 56 / 88 B/tok** (f16 108 / 200 / 384 / 64 / 96; f32-scale 124 / 216 / 400 / 80 / 104); underflow fixture (amp 1e-6) **5.70e-4** vs f16 7.72e-2 vs f32-scale 2.13e-4 vs “clamp f16 to 2^-24” 3.49e-2; decode latency 1T: E8M0 **1.08–1.13×** f32-scale GALA, 0.97–1.07× f16-F16C, 1.65–2.48× f32, 1.68–2.11× INT8; f16 scale_f16=1 with F16C **1.06–1.12×** f32-scale GALA (1.09–1.18× faster than software f16 in the same binary) |
+| `softmax(x)` (runtime path, v1.6.0) | same shape | Multi-block long-row path: when a row is long — `rows < pool threads` (usually a single row) and `D >= threshold` — it is split into `nth` contiguous column blocks across the pool: pass 1 per-block max (16-wide AVX-512 max or scalar), spin-then-sleep internal barrier + global max, pass 2 `exp(x−max)` into `out` + per-block double sum (`kerna_exp512` or `expf`), second barrier + global sum, pass 3 normalize the block. Compiled default threshold **16384 columns with AVX-512, 4096 with `KERNA_SIMD=scalar`** (measured crossover on the shared 4-vCPU host), env `KERNA_SOFTMAX_LONG_MIN_D` overrides it (`1` forces the long path; `0`/unset = compiled default); rows ≥ threads keep the existing row-parallel path, small rows and `KERNA_THREADS=1` the single-thread row kernel. Measured min-of-51 (loadavg 0.76–0.86): AVX-512 4T vs 1T D=131072 30.3→9.07 µs (3.34×), D=65536 14.8→5.40 µs (2.74×), D=32768 7.43→3.61 µs (2.06×), D=24576 5.57→2.99 µs (1.86×), D=16384 3.74→2.46 µs (1.52×), D≤12288 default stays single-thread (4T==1T; forced long path: D=1024 6.7× slower, D=4096 2.0× slower than single-thread, D=12288 1.31× faster); scalar path 4T D=4096 1.81×, 32768 2.91×, 131072 3.15×; AVX-512 vs scalar 1T 5.7–6.5× |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
   SIMD binary (used for in-process A/B parity and benchmark comparison).
@@ -492,6 +546,14 @@ Runtime environment knobs (v0.3.0/v0.4.0):
   (and the top-k stage of `sample_topk_topp`) / `argmax` (compiled default
   4,194,304 = 2^22 measured on the shared host; `1` forces the tournament at
   every V — used by the v1.4 unit test and bench; `0` disables it).
+- `KERNA_F16C=0|scalar|off` (v1.6.0) forces the v1.5.0 software f32↔f16
+  converter in the GALA `scale_f16=1` path (compiled default: F16C hardware
+  conversion when the runtime is built with F16C; `KERNA_SIMD=scalar` does NOT
+  disable F16C — the two switches are independent).
+- `KERNA_SOFTMAX_LONG_MIN_D=N` (v1.6.0) overrides the multi-block long-row
+  softmax column threshold (compiled default 16384 with AVX-512, 4096 with
+  `KERNA_SIMD=scalar`; `1` forces the long path at every D — used by the v1.6
+  bench; values < 1 mean compiled default).
 
 User functions cannot overload builtin names.
 
@@ -532,14 +594,16 @@ Other rules:
   `kcache`/`vcache` identical `[CAP, DKV/4 + HKV]` (row width must equal
   `DKV/4 + HKV` with `HKV = DKV/dh`, and `DKV % 4 == 0`), `hq` rules as
   `flash_attn_rope`.
-- `flash_attn_decode_gala_i84` (v1.3.0/v1.5.0): `q/k/v` first dimension 1,
+- `flash_attn_decode_gala_i84` (v1.3.0/v1.5.0/v1.6.0): `q/k/v` first dimension 1,
   `k`/`v` identical `[1, DKV]`, same `CAP` for both caches, `hq`/`dh`/`hkv`
   GQA rules as `flash_attn_rope`, `dh` even, `DKV % 4 == 0`; `pos_dims`
   optional even integer literal in `[0, dh]` (default `(dh/4) & ~1`);
-  `scale_f16` optional integer literal `0` or `1` (default 0). Row widths:
+  `scale_f16` optional integer literal `0`, `1` or `2` (default 0). Row widths:
   `kcache [CAP, ROW_WK]` with `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) +
-  HKV (+ HKV if content > 0 and scale_f16 = 0)`; `vcache [CAP, ROW_WV]` with
-  `ROW_WV = DKV/4 + ceil(HKV*dh/8) + HKV + (HKV if scale_f16 = 0 else 0)`.
+  HKV (+ HKV if content > 0), and with scale_f16=1: + HKV, with scale_f16=2:
+  + ceil((HKV + (HKV if content > 0))/4)`; `vcache [CAP, ROW_WV]` with
+  `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV (scale_f16=0) / + HKV (scale_f16=1) /
+  + ceil(2*HKV/4) (scale_f16=2)`.
 - `top_k_idx` (v1.2.0): `x` rank-2 `[rows, vocab]`; `k` must be a positive
   integer literal with `k <= 128` and `k <= vocab`; result `[rows, k]`.
 - `argmax` (v1.2.0): `x` rank-1 or rank-2 tensor; result `i32`.
@@ -640,7 +704,8 @@ the analytic cache footprints of `flash_attn_decode` (v1.1.0),
 `flash_attn_decode_gala_i84` (v1.3.0: mixed 8b/4b cache with K/V row words,
 content dims per K/V, vs f32 GQA / MHA / v1.2 INT8 and B per token; v1.5.0:
 a separate `scale_f16=1` line for packed f16 scales with the same figures plus
-vs f32-scale gala bytes and B/tok saved),
+vs f32-scale gala bytes and B/tok saved; v1.6.0: a `scale_f16=2` line for
+packed 8-bit E8M0 scales plus vs f32-scale and vs f16 gala savings),
 the v1.4.0 `sample_topk_topp` / `gdn_verify_tree` result allocations (added to
 `TENSOR_RESULT_BUILTINS`; `gdn_tree_slots` is scalar; no new report lines),
 the peak arena usage from an abstract simulation of every allocation (loop bodies and
@@ -809,6 +874,13 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   (`scale_f16=1`, software RNE conversion) and AVX-512 16-dim chunk kernels
   for dh=32/64 (any multiple of 16 up to 256); f16 mode reads scales through
   the conversion in the per-row path (1.10–1.23× slower than f32-scale GALA).
+  **v1.6.0:** F16C hardware f16 conversion in the GALA `scale_f16=1` path
+  (`_cvtss_sh`/`_cvtsh_ss`, `KERNA_F16C=0` software fallback, decision hoisted
+  per decode call), packed 8-bit E8M0 exponent-only scales (`scale_f16=2`,
+  one byte per scale, ceiling power-of-two, no underflow), and the multi-block
+  long-row `softmax` path (column blocks across the pool for single rows with
+  `D >= 16384` AVX-512 / 4096 scalar, two internal spin barriers, existing
+  row-parallel / single-thread paths otherwise).
 - No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
   intrinsics in `runtime/kerna.h`.
 
@@ -822,7 +894,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.5.0
+## 8. Limits of v1.6.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -914,6 +986,32 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   a trained model, and its random-weight activations (|V| ≈ 2.4) show the
   GALA positional-dim score error growing with KV amplitude (max abs 0.0059,
   rel L2 0.18% vs the unit-fixture 9.5e-5 / 2.6e-4 at amplitude 0.4).
+- **v1.6.0 caveats:** F16C conversion is compiled in only when the C compiler
+  enables `__F16C__` (`-march=native` on this host, or `-mf16c`); otherwise
+  the software converter runs and the F16C speedup is 0. `KERNA_F16C` is a
+  process-wide switch, not per call. E8M0 (`scale_f16=2`) fixes the f16
+  underflow (5.70e-4 vs 7.72e-2 at amp 1e-6) and saves another 8 B/tok vs f16
+  (24 B/tok vs f32-scale at hkv=2), but its power-of-two scales cost
+  **1.86–2.17× the f32-scale rel L2** on normal amplitudes (rel L2 4.3–5.9e-4
+  vs 1.9–2.7e-4; still ~6–7× better than INT8) and it is 1.08–1.13× slower
+  than f32-scale GALA and only 0.97–1.07× of the F16C f16 path; it is still
+  1.17–1.38× larger than the v1.2 INT8 cache (the 4-bit stage dominates at
+  real head sizes). The E8M0 encoder is ceiling-only (no nearest/round), so
+  up to one bit of the INT8 range can be wasted; the exponent range is
+  checked (`e` clamps to 254, no NaN/Inf scale encoding). Row widths count
+  whole f32 words: an odd HKV / partial scale word wastes padding bytes
+  (HKV=1 gets no byte saving over f16; HKV=2 saves 1 word per row = 8 B/tok
+  K+V). The softmax long-row path is host-load sensitive: in the clean
+  0.76–0.86 loadavg window 4T beats 1T by 1.52–3.34× for D=16K–131K, but in a
+  loadavg 3–5 window the pthread pool's 4T dispatch measured 200–280 µs
+  (the same CFS-quota effect seen in v1.4.0), making the 4T path ~25–30×
+  slower than 1T at every D — hence the conservative compiled threshold
+  (16384 AVX-512, 4096 scalar), the env override, and the fact that small rows
+  never enter the pool path. The long path adds a second thread-parallel
+  schedule for `rows < nth` only; `rows >= nth` still parallelises over rows
+  (no 2-D block split), and the multi-block sum reduces per-block double sums
+  in thread order (≤1 ulp difference vs the single-thread kernel; measured
+  0.0 on the test fixtures because the f32 inverse rounds identically).
 - **v1.4.0 caveats:** the parallel tournament only pays off at multi-million
   vocab on the shared 4-vCPU authoring host: the pthread pool's 4-thread no-op
   dispatch measured ~390 µs (3T ~59 µs, 2T ~0.7 µs hot) in a loadavg 4.7 window,

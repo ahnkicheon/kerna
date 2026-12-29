@@ -1,0 +1,834 @@
+// v1.6.0 runtime test:
+//   (1) flash_attn_decode_gala_i84 scale_f16=2: packed 8-bit E8M0 exponent-only
+//       scales (one byte per base/stage scale, 2^(e-127), e in [0,254],
+//       ceiling power-of-two encoder -> no code clipping, no underflow down to
+//       2^-127).  Row widths:
+//         ROW_WK = DKV/4 + ceil(HKV*(dh-pos_dims)/8) + ceil((HKV + (HKV if NC>0))/4)
+//         ROW_WV = DKV/4 + ceil(HKV*dh/8) + ceil(2*HKV/4)
+//       Compared against the v1.3.0 f32-scale layout (scale_f16=0) and the
+//       v1.5.0 packed f16 layout (scale_f16=1) on the same inputs, including
+//       the tiny-amplitude (1e-3) and underflow (1e-6: f16 collapses, E8M0
+//       must not) fixtures.
+//   (2) F16C hardware f16 conversion: run_tests.py runs this binary with
+//       KERNA_F16C=0 (software converter) and compares every printed value
+//       against the default (F16C on) run; results must be identical.
+//   (3) softmax long-row multi-block parallel path ([1,4096], [1,16384],
+//       [1,131072], [3,16384]): scalar-vs-AVX-512 and 1T-vs-4T parity (the
+//       runner compares KERNA_SIMD=scalar / KERNA_THREADS=1 runs against the
+//       default AVX-512 4T run), sum == 1 and finite values.
+//
+// Fixtures (deterministic xorshift rand streams):
+//   D16   T=64 DQ=64  DKV=32  hq=4 hkv=2 dh=16 pos_dims=4
+//   D16P  T=64 DQ=64  DKV=32  hq=4 hkv=2 dh=16 pos_dims=16 (no key stage)
+//   D8    T=32 DQ=64  DKV=16  hq=8 hkv=2 dh=8  pos_dims=2
+//   D32   T=64 DQ=128 DKV=64  hq=4 hkv=2 dh=32 pos_dims=8
+//   D64   T=64 DQ=256 DKV=128 hq=4 hkv=2 dh=64 pos_dims=16
+//   TINY16 T=32 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4, amp 1e-3
+//   UNDER16 T=16 same shape, amp 1e-6 (s8 ~ 8e-9 < 2^-25 -> f16 scale 0,
+//           E8M0 scale 2^-27 exact)
+//   SM4096 [1,4096], SM16384 [1,16384], SM131072 [1,131072], SM3X16384 [3,16384]
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- D16: T=64 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1201, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1202, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1203, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kcg: Tensor<f32, [64, 15]> = zeros();
+        let vcg: Tensor<f32, [64, 16]> = zeros();
+        let kcf: Tensor<f32, [64, 13]> = zeros();
+        let vcf: Tensor<f32, [64, 14]> = zeros();
+        let kce: Tensor<f32, [64, 12]> = zeros();
+        let vce: Tensor<f32, [64, 13]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.25, 4, 4, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 64, 0.25, 4, 4, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 64, 0.25, 4, 4, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 63);
+            f16last = tensor_at(of, 63);
+            e8last = tensor_at(oe, 63);
+        }
+        println("D16_G32_MAXDIFF=", g32maxd);
+        println("D16_G32_MAE=", g32sumabs / 4096.0);
+        println("D16_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("D16_G32_SUM=", g32sum);
+        println("D16_G32_LAST=", g32last);
+        println("D16_F16_MAXDIFF=", f16maxd);
+        println("D16_F16_MAE=", f16sumabs / 4096.0);
+        println("D16_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("D16_F16_SUM=", f16sum);
+        println("D16_F16_LAST=", f16last);
+        println("D16_E8_MAXDIFF=", e8maxd);
+        println("D16_E8_MAE=", e8sumabs / 4096.0);
+        println("D16_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("D16_E8_SUM=", e8sum);
+        println("D16_E8_LAST=", e8last);
+        println("D16_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("D16_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("D16_G32_CACHE_BYTES=", 7936.0);
+        println("D16_G32_BPT=", 124.0);
+        println("D16_F16_CACHE_BYTES=", 6912.0);
+        println("D16_F16_BPT=", 108.0);
+        println("D16_E8_CACHE_BYTES=", 6400.0);
+        println("D16_E8_BPT=", 100.0);
+        println("D16_E8_ROW_WORDS_K=", 12.0);
+        println("D16_E8_ROW_WORDS_V=", 13.0);
+    }
+
+    // ---- D16P: T=64 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=16 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1201, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1202, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1203, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kcg: Tensor<f32, [64, 10]> = zeros();
+        let vcg: Tensor<f32, [64, 16]> = zeros();
+        let kcf: Tensor<f32, [64, 10]> = zeros();
+        let vcf: Tensor<f32, [64, 14]> = zeros();
+        let kce: Tensor<f32, [64, 9]> = zeros();
+        let vce: Tensor<f32, [64, 13]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.25, 4, 16, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 64, 0.25, 4, 16, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 64, 0.25, 4, 16, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 63);
+            f16last = tensor_at(of, 63);
+            e8last = tensor_at(oe, 63);
+        }
+        println("D16P_G32_MAXDIFF=", g32maxd);
+        println("D16P_G32_MAE=", g32sumabs / 4096.0);
+        println("D16P_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("D16P_G32_SUM=", g32sum);
+        println("D16P_G32_LAST=", g32last);
+        println("D16P_F16_MAXDIFF=", f16maxd);
+        println("D16P_F16_MAE=", f16sumabs / 4096.0);
+        println("D16P_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("D16P_F16_SUM=", f16sum);
+        println("D16P_F16_LAST=", f16last);
+        println("D16P_E8_MAXDIFF=", e8maxd);
+        println("D16P_E8_MAE=", e8sumabs / 4096.0);
+        println("D16P_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("D16P_E8_SUM=", e8sum);
+        println("D16P_E8_LAST=", e8last);
+        println("D16P_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("D16P_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("D16P_G32_CACHE_BYTES=", 6656.0);
+        println("D16P_G32_BPT=", 104.0);
+        println("D16P_F16_CACHE_BYTES=", 6144.0);
+        println("D16P_F16_BPT=", 96.0);
+        println("D16P_E8_CACHE_BYTES=", 5632.0);
+        println("D16P_E8_BPT=", 88.0);
+        println("D16P_E8_ROW_WORDS_K=", 9.0);
+        println("D16P_E8_ROW_WORDS_V=", 13.0);
+    }
+
+    // ---- D8: T=32 DQ=64 DKV=16 hq=8 hkv=2 dh=8 pos_dims=2 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(1211, 0.4);
+        let k: Tensor<f32, [32, 16]> = rand(1212, 0.4);
+        let v: Tensor<f32, [32, 16]> = rand(1213, 0.4);
+        let full = flash_attn_rope(q, k, v, 32, 0.35355339059, 1, 8);
+        let kcg: Tensor<f32, [32, 10]> = zeros();
+        let vcg: Tensor<f32, [32, 10]> = zeros();
+        let kcf: Tensor<f32, [32, 8]> = zeros();
+        let vcf: Tensor<f32, [32, 8]> = zeros();
+        let kce: Tensor<f32, [32, 7]> = zeros();
+        let vce: Tensor<f32, [32, 7]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..32 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..16 {
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 32, 0.35355339059, 8, 2, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 32, 0.35355339059, 8, 2, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 32, 0.35355339059, 8, 2, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 63);
+            f16last = tensor_at(of, 63);
+            e8last = tensor_at(oe, 63);
+        }
+        println("D8_G32_MAXDIFF=", g32maxd);
+        println("D8_G32_MAE=", g32sumabs / 2048.0);
+        println("D8_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("D8_G32_SUM=", g32sum);
+        println("D8_G32_LAST=", g32last);
+        println("D8_F16_MAXDIFF=", f16maxd);
+        println("D8_F16_MAE=", f16sumabs / 2048.0);
+        println("D8_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("D8_F16_SUM=", f16sum);
+        println("D8_F16_LAST=", f16last);
+        println("D8_E8_MAXDIFF=", e8maxd);
+        println("D8_E8_MAE=", e8sumabs / 2048.0);
+        println("D8_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("D8_E8_SUM=", e8sum);
+        println("D8_E8_LAST=", e8last);
+        println("D8_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("D8_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("D8_G32_CACHE_BYTES=", 2560.0);
+        println("D8_G32_BPT=", 80.0);
+        println("D8_F16_CACHE_BYTES=", 2048.0);
+        println("D8_F16_BPT=", 64.0);
+        println("D8_E8_CACHE_BYTES=", 1792.0);
+        println("D8_E8_BPT=", 56.0);
+        println("D8_E8_ROW_WORDS_K=", 7.0);
+        println("D8_E8_ROW_WORDS_V=", 7.0);
+    }
+
+    // ---- D32: T=64 DQ=128 DKV=64 hq=4 hkv=2 dh=32 pos_dims=8 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [64, 128]> = rand(1401, 0.4);
+        let k: Tensor<f32, [64, 64]> = rand(1402, 0.4);
+        let v: Tensor<f32, [64, 64]> = rand(1403, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.1767766953, 1, 4);
+        let kcg: Tensor<f32, [64, 26]> = zeros();
+        let vcg: Tensor<f32, [64, 28]> = zeros();
+        let kcf: Tensor<f32, [64, 24]> = zeros();
+        let vcf: Tensor<f32, [64, 26]> = zeros();
+        let kce: Tensor<f32, [64, 23]> = zeros();
+        let vce: Tensor<f32, [64, 25]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 128]> = zeros();
+            let kt: Tensor<f32, [1, 64]> = zeros();
+            let vt: Tensor<f32, [1, 64]> = zeros();
+            for d in 0..128 { tensor_set(qt, d, tensor_at(q, t * 128 + d)); }
+            for d in 0..64 {
+                tensor_set(kt, d, tensor_at(k, t * 64 + d));
+                tensor_set(vt, d, tensor_at(v, t * 64 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.1767766953, 4, 8, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 64, 0.1767766953, 4, 8, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 64, 0.1767766953, 4, 8, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..128 {
+                let rv = tensor_at(full, t * 128 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 127);
+            f16last = tensor_at(of, 127);
+            e8last = tensor_at(oe, 127);
+        }
+        println("D32_G32_MAXDIFF=", g32maxd);
+        println("D32_G32_MAE=", g32sumabs / 8192.0);
+        println("D32_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("D32_G32_SUM=", g32sum);
+        println("D32_G32_LAST=", g32last);
+        println("D32_F16_MAXDIFF=", f16maxd);
+        println("D32_F16_MAE=", f16sumabs / 8192.0);
+        println("D32_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("D32_F16_SUM=", f16sum);
+        println("D32_F16_LAST=", f16last);
+        println("D32_E8_MAXDIFF=", e8maxd);
+        println("D32_E8_MAE=", e8sumabs / 8192.0);
+        println("D32_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("D32_E8_SUM=", e8sum);
+        println("D32_E8_LAST=", e8last);
+        println("D32_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("D32_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("D32_G32_CACHE_BYTES=", 13824.0);
+        println("D32_G32_BPT=", 216.0);
+        println("D32_F16_CACHE_BYTES=", 12800.0);
+        println("D32_F16_BPT=", 200.0);
+        println("D32_E8_CACHE_BYTES=", 12288.0);
+        println("D32_E8_BPT=", 192.0);
+        println("D32_E8_ROW_WORDS_K=", 23.0);
+        println("D32_E8_ROW_WORDS_V=", 25.0);
+    }
+
+    // ---- D64: T=64 DQ=256 DKV=128 hq=4 hkv=2 dh=64 pos_dims=16 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [64, 256]> = rand(1411, 0.4);
+        let k: Tensor<f32, [64, 128]> = rand(1412, 0.4);
+        let v: Tensor<f32, [64, 128]> = rand(1413, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.125, 1, 4);
+        let kcg: Tensor<f32, [64, 48]> = zeros();
+        let vcg: Tensor<f32, [64, 52]> = zeros();
+        let kcf: Tensor<f32, [64, 46]> = zeros();
+        let vcf: Tensor<f32, [64, 50]> = zeros();
+        let kce: Tensor<f32, [64, 45]> = zeros();
+        let vce: Tensor<f32, [64, 49]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 256]> = zeros();
+            let kt: Tensor<f32, [1, 128]> = zeros();
+            let vt: Tensor<f32, [1, 128]> = zeros();
+            for d in 0..256 { tensor_set(qt, d, tensor_at(q, t * 256 + d)); }
+            for d in 0..128 {
+                tensor_set(kt, d, tensor_at(k, t * 128 + d));
+                tensor_set(vt, d, tensor_at(v, t * 128 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.125, 4, 16, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 64, 0.125, 4, 16, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 64, 0.125, 4, 16, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..256 {
+                let rv = tensor_at(full, t * 256 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 255);
+            f16last = tensor_at(of, 255);
+            e8last = tensor_at(oe, 255);
+        }
+        println("D64_G32_MAXDIFF=", g32maxd);
+        println("D64_G32_MAE=", g32sumabs / 16384.0);
+        println("D64_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("D64_G32_SUM=", g32sum);
+        println("D64_G32_LAST=", g32last);
+        println("D64_F16_MAXDIFF=", f16maxd);
+        println("D64_F16_MAE=", f16sumabs / 16384.0);
+        println("D64_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("D64_F16_SUM=", f16sum);
+        println("D64_F16_LAST=", f16last);
+        println("D64_E8_MAXDIFF=", e8maxd);
+        println("D64_E8_MAE=", e8sumabs / 16384.0);
+        println("D64_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("D64_E8_SUM=", e8sum);
+        println("D64_E8_LAST=", e8last);
+        println("D64_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("D64_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("D64_G32_CACHE_BYTES=", 25600.0);
+        println("D64_G32_BPT=", 400.0);
+        println("D64_F16_CACHE_BYTES=", 24576.0);
+        println("D64_F16_BPT=", 384.0);
+        println("D64_E8_CACHE_BYTES=", 24064.0);
+        println("D64_E8_BPT=", 376.0);
+        println("D64_E8_ROW_WORDS_K=", 45.0);
+        println("D64_E8_ROW_WORDS_V=", 49.0);
+    }
+
+    // ---- TINY16: T=32 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(1421, 0.001);
+        let k: Tensor<f32, [32, 32]> = rand(1422, 0.001);
+        let v: Tensor<f32, [32, 32]> = rand(1423, 0.001);
+        let full = flash_attn_rope(q, k, v, 32, 0.25, 1, 4);
+        let kcg: Tensor<f32, [32, 15]> = zeros();
+        let vcg: Tensor<f32, [32, 16]> = zeros();
+        let kcf: Tensor<f32, [32, 13]> = zeros();
+        let vcf: Tensor<f32, [32, 14]> = zeros();
+        let kce: Tensor<f32, [32, 12]> = zeros();
+        let vce: Tensor<f32, [32, 13]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..32 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 32, 0.25, 4, 4, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 32, 0.25, 4, 4, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 32, 0.25, 4, 4, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 63);
+            f16last = tensor_at(of, 63);
+            e8last = tensor_at(oe, 63);
+        }
+        println("TINY16_G32_MAXDIFF=", g32maxd);
+        println("TINY16_G32_MAE=", g32sumabs / 2048.0);
+        println("TINY16_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("TINY16_G32_SUM=", g32sum);
+        println("TINY16_G32_LAST=", g32last);
+        println("TINY16_F16_MAXDIFF=", f16maxd);
+        println("TINY16_F16_MAE=", f16sumabs / 2048.0);
+        println("TINY16_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("TINY16_F16_SUM=", f16sum);
+        println("TINY16_F16_LAST=", f16last);
+        println("TINY16_E8_MAXDIFF=", e8maxd);
+        println("TINY16_E8_MAE=", e8sumabs / 2048.0);
+        println("TINY16_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("TINY16_E8_SUM=", e8sum);
+        println("TINY16_E8_LAST=", e8last);
+        println("TINY16_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("TINY16_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("TINY16_G32_CACHE_BYTES=", 3968.0);
+        println("TINY16_G32_BPT=", 124.0);
+        println("TINY16_F16_CACHE_BYTES=", 3456.0);
+        println("TINY16_F16_BPT=", 108.0);
+        println("TINY16_E8_CACHE_BYTES=", 3200.0);
+        println("TINY16_E8_BPT=", 100.0);
+        println("TINY16_E8_ROW_WORDS_K=", 12.0);
+        println("TINY16_E8_ROW_WORDS_V=", 13.0);
+    }
+
+    // ---- UNDER16: T=16 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4 (gala f32-scale / f16-scale / E8M0-scale vs f32 flash) ----
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(1431, 1e-06);
+        let k: Tensor<f32, [16, 32]> = rand(1432, 1e-06);
+        let v: Tensor<f32, [16, 32]> = rand(1433, 1e-06);
+        let full = flash_attn_rope(q, k, v, 16, 0.25, 1, 4);
+        let kcg: Tensor<f32, [16, 15]> = zeros();
+        let vcg: Tensor<f32, [16, 16]> = zeros();
+        let kcf: Tensor<f32, [16, 13]> = zeros();
+        let vcf: Tensor<f32, [16, 14]> = zeros();
+        let kce: Tensor<f32, [16, 12]> = zeros();
+        let vce: Tensor<f32, [16, 13]> = zeros();
+        let mut g32maxd: f32 = 0.0;
+        let mut g32sumabs: f32 = 0.0;
+        let mut g32sumsq: f32 = 0.0;
+        let mut g32sum: f32 = 0.0;
+        let mut g32last: f32 = 0.0;
+        let mut f16maxd: f32 = 0.0;
+        let mut f16sumabs: f32 = 0.0;
+        let mut f16sumsq: f32 = 0.0;
+        let mut f16sum: f32 = 0.0;
+        let mut f16last: f32 = 0.0;
+        let mut e8maxd: f32 = 0.0;
+        let mut e8sumabs: f32 = 0.0;
+        let mut e8sumsq: f32 = 0.0;
+        let mut e8sum: f32 = 0.0;
+        let mut e8last: f32 = 0.0;
+        let mut egmaxd: f32 = 0.0;
+        let mut efmaxd: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for t in 0..16 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 16, 0.25, 4, 4, 0);
+            g32sum = g32sum + tensor_sum(og);
+            let of = flash_attn_decode_gala_i84(qt, kt, vt, kcf, vcf, t, 16, 0.25, 4, 4, 1);
+            f16sum = f16sum + tensor_sum(of);
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 16, 0.25, 4, 4, 2);
+            e8sum = e8sum + tensor_sum(oe);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                refsq = refsq + rv * rv;
+                let mut dg32: f32 = tensor_at(og, d) - rv;
+                if dg32 < 0.0 { dg32 = -dg32; }
+                if dg32 > g32maxd { g32maxd = dg32; }
+                g32sumabs = g32sumabs + dg32;
+                g32sumsq = g32sumsq + dg32 * dg32;
+                let mut df16: f32 = tensor_at(of, d) - rv;
+                if df16 < 0.0 { df16 = -df16; }
+                if df16 > f16maxd { f16maxd = df16; }
+                f16sumabs = f16sumabs + df16;
+                f16sumsq = f16sumsq + df16 * df16;
+                let mut de8: f32 = tensor_at(oe, d) - rv;
+                if de8 < 0.0 { de8 = -de8; }
+                if de8 > e8maxd { e8maxd = de8; }
+                e8sumabs = e8sumabs + de8;
+                e8sumsq = e8sumsq + de8 * de8;
+                let mut deg: f32 = tensor_at(oe, d) - tensor_at(og, d);
+                if deg < 0.0 { deg = -deg; }
+                if deg > egmaxd { egmaxd = deg; }
+                let mut def: f32 = tensor_at(oe, d) - tensor_at(of, d);
+                if def < 0.0 { def = -def; }
+                if def > efmaxd { efmaxd = def; }
+            }
+            g32last = tensor_at(og, 63);
+            f16last = tensor_at(of, 63);
+            e8last = tensor_at(oe, 63);
+        }
+        println("UNDER16_G32_MAXDIFF=", g32maxd);
+        println("UNDER16_G32_MAE=", g32sumabs / 1024.0);
+        println("UNDER16_G32_REL_L2_SQ=", g32sumsq / refsq);
+        println("UNDER16_G32_SUM=", g32sum);
+        println("UNDER16_G32_LAST=", g32last);
+        println("UNDER16_F16_MAXDIFF=", f16maxd);
+        println("UNDER16_F16_MAE=", f16sumabs / 1024.0);
+        println("UNDER16_F16_REL_L2_SQ=", f16sumsq / refsq);
+        println("UNDER16_F16_SUM=", f16sum);
+        println("UNDER16_F16_LAST=", f16last);
+        println("UNDER16_E8_MAXDIFF=", e8maxd);
+        println("UNDER16_E8_MAE=", e8sumabs / 1024.0);
+        println("UNDER16_E8_REL_L2_SQ=", e8sumsq / refsq);
+        println("UNDER16_E8_SUM=", e8sum);
+        println("UNDER16_E8_LAST=", e8last);
+        println("UNDER16_E8_VS_G32_MAXDIFF=", egmaxd);
+        println("UNDER16_E8_VS_F16_MAXDIFF=", efmaxd);
+        println("UNDER16_G32_CACHE_BYTES=", 1984.0);
+        println("UNDER16_G32_BPT=", 124.0);
+        println("UNDER16_F16_CACHE_BYTES=", 1728.0);
+        println("UNDER16_F16_BPT=", 108.0);
+        println("UNDER16_E8_CACHE_BYTES=", 1600.0);
+        println("UNDER16_E8_BPT=", 100.0);
+        println("UNDER16_E8_ROW_WORDS_K=", 12.0);
+        println("UNDER16_E8_ROW_WORDS_V=", 13.0);
+    }
+
+    // ---- SM4096: softmax [1, 4096] (v1.6.0 long-row multi-block path; AVX-512 vs scalar, 1T vs 4T) ----
+    arena {
+        let x: Tensor<f32, [1, 4096]> = rand(1441, 2);
+        let p = softmax(x);
+        println("SM4096_SUM=", tensor_sum(p));
+        println("SM4096_MAX=", max_abs(p));
+        println("SM4096_P0=", tensor_at(p, 0));
+        println("SM4096_P_MID=", tensor_at(p, 2048));
+        println("SM4096_P_LAST=", tensor_at(p, 4095));
+        println("SM4096_P_Q1=", tensor_at(p, 1024));
+        println("SM4096_P_Q3=", tensor_at(p, 3072));
+        let mut l2sq: f32 = 0.0;
+        let mut mind: f32 = 1.0;
+        for i in 0..4096 {
+            let v = tensor_at(p, i);
+            l2sq = l2sq + v * v;
+            if v < mind { mind = v; }
+        }
+        println("SM4096_L2SQ=", l2sq);
+        println("SM4096_MIN=", mind);
+    }
+
+    // ---- SM16384: softmax [1, 16384] (v1.6.0 long-row multi-block path; AVX-512 vs scalar, 1T vs 4T) ----
+    arena {
+        let x: Tensor<f32, [1, 16384]> = rand(1442, 2);
+        let p = softmax(x);
+        println("SM16384_SUM=", tensor_sum(p));
+        println("SM16384_MAX=", max_abs(p));
+        println("SM16384_P0=", tensor_at(p, 0));
+        println("SM16384_P_MID=", tensor_at(p, 8192));
+        println("SM16384_P_LAST=", tensor_at(p, 16383));
+        println("SM16384_P_Q1=", tensor_at(p, 4096));
+        println("SM16384_P_Q3=", tensor_at(p, 12288));
+        let mut l2sq: f32 = 0.0;
+        let mut mind: f32 = 1.0;
+        for i in 0..16384 {
+            let v = tensor_at(p, i);
+            l2sq = l2sq + v * v;
+            if v < mind { mind = v; }
+        }
+        println("SM16384_L2SQ=", l2sq);
+        println("SM16384_MIN=", mind);
+    }
+
+    // ---- SM131072: softmax [1, 131072] (v1.6.0 long-row multi-block path; AVX-512 vs scalar, 1T vs 4T) ----
+    arena {
+        let x: Tensor<f32, [1, 131072]> = rand(1443, 2);
+        let p = softmax(x);
+        println("SM131072_SUM=", tensor_sum(p));
+        println("SM131072_MAX=", max_abs(p));
+        println("SM131072_P0=", tensor_at(p, 0));
+        println("SM131072_P_MID=", tensor_at(p, 65536));
+        println("SM131072_P_LAST=", tensor_at(p, 131071));
+        println("SM131072_P_Q1=", tensor_at(p, 32768));
+        println("SM131072_P_Q3=", tensor_at(p, 98304));
+        let mut l2sq: f32 = 0.0;
+        let mut mind: f32 = 1.0;
+        for i in 0..131072 {
+            let v = tensor_at(p, i);
+            l2sq = l2sq + v * v;
+            if v < mind { mind = v; }
+        }
+        println("SM131072_L2SQ=", l2sq);
+        println("SM131072_MIN=", mind);
+    }
+
+    // ---- SM3X16384: softmax [3, 16384] (v1.6.0 long-row multi-block path; AVX-512 vs scalar, 1T vs 4T) ----
+    arena {
+        let x: Tensor<f32, [3, 16384]> = rand(1444, 2);
+        let p = softmax(x);
+        println("SM3X16384_SUM=", tensor_sum(p));
+        println("SM3X16384_MAX=", max_abs(p));
+        println("SM3X16384_P0=", tensor_at(p, 0));
+        println("SM3X16384_P_MID=", tensor_at(p, 8192));
+        println("SM3X16384_P_LAST=", tensor_at(p, 49151));
+        println("SM3X16384_P_Q1=", tensor_at(p, 4096));
+        println("SM3X16384_P_Q3=", tensor_at(p, 12288));
+        let mut l2sq: f32 = 0.0;
+        let mut mind: f32 = 1.0;
+        for i in 0..49152 {
+            let v = tensor_at(p, i);
+            l2sq = l2sq + v * v;
+            if v < mind { mind = v; }
+        }
+        println("SM3X16384_L2SQ=", l2sq);
+        println("SM3X16384_MIN=", mind);
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}
