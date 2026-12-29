@@ -1,0 +1,10 @@
+@grad(q, k, v, wb, wa, par, st0)
+fn g(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+     wb: Tensor<f32, [4, 4]>, wa: Tensor<f32, [4, 4]>,
+     par: Tensor<f32, [4]>, st0: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+    return mse_loss(o, q);
+}
+fn main() -> i32 {
+    return 0;
+}

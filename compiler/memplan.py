@@ -33,7 +33,7 @@ TENSOR_RESULT_BUILTINS = {
     "flash_attn_rope", "flash_attn_decode",
     "flash_attn_decode_i8", "top_k_idx",
     "flash_attn_decode_gala_i84",
-    "sample_topk_topp", "gdn_verify_tree",
+    "sample_topk_topp", "gdn_verify_tree", "gdn_verify_tree_i8",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -647,6 +647,69 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_gdn_tree_i8(self):
+        """v1.7.0: analytic heap-scratch footprint of gdn_verify_tree_i8 call
+        sites. Working state W stays f32 (H*dh*dh*4 B); every saved snapshot
+        slot is per-head symmetric INT8: H*dh*dh code bytes + H f32 scales
+        (4*H B), vs the v1.4.0 f32 slot H*dh*dh*4 B. Peak live states are
+        1 + slots (slots = E(tree)-1 from gdn_tree_slots(parents)), so total
+        is W + slots * slot_i8_bytes."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == "gdn_verify_tree_i8" and len(n.args) >= 7:
+                    qty = getattr(n.args[0], "type", None)
+                    wty = getattr(n.args[3], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(wty, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(wty.shape) == 2):
+                        sites += 1
+                        N, D = qty.shape
+                        H = wty.shape[1]
+                        if H > 0 and D % H == 0:
+                            dh = D // H
+                            key = (N, D, H)
+                            if key not in unique:
+                                nn = dh * dh
+                                state = H * nn * 4
+                                codes = H * nn
+                                scale = 4 * H
+                                slot_i8 = codes + scale
+                                slot_f32 = state
+                                per_slot_x = slot_f32 / slot_i8 if slot_i8 else 0.0
+
+                                def tot(slots):
+                                    i8_tot = state + slots * slot_i8
+                                    return ((1 + slots) * state, i8_tot,
+                                            ((1 + slots) * state) / i8_tot if i8_tot else 0.0)
+
+                                b31_f32, b31_i8, b31_x = tot(4)
+                                b127_f32, b127_i8, b127_x = tot(6)
+                                b255_f32, b255_i8, b255_x = tot(7)
+                                unique[key] = {
+                                    "N": N, "D": D, "H": H, "dh": dh,
+                                    "state_bytes": state,
+                                    "codes_bytes": codes, "scale_bytes": scale,
+                                    "slot_i8_bytes": slot_i8, "slot_f32_bytes": slot_f32,
+                                    "per_slot_x": per_slot_x,
+                                    "bin31_slots": 4, "bin31_f32_bytes": b31_f32,
+                                    "bin31_i8_bytes": b31_i8, "bin31_x": b31_x,
+                                    "bin127_slots": 6, "bin127_f32_bytes": b127_f32,
+                                    "bin127_i8_bytes": b127_i8, "bin127_x": b127_x,
+                                    "bin255_slots": 7, "bin255_f32_bytes": b255_f32,
+                                    "bin255_i8_bytes": b255_i8, "bin255_x": b255_x,
+                                }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def verifier_peak(self):
         """Peak arena bytes needed by the generated --verify-grad main():
         every @grad function's parameter slabs + max(grad call, forward call)."""
@@ -672,6 +735,7 @@ class MemPlan:
         decode_sites, decode_shapes = self._scan_flash_decode()
         decode_i8_sites, decode_i8_shapes = self._scan_flash_decode_i8()
         decode_gala_sites, decode_gala_shapes = self._scan_flash_decode_gala()
+        tree_i8_sites, tree_i8_shapes = self._scan_gdn_tree_i8()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -707,6 +771,8 @@ class MemPlan:
             "flash_decode_i8_shapes": decode_i8_shapes,
             "flash_decode_gala_sites": decode_gala_sites,
             "flash_decode_gala_shapes": decode_gala_shapes,
+            "tree_i8_sites": tree_i8_sites,
+            "tree_i8_shapes": tree_i8_shapes,
             "peak_arena": peak_arena,
             "auto_arena": auto_arena_bytes(peak_arena),
             "verifier_peak": vpeak,
@@ -815,6 +881,23 @@ def format_mem_plan(plan, filename, grad_info_all=None):
             )
     else:
         lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")
+    if plan.get("tree_i8_shapes"):
+        lines.append("  GDN tree-verify INT8 snapshot stack (v1.7.0, analytic, heap scratch outside arena):")
+        for s in plan["tree_i8_shapes"]:
+            lines.append(
+                f"    - gdn_verify_tree_i8 [N={s['N']}, D={s['D']}, H={s['H']}, dh={s['dh']}]: "
+                f"working state f32 {s['state_bytes']:,} B + INT8 snapshot slot {s['slot_i8_bytes']:,} B "
+                f"(int8 codes {s['codes_bytes']:,} B + {s['H']} f32 scales {s['scale_bytes']:,} B) "
+                f"vs f32 slot {s['slot_f32_bytes']:,} B -> {s['per_slot_x']:.2f}x smaller per slot; "
+                f"total (1+slots) states = {s['state_bytes']:,} + slots*{s['slot_i8_bytes']:,} B vs f32 (1+slots)*{s['slot_f32_bytes']:,} B "
+                f"(slots=0 chain: {s['state_bytes']:,} B; slots=4 bin31: {s['bin31_f32_bytes']:,} -> {s['bin31_i8_bytes']:,} B ({s['bin31_x']:.2f}x); "
+                f"slots=6 bin127: {s['bin127_f32_bytes']:,} -> {s['bin127_i8_bytes']:,} B ({s['bin127_x']:.2f}x); "
+                f"slots=7 bin255: {s['bin255_f32_bytes']:,} -> {s['bin255_i8_bytes']:,} B ({s['bin255_x']:.2f}x))"
+            )
+        lines.append(
+            f"    - tree_i8 sites: {plan['tree_i8_sites']} call site(s), {len(plan['tree_i8_shapes'])} unique shape(s); "
+            f"slots = E(tree)-1 from gdn_tree_slots(parents) (0 chain; 4/5/6/7 for 31/63/127/255-node perfect binary trees)"
+        )
     if plan["grad_largest"] is not None:
         gname, ginfo = plan["grad_largest"]
         lines.append(f"  largest @grad call ({gname})")

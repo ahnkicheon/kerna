@@ -418,6 +418,7 @@ static void kerna_v6_cleanup_all(void);
 static void kerna_v8_cleanup_all(void);
 static void kerna_v9_cleanup_all(void);
 static void kerna_v14_cleanup_all(void);
+static void kerna_v17_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
@@ -431,6 +432,7 @@ static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_v8_cleanup_all();
     kerna_v9_cleanup_all();
     kerna_v14_cleanup_all();
+    kerna_v17_cleanup_all();
 }
 
 typedef struct {
@@ -6493,6 +6495,134 @@ static void kerna_gdn_verify_tree(KernaCtx *ctx, KernaTensor *out,
         }
     }
     if (sp_slots != 0) kerna_fatal("gdn_verify_tree: internal slot leak");
+}
+
+/* ========================================================================= */
+/* v1.7.0: INT8 snapshot-stack GDN tree verification                         */
+/* ========================================================================= */
+/*
+ * gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0) -> [N, H*D]
+ *
+ * Same arguments, tree plan (Ershov-Last, gdn_tree_slots) and per-node math
+ * as the v1.4.0 gdn_verify_tree, but every saved snapshot slot is stored as
+ * per-head symmetric INT8 + one f32 scale per head (the Track B M4_GALA
+ * finding: a GDN recurrent state tolerates int8 with no measurable loss):
+ *
+ *     scale = amax(S_head) / 127        (round half away from zero, kerna_q8_round)
+ *     code  = clamp(round(S / scale), -127, 127)     (1 byte per element)
+ *     S_restored = code * scale
+ *
+ * The active working state W stays f32: a chain (slots == 0) never snapshots
+ * and is bit-identical to gdn_verify_tree / sequential gdn_scan, and a branch
+ * restore pays exactly ONE int8 round trip (no per-step re-quantization
+ * error accumulation; the v1.7 parity report compares that against the
+ * rejected "quantize the working state every step" alternative in NumPy).
+ *
+ * Memory per call (heap scratch, outside arena_peak()):
+ *     working state  H * dh * dh * 4 B                   (f32, unchanged)
+ *     f32 snapshot   H * dh * dh * 4 B per slot          (v1.4.0)
+ *     i8 snapshot    H * dh * dh + 4 * H B per slot      (this kernel)
+ * per-slot ratio 4*dh*dh/(dh*dh+4): 3.94x at dh=16, 3.76x at dh=8.
+ * Inference-only: @grad rejects the builtin at build time.
+ */
+static int8_t *g_kerna_v17_bscratch = NULL;
+static size_t g_kerna_v17_bcap = 0;
+
+static void kerna_v17_cleanup_all(void) {
+    free(g_kerna_v17_bscratch); g_kerna_v17_bscratch = NULL; g_kerna_v17_bcap = 0;
+}
+
+static int8_t *kerna_v17_scratch_b(size_t need) {
+    if (need > g_kerna_v17_bcap) {
+        size_t cap = g_kerna_v17_bcap ? g_kerna_v17_bcap : 1024;
+        while (cap < need) cap *= 2;
+        int8_t *p = (int8_t *)realloc(g_kerna_v17_bscratch, cap);
+        if (!p) kerna_fatal("v1.7 scratch: out of memory");
+        g_kerna_v17_bscratch = p; g_kerna_v17_bcap = cap;
+    }
+    return g_kerna_v17_bscratch;
+}
+
+/* Pack one [nn] f32 head state into nn int8 codes; returns the head scale. */
+static float kerna_gdn_tree_pack_head_i8(const float *S, int nn, int8_t *codes) {
+    float amax = 0.0f;
+    for (int i = 0; i < nn; ++i) {
+        float a = S[i] < 0.0f ? -S[i] : S[i];
+        if (a > amax) amax = a;
+    }
+    float sc = amax / 127.0f;
+    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    for (int i = 0; i < nn; ++i) codes[i] = kerna_q8_round(S[i] * inv);
+    return sc;
+}
+
+static void kerna_gdn_tree_unpack_head_i8(const int8_t *codes, int nn, float sc, float *S) {
+    for (int i = 0; i < nn; ++i) S[i] = (float)codes[i] * sc;
+}
+
+static void kerna_gdn_verify_tree_i8(KernaCtx *ctx, KernaTensor *out,
+                                     const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                     const KernaTensor *wb, const KernaTensor *wa,
+                                     const KernaTensor *parents, const KernaTensor *state0) {
+    (void)ctx;
+    int N = parents->size;
+    int D = q->cols, H = wb->cols;
+    if (N < 1) kerna_fatal("gdn_verify_tree_i8: empty tree");
+    if (q->rows != N) kerna_fatal("gdn_verify_tree_i8: q rows must equal parents length");
+    if (D % H != 0) kerna_fatal("gdn_verify_tree_i8: q width must be divisible by head count");
+    int dh = D / H;
+    int nn = dh * dh;
+    if (dh < 1 || dh > 64) kerna_fatal("gdn_verify_tree_i8: head dim out of range (1..64)");
+    if (state0->rows != H || state0->cols != nn)
+        kerna_fatal("gdn_verify_tree_i8: state0 must be [H, dh*dh]");
+
+    int *imem = kerna_v14_scratch_i((size_t)13 * (size_t)N + 32);
+    KernaTreePlan pl;
+    kerna_tree_plan_build(parents, imem, &pl);
+    int *ev = imem + 5 * N + 8;      /* 4N+8 events, 2 ints each */
+
+    /* one v14 float block: working state W [H*nn] + per-slot scales [slots*H] */
+    float *fmem = kerna_v14_scratch_f((size_t)H * (size_t)nn + (size_t)pl.slots * (size_t)H);
+    float *W = fmem;
+    float *scales = fmem + (size_t)H * (size_t)nn;
+    int8_t *codes = NULL;
+    if (pl.slots > 0)
+        codes = kerna_v17_scratch_b((size_t)pl.slots * (size_t)H * (size_t)nn);
+    memcpy(W, state0->d, (size_t)H * (size_t)nn * sizeof(float));
+
+    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
+    int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
+    int sp_slots = 0;
+    while (evsp > 0) {
+        --evsp;
+        int type = ev[2 * evsp], val = ev[2 * evsp + 1];
+        if (type == KERNA_TREE_EV_SAVE) {
+            if (val != sp_slots || val >= pl.slots)
+                kerna_fatal("gdn_verify_tree_i8: internal snapshot slot overflow");
+            for (int h = 0; h < H; ++h) {
+                int8_t *cq = codes + ((size_t)val * H + (size_t)h) * (size_t)nn;
+                scales[(size_t)val * H + (size_t)h] =
+                    kerna_gdn_tree_pack_head_i8(W + (size_t)h * nn, nn, cq);
+            }
+            ++sp_slots;
+        } else if (type == KERNA_TREE_EV_RESTORE) {
+            if (val != sp_slots - 1)
+                kerna_fatal("gdn_verify_tree_i8: internal snapshot slot mismatch");
+            for (int h = 0; h < H; ++h) {
+                const int8_t *cq = codes + ((size_t)val * H + (size_t)h) * (size_t)nn;
+                kerna_gdn_tree_unpack_head_i8(cq, nn, scales[(size_t)val * H + (size_t)h],
+                                              W + (size_t)h * nn);
+            }
+            --sp_slots;
+        } else {
+            int u = val;
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            int m = pl.deg[u];
+            if (m > 0)
+                evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
+        }
+    }
+    if (sp_slots != 0) kerna_fatal("gdn_verify_tree_i8: internal slot leak");
 }
 
 /* ---- gdn_scan reverse-mode kernel (static-autodiff target) ---- */

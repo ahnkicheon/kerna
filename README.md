@@ -19,6 +19,41 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.7.0 (Phase 17)** ports the Track B `M4_GALA` finding ("a GDN recurrent
+> state tolerates int8 — fp32/fp16/int8 all 0.1627") into the v1.4.0 TreeStack
+> GDN tree verifier as a new inference-only builtin
+> **`gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0) -> [N, H*D]`**: the
+> same arguments, Ershov-Last tree plan and per-node math as `gdn_verify_tree`,
+> but every saved snapshot slot stores **per-head symmetric INT8** (one int8
+> code per state element: `scale = amax(S_head)/127`, round half away from
+> zero, clamp ±127, plus one f32 scale per head) and RESTORE dequantizes back
+> into the f32 working state. A snapshot slot shrinks **4,096 → 1,040 B (`3.94×`
+> at dh=16**; 3.76× at dh=8), so total tree state `(1+slots)` drops **20,480 →
+> 8,256 B (2.48×, bin31)**, **24,576 → 9,296 B (2.64×, bin63)**, **28,672 →
+> 10,336 B (2.77×, bin127)**, **32,768 → 11,376 B (2.88×, bin255)** — 91.8×
+> less than naive per-node clones at N=255; a chain (0 slots) keeps its 4,096 B
+> f32 working state and is **bit-identical** (max abs 0.0) to `gdn_verify_tree`
+> / `gdn_scan`. Honest A/B on identical inputs (H=4, dh=16, D=64; shared
+> 4-vCPU host, loadavg 6.13–6.40 window, 3 interleaved trials): the i8 tree
+> output differs from the f32 tree by **rel L2 0.41–0.48%** uniform (max abs
+> 0.050–0.060, MAE 0.0025–0.0026) and **0.64–1.26%** outlier-10× (max abs
+> 0.069–0.477, MAE 0.0029–0.0040; test fixtures with other seeds: 0.90–1.71%
+> rel L2, max abs up to 0.63), and costs **1.14–1.16× the f32 tree per call on
+> AVX-512** (7.22 vs 6.21 µs bin31, 29.45 vs 25.52 bin127, 59.32 vs 52.13 bin255;
+> 1.06× scalar) — still 1.65–1.71× slower than flat `gdn_scan`. The rejected
+> alternative (**quantizing the working state every step**, simulated in
+> NumPy/PyTorch only) would shrink the whole buffer 3.94× incl. chain16 but is
+> 1.18–1.45× worse in rel L2 on trees and **0.37–2.18% rel L2 on chains where
+> the shipped design is exact** — so the active state stays f32. Inference-only
+> (`@grad` rejects it; new compile-fail fixtures `grad_fail_tree_i8.krn`,
+> `shape_fail_tree_i8_state.krn`); `--print-mem-plan` now prints a **GDN
+> tree-verify INT8 snapshot stack** line per shape. Tests **20/20**
+> (`ALL_TESTS_PASSED`, 36/36 compile-fail, 18 grad fixtures), v1.7 PyTorch/NumPy
+> parity **221/221** (torch max **4.57e-05**; numpy max 0.0247 = one 1-LSB int8
+> code flip at a rounding boundary in BIN127), scalar-vs-AVX **3.10e-06** (133
+> keys), 1T-vs-4T / `KERNA_NO_PTHREAD` **0.0**, `arena_peak()` **339,712 B ==
+> plan**. See [v1.7.0 results](#v170--phase-17-int8-snapshot-stack-gdn-tree-verification-gdn_verify_tree_i8-cpu-s0-tiny).
+>
 > **v1.6.0 (Phase 16)** resolves the two honest bottlenecks v1.5.0 exposed
 > head-on and adds a long-row softmax kernel. **(1) F16C hardware f16
 > conversion**: the GALA `scale_f16=1` scale path now uses the single F16C
@@ -359,7 +394,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.5.0 — cumulative evolution
+## Kerna v0.1.0 → v1.7.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -377,6 +412,8 @@ small/medium CPU training loops.
 | **v1.3.0** | Mixed-precision GALA-style KV decode `flash_attn_decode_gala_i84` (per-head INT8 base + INT4 residual stage; key positional dims kept at base INT8 only; V fully staged), `--print-mem-plan` mixed 8b/4b KV report, same-input f32/i8/mixed A/B bench, 16/16 tests & tag `v1.3.0` | rel L2 **0.0220%** (dh16 uniform) / **0.0193%** (dh8) / **0.0664%** (outlier 10×) vs INT8 0.351% / 0.325% / 0.813% (**16× / 17× / 12×** better); cache **124 B/tok** dh16 (2.06× smaller than f32 GQA, −75.8% vs MHA, **1.55× larger than INT8**), 80 B/tok dh8 (1.60× vs f32, 1.67× vs INT8); decode latency **+56% (dh16) / +35% (dh8)** vs f32; PyTorch parity 57/57 max 7.66e-06; scalar-vs-AVX 8.07e-07, 1T-vs-4T / NO_PTHREAD 0.0; `arena_peak()` 63,232 B == plan |
 | **v1.4.0** | Parallel block-max tournament for `argmax`/`top_k_idx` (compiled threshold 2^22), deterministic `sample_topk_topp` sampling chain, TreeStack-style snapshot-free GDN tree verification `gdn_verify_tree` / `gdn_tree_slots`, 17/17 tests & tag `v1.4.0` | 4M vocab 4T: top_k **225→84 µs (2.7×)**, argmax **251→71 µs (3.5×)**; 16.7M argmax **6.90→3.27 ms (2.1×)**; tree slots 0 (chain) / 4 / 6 / 7 at N=31/63/127/255 = **6.2×–31.9×** less state than naive node clones (20,480–32,768 B vs 126,976–1,044,480 B); chain == sequential `gdn_scan` max diff **0.0**; sampling chain deterministic, NumPy/PyTorch parity **87/87** max **1.72e-05** (token ids exact); scalar-vs-AVX **2.45e-07**, 1T-vs-4T / NO_PTHREAD **0.0**; `arena_peak()` 524,544 B == plan |
 | **v1.5.0** | Packed IEEE binary16 GALA scales (`scale_f16=1` on `flash_attn_decode_gala_i84`: one f32 word = base f16 | stage f16<<16 per head), AVX-512 16-dim chunk kernels for dh=32/64, inference pipeline example `examples/kerna_infer_v15_pipeline.krn`, 18/18 tests & tag `v1.5.0` | dh=16 f16-scale cache **108 B/tok** (6,912 B) vs 124 f32-scale / 80 INT8 / 256 f32; rel L2 **2.63e-4** (f32-scale 2.20e-4, INT8 3.51e-3); dh=32 **200 B/tok** rel L2 2.47e-4; dh=64 **384 B/tok** rel L2 2.71e-4; f16 saves 16 B/tok at hkv=2 and costs **1.10–1.23×** decode latency vs f32-scale; underflow at s8 < 2^-25 (rel L2 7.7% at 1e-6 amplitude); parity 143/143 max 1.91e-05; scalar-vs-AVX 7.98e-08, 1T-vs-4T / NO_PTHREAD 0.0; pipeline `arena_peak()` 904,384 B == plan |
+| **v1.6.0** | F16C hardware f16 conversion (hoisted toggle), packed 8-bit E8M0 exponent-only GALA scales (`scale_f16=2`, no underflow), long-row multi-block `softmax` (D ≥ 16384 AVX-512 / 4096 scalar), 19/19 tests & tag `v1.6.0` | F16C **1.09–1.18×** faster than software f16 in the same binary (f16 now 1.06–1.12× f32-scale GALA); E8M0 cache **100 / 192 / 376 / 56 B/tok** (8 B/tok below f16, no underflow: 5.70e-4 at amp 1e-6 where f16 is 7.72e-2) at 1.86–2.17× the f32-scale rel L2 and 1.08–1.13× slower; softmax 4T **1.52–3.34×** at D=16K–131K (loadavg 0.76–0.86); parity 211/211 max 1.91e-05 |
+| **v1.7.0** | `gdn_verify_tree_i8`: TreeStack GDN tree verification with per-head symmetric INT8 snapshot slots (f32 working state kept; 3.94× smaller slot), `--print-mem-plan` INT8 tree-stack report, honest A/B vs f32 on uniform + outlier-10×, 20/20 tests & tag `v1.7.0` | slot **4,096 → 1,040 B (3.94×)**; total state **20,480→8,256 (2.48×) bin31**, 24,576→9,296 (2.64×) bin63, 28,672→10,336 (2.77×) bin127, **32,768→11,376 (2.88×) bin255**; chain16 bit-identical (0.0); rel L2 **0.41–0.48%** uniform / **0.64–1.26%** outlier-10× (bench seeds; 0.90–1.71% test seeds); latency **1.14–1.16×** f32 tree; parity 221/221 (torch max 4.57e-05), scalar-vs-AVX 3.10e-06, 1T-vs-4T / NO_PTHREAD 0.0, arena 339,712 B == plan |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -397,6 +434,8 @@ small/medium CPU training loops.
 | v1.3.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** mixed-precision streaming KV decode: per-(row, kv-head) symmetric INT8 base (`amax/127`) + symmetric INT4 stage residual on the content dims (`amax(r)/7`, 4-bit two's-complement nibbles 8 per f32 word); key positional (slowest-RoPE) dims `[dh-pos_dims, dh)` kept at base INT8 only, value all staged; asymmetric caches `kcache [CAP, ROW_WK]` / `vcache [CAP, ROW_WV]`; AVX-512 dh=16/dh=8 + scalar paths; inference-only (`@grad` build-time rejection); `--print-mem-plan` mixed 8b/4b report; `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`, `harness/bench_v130.py` |
 | v1.4.0 primitives & runtime | ✅ **parallel block-max tournament** for `top_k_idx` / `argmax` (V ≥ compiled threshold 2^22; env `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V`; per-chunk AVX-512 block-max skip + strict-order merge, 1T/2T/4T bit-identical, small V single-thread), **`sample_topk_topp(x, k, top_p, temp, seed)`** -> `[rows]` f32 token ids (stable top-k → temperature softmax → top-p nucleus → splitmix64 inverse-CDF; inference-only), **`gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** -> `[N, H*D]` TreeStack-style snapshot-stack GDN tree verification (Ershov-Last, `E(tree)−1` slots, AVX-512 dh=16 + scalar) and **`gdn_tree_slots(parents)`** -> i32; `tests/test_v14_ops.krn`, `tests/test_v14_parity.py`, `harness/bench_v140.py` |
 | v1.5.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(..., pos_dims [, scale_f16])`** packed IEEE binary16 scale option (one f32 word per (row, kv head) = base f16 | stage f16<<16; software RNE conversion; scale round-tripped through f16 before quantizing; `ROW_WK/ROW_WV = DKV/4 + SW + HKV`), **AVX-512 16-dim chunk kernels for dh=32/64** (dh=16/32/48..256 multiples of 16, dh=8 256-bit, scalar fallback), `--print-mem-plan` f16 report line, **`examples/kerna_infer_v15_pipeline.krn`** (GDN_3to1_flash prefill + GALA f16 decode + `gdn_verify_tree` chain + `sample_topk_topp`, arena_peak == plan), `tests/test_v15_ops.krn`, `tests/test_v15_parity.py`, `harness/bench_v150.py` |
+| v1.6.0 primitives & runtime | ✅ **F16C hardware f16 conversion** (`_cvtss_sh`/`_cvtsh_ss` when compiled with F16C; hoisted per decode call; `KERNA_F16C=0` software fallback), **packed 8-bit E8M0 exponent-only GALA scales** (`scale_f16=2`: one byte per base/stage scale, ceiling power-of-two `2^(e−127)`, no underflow; `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + ceil((HKV+(NC>0?HKV:0))/4)`, `ROW_WV = DKV/4 + ceil(HKV*dh/8) + ceil(2*HKV/4)`), **multi-block long-row `softmax`** (single row / rows < threads and `D ≥ 16384` AVX-512 / 4096 scalar → column blocks across the pool, `KERNA_SOFTMAX_LONG_MIN_D` override); `--print-mem-plan` E8M0 report line; `tests/test_v16_ops.krn`, `tests/test_v16_parity.py`, `harness/bench_v160.py` |
+| v1.7.0 primitives & runtime | ✅ **`gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0)`** -> `[N, H*D]` TreeStack GDN tree verification with **per-head symmetric INT8 snapshot slots** (`scale = amax/127`, round half away from zero; working state f32; chains bit-identical; slot 4,096→1,040 B = 3.94× smaller), inference-only (`@grad` rejected); `--print-mem-plan` **GDN tree-verify INT8 snapshot stack** report per shape; `tests/test_v17_ops.krn`, `tests/test_v17_parity.py` (PyTorch + NumPy, design A vs per-step-i8 design B), `harness/bench_v170.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -566,6 +605,13 @@ KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 19/19 i
 KERNAC_CC=/path/to/zig python3 harness/bench_v160.py --stage decode     # f32/i8/gala32/gala16sw/gala16hw/e8m0 x dh=8/16/32/64
 KERNAC_CC=/path/to/zig python3 harness/bench_v160.py --stage softmax --merge  # [1,D] D=1024..131072, AVX vs scalar, 1T/2T/4T
 python3 harness/bench_v160.py --stage finalize                          # benchmarks/v160_release_results.json
+
+# 6q) v1.7.0: gdn_verify_tree_i8 — INT8 snapshot-stack GDN tree verification
+KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v17_parity.py --json-out harness/v170_parity.json
+KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 20/20 incl. v1.7 INT8 tree stack + parity
+KERNAC_CC=/path/to/zig python3 harness/bench_v170.py --stage tree       # bin31..bin255 + chain16 x uniform/outlier10x, f32 vs i8 vs scan, AVX-512/scalar
+python3 harness/bench_v170.py --stage finalize                          # benchmarks/v170_release_results.json
+./kernac check tests/test_v17_ops.krn --print-mem-plan                 # GDN tree-verify INT8 snapshot stack report
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -818,6 +864,31 @@ comparison, softmax long-row parity in `harness/v160_parity.json`).
 Compile-fail **35/35** (new `shape_fail_gala_e8m0_kw.krn`; the old f16 literal
 test now uses `3`); gradient verification **18 fixtures** PASS (no new
 differentiable op). Raw JSON: [`harness/tests_v160.json`](harness/tests_v160.json).
+
+**v1.7.0 suite summary (`ALL_TESTS_PASSED`):** all **20/20** sections PASS —
+everything in v1.6.0 unchanged (sections 1–19 still pass), plus the new
+`[20/20]` section: `tests/test_v17_ops.krn` **16/16** checks (**133 parity
+keys**; scalar-vs-AVX **3.104e-06** normalized (BIN255_F32_SUM), 1T-vs-4T
+**0.0**, `KERNA_NO_PTHREAD` **0.0**; chain fixtures CHAIN16/OCHAIN16/CH8I8/
+ST6I8 **bit-identical** to the f32 tree (MAXDIFF = MAE = 0.0) and CHAIN16 ==
+`gdn_scan` 0.0; exact slots 0/4/5/6/7 and stack bytes 4,096/20,480/24,576/
+28,672/32,768 B f32 → 4,096/8,256/9,296/10,336/11,376 B i8-slots; uniform
+bin31/63/127/255 rel L2 **0.4071% / 0.4154% / 0.4822% / 0.4527%** (max abs
+0.0368/0.0488/0.0395/0.0884, MAE 0.0023/0.0024/0.0027/0.0026); outlier-10×
+**0.8953% / 1.7134% / 1.1118% / 1.1479%** (max abs 0.126/0.631/0.236/0.404,
+MAE 0.0037/0.0037/0.0040/0.0043); FOREST8 (two roots, random state0, slots=1)
+rel L2 0.1575%; `arena_peak()` **339,712 B** == static plan, `arena_cap()`
+1,048,576 B == auto plan; `--print-mem-plan` tree_i8 report lines asserted
+verbatim (13 call sites, 8 unique shapes; f32 working 4,096 B + INT8 slot
+1,040 B = 3.94×/slot, bin31/127/255 totals 2.48×/2.77×/2.88×; dh=8 shape
+512 B + 136 B = 3.76×/slot); build-time `@grad` rejection of
+`gdn_verify_tree_i8` with `inference-only` and shape rejection of a wrong
+`state0` [4, 32]) and PyTorch/NumPy parity `tests/test_v17_parity.py`
+**221/221** (torch max **4.566e-05**; numpy max 0.0247 = one 1-LSB int8
+code flip in BIN127; design A vs per-step-i8 design B in `harness/v170_parity.json`).
+Compile-fail **36/36** (new `shape_fail_tree_i8_state.krn`); gradient
+verification **18 fixtures** PASS (no new differentiable op). Raw JSON:
+[`harness/tests_v170.json`](harness/tests_v170.json).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -1649,6 +1720,181 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 - `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
   record's config carries `engram_heads: 2` and the runner exported
   `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
+## v1.7.0 — Phase 17: INT8 snapshot-stack GDN tree verification `gdn_verify_tree_i8` (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+shared 4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI +
+F16C, zig 0.15.2 `zig cc`, f32, no GPU; PyTorch 2.16.0+cpu + NumPy 2.5.4 for
+the references). Raw data:
+[`harness/v170_parity.json`](harness/v170_parity.json),
+[`harness/v170_bench_results.json`](harness/v170_bench_results.json),
+[`benchmarks/v170_release_results.json`](benchmarks/v170_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_7_0_release_bench`),
+[`harness/tests_v170.json`](harness/tests_v170.json).
+
+**Host load warning (read with every table):** shared host. Tree micro
+trials were recorded in a loadavg **6.13–6.40** window (the tree kernels are
+single-threaded, so the f32/i8/scan arms interleave inside the same window
+and the in-run ratios are the signal; absolute µs are window-specific). All
+raw trials (3 interleaved trials per cell, arm order reversed on odd trials)
+are in the JSON.
+
+### What changed in v1.7.0
+
+| Change (v1.7.0) | What it does | Verified |
+|---|---|---|
+| **`gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0) -> [N, H*D]`** | New inference-only builtin: the v1.4.0 TreeStack GDN verifier (same args, Ershov-Last plan, per-node GDN step, `gdn_tree_slots`) with **per-head symmetric INT8 snapshot slots**. SAVE packs each head's `[dh*dh]` state: `scale = amax(S_head)/127`, `code = clamp(round_half_away(S/scale), -127, 127)` (`kerna_q8_round`), stored as `H*dh*dh` int8 bytes + `H` f32 scales; RESTORE writes `code*scale` back into the **f32 working state**. A slot shrinks `4,096 → 1,040 B` (**3.94×** at dh=16; `4*dh*dh/(dh*dh+4)`, 3.76× at dh=8); total `(1+slots)` state drops **2.48× / 2.64× / 2.77× / 2.88×** on bin31/63/127/255; chains (0 slots) never snapshot and are **bit-identical** to `gdn_verify_tree` / `gdn_scan`. Heap scratch (grown once, freed in `kerna_ctx_free` via `kerna_v17_cleanup_all`, outside `arena_peak()`). | `test_v17_ops.krn` 16/16 checks (133 keys): scalar-vs-AVX **3.104e-06**, 1T-vs-4T **0.0**, `KERNA_NO_PTHREAD` **0.0**, chain MAXDIFF 0.0, exact slots/stack bytes; parity `test_v17_parity.py` **221/221** (torch max **4.566e-05**, numpy 0.0247 = one 1-LSB boundary flip) |
+| **Design choice: f32 working state vs per-step INT8 working state** | Two designs were compared honestly in the NumPy/PyTorch reference: **(A, shipped)** f32 working state + INT8 snapshot slots (error only on restored branches, once per restore, chains exact); **(B, rejected)** quantize the working state to INT8 after every node step (would shrink the whole buffer 3.94× incl. chain16, but error accumulates along every path). B is **1.18–1.45× worse in rel L2 on the bin trees** and **0.37–2.18% rel L2 on chains where A is exactly 0.0** — B was not implemented in C. | table below (`design_a_snapshot_i8` vs `design_b_step_i8` in `harness/v170_parity.json`) |
+| **`--print-mem-plan` INT8 tree-stack report** | `_scan_gdn_tree_i8` keys call sites by `(N, D, H)` and prints a `GDN tree-verify INT8 snapshot stack (v1.7.0, analytic, heap scratch outside arena):` block: f32 working state B + INT8 slot B (`H*dh*dh` code bytes + `4*H` scale bytes), vs f32 slot, per-slot ratio, and the `(1+slots)` totals for `s=0` chain and `s=4/6/7` binary trees, plus `tree_i8 sites: C call site(s), U unique shape(s)`. | Asserted verbatim for the N=31 dh=16 and N=8 dh=8 shapes and the `tree_i8 sites: 13 call site(s), 8 unique shape(s)` line in the test suite |
+| **Compiler / sema / codegen / autodiff** | `gdn_verify_tree_i8` accepted by sema with the same shape rules as `gdn_verify_tree` (diagnostics name it), emitted as `kerna_gdn_verify_tree_i8`, rejected inside `@grad` (`inference-only`, same list as `gdn_verify_tree`), added to `memplan.TENSOR_RESULT_BUILTINS` and the new `_scan_gdn_tree_i8` report; compiler version 1.7.0 | new compile-fail `shape_fail_tree_i8_state.krn` -> **36/36**; build-time `@grad` rejection in section 20 |
+| **Tests 20/20** | New `[20/20]` section: `test_v17_ops.krn` **16/16** checks (scalar/AVX, 1T/4T, NO_PTHREAD, 133 keys; 10 A/B fixtures bin31/63/127/255 + chain16 × uniform/outlier-10× + FOREST8 two-root forest with random state0 + dh=8 chain + non-zero-state0 chain; exact slots/stack bytes/accuracy bounds/memplan report/arena == plan/`@grad` rejection) + PyTorch/NumPy parity `test_v17_parity.py` **221/221** (max torch **4.566e-05**) | `ALL_TESTS_PASSED` **20/20**; sections 1–19 unchanged and passing; compile-fail **36/36**, grad fixtures 18 |
+| **Benchmark `harness/bench_v170.py`** | `tree`: 5 shapes (bin31/63/127/255 + chain16) × 2 input kinds (uniform, outlier-10×) micro binaries, each timing three kernels in one process — `f32` = `gdn_verify_tree`, `i8` = `gdn_verify_tree_i8`, `scan` = flat `gdn_scan` — and printing the i8-vs-f32 error stats; 3 interleaved trials, arms `avx512` (default) and `scalar` (`KERNA_SIMD=scalar`), `KERNA_THREADS=1` pinned, loadavg before/after recorded. `finalize` → `benchmarks/v170_release_results.json` + `v1_7_0_release_bench` in `results.json` | tables below |
+
+### Memory: f32 vs INT8 snapshot stack (H=4, dh=16, D=64)
+
+`stack` = heap scratch for the tree verification: f32 working state `4,096 B` +
+`slots` snapshot slots; f32 slot `4,096 B` vs INT8 slot `1,040 B`
+(`1,024` int8 code bytes + 4 f32 scales = 16 B). Naive = per-node state clone
+(`N × 4,096 B`).
+
+| shape | N | slots (live states) | f32 stack B | i8-slot stack B | **total ratio** | slot f32→i8 | naive B | naive → i8-slot |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| chain16 | 16 | 0 (1) | 4,096 | 4,096 | 1.00× | — | 65,536 | 16.0× |
+| bin31 | 31 | 4 (5) | 20,480 | **8,256** | **2.48×** | 4,096→1,040 (**3.94×**) | 126,976 | 15.4× |
+| bin63 | 63 | 5 (6) | 24,576 | **9,296** | **2.64×** | 3.94× | 258,048 | 27.8× |
+| bin127 | 127 | 6 (7) | 28,672 | **10,336** | **2.77×** | 3.94× | 520,192 | 50.3× |
+| bin255 | 255 | 7 (8) | 32,768 | **11,376** | **2.88×** | 3.94× | 1,044,480 | 91.8× |
+
+- The **snapshot slot itself** is exactly **3.94× smaller** (`4*dh*dh/(dh*dh+4)`:
+  4,096 → 1,040 B at dh=16; 3.76× = 512 → 136 B at dh=8). The **total tree
+  state** ratio is 2.48–2.88× because the f32 working state (1 state) is not
+  quantized; a chain (0 slots) has nothing to compress and stays 4,096 B.
+- `v1.4.0` already needed `E(tree)−1` slots instead of N states (6.2–31.9×
+  less than naive clones); v1.7.0 stacks another 2.48–2.88× on that for the
+  perfect binary draft trees: bin255 is now **91.8×** smaller than naive
+  per-node clones.
+
+### Honest A/B: accuracy + latency (i8 tree vs f32 tree on identical inputs)
+
+`harness/bench_v170.py` micro seeds 9411–9415 (H=4, dh=16, D=64, zero state0),
+AVX-512 1T, min of 3 interleaved trials, **loadavg 6.13–6.40 window**.
+`rel L2` = ‖y_i8 − y_f32‖₂ / ‖y_f32‖₂ over the `[N, D]` output. `outlier-10×`:
+q,k channel 0 of every head ×10, v channel 3 of every head ×10 (per node).
+
+| shape | input | slots | stack f32→i8 B | max abs | MAE | rel L2 | f32 µs | i8 µs | i8/f32 | scan µs | i8/scan |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bin31 | uniform | 4 | 20,480→8,256 | 0.0500 | 0.00252 | **0.485%** | 6.21 | 7.22 | 1.16× | 4.38 | 1.65× |
+| bin31 | outlier-10× | 4 | 20,480→8,256 | 0.0689 | 0.00294 | **0.653%** | 6.18 | 7.14 | 1.15× | 4.28 | 1.67× |
+| bin63 | uniform | 5 | 24,576→9,296 | 0.0500 | 0.00254 | **0.454%** | 12.80 | 14.69 | 1.15× | 8.60 | 1.71× |
+| bin63 | outlier-10× | 5 | 24,576→9,296 | 0.0777 | 0.00301 | **0.644%** | 12.62 | 14.58 | 1.15× | 8.75 | 1.67× |
+| bin127 | uniform | 6 | 28,672→10,336 | 0.0500 | 0.00264 | **0.469%** | 25.52 | 29.45 | 1.15× | 17.69 | 1.66× |
+| bin127 | outlier-10× | 6 | 28,672→10,336 | 0.2509 | 0.00323 | **0.847%** | 25.80 | 29.30 | 1.14× | 17.62 | 1.66× |
+| bin255 | uniform | 7 | 32,768→11,376 | 0.0600 | 0.00263 | **0.467%** | 52.13 | 59.32 | 1.14× | 35.28 | 1.68× |
+| bin255 | outlier-10× | 7 | 32,768→11,376 | 0.4774 | 0.00405 | **1.255%** | 51.72 | 59.49 | 1.15× | 35.68 | 1.67× |
+| chain16 | uniform | 0 | 4,096→4,096 | **0** | **0** | **0** | 2.60 | 2.61 | 1.00× | 2.23 | 1.17× |
+| chain16 | outlier-10× | 0 | 4,096→4,096 | **0** | **0** | **0** | 2.62 | 2.61 | 1.00× | 2.22 | 1.18× |
+
+Scalar arm (`KERNA_SIMD=scalar`, same window): f32 → i8 µs bin31 23.6→25.0,
+bin63 46.5→49.2, bin127 94.3→99.6, bin255 194.4→206.2 (i8/f32 **1.06×** on
+every bin shape; chain16 11.6→11.5 = 1.00×); AVX-512 vs scalar f32
+**3.6–4.4×**, i8 **3.4–4.4×**. The test fixtures (seeds 1701–1795, 13 fixtures
+incl. FOREST8 / dh=8 / non-zero state0) give the same picture: uniform rel L2
+0.407–0.482%, outlier-10× 0.895–1.713%, chains 0.0 (see `tests_v170.json`).
+
+Reading the A/B honestly:
+
+- **Chains are exact, trees are not.** With 0 slots the i8 kernel never
+  quantizes (MAXDIFF = MAE = rel L2 = 0.0 vs `gdn_verify_tree` and == `gdn_scan`).
+  Every branch restore in a binary tree pays one per-head symmetric INT8 round
+  trip, which lands at **0.41–0.48% rel L2** (uniform) and **0.64–1.26%**
+  (outlier-10×, bench seeds) on the output — a state-output error on random
+  fixtures, not a trained-model loss.
+- **Outliers cost ~1.5–2.7× rel L2.** Symmetric per-head `amax/127` sets the
+  scale from the largest state element, so one 10× outlier channel coarsens
+  every other element of that head; max abs grows to 0.48 (bin255) / 0.63 (test
+  OBIN63). No per-row/channel scale, Hadamard rotation or fp16 mode is shipped.
+- **The i8 kernel is ~15% slower than the f32 tree** (1.14–1.16× AVX-512,
+  1.06× scalar) because SAVE/RESTORE now pack/unpack (scalar over `dh*dh`
+  elements) instead of `memcpy`. Like v1.4.0 the win is **memory**, and both
+  trees are 1.42–1.71× slower than a flat `gdn_scan` of the same N steps.
+
+### Design A (shipped) vs Design B (rejected per-step INT8 working state)
+
+Both designs were simulated in the NumPy/PyTorch parity reference on the
+**test fixtures** (seeds 1701–1830, H=4 dh=16 unless noted). A = f32 working
+state + INT8 snapshot slots; B = quantize the working state per head to INT8
+after **every** node step (the whole buffer would be 1,040 B/state → 3.94×
+smaller incl. chain16, but error accumulates on every path).
+
+| fixture | slots | A max abs | A MAE | A rel L2 | B max abs | B MAE | B rel L2 | B/A rel L2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CHAIN16 (uniform) | 0 | **0** | **0** | **0** | 0.0351 | 0.00362 | 0.552% | ∞ (A exact) |
+| BIN31 | 4 | 0.0368 | 0.00232 | 0.407% | 0.0369 | 0.00393 | 0.591% | 1.45× |
+| BIN63 | 5 | 0.0488 | 0.00237 | 0.415% | 0.0488 | 0.00379 | 0.569% | 1.37× |
+| BIN127 | 6 | 0.0395 | 0.00271 | 0.482% | 0.0520 | 0.00432 | 0.647% | 1.34× |
+| BIN255 | 7 | 0.0884 | 0.00262 | 0.453% | 0.0532 | 0.00422 | 0.634% | 1.40× |
+| OCHAIN16 (outlier-10×) | 0 | **0** | **0** | **0** | 0.327 | 0.00696 | 2.18% | ∞ (A exact) |
+| OBIN31 | 4 | 0.126 | 0.00371 | 0.895% | 0.178 | 0.00569 | 1.16% | 1.29× |
+| OBIN63 | 5 | 0.631 | 0.00365 | 1.71% | 0.631 | 0.00648 | 2.03% | 1.18× |
+| OBIN127 | 6 | 0.236 | 0.00405 | 1.11% | 0.236 | 0.00677 | 1.46% | 1.31× |
+| OBIN255 | 7 | 0.404 | 0.00430 | 1.15% | 0.313 | 0.00691 | 1.57% | 1.36× |
+| FOREST8 (2 roots, random state0) | 1 | 0.00905 | 0.00079 | 0.158% | 0.0356 | 0.00290 | 0.511% | 3.25× |
+| CH8I8 (dh=8 chain) | 0 | **0** | **0** | **0** | 0.0161 | 0.00236 | 0.368% | ∞ (A exact) |
+| ST6I8 (non-zero state0 chain) | 0 | **0** | **0** | **0** | 0.0186 | 0.00296 | 0.438% | ∞ (A exact) |
+
+**Decision: ship A.** A is exact on every chain (including chains starting from
+a non-zero prefix state, which is the common decode-verify case), pays one
+round trip only when a branch is actually restored, and needs no per-step
+quantize/dequantize compute; B is 1.18–1.45× worse on trees, breaks the chain
+identity (0.37–2.18% rel L2), and would add quantize work to every node step.
+B was only simulated in the reference — it is not implemented in C.
+
+### `--print-mem-plan` INT8 tree-stack report (sample lines)
+
+From `./kernac check tests/test_v17_ops.krn --print-mem-plan`:
+
+```
+  GDN tree-verify INT8 snapshot stack (v1.7.0, analytic, heap scratch outside arena):
+    - gdn_verify_tree_i8 [N=31, D=64, H=4, dh=16]: working state f32 4,096 B + INT8 snapshot slot 1,040 B (int8 codes 1,024 B + 4 f32 scales 16 B) vs f32 slot 4,096 B -> 3.94x smaller per slot; total (1+slots) states = 4,096 + slots*1,040 B vs f32 (1+slots)*4,096 B (slots=0 chain: 4,096 B; slots=4 bin31: 20,480 -> 8,256 B (2.48x); slots=6 bin127: 28,672 -> 10,336 B (2.77x); slots=7 bin255: 32,768 -> 11,376 B (2.88x))
+    - gdn_verify_tree_i8 [N=8, D=16, H=2, dh=8]: working state f32 512 B + INT8 snapshot slot 136 B (int8 codes 128 B + 2 f32 scales 8 B) vs f32 slot 512 B -> 3.76x smaller per slot; ... (slots=4 bin31: 2,560 -> 1,056 B (2.42x); ...)
+    - tree_i8 sites: 13 call site(s), 8 unique shape(s); slots = E(tree)-1 from gdn_tree_slots(parents) (0 chain; 4/5/6/7 for 31/63/127/255-node perfect binary trees)
+```
+
+### Honest notes and limits on v1.7.0
+
+- **Snapshot quantization is lossy on restored subtrees** — rel L2 0.41–0.48%
+  (max abs 0.037–0.088) uniform, 0.64–1.26% outlier-10× (bench seeds; test
+  seeds 0.90–1.71%, max abs up to 0.63) on random fixtures. The Track B
+  M4_GALA probe saw no *model-loss* change for an int8 GDN state (0.1627 =
+  fp32) on its 164k-param synthetic task, but that is not re-measured here:
+  v1.7.0 is a kernel-level state/output parity result, not a trained-model
+  loss result. No per-channel/ row scale, Hadamard rotation, or fp16 slot.
+- **Total memory win depends on the tree**: slot bytes 3.94× smaller (dh=16) /
+  3.76× (dh=8), but total tree state 2.48–2.88× on bin31–255 because the f32
+  working state (1 state) is kept; a chain (0 slots) gets **no** memory saving
+  (4,096 B unchanged) — it only gets the new code path (bit-identical).
+- **The active state is NOT quantized.** The per-step int8 alternative (Design
+  B, simulated only) would shrink the whole buffer 3.94× incl. chain16 but is
+  1.18–1.45× worse on trees and 0.37–2.18% rel L2 on chains — rejected.
+- **+14–16% latency on AVX-512** (1.06× scalar) vs the f32 tree for the
+  pack/unpack work; still 1.65–1.71× slower than flat `gdn_scan`. The tree
+  kernel remains single-threaded and inference-only (`@grad` rejects it);
+  heap scratch is outside `arena_peak()`.
+- **Quantized parity has a boundary discontinuity:** the INT8 snapshot rule
+  flips at `v = k + 0.5`. PyTorch agrees with Kerna's `I8_SUM` to ≤ **4.57e-05**
+  on all 13 parity fixtures; the independent NumPy reference's f32 state
+  differs ~1e-6 from torch/C and flips one int8 code in BIN127 (`I8_SUM` diff
+  0.0247, MAE stat diff 2e-6, sum tolerance loosened only for that numpy
+  check). Scalar-vs-AVX differs by **3.10e-06** over 133 keys (same op-order
+  rounding only); 1T-vs-4T and `KERNA_NO_PTHREAD` are **0.0**.
+- **Benchmark window:** loadavg 6.13–6.40 (shared 4-vCPU host), 3 interleaved
+  trials, min reported; absolute µs are window-specific (f32 tree bin31 6.2 µs
+  now vs 6.5 µs in the v1.4.0 window).
+- **No new `examples/` pipeline and no training result**; `test_v17_ops.krn`
+  arena_peak 339,712 B == plan, `arena_cap()` 1,048,576 B == auto plan.
 
 ---
 
@@ -3848,6 +4094,11 @@ kerna/
     bench_v160.py            v1.6 decode + softmax bench (decode/softmax/finalize) -> v160_bench_results.json
     runs/V160MICRO_dec_*/    generated decode micro sources + binaries
     runs/V160MICRO_softmax/  generated softmax long-row micro sources + binaries
+    tests_v170.json          v1.7 full test-suite JSON (20/20 sections, 36/36 compile-fail, 18 grad fixtures, v17 + parity)
+    v170_parity.json         v1.7 PyTorch/NumPy parity JSON: 221 rows, 13 fixtures (uniform + outlier-10x + forest/dh8/state0), design A snapshot-i8 vs design B per-step-i8 stats
+    v170_bench_results.json  v1.7 tree micro trials: f32 vs i8 vs scan on bin31/63/127/255 + chain16 x uniform/outlier10x, AVX-512/scalar, loadavg before/after
+    bench_v170.py            v1.7 INT8 snapshot-stack tree bench (tree/finalize) -> v170_bench_results.json
+    runs/V170MICRO_tree_*/   generated tree f32-vs-i8 micro sources + binaries
     arch_v11.py              v1.1 causal/GQA flash model generator (MHA_4to4 / GQA_4to2 / GQA_8to2)
     bench_v110.py            v1.1 T=512/1024/2048 MHA-vs-GQA bench + paired_v110_results.json
     bench_v120.py            v1.2 paired v1.1.0-vs-v1.2.0 bench (paired/scaling/micro/spin/finalize) -> paired_v120_results.json
@@ -3867,7 +4118,7 @@ kerna/
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
-    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0..v1_6_0 release benches)
+    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0..v1_7_0 release benches)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
     gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
     gemm_results_v050.json   v0.5.0 GEMM microbench raw (v0.4.0 vs v0.5.0 vs PyTorch, 9 interleaved trials)
@@ -3892,6 +4143,7 @@ kerna/
     v140_release_results.json v1.4.0 release bundle: parallel top-k/argmax + sample_topk_topp micro, TreeStack tree verify/slots, parity + test summary (v1_4_0_release_bench)
     v150_release_results.json v1.5.0 release bundle: f16-scale GALA + dh=32/64 decode micro (f32/i8/gala/gala16), accuracy A/B, f16 impact, parity + test summary (v1_5_0_release_bench)
     v160_release_results.json v1.6.0 release bundle: F16C f16 conversion + E8M0 scales + long-row softmax decode/softmax micro, accuracy A/B, clamp fallback, parity + test summary (v1_6_0_release_bench)
+    v170_release_results.json v1.7.0 release bundle: gdn_verify_tree_i8 f32-vs-i8 tree micro (bin31..255 + chain16, uniform/outlier10x, AVX-512/scalar), design A/B stats, parity + test summary (v1_7_0_release_bench)
     v100_release_results.json v1.0.0 release bundle: T=512/1024/2048 four-arm raw + test summary (results.json has it as v1_0_0_release_bench)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
@@ -3910,6 +4162,22 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
+- **v1.7.0 wins and losses:** `gdn_verify_tree_i8` shrinks a TreeStack GDN
+  snapshot slot from 4,096 to 1,040 B (**3.94×** at dh=16; 3.76× dh=8) and
+  total tree state 2.48–2.88× on bin31–255 (91.8× vs naive clones at N=255),
+  with chains **bit-identical** (0.0) to `gdn_verify_tree` / `gdn_scan`. The
+  honest cost: restored subtrees are lossy — **0.41–0.48% rel L2** uniform and
+  **0.64–1.26%** outlier-10× (bench seeds; test seeds 0.90–1.71%, max abs up
+  to 0.63) on random fixtures — and the kernel is **1.14–1.16× slower** than
+  the f32 tree on AVX-512 (1.06× scalar), still 1.65–1.71× slower than flat
+  `gdn_scan`. A chain (0 slots) gets no memory saving (4,096 B f32 working
+  state kept). The rejected per-step-i8 working-state design (simulated only,
+  would shrink the whole buffer 3.94× incl. chain16) is 1.18–1.45× worse on
+  trees and 0.37–2.18% rel L2 on chains — not implemented in C. No
+  per-channel row scale / rotation / fp16 slot; quantized parity has a 0.5
+  rounding-boundary discontinuity (numpy flips one code in BIN127: I8_SUM
+  diff 0.0247, torch max 4.57e-05); no trained-model loss measurement; no
+  new example; benchmark window loadavg 6.13–6.40.
 - **v1.6.0 wins and losses:** F16C hardware f16 conversion is a 1.09–1.18×
   gain over the software converter in the same binary (compiled only with
   `__F16C__`); E8M0 (`scale_f16=2`) replaces the f16 underflow (rel L2 5.70e-4
@@ -4335,3 +4603,9 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **8비트 E8M0 지수 전용 스케일 (`scale_f16=2`)**: 스케일당 **1바이트**, 값 `2^(e−127)`(e = `amax/127`의 **올림** 2의 거듭제곱 지수, 범위 `2^-127..2^127`, 언더플로 없음). 캐시 **100 / 192 / 376 / 56 B/tok** (dh=16/32/64/8; f16 108/200/384/64, f32 스케일 124/216/400/80 → hkv=2에서 f16 대비 **8 B/tok**, f32 스케일 대비 **24 B/tok** 절감). 진폭 1e-6에서 f16이 rel L2 **7.7%**로 붕괴하던 한계를 E8M0는 **5.70e-4**로 해결(f32 스케일 2.13e-4); “f16을 2^-24로 클램프” 폴백은 3.49e-2에 그침. 정직한 비용: 일반 진폭에서 2의 거듭제곱 스케일은 f32 스케일 rel L2의 **1.86–2.17×**(dh16 5.10e-4 vs 2.20e-4; 여전히 INT8 3.3–3.6e-3보다 **6–7× 양호**), 디코드 속도는 f32 스케일 GALA보다 1.08–1.13× 느리고 F16C f16 경로의 0.97–1.07×. 캐시는 여전히 INT8보다 1.17–1.38× 큼.
   - **긴 행 다중 블록 `softmax`**: 한 행(또는 스레드 수보다 적은 행)이 `D >= 16384`(AVX-512; 스칼라 4096)이면 풀 스레드에 열 블록으로 분할(패스 3개 + 내부 스핀 배리어 2개; `KERNA_SOFTMAX_LONG_MIN_D`로 임계값 재정의). 51회 반복 최솟값(loadavg 0.76–0.86): D=131072 30.3→**9.07 µs**(4T **3.34×**, 2T 2.00×), D=65536 14.8→5.40 µs(2.74×), D=32768 7.43→3.61 µs(2.06×), D=16384 3.74→2.46 µs(1.52×); 임계값 미만은 기본 실행이 단일 스레드 유지(D≤8192 4T==1T; D=1024 강제 롱 경로는 6.7× 느림). AVX-512 vs 스칼라 5.7–6.5×.
   - 테스트 **19/19** (`ALL_TESTS_PASSED`, compile-fail 35/35, grad 18 픽스처, PyTorch 패리티 **211/211** max **1.908e-05**), scalar-vs-AVX **1.598e-07**(213 키), 1T-vs-4T·F16C 소프트웨어/하드웨어·NO_PTHREAD **0.0**, `arena_peak()` **1,048,576 B == plan**. 한계: F16C는 `__F16C__` 컴파일 타임 게이팅, E8M0는 정확도 2× 대가, 소프트맥스 롱 경로는 공유 호스트 부하에 민감(부하 시 4T 풀 디스패치 200–280 µs → 보수적 임계값), 랜덤 픽스처만 검증·GALA 디코드는 여전히 단일 스레드·추론 전용.
+
+- **v1.7.0 (Phase 17) 추가:**
+  - **`gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0)`** → `[N, H·dh]`: v1.4.0 TreeStack 트리 검증기의 스냅샷 슬롯을 **헤드별 대칭 INT8**로 — `scale = amax(S_head)/127`, 반올림 0에서 먼쪽(`kerna_q8_round`), 클램프 ±127, 헤드당 f32 스케일 1개. 활성 작업 상태 `W`는 f32 유지(체인 slots=0은 절대 양자화하지 않아 `gdn_verify_tree`/`gdn_scan`과 **비트 동일 0.0**; 분기 복원당 int8 왕복 1회만 오차 발생). 슬롯 **4,096 → 1,040 B (3.94×, dh=16**; dh=8 3.76×), 총 상태 `(1+slots)` **20,480→8,256 (2.48×) bin31**, 24,576→9,296 (2.64×) bin63, 28,672→10,336 (2.77×) bin127, **32,768→11,376 (2.88×) bin255** — N=255에서 노드별 복제 대비 **91.8×** 작음. 추론 전용(`@grad` 거부, compile-fail `grad_fail_tree_i8.krn`·`shape_fail_tree_i8_state.krn` 신규), `--print-mem-plan`에 **GDN tree-verify INT8 snapshot stack** 리포트 추가(형상별 f32 작업 상태·INT8 슬롯·슬롯 비율·slots 0/4/6/7 총량).
+  - **정직한 A/B (동일 입력, f32 트리 기준, H=4 dh=16, loadavg 6.13–6.40 창, 3회 인터리브):** uniform bin31/63/127/255 — rel L2 **0.454–0.485%**, max abs 0.050–0.060, MAE 0.0025–0.0026; outlier-10×(q,k 채널0 ×10, v 채널3 ×10) — rel L2 **0.644–1.255%**, max abs 0.0689–0.477, MAE 0.0029–0.0040 (테스트 픽스처 시드에선 0.90–1.71%, max abs 최대 0.63); 체인(chain16) **0.0**. 속도는 f32 트리 대비 AVX-512 **1.14–1.16× 느림**(7.22 vs 6.21 µs bin31, 59.32 vs 52.13 µs bin255; 스칼라 1.06×), 평탄 `gdn_scan` 대비 1.65–1.71× 느림 — 이득은 속도가 아니라 메모리.
+  - **설계 A vs B 비교(정직):** A(출하) = f32 작업 상태 + INT8 스냅샷 슬롯; B(기각, NumPy/PyTorch 시뮬레이션만) = 매 노드 스텝마다 작업 상태를 INT8로 재양자화(전체 버퍼 3.94× 절감·chain16 포함, 대신 오차 누적). B는 트리에서 rel L2 **1.18–1.45× 악화**, 체인에서도 **0.37–2.18% rel L2**(A는 정확히 0) → A 채택, B는 C에 미구현.
+  - 테스트 **20/20** (`ALL_TESTS_PASSED`, compile-fail **36/36**, grad 18 픽스처, `test_v17_ops.krn` 16/16 checks·133 키, PyTorch/NumPy 패리티 **221/221** — torch max **4.566e-05**, numpy 0.0247은 BIN127에서 int8 코드 1 LSB 반올림 경계 플립), scalar-vs-AVX **3.104e-06**, 1T-vs-4T·NO_PTHREAD **0.0**, `arena_peak()` **339,712 B == plan**. 한계: 스냅샷 양자화 오차(랜덤 픽스처 상태 출력 기준, 학습 모델 loss 미검증), outlier에서 rel L2 1.5–2.7× 악화, 체인은 메모리 이득 없음, 활성 상태는 비양자화(설계 B 기각), +14–16% 지연, 단일 스레드·추론 전용, 슬롯 메모리는 힙 스크래치라 `arena_peak()` 밖.

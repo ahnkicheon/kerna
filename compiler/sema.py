@@ -73,6 +73,8 @@ BUILTIN_NAMES = {
     "flash_attn_decode_gala_i84",
     # v1.4 primitives (parallel top-k/argmax tournament, sampling chain, GDN tree verification)
     "sample_topk_topp", "gdn_verify_tree", "gdn_tree_slots",
+    # v1.7 primitives (INT8 snapshot-stack GDN tree verification)
+    "gdn_verify_tree_i8",
 }
 
 
@@ -1555,55 +1557,56 @@ class Sema:
             expr.builtin = name
             expr.a_type = x
             return res
-        if name == "gdn_verify_tree":
+        if name == "gdn_verify_tree" or name == "gdn_verify_tree_i8":
+            bn = name
             if len(args) != 7:
                 self.error(
-                    "'gdn_verify_tree' expects 7 arguments (q, k, v, wb, wa, parents, state0), "
+                    f"'{bn}' expects 7 arguments (q, k, v, wb, wa, parents, state0), "
                     f"got {len(args)}", expr)
-            q = self.infer_tensor_arg(args[0], "gdn_verify_tree")
-            k = self.infer_tensor_arg(args[1], "gdn_verify_tree")
-            v = self.infer_tensor_arg(args[2], "gdn_verify_tree")
-            wb = self.infer_tensor_arg(args[3], "gdn_verify_tree")
-            wa = self.infer_tensor_arg(args[4], "gdn_verify_tree")
-            parents = self.infer_tensor_arg(args[5], "gdn_verify_tree")
-            state0 = self.infer_tensor_arg(args[6], "gdn_verify_tree")
+            q = self.infer_tensor_arg(args[0], bn)
+            k = self.infer_tensor_arg(args[1], bn)
+            v = self.infer_tensor_arg(args[2], bn)
+            wb = self.infer_tensor_arg(args[3], bn)
+            wa = self.infer_tensor_arg(args[4], bn)
+            parents = self.infer_tensor_arg(args[5], bn)
+            state0 = self.infer_tensor_arg(args[6], bn)
             for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
                 if len(ty.shape) != 2:
-                    self.error(f"gdn_verify_tree requires rank-2 tensors, got {nm}={ty}", expr)
+                    self.error(f"{bn} requires rank-2 tensors, got {nm}={ty}", expr)
             if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
                 self.error(
-                    "shape mismatch in gdn_verify_tree: q/k/v must have identical shapes, got "
+                    f"shape mismatch in {bn}: q/k/v must have identical shapes, got "
                     f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
             N, D = q.shape
             for ty, nm in ((wb, "wb"), (wa, "wa")):
                 if len(ty.shape) != 2:
                     self.error(
-                        f"gdn_verify_tree requires rank-2 gate tensors [N, H], got {nm}={ty}", expr)
+                        f"{bn} requires rank-2 gate tensors [N, H], got {nm}={ty}", expr)
                 if ty.shape[0] != N:
                     self.error(
-                        f"shape mismatch in gdn_verify_tree: gate {nm} {shape_str(ty.shape)} must "
+                        f"shape mismatch in {bn}: gate {nm} {shape_str(ty.shape)} must "
                         f"have the same node count N={N} as q {shape_str(q.shape)}", expr)
             if tuple(wb.shape) != tuple(wa.shape):
                 self.error(
-                    "shape mismatch in gdn_verify_tree: gate tensors wb "
+                    f"shape mismatch in {bn}: gate tensors wb "
                     f"{shape_str(wb.shape)} and wa {shape_str(wa.shape)} must be identical", expr)
             H = wb.shape[1]
             if H < 1 or D % H != 0:
                 self.error(
-                    f"shape mismatch in gdn_verify_tree: q width D={D} must be divisible by head "
+                    f"shape mismatch in {bn}: q width D={D} must be divisible by head "
                     f"count H={H} (gate shape {shape_str(wb.shape)})", expr)
             dh = D // H
             if dh > 64:
                 self.error(
-                    f"gdn_verify_tree: per-head dim dh={dh} exceeds the runtime limit 64 "
+                    f"{bn}: per-head dim dh={dh} exceeds the runtime limit 64 "
                     f"(D={D}, H={H})", expr)
             if len(parents.shape) != 1 or parents.shape[0] != N:
                 self.error(
-                    f"shape mismatch in gdn_verify_tree: parents must be a rank-1 tensor [N={N}], "
+                    f"shape mismatch in {bn}: parents must be a rank-1 tensor [N={N}], "
                     f"got {parents}", expr)
             if len(state0.shape) != 2 or state0.shape[0] != H or state0.shape[1] != dh * dh:
                 self.error(
-                    f"shape mismatch in gdn_verify_tree: state0 must be [H={H}, dh*dh={dh * dh}], "
+                    f"shape mismatch in {bn}: state0 must be [H={H}, dh*dh={dh * dh}], "
                     f"got {state0}", expr)
             res = tensor_type((N, D))
             expr.type = res
