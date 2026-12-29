@@ -67,6 +67,8 @@ BUILTIN_NAMES = {
     "flash_attn_rope", "arena_cap",
     # v1.1 primitives (causal + GQA flash attention, streaming KV decode)
     "flash_attn_decode",
+    # v1.2 primitives (INT8 quantized KV decode, fused top-k / argmax)
+    "flash_attn_decode_i8", "top_k_idx", "argmax",
 }
 
 
@@ -1229,6 +1231,127 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type, expr.c_type = q, k, v
             return q
+        if name == "flash_attn_decode_i8":
+            if len(args) not in (6, 7, 8, 9):
+                self.error(
+                    "'flash_attn_decode_i8' expects 6 to 9 arguments "
+                    "(q, k, v, kcache, vcache, pos [, period [, scale [, hq]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode_i8")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode_i8")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode_i8")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode_i8")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode_i8")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode_i8 requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode_i8 expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_i8: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if tuple(kc.shape) != tuple(vc.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_i8: kcache and vcache must be identical "
+                    f"[CAP, DKV/4 + HKV], got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            pos_t = self.infer_expr(args[5], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[5], I32):
+                    self.error(f"flash_attn_decode_i8 pos must be i32, got {pos_t}", args[5])
+            if len(args) >= 7:
+                pt = self.infer_expr(args[6], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[6], I32):
+                        self.error(f"flash_attn_decode_i8 period must be i32, got {pt}", args[6])
+            if len(args) >= 8:
+                st = self.infer_expr(args[7], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[7], F32):
+                        self.error(f"flash_attn_decode_i8 scale must be f32, got {st}", args[7])
+            hq = 1
+            if len(args) == 9:
+                if args[8].kind != "IntLit" or args[8].value < 1:
+                    self.error(
+                        "flash_attn_decode_i8 hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[8])
+                self.infer_expr(args[8], expected=I32)
+                hq = args[8].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_i8: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+                hkv = 1
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_i8: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_i8: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_i8: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(f"flash_attn_decode_i8 requires an even head dimension (for RoPE), got head dim={dh} in {q}", expr)
+            if DKV % 4 != 0:
+                self.error(
+                    f"flash_attn_decode_i8 requires k/v width {DKV} divisible by 4 "
+                    "(int8 payload is packed 4 codes per f32 word)", expr)
+            row_words = DKV // 4 + hkv
+            if kc.shape[1] != row_words:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_i8: kcache/vcache width must be DKV/4 + HKV = "
+                    f"{row_words} (packed int8 payload + per-head f32 scale), got {kc.shape[1]}", expr)
+            expr.type = q
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = q, k, v
+            return q
+        if name == "top_k_idx":
+            if len(args) != 2:
+                self.error(f"'top_k_idx' expects 2 arguments (x, k), got {len(args)}", expr)
+            x = self.infer_tensor_arg(args[0], "top_k_idx")
+            if len(x.shape) != 2:
+                self.error(f"top_k_idx requires a rank-2 tensor [rows, vocab], got {x}", expr)
+            if args[1].kind != "IntLit" or args[1].value < 1:
+                self.error(
+                    "top_k_idx k must be a positive integer literal so the result shape is statically known",
+                    args[1])
+            self.infer_expr(args[1], expected=I32)
+            k = args[1].value
+            if k > 128:
+                self.error(f"top_k_idx k={k} exceeds the runtime limit 128", args[1])
+            if k > x.shape[1]:
+                self.error(
+                    f"top_k_idx k={k} exceeds the row length {x.shape[1]} of {x}", args[1])
+            res = tensor_type((x.shape[0], k))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = x
+            return res
+        if name == "argmax":
+            self.expect_args(expr, 1, name)
+            x = self.infer_tensor_arg(args[0], "argmax")
+            if len(x.shape) not in (1, 2):
+                self.error(f"argmax requires a rank-1 or rank-2 tensor, got {x}", expr)
+            expr.type = I32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = x
+            return I32
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)
         # ---- user / generated gradient functions ----

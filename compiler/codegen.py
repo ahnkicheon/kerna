@@ -741,6 +741,35 @@ class Codegen:
                 f"{self.addr(kc)}, {self.addr(vc)}, (int32_t)({pos}), (int32_t)({period}), "
                 f"(float)({scale}), (int32_t)({hq}));")
             return tmp
+        if name == "flash_attn_decode_i8":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            kc = self.emit_expr(args[3])
+            vc = self.emit_expr(args[4])
+            pos = self.emit_expr(args[5])
+            period = self.emit_expr(args[6]) if len(args) > 6 else "0"
+            scale = self.emit_expr(args[7]) if len(args) > 7 else "0.0f"
+            hq = self.emit_expr(args[8]) if len(args) > 8 else "1"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_decode_i8(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(kc)}, {self.addr(vc)}, (int32_t)({pos}), (int32_t)({period}), "
+                f"(float)({scale}), (int32_t)({hq}));")
+            return tmp
+        if name == "top_k_idx":
+            x = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_top_k_idx(ctx, &{tmp}, {self.addr(x)}, (int32_t)({k}));")
+            return tmp
+        if name == "argmax":
+            x = self.emit_expr(args[0])
+            return f"kerna_argmax({self.addr(x)})"
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])
             table = self.emit_expr(args[1])

@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.1.0)
+# Kerna Language Specification (v1.2.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -150,6 +150,31 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > 0.2089 vs 0.1678, acc 93.4% vs 94.8%, paired ΔCE +0.10σ; the 1200-step toy
 > trajectory is chaotic and seed 101 flips basin), so the official example
 > uses the arch_v6 generator's seed-202 streams.
+
+> v1.2.0 adds Phase 12 runtime primitives (no syntax change). (1) **GQA-batched
+> `flash_attn_rope` dispatch**: work items are `(KV head, query block)` and all
+> `G = HQ/HKV` query heads of a KV head share one K-block transpose (forward,
+> backward pass A, and the K/V transposes of pass B); items are stolen in
+> descending query-block order through an atomic `next_w` cursor; `dh=8`
+> accumulation GEMMs/scale pack **two output rows per zmm** (16 active lanes
+> instead of 8), `dh=16` accumulation GEMMs block **4 output rows** per B-row
+> load; dK/dV partials stay per-thread and reduce in fixed tid order. (2)
+> **`flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale
+> [, hq]]])`**: INT8 quantized streaming KV decode; `kcache`/`vcache` are
+> `[CAP, DKV/4 + HKV]` f32 tensors whose row bytes `[0, DKV)` hold `DKV`
+> signed int8 codes (4 per f32 word, little-endian) and whose `HKV` floats at
+> word offset `DKV/4` hold per-(row, kv-head) f32 dequant scales
+> (`scale = amax/127`, round half away from zero, clamp ±127); K/V are
+> dequantized on the fly in registers (no f32 cache copy); cache is 2.67×
+> (dh=8) / 3.20× (dh=16) smaller than the f32 GQA cache; inference-only.
+> (3) **`top_k_idx(x, k)`** → `[rows, k]` f32 token indices (descending logit
+> order, stable ties = smaller index first; `k` positive literal `<= 128`,
+> `<= x.cols`; sorted top-k threshold + 64-wide AVX-512 block-max skip) and
+> **`argmax(x)`** → i32 flattened index of the first maximum (AVX-512
+> two-pass, scalar fallback `< 16` elements). `--print-mem-plan` reports the
+> INT8 decode cache vs f32 GQA and MHA-equivalent bytes. New tests
+> `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`; bench
+> `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin).
 
 ---
 
@@ -324,8 +349,15 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])` | `[T, HQ*dh]` (same shape as `q`) | v1.1.0 extension of the v0.9.0 fused tiled flash attention. `q:[T, DQ]`, `k,v:[T, DKV]` (k and v identical, same row count T); `hq` is a **positive integer literal** (compile-time head count, default 1): `HQ = hq`, `dh = DQ / HQ`, `HKV = DKV / dh`, `HQ % HKV == 0` (GQA group `G = HQ/HKV`, query head `h` reads KV head `h / G`, contiguous grouping); `dh` must be even. When `hq` is omitted (3–5 args) `q/k/v` must have identical shapes (legacy single-head `dh = DQ`). `causal != 0` applies the lower-triangular mask (query row `i` attends keys `j <= i`, diagonal included); diagonal-crossing blocks are clamped to the causal frontier and key blocks past the frontier are skipped. Output `[T, DQ]`, head `hq` slice written at columns `hq*dh ..`. Per-head RoPE uses the cached `(period, dh)` table (4-slot cache; default `period = T`), default `scale = 1/sqrt(dh)`. Same Br=32/Bc=64 online softmax (no `[T,T]` matrix), AVX-512 scores/GEMM for `dh % 16 == 0`, masked-lane AVX-512 GEMM for `dh == 8`, scalar fallback otherwise (`KERNA_SIMD=scalar`). Differentiable for `q, k, v`: static backward recomputes per-(head, query block) two-pass scores; dK/dV accumulate into per-thread `[T, DKV]` partials (GQA query heads sharing a KV head sum) and reduce in fixed tid order; per-head inverse RoPE. Parallel when `T >= 64` and `T*T*dh*HQ >= 2,000,000`. Executes 7·T(T+1)/2·DQ MACs per layer fwd+bwd when causal (6·…·DQ standard stored-P) |
 | `flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])` | `[1, DQ]` (same shape as `q_t`) | v1.1.0 single-token streaming KV decode (inference-only, not allowed in `@grad`). `q_t:[1, DQ]`, `k_t,v_t:[1, DKV]`, `kcache,vcache:[CAP, DKV]` (identical shapes, in/out), `pos: i32` (`0 <= pos < CAP`), `period: i32` (`<= 0` → `CAP`), `scale: f32` (`<= 0` → `1/sqrt(dh)`), `hq` literal as above (`HQ % HKV == 0`, `dh` even). One call rotates `q_t`/`k_t` per head at absolute position `pos`, stores rotated K and raw V into `kcache[pos]`/`vcache[pos]`, then computes causal attention of the single query over cache rows `0..pos` (softmax over `pos+1` keys per query head). Cost `O(pos·HQ·dh)` per token; no `[T,T]` recompute. Cache footprint `2·CAP·HKV·dh·4` B (reported by `--print-mem-plan` with the MHA-equivalent saving) |
 
-Runtime environment knobs (v0.3.0/v0.4.0):
+#### v1.2.0 builtins (INT8 quantized KV decode, fused top-k / argmax)
 
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])` | `[1, DQ]` (same shape as `q_t`) | v1.2.0 INT8 quantized streaming KV decode (inference-only, not allowed in `@grad`). Same argument contract as `flash_attn_decode` except: `kcache, vcache : [CAP, DKV/4 + HKV]` f32 (identical shapes, in/out), requires `DKV % 4 == 0`; each row's bytes `[0, DKV)` hold `DKV` signed int8 codes packed 4 per f32 word (little-endian: byte `b` = component `b`) and the `HKV` floats at word offset `DKV/4` are per-(row, kv-head) dequant scales. Per (row, head): `scale = amax/127`, `code = clamp(round_half_away(x/scale), -127, 127)` (`kerna_q8_round`, same rule as the W8A8 weight quantizer). One call rotates `q_t`/`k_t`, appends quantized K (post-RoPE) and V at row `pos`, then attends over rows `0..pos` with on-the-fly in-register dequantization (`dh=16`: 16-wide product + in-register V accumulator; `dh=8`: 256-bit product + 256-bit accumulator; scalar fallback). Cache bytes `2·CAP·(DKV + 4·HKV)` = 2.67× (dh=8) / 3.20× (dh=16) smaller than the f32 GQA cache; measured error vs f32 (T≤64 random fixtures): max abs 1.39e-03 / 1.52e-03, MAE 1.65e-04 / 1.88e-04, rel L2 0.351% / 0.325% (`tests/test_v12_parity.py`) |
+| `top_k_idx(x, k)` | `[rows, k]` f32 | v1.2.0 fused top-k partial select on rank-2 logits `[rows, vocab]`. `k` is a **positive integer literal** (`1 <= k <= 128`, `k <= vocab`). Returns per row the `k` largest entries' column indices in descending logit order; ties keep the smaller index first (stable, same as `argsort(stable=True)`). Implementation: sorted top-k threshold array + 64-wide AVX-512 block scan that skips a block when its vector max `<=` the k-th largest logit (llama.cpp b13735 pattern); `KERNA_SIMD=scalar` runs the plain O(V·k) insertion scan. NaN entries never enter the candidate set |
+| `argmax(x)` | `i32` | v1.2.0 flattened row-major index of the first maximum over all `rows*cols` elements (AVX-512 max + first-equal mask, scalar fallback for `< 16` elements; NaN entries skipped, `-1` if every entry is NaN) |
+
+Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
   SIMD binary (used for in-process A/B parity and benchmark comparison).
 - `KERNA_ENGRAM_HEADS=1..8` overrides the Engram hash head count (default 4).
@@ -375,6 +407,13 @@ Other rules:
 - `flash_attn_decode` (v1.1.0): `q/k/v` — first dimension must be 1 (`[1, D]`),
   `k`/`v` identical, `kcache`/`vcache` identical `[CAP, DKV]`, cache width ==
   k/v width, `hq` rules as `flash_attn_rope`.
+- `flash_attn_decode_i8` (v1.2.0): `q/k/v` first dimension 1, `k`/`v` identical,
+  `kcache`/`vcache` identical `[CAP, DKV/4 + HKV]` (row width must equal
+  `DKV/4 + HKV` with `HKV = DKV/dh`, and `DKV % 4 == 0`), `hq` rules as
+  `flash_attn_rope`.
+- `top_k_idx` (v1.2.0): `x` rank-2 `[rows, vocab]`; `k` must be a positive
+  integer literal with `k <= 128` and `k <= vocab`; result `[rows, k]`.
+- `argmax` (v1.2.0): `x` rank-1 or rank-2 tensor; result `i32`.
 - `cross_entropy`: shapes must be identical rank-2 `[batch, classes]`; result `[1]`.
 - `sgd`/`adamw`: parameter and gradient shapes must be identical.
 - Function calls: argument count and exact types (including tensor shapes) must match
@@ -628,7 +667,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.1.0
+## 8. Limits of v1.2.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -702,6 +741,22 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
   flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
   `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v1.2.0 caveats:** `flash_attn_decode_i8` stores packed int8 codes inside
+  f32 tensors (no int8 tensor type; `tensor_sum` on a packed cache is
+  meaningless), requires `DKV % 4 == 0`, is single-threaded and inference-only;
+  its accuracy was measured only on random fixtures (T ≤ 64), not on trained
+  model KV distributions or long contexts, and per-head amax scaling degrades
+  ~2.2× on outlier-heavy KV (Walsh–Hadamard rotation and 4-bit were evaluated
+  in `tests/test_v12_parity.py` and not shipped). `flash_attn_rope` now hands
+  work items out with an atomic work-stealing cursor, so per-thread dK/dV
+  partial grouping — and thus the last bits of the gradient sum — depend on
+  thread scheduling (run-to-run differences ≤ ~2e-9 normalized, tolerance
+  1e-5). `top_k_idx`/`argmax` cover finite logits: NaN entries are never
+  selected (NaN inside the first `k` entries of a row is unspecified); no
+  top-p/temperature/RNG sampling chain exists. 1T/2T/4T scaling was measured on
+  an externally loaded shared 4-vCPU host: 2T scales (1.65–1.82×), 4T is not
+  reproducible (0.63–2.12×) and all numbers carry their loadavg windows in
+  `harness/paired_v120_results.json`.
 - **v1.1.0 caveats:** `flash_attn_rope` now supports causal masking and GQA
   (head layout must be fixed by an integer-literal `hq`; no runtime head count),
   and `flash_attn_decode` provides a single-token KV cache (cache tensors are

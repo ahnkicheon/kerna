@@ -2685,28 +2685,42 @@ static float *kerna_v9_reserve(size_t need, const char *what) {
 }
 
 #define KERNA_FA_ALIGN16(n_) ((((size_t)(n_)) + 15u) & ~(size_t)15u)
+/* v1.2.0: query heads batched into one work item per KV head (GQA group). */
+#define KERNA_FA_MAX_G 8
 
-static size_t kerna_fa_fwd_stride(int dh) {
-    return KERNA_FA_ALIGN16((size_t)dh * KERNA_FA_BC)
-         + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC)
-         + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)dh);
+static size_t kerna_fa_gg(int G) {
+    return (size_t)(G < KERNA_FA_MAX_G ? G : KERNA_FA_MAX_G);
 }
 
-static size_t kerna_fa_bwd_stride(int T, int dkv, int dh) {
+static size_t kerna_fa_fwd_stride(int dh, int G) {
+    return KERNA_FA_ALIGN16((size_t)dh * KERNA_FA_BC)
+         + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC)
+         + kerna_fa_gg(G) * KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)dh);
+}
+
+static size_t kerna_fa_bwd_stride(int T, int dkv, int dh, int G) {
     return 2 * KERNA_FA_ALIGN16((size_t)dh * KERNA_FA_BC)
          + 3 * KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC)
-         + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)dh)
+         + kerna_fa_gg(G) * KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)dh)
          + 2 * KERNA_FA_ALIGN16((size_t)T * (size_t)dkv);
 }
 
 /* Transpose key/value block rows [row0, row0+nc) of a [T, lds] matrix, head
- * column offset coff, dh-wide slice, into Bt[d * BC + jj] (zero-padded). */
+ * column offset coff, dh-wide slice, into Bt[d * BC + jj] (zero-padded).
+ * v1.2.0: row-major source reads (dh contiguous floats per row) — the block
+ * is transposed ONCE per KV head and reused by every query head in the GQA
+ * group (see the batched workers below). */
 static void kerna_fa_transpose_block(const float *src, int row0, int nc, int dh,
                                      int lds, int coff, float *dst) {
-    for (int d = 0; d < dh; ++d) {
-        float *dr = dst + (size_t)d * KERNA_FA_BC;
-        for (int jj = 0; jj < nc; ++jj) dr[jj] = src[(size_t)(row0 + jj) * lds + coff + d];
-        for (int jj = nc; jj < KERNA_FA_BC; ++jj) dr[jj] = 0.0f;
+    for (int jj = 0; jj < nc; ++jj) {
+        const float *sr = src + (size_t)(row0 + jj) * lds + coff;
+        for (int d = 0; d < dh; ++d) dst[(size_t)d * KERNA_FA_BC + jj] = sr[d];
+    }
+    if (nc < KERNA_FA_BC) {
+        for (int d = 0; d < dh; ++d) {
+            float *dr = dst + (size_t)d * KERNA_FA_BC;
+            for (int jj = nc; jj < KERNA_FA_BC; ++jj) dr[jj] = 0.0f;
+        }
     }
 }
 
@@ -2953,6 +2967,28 @@ static float kerna_fa_row_dot_scalar(const float *a, const float *b, int D) {
 
 #if KERNA_HAS_AVX512
 static void kerna_fa_scale_rows_avx512(float *O, int nr, int D, const float *corr) {
+    if (D == 8) {
+        /* v1.2.0: dh=8 — two 8-float rows per zmm (full 16-lane utilization). */
+        int ii = 0;
+        for (; ii + 2 <= nr; ii += 2) {
+            float *r0 = O + (size_t)ii * 8;
+            __m512 v = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(r0)),
+                                          _mm256_loadu_ps(r0 + 8), 1);
+            __m512 c = _mm512_mask_blend_ps((__mmask16)0x00FFu, _mm512_set1_ps(corr[ii + 1]),
+                                          _mm512_set1_ps(corr[ii]));
+            v = _mm512_mul_ps(v, c);
+            _mm256_storeu_ps(r0, _mm512_castps512_ps256(v));
+            _mm256_storeu_ps(r0 + 8, _mm512_extractf32x8_ps(v, 1));
+        }
+        if (ii < nr) {
+            const __mmask16 m8 = (__mmask16)0xFFu;
+            float *r = O + (size_t)ii * 8;
+            __m512 v = _mm512_maskz_loadu_ps(m8, r);
+            v = _mm512_mul_ps(v, _mm512_set1_ps(corr[ii]));
+            _mm512_mask_storeu_ps(r, m8, v);
+        }
+        return;
+    }
     if ((D & 15) != 0) { kerna_fa_scale_rows_scalar(O, nr, D, corr); return; }
     for (int ii = 0; ii < nr; ++ii) {
         __m512 c = _mm512_set1_ps(corr[ii]);
@@ -2965,21 +3001,75 @@ static void kerna_fa_scale_rows_avx512(float *O, int nr, int D, const float *cor
 static void kerna_fa_gemm_acc_avx512(float *out, int ldo, int nr, const float *A, const float *B,
                                      int ldb, int nc, int D) {
     if (D == 8) {
-        /* v1.1.0: dh=8 GQA head dim - 8 active lanes of a zmm (masked load/store) */
-        const __mmask16 m8 = (__mmask16)0xFFu;
-        for (int ii = 0; ii < nr; ++ii) {
-            float *orow = out + (size_t)ii * ldo;
-            const float *arow = A + (size_t)ii * KERNA_FA_BC;
-            __m512 acc = _mm512_maskz_loadu_ps(m8, orow);
+        /* v1.2.0: dh=8 — pack two output rows per zmm (lanes 0-7 = row ii,
+         * lanes 8-15 = row ii+1): full 16-lane FMA instead of an 8-lane masked
+         * half-width loop, and the broadcast V row is loaded once per pair. */
+        int ii = 0;
+        for (; ii + 2 <= nr; ii += 2) {
+            float *r0 = out + (size_t)ii * ldo;
+            float *r1 = out + (size_t)(ii + 1) * ldo;
+            __m512 acc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(r0)),
+                                            _mm256_loadu_ps(r1), 1);
+            const float *a0 = A + (size_t)ii * KERNA_FA_BC;
+            const float *a1 = A + (size_t)(ii + 1) * KERNA_FA_BC;
             for (int jj = 0; jj < nc; ++jj) {
-                __m512 pv = _mm512_set1_ps(arow[jj]);
-                acc = _mm512_fmadd_ps(pv, _mm512_maskz_loadu_ps(m8, B + (size_t)jj * ldb), acc);
+                __m512 bv = _mm512_broadcast_f32x8(_mm256_loadu_ps(B + (size_t)jj * ldb));
+                __m512 pv = _mm512_mask_blend_ps((__mmask16)0x00FFu, _mm512_set1_ps(a1[jj]),
+                                                _mm512_set1_ps(a0[jj]));
+                acc = _mm512_fmadd_ps(pv, bv, acc);
             }
-            _mm512_mask_storeu_ps(orow, m8, acc);
+            _mm256_storeu_ps(r0, _mm512_castps512_ps256(acc));
+            _mm256_storeu_ps(r1, _mm512_extractf32x8_ps(acc, 1));
+        }
+        if (ii < nr) {
+            const __mmask16 m8 = (__mmask16)0xFFu;
+            float *r = out + (size_t)ii * ldo;
+            const float *a0 = A + (size_t)ii * KERNA_FA_BC;
+            __m512 acc = _mm512_maskz_loadu_ps(m8, r);
+            for (int jj = 0; jj < nc; ++jj)
+                acc = _mm512_fmadd_ps(_mm512_set1_ps(a0[jj]),
+                                      _mm512_maskz_loadu_ps(m8, B + (size_t)jj * ldb), acc);
+            _mm512_mask_storeu_ps(r, m8, acc);
         }
         return;
     }
     if ((D & 15) != 0) { kerna_fa_gemm_acc_scalar(out, ldo, nr, A, B, ldb, nc, D); return; }
+    if (D == 16) {
+        /* v1.2.0: dh=16 — 4-row register-blocked microkernel: one B row load
+         * feeds 4 FMA (4x fewer B loads than the 1-row loop). */
+        int ii = 0;
+        for (; ii + 4 <= nr; ii += 4) {
+            float *r0 = out + (size_t)(ii + 0) * ldo;
+            float *r1 = out + (size_t)(ii + 1) * ldo;
+            float *r2 = out + (size_t)(ii + 2) * ldo;
+            float *r3 = out + (size_t)(ii + 3) * ldo;
+            __m512 a0 = _mm512_loadu_ps(r0), a1 = _mm512_loadu_ps(r1);
+            __m512 a2 = _mm512_loadu_ps(r2), a3 = _mm512_loadu_ps(r3);
+            const float *p0 = A + (size_t)(ii + 0) * KERNA_FA_BC;
+            const float *p1 = A + (size_t)(ii + 1) * KERNA_FA_BC;
+            const float *p2 = A + (size_t)(ii + 2) * KERNA_FA_BC;
+            const float *p3 = A + (size_t)(ii + 3) * KERNA_FA_BC;
+            for (int jj = 0; jj < nc; ++jj) {
+                __m512 bv = _mm512_loadu_ps(B + (size_t)jj * ldb);
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(p0[jj]), bv, a0);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(p1[jj]), bv, a1);
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(p2[jj]), bv, a2);
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(p3[jj]), bv, a3);
+            }
+            _mm512_storeu_ps(r0, a0); _mm512_storeu_ps(r1, a1);
+            _mm512_storeu_ps(r2, a2); _mm512_storeu_ps(r3, a3);
+        }
+        for (; ii < nr; ++ii) {
+            float *orow = out + (size_t)ii * ldo;
+            const float *arow = A + (size_t)ii * KERNA_FA_BC;
+            __m512 acc = _mm512_loadu_ps(orow);
+            for (int jj = 0; jj < nc; ++jj)
+                acc = _mm512_fmadd_ps(_mm512_set1_ps(arow[jj]),
+                                      _mm512_loadu_ps(B + (size_t)jj * ldb), acc);
+            _mm512_storeu_ps(orow, acc);
+        }
+        return;
+    }
     if (D == 64) {
         for (int ii = 0; ii < nr; ++ii) {
             float *orow = out + (size_t)ii * ldo;
@@ -3020,19 +3110,67 @@ static void kerna_fa_gemm_acc_avx512(float *out, int ldo, int nr, const float *A
 static void kerna_fa_gemm_t_acc_avx512(float *out, int ldo, int nc, const float *A, const float *B,
                                        int ldb, int nr, int D) {
     if (D == 8) {
-        const __mmask16 m8 = (__mmask16)0xFFu;
-        for (int jj = 0; jj < nc; ++jj) {
-            float *orow = out + (size_t)jj * ldo;
-            __m512 acc = _mm512_maskz_loadu_ps(m8, orow);
+        /* v1.2.0: dh=8 — two output rows (jj, jj+1) per zmm; the shared B row
+         * is broadcast once per pair. */
+        int jj = 0;
+        for (; jj + 2 <= nc; jj += 2) {
+            float *r0 = out + (size_t)jj * ldo;
+            float *r1 = out + (size_t)(jj + 1) * ldo;
+            __m512 acc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(r0)),
+                                            _mm256_loadu_ps(r1), 1);
             for (int ii = 0; ii < nr; ++ii) {
-                __m512 pv = _mm512_set1_ps(A[(size_t)ii * KERNA_FA_BC + jj]);
-                acc = _mm512_fmadd_ps(pv, _mm512_maskz_loadu_ps(m8, B + (size_t)ii * ldb), acc);
+                __m512 bv = _mm512_broadcast_f32x8(_mm256_loadu_ps(B + (size_t)ii * ldb));
+                __m512 pv = _mm512_mask_blend_ps((__mmask16)0x00FFu,
+                                                _mm512_set1_ps(A[(size_t)ii * KERNA_FA_BC + jj + 1]),
+                                                _mm512_set1_ps(A[(size_t)ii * KERNA_FA_BC + jj]));
+                acc = _mm512_fmadd_ps(pv, bv, acc);
             }
-            _mm512_mask_storeu_ps(orow, m8, acc);
+            _mm256_storeu_ps(r0, _mm512_castps512_ps256(acc));
+            _mm256_storeu_ps(r1, _mm512_extractf32x8_ps(acc, 1));
+        }
+        for (; jj < nc; ++jj) {
+            const __mmask16 m8 = (__mmask16)0xFFu;
+            float *r = out + (size_t)jj * ldo;
+            __m512 acc = _mm512_maskz_loadu_ps(m8, r);
+            for (int ii = 0; ii < nr; ++ii)
+                acc = _mm512_fmadd_ps(_mm512_set1_ps(A[(size_t)ii * KERNA_FA_BC + jj]),
+                                      _mm512_maskz_loadu_ps(m8, B + (size_t)ii * ldb), acc);
+            _mm512_mask_storeu_ps(r, m8, acc);
         }
         return;
     }
     if ((D & 15) != 0) { kerna_fa_gemm_t_acc_scalar(out, ldo, nc, A, B, ldb, nr, D); return; }
+    if (D == 16) {
+        /* v1.2.0: dh=16 — 4 output rows share one B row load. */
+        int jj = 0;
+        for (; jj + 4 <= nc; jj += 4) {
+            float *r0 = out + (size_t)(jj + 0) * ldo;
+            float *r1 = out + (size_t)(jj + 1) * ldo;
+            float *r2 = out + (size_t)(jj + 2) * ldo;
+            float *r3 = out + (size_t)(jj + 3) * ldo;
+            __m512 a0 = _mm512_loadu_ps(r0), a1 = _mm512_loadu_ps(r1);
+            __m512 a2 = _mm512_loadu_ps(r2), a3 = _mm512_loadu_ps(r3);
+            for (int ii = 0; ii < nr; ++ii) {
+                __m512 bv = _mm512_loadu_ps(B + (size_t)ii * ldb);
+                const float *ar = A + (size_t)ii * KERNA_FA_BC;
+                a0 = _mm512_fmadd_ps(_mm512_set1_ps(ar[jj + 0]), bv, a0);
+                a1 = _mm512_fmadd_ps(_mm512_set1_ps(ar[jj + 1]), bv, a1);
+                a2 = _mm512_fmadd_ps(_mm512_set1_ps(ar[jj + 2]), bv, a2);
+                a3 = _mm512_fmadd_ps(_mm512_set1_ps(ar[jj + 3]), bv, a3);
+            }
+            _mm512_storeu_ps(r0, a0); _mm512_storeu_ps(r1, a1);
+            _mm512_storeu_ps(r2, a2); _mm512_storeu_ps(r3, a3);
+        }
+        for (; jj < nc; ++jj) {
+            float *orow = out + (size_t)jj * ldo;
+            __m512 acc = _mm512_loadu_ps(orow);
+            for (int ii = 0; ii < nr; ++ii)
+                acc = _mm512_fmadd_ps(_mm512_set1_ps(A[(size_t)ii * KERNA_FA_BC + jj]),
+                                      _mm512_loadu_ps(B + (size_t)ii * ldb), acc);
+            _mm512_storeu_ps(orow, acc);
+        }
+        return;
+    }
     if (D == 64) {
         for (int jj = 0; jj < nc; ++jj) {
             float *orow = out + (size_t)jj * ldo;
@@ -3092,6 +3230,14 @@ static void kerna_fa_causal_mask(float *S, int nr, int i0, int j0, int nc) {
     }
 }
 
+/* v1.2.0: GQA-batched flash forward.
+ * Work item = (KV head hk, query block qb): the G = HQ/HKV query heads that
+ * read KV head hk are computed in ONE pass over the key blocks, so the K-block
+ * transpose (and its V reads) is shared by the whole group instead of being
+ * repeated per query head — the CPU analogue of llama.cpp #35989 replacing
+ * many tiny per-matrix GEMM calls with one batched GEMM. Work items are
+ * walked in descending query-block order round-robin over the thread pool so
+ * the causal-triangle cost is balanced (cost grows with qb). */
 typedef struct {
     KernaTensor *out;
     const float *qrot;
@@ -3101,63 +3247,83 @@ typedef struct {
     size_t stride;
     float scale;
     int T, DH, HQ, HKV, G, DQ, DKV, nq, causal, use_avx;
+    int next_w;   /* v1.2.0: dynamic work-stealing cursor (atomic) */
 } KernaFlashFwdJob;
 
 static void kerna_flash_fwd_worker(void *argp, int tid, int nth) {
     KernaFlashFwdJob *job = (KernaFlashFwdJob *)argp;
-    int T = job->T, DH = job->DH;
-    int nwork = job->HQ * job->nq;
-    int w0, w1;
-    kerna_split_range(nwork, tid, nth, &w0, &w1);
+    int T = job->T, DH = job->DH, G = job->G;
+    int nwork = job->HKV * job->nq;
     float *base = job->scratch + (size_t)tid * job->stride;
     float *kt = base;
     float *S = kt + KERNA_FA_ALIGN16((size_t)DH * KERNA_FA_BC);
-    float *O = S + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC);
-    double md[KERNA_FA_BR], ld[KERNA_FA_BR];
+    float *O0 = S + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC);
+    size_t ostep = KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)DH);
+    double md[KERNA_FA_MAX_G][KERNA_FA_BR], ld[KERNA_FA_MAX_G][KERNA_FA_BR];
     float corr[KERNA_FA_BR];
     int use_avx = job->use_avx;
-    for (int w = w0; w < w1; ++w) {
-        int hq = w / job->nq;
-        int qb = w % job->nq;
-        int hk = hq / job->G;
-        int coffq = hq * DH, coffk = hk * DH;
-        const float *q_head = job->qrot + coffq;
+    (void)tid; (void)nth;
+    for (;;) {
+        /* v1.2.0: dynamic work stealing — a preempted/slow thread only delays
+         * its current (KV head, query block) item instead of a statically
+         * assigned share, so parallel scaling survives shared-host jitter. */
+        int w = __atomic_fetch_add(&job->next_w, 1, __ATOMIC_RELAXED);
+        if (w >= nwork) break;
+        int qb = job->nq - 1 - (w / job->HKV);
+        int hk = w % job->HKV;
+        int coffk = hk * DH;
         int i0 = qb * KERNA_FA_BR;
         int nr = T - i0 < KERNA_FA_BR ? T - i0 : KERNA_FA_BR;
-        for (int i = 0; i < nr; ++i) { md[i] = -1.0e30; ld[i] = 0.0; }
-        memset(O, 0, (size_t)nr * DH * sizeof(float));
         int jlim = job->causal ? (i0 + nr < T ? i0 + nr : T) : T;
-        for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
-            int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
-            if (job->causal && jlim - j0 < nc) nc = jlim - j0;
-            int need_mask = job->causal && (j0 + nc - 1 > i0);
-            kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
-#if KERNA_HAS_AVX512
-            if (use_avx) {
-                kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_stats_update_avx512(S, nr, md, ld, corr);
-                kerna_fa_scale_rows_avx512(O, nr, DH, corr);
-                kerna_fa_gemm_acc_avx512(O, DH, nr, S, job->v + coffk + (size_t)j0 * job->DKV,
-                                         job->DKV, nc, DH);
-            } else
-#endif
-            {
-                kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_stats_update_scalar(S, nr, md, ld, corr);
-                kerna_fa_scale_rows_scalar(O, nr, DH, corr);
-                kerna_fa_gemm_acc_scalar(O, DH, nr, S, job->v + coffk + (size_t)j0 * job->DKV,
-                                         job->DKV, nc, DH);
+        for (int g0 = 0; g0 < G; g0 += KERNA_FA_MAX_G) {
+            int GG = G - g0 < KERNA_FA_MAX_G ? G - g0 : KERNA_FA_MAX_G;
+            for (int g = 0; g < GG; ++g) {
+                for (int i = 0; i < nr; ++i) { md[g][i] = -1.0e30; ld[g][i] = 0.0; }
+                memset(O0 + (size_t)g * ostep, 0, (size_t)nr * DH * sizeof(float));
             }
-        }
-        for (int ii = 0; ii < nr; ++ii) {
-            float inv = (float)(1.0 / ld[ii]);
-            const float *orow = O + (size_t)ii * DH;
-            float *dst = job->out->d + (size_t)(i0 + ii) * job->DQ + coffq;
-            for (int d = 0; d < DH; ++d) dst[d] = orow[d] * inv;
+            for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
+                int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
+                if (job->causal && jlim - j0 < nc) nc = jlim - j0;
+                int need_mask = job->causal && (j0 + nc - 1 > i0);
+                kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
+                for (int g = 0; g < GG; ++g) {
+                    int hq = hk * G + g0 + g;
+                    const float *q_head = job->qrot + (size_t)hq * DH;
+                    float *Og = O0 + (size_t)g * ostep;
+#if KERNA_HAS_AVX512
+                    if (use_avx) {
+                        kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_stats_update_avx512(S, nr, md[g], ld[g], corr);
+                        kerna_fa_scale_rows_avx512(Og, nr, DH, corr);
+                        kerna_fa_gemm_acc_avx512(Og, DH, nr, S,
+                                                 job->v + coffk + (size_t)j0 * job->DKV,
+                                                 job->DKV, nc, DH);
+                    } else
+#endif
+                    {
+                        kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_stats_update_scalar(S, nr, md[g], ld[g], corr);
+                        kerna_fa_scale_rows_scalar(Og, nr, DH, corr);
+                        kerna_fa_gemm_acc_scalar(Og, DH, nr, S,
+                                                 job->v + coffk + (size_t)j0 * job->DKV,
+                                                 job->DKV, nc, DH);
+                    }
+                }
+            }
+            for (int g = 0; g < GG; ++g) {
+                int hq = hk * G + g0 + g;
+                const float *Og = O0 + (size_t)g * ostep;
+                for (int ii = 0; ii < nr; ++ii) {
+                    float inv = (float)(1.0 / ld[g][ii]);
+                    const float *orow = Og + (size_t)ii * DH;
+                    float *dst = job->out->d + (size_t)(i0 + ii) * job->DQ + (size_t)hq * DH;
+                    for (int d = 0; d < DH; ++d) dst[d] = orow[d] * inv;
+                }
+            }
         }
     }
 }
@@ -3185,7 +3351,7 @@ static void kerna_flash_attn_rope(KernaCtx *ctx, KernaTensor *out, const KernaTe
     if (ctx->pool && T >= 64 && work >= KERNA_FA_MIN_WORK) nth = ctx->threads;
     size_t TDq = KERNA_FA_ALIGN16((size_t)T * (size_t)DQ);
     size_t TDkv = KERNA_FA_ALIGN16((size_t)T * (size_t)DKV);
-    size_t stride = kerna_fa_fwd_stride(DH);
+    size_t stride = kerna_fa_fwd_stride(DH, G);
     float *scr = kerna_v9_reserve(TDq + TDkv + (size_t)nth * stride,
                                   "could not allocate flash-attention scratch");
     float *qrot_d = scr;
@@ -3210,6 +3376,7 @@ static void kerna_flash_attn_rope(KernaCtx *ctx, KernaTensor *out, const KernaTe
     job.nq = (T + KERNA_FA_BR - 1) / KERNA_FA_BR;
     job.causal = causal;
     job.use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    job.next_w = 0;
     if (nth > 1) kerna_pool_run(ctx->pool, kerna_flash_fwd_worker, &job);
     else kerna_flash_fwd_worker(&job, 0, 1);
 }
@@ -3225,14 +3392,19 @@ typedef struct {
     size_t stride;
     float scale;
     int T, DH, HQ, HKV, G, DQ, DKV, nq, causal, use_avx;
+    int next_w;   /* v1.2.0: dynamic work-stealing cursor (atomic) */
 } KernaFlashBwdJob;
 
+/* v1.2.0: GQA-batched flash backward — same (KV head, query block) work
+ * items as the forward worker: K (and V) block transposes are shared across
+ * the G query heads of a KV head in both pass A and pass B; dK/dV accumulate
+ * into the per-thread [T, HKV*dh] partials (identical layout to v1.1.0, so
+ * the reduce worker is unchanged). */
 static void kerna_flash_bwd_worker(void *argp, int tid, int nth) {
     KernaFlashBwdJob *job = (KernaFlashBwdJob *)argp;
-    int T = job->T, DH = job->DH;
-    int nwork = job->HQ * job->nq;
-    int w0, w1;
-    kerna_split_range(nwork, tid, nth, &w0, &w1);
+    int T = job->T, DH = job->DH, G = job->G;
+    int nwork = job->HKV * job->nq;
+    size_t ngg = kerna_fa_gg(G);
     float *base = job->scratch + (size_t)tid * job->stride;
     size_t o1 = KERNA_FA_ALIGN16((size_t)DH * KERNA_FA_BC);
     size_t o2 = KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC);
@@ -3244,102 +3416,121 @@ static void kerna_flash_bwd_worker(void *argp, int tid, int nth) {
     float *dP = S + o2;
     float *dR = dP + o2;
     float *dqblk = dR + o2;
-    float *dkp = dqblk + o3;
+    float *dkp = dqblk + ngg * o3;
     float *dvp = dkp + o4;
     memset(dkp, 0, o4 * sizeof(float));
     memset(dvp, 0, o4 * sizeof(float));
-    double md[KERNA_FA_BR], ld[KERNA_FA_BR];
-    float corr[KERNA_FA_BR], delta[KERNA_FA_BR];
+    double md[KERNA_FA_MAX_G][KERNA_FA_BR], ld[KERNA_FA_MAX_G][KERNA_FA_BR];
+    float corr[KERNA_FA_BR], delta[KERNA_FA_MAX_G][KERNA_FA_BR];
     int use_avx = job->use_avx;
-    for (int w = w0; w < w1; ++w) {
-        int hq = w / job->nq;
-        int qb = w % job->nq;
-        int hk = hq / job->G;
-        int coffq = hq * DH, coffk = hk * DH;
-        const float *q_head = job->qrot + coffq;
+    (void)tid; (void)nth;
+    for (;;) {
+        int w = __atomic_fetch_add(&job->next_w, 1, __ATOMIC_RELAXED);
+        if (w >= nwork) break;
+        int qb = job->nq - 1 - (w / job->HKV);
+        int hk = w % job->HKV;
+        int coffk = hk * DH;
         int i0 = qb * KERNA_FA_BR;
         int nr = T - i0 < KERNA_FA_BR ? T - i0 : KERNA_FA_BR;
-        for (int i = 0; i < nr; ++i) {
-            const float *dro = job->dout + (size_t)(i0 + i) * job->DQ + coffq;
-            const float *oro = job->o + (size_t)(i0 + i) * job->DQ + coffq;
-#if KERNA_HAS_AVX512
-            delta[i] = use_avx ? kerna_fa_row_dot_avx512(dro, oro, DH)
-                               : kerna_fa_row_dot_scalar(dro, oro, DH);
-#else
-            delta[i] = kerna_fa_row_dot_scalar(dro, oro, DH);
-#endif
-            md[i] = -1.0e30; ld[i] = 0.0;
-        }
         int jlim = job->causal ? (i0 + nr < T ? i0 + nr : T) : T;
-        /* pass A: row max / sum over all key blocks */
-        for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
-            int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
-            if (job->causal && jlim - j0 < nc) nc = jlim - j0;
-            int need_mask = job->causal && (j0 + nc - 1 > i0);
-            kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
+        for (int g0 = 0; g0 < G; g0 += KERNA_FA_MAX_G) {
+            int GG = G - g0 < KERNA_FA_MAX_G ? G - g0 : KERNA_FA_MAX_G;
+            for (int g = 0; g < GG; ++g) {
+                int coffq = (hk * G + g0 + g) * DH;
+                for (int i = 0; i < nr; ++i) {
+                    const float *dro = job->dout + (size_t)(i0 + i) * job->DQ + coffq;
+                    const float *oro = job->o + (size_t)(i0 + i) * job->DQ + coffq;
 #if KERNA_HAS_AVX512
-            if (use_avx) {
-                kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_stats_update_avx512(S, nr, md, ld, corr);
-            } else
+                    delta[g][i] = use_avx ? kerna_fa_row_dot_avx512(dro, oro, DH)
+                                          : kerna_fa_row_dot_scalar(dro, oro, DH);
+#else
+                    delta[g][i] = kerna_fa_row_dot_scalar(dro, oro, DH);
 #endif
-            {
-                kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_stats_update_scalar(S, nr, md, ld, corr);
+                    md[g][i] = -1.0e30; ld[g][i] = 0.0;
+                }
+            }
+            /* pass A: row max / sum over all key blocks (K block shared by the group) */
+            for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
+                int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
+                if (job->causal && jlim - j0 < nc) nc = jlim - j0;
+                int need_mask = job->causal && (j0 + nc - 1 > i0);
+                kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
+                for (int g = 0; g < GG; ++g) {
+                    const float *q_head = job->qrot + (size_t)(hk * G + g0 + g) * DH;
+#if KERNA_HAS_AVX512
+                    if (use_avx) {
+                        kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_stats_update_avx512(S, nr, md[g], ld[g], corr);
+                    } else
+#endif
+                    {
+                        kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_stats_update_scalar(S, nr, md[g], ld[g], corr);
+                    }
+                }
+            }
+            /* pass B: recompute P and accumulate dQ / dK / dV (K and V blocks shared) */
+            memset(dqblk, 0, ngg * o3 * sizeof(float));
+            for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
+                int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
+                if (job->causal && jlim - j0 < nc) nc = jlim - j0;
+                int need_mask = job->causal && (j0 + nc - 1 > i0);
+                kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
+                kerna_fa_transpose_block(job->v, j0, nc, DH, job->DKV, coffk, vt);
+                for (int g = 0; g < GG; ++g) {
+                    int coffq = (hk * G + g0 + g) * DH;
+                    const float *q_head = job->qrot + coffq;
+                    float *dqg = dqblk + (size_t)g * o3;
+#if KERNA_HAS_AVX512
+                    if (use_avx) {
+                        kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_pnorm_avx512(S, nr, md[g], ld[g], 1, S);
+                        kerna_fa_scores_avx512(job->dout + coffq, i0, nr, job->DQ, vt, DH, nc,
+                                               1.0f, 0.0f, dP);
+                        kerna_fa_dr_avx512(S, dP, nr, delta[g], job->scale, dR);
+                        kerna_fa_gemm_acc_avx512(dqg, DH, nr, dR,
+                                                 job->krot + coffk + (size_t)j0 * job->DKV,
+                                                 job->DKV, nc, DH);
+                        kerna_fa_gemm_t_acc_avx512(dkp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
+                                                   dR, q_head + (size_t)i0 * job->DQ, job->DQ, nr, DH);
+                        kerna_fa_gemm_t_acc_avx512(dvp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
+                                                   S, job->dout + coffq + (size_t)i0 * job->DQ,
+                                                   job->DQ, nr, DH);
+                    } else
+#endif
+                    {
+                        kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
+                                               KERNA_FA_NEG_INF, S);
+                        if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
+                        kerna_fa_pnorm_scalar(S, nr, md[g], ld[g], 1, S);
+                        kerna_fa_scores_scalar(job->dout + coffq, i0, nr, job->DQ, vt, DH, nc,
+                                               1.0f, 0.0f, dP);
+                        kerna_fa_dr_scalar(S, dP, nr, delta[g], job->scale, dR);
+                        kerna_fa_gemm_acc_scalar(dqg, DH, nr, dR,
+                                                 job->krot + coffk + (size_t)j0 * job->DKV,
+                                                 job->DKV, nc, DH);
+                        kerna_fa_gemm_t_acc_scalar(dkp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
+                                                   dR, q_head + (size_t)i0 * job->DQ, job->DQ, nr, DH);
+                        kerna_fa_gemm_t_acc_scalar(dvp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
+                                                   S, job->dout + coffq + (size_t)i0 * job->DQ,
+                                                   job->DQ, nr, DH);
+                    }
+                }
+            }
+            for (int g = 0; g < GG; ++g) {
+                int hq = hk * G + g0 + g;
+                const float *dqg = dqblk + (size_t)g * o3;
+                for (int ii = 0; ii < nr; ++ii)
+                    memcpy(job->dqrot + (size_t)(i0 + ii) * job->DQ + (size_t)hq * DH,
+                           dqg + (size_t)ii * DH, (size_t)DH * sizeof(float));
             }
         }
-        /* pass B: recompute P and accumulate dQ / dK / dV */
-        memset(dqblk, 0, (size_t)nr * DH * sizeof(float));
-        for (int j0 = 0; j0 < jlim; j0 += KERNA_FA_BC) {
-            int nc = T - j0 < KERNA_FA_BC ? T - j0 : KERNA_FA_BC;
-            if (job->causal && jlim - j0 < nc) nc = jlim - j0;
-            int need_mask = job->causal && (j0 + nc - 1 > i0);
-            kerna_fa_transpose_block(job->krot, j0, nc, DH, job->DKV, coffk, kt);
-            kerna_fa_transpose_block(job->v, j0, nc, DH, job->DKV, coffk, vt);
-#if KERNA_HAS_AVX512
-            if (use_avx) {
-                kerna_fa_scores_avx512(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_pnorm_avx512(S, nr, md, ld, 1, S);
-                kerna_fa_scores_avx512(job->dout + coffq, i0, nr, job->DQ, vt, DH, nc,
-                                       1.0f, 0.0f, dP);
-                kerna_fa_dr_avx512(S, dP, nr, delta, job->scale, dR);
-                kerna_fa_gemm_acc_avx512(dqblk, DH, nr, dR,
-                                         job->krot + coffk + (size_t)j0 * job->DKV,
-                                         job->DKV, nc, DH);
-                kerna_fa_gemm_t_acc_avx512(dkp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
-                                           dR, q_head + (size_t)i0 * job->DQ, job->DQ, nr, DH);
-                kerna_fa_gemm_t_acc_avx512(dvp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
-                                           S, job->dout + coffq + (size_t)i0 * job->DQ,
-                                           job->DQ, nr, DH);
-            } else
-#endif
-            {
-                kerna_fa_scores_scalar(q_head, i0, nr, job->DQ, kt, DH, nc, job->scale,
-                                       KERNA_FA_NEG_INF, S);
-                if (need_mask) kerna_fa_causal_mask(S, nr, i0, j0, nc);
-                kerna_fa_pnorm_scalar(S, nr, md, ld, 1, S);
-                kerna_fa_scores_scalar(job->dout + coffq, i0, nr, job->DQ, vt, DH, nc,
-                                       1.0f, 0.0f, dP);
-                kerna_fa_dr_scalar(S, dP, nr, delta, job->scale, dR);
-                kerna_fa_gemm_acc_scalar(dqblk, DH, nr, dR,
-                                         job->krot + coffk + (size_t)j0 * job->DKV,
-                                         job->DKV, nc, DH);
-                kerna_fa_gemm_t_acc_scalar(dkp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
-                                           dR, q_head + (size_t)i0 * job->DQ, job->DQ, nr, DH);
-                kerna_fa_gemm_t_acc_scalar(dvp + (size_t)j0 * job->DKV + coffk, job->DKV, nc,
-                                           S, job->dout + coffq + (size_t)i0 * job->DQ,
-                                           job->DQ, nr, DH);
-            }
-        }
-        for (int ii = 0; ii < nr; ++ii)
-            memcpy(job->dqrot + (size_t)(i0 + ii) * job->DQ + coffq,
-                   dqblk + (size_t)ii * DH, (size_t)DH * sizeof(float));
     }
 }
 
@@ -3399,7 +3590,7 @@ static void kerna_grad_flash_attn_rope(KernaCtx *ctx, KernaTensor *dq, KernaTens
     if (ctx->pool && T >= 64 && work >= KERNA_FA_MIN_WORK) nth = ctx->threads;
     size_t TDq = KERNA_FA_ALIGN16((size_t)T * (size_t)DQ);
     size_t TDkv = KERNA_FA_ALIGN16((size_t)T * (size_t)DKV);
-    size_t stride = kerna_fa_bwd_stride(T, DKV, DH);
+    size_t stride = kerna_fa_bwd_stride(T, DKV, DH, G);
     float *scr = kerna_v9_reserve(2 * TDq + 3 * TDkv + (size_t)nth * stride,
                                   "could not allocate flash-attention backward scratch");
     float *qrot_d = scr;
@@ -3429,12 +3620,13 @@ static void kerna_grad_flash_attn_rope(KernaCtx *ctx, KernaTensor *dq, KernaTens
     job.nq = (T + KERNA_FA_BR - 1) / KERNA_FA_BR;
     job.causal = causal;
     job.use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    job.next_w = 0;
     if (nth > 1) kerna_pool_run(ctx->pool, kerna_flash_bwd_worker, &job);
     else kerna_flash_bwd_worker(&job, 0, 1);
     /* reduce per-thread dK / dV partials (fixed tid order) */
     size_t dk_off = 2 * KERNA_FA_ALIGN16((size_t)DH * KERNA_FA_BC)
                   + 3 * KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * KERNA_FA_BC)
-                  + KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)DH);
+                  + kerna_fa_gg(G) * KERNA_FA_ALIGN16((size_t)KERNA_FA_BR * (size_t)DH);
     KernaFlashReduceJob rjob;
     rjob.scratch = scr + 2 * TDq + 3 * TDkv;
     rjob.stride = stride;
@@ -3553,6 +3745,382 @@ static void kerna_flash_attn_decode(KernaCtx *ctx, KernaTensor *out,
         float inv = (float)(1.0 / sum);
         for (int d = 0; d < DH; ++d) orow[d] *= inv;
     }
+}
+
+/* ========================================================================= */
+/* v1.2.0: INT8 quantized streaming KV decode (flash_attn_decode_i8)         */
+/* ========================================================================= */
+/*
+ * flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])
+ *
+ * Same contract as flash_attn_decode, but the KV cache is stored as signed
+ * INT8 codes with one f32 dequant scale per (row, kv head):
+ *
+ *   kcache, vcache : [CAP, DKV/4 + HKV] f32 tensors (in/out).
+ *     For row j, bytes [0, DKV) of the row hold DKV signed int8 codes (four
+ *     codes per f32 word, little-endian: byte b = component b of the row);
+ *     the HKV floats at word offset DKV/4 are the per-head scales.
+ *
+ * Quantization per (row, head): scale = amax / 127, code = clamp(round(
+ * x / scale), -127, 127) (round half away from zero through kerna_q8_round,
+ * the same rule as the v0.4.0 W8A8 weight quantizer). One code costs 8 bits
+ * plus 32/dh scale bits, so the cache is ~2.67x (dh=8) / ~3.2x (dh=16)
+ * smaller than the f32 GQA cache and ~10.7x smaller than MHA f32.
+ *
+ * K/V are dequantized on the fly in registers (no f32 cache copy exists).
+ * Inference-only; accuracy vs f32 decode is measured in tests/test_v12_*.
+ */
+static int8_t kerna_q8_round(float v);
+
+#if KERNA_HAS_AVX512
+static inline float kerna_i8_dot_avx512(const uint8_t *codes, const float *q, int dh) {
+    __m512 acc = _mm512_setzero_ps();
+    int d = 0;
+    for (; d + 16 <= dh; d += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(codes + d));
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                              _mm512_loadu_ps(q + d), acc);
+    }
+    int rem = dh - d;
+    if (rem > 0) {
+        __mmask16 m = (__mmask16)((1u << rem) - 1u);
+        __m128i b = _mm_maskz_loadu_epi8(m, (const void *)(codes + d));
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                              _mm512_maskz_loadu_ps(m, q + d), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+static inline void kerna_i8_vacc_avx512(float *orow, const uint8_t *codes, int dh, float w) {
+    __m512 vw = _mm512_set1_ps(w);
+    int d = 0;
+    for (; d + 16 <= dh; d += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(codes + d));
+        _mm512_storeu_ps(orow + d, _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                                                   _mm512_loadu_ps(orow + d)));
+    }
+    int rem = dh - d;
+    if (rem > 0) {
+        __mmask16 m = (__mmask16)((1u << rem) - 1u);
+        __m128i b = _mm_maskz_loadu_epi8(m, (const void *)(codes + d));
+        _mm512_mask_storeu_ps(orow + d, m,
+            _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                            _mm512_maskz_loadu_ps(m, orow + d)));
+    }
+}
+#endif
+
+static inline float kerna_i8_dot_scalar(const uint8_t *codes, const float *q, int dh) {
+    float s = 0.0f;
+    for (int d = 0; d < dh; ++d) s += q[d] * (float)(int8_t)codes[d];
+    return s;
+}
+
+static void kerna_i8_vacc_scalar(float *orow, const uint8_t *codes, int dh, float w) {
+    for (int d = 0; d < dh; ++d) orow[d] += w * (float)(int8_t)codes[d];
+}
+
+/* per-head symmetric INT8 quantization: scale = amax/127 -> codes + scale */
+static float kerna_kv_quant_head(const float *src, int dh, uint8_t *codes) {
+    float amax = 0.0f;
+    for (int d = 0; d < dh; ++d) {
+        float a = src[d] < 0.0f ? -src[d] : src[d];
+        if (a > amax) amax = a;
+    }
+    float sc = amax / 127.0f;
+    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    for (int d = 0; d < dh; ++d) codes[d] = (uint8_t)(int8_t)kerna_q8_round(src[d] * inv);
+    return sc;
+}
+
+static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
+                                       const KernaTensor *q, const KernaTensor *k,
+                                       const KernaTensor *v,
+                                       KernaTensor *kcache, KernaTensor *vcache,
+                                       int32_t pos, int32_t period, float scale, int32_t hq) {
+    (void)ctx;
+    int DQ = q->cols;
+    int HQ = hq > 0 ? (int)hq : 1;
+    if (HQ < 1 || DQ % HQ != 0 || (DQ & 1) != 0)
+        kerna_fatal("flash_attn_decode_i8: invalid query shape / head count");
+    int DH = DQ / HQ;
+    int DKV = k->cols;
+    int CAP = kcache->rows;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || v->cols != DKV ||
+        vcache->rows != CAP || vcache->cols != kcache->cols ||
+        (DH & 1) != 0 || DKV % DH != 0)
+        kerna_fatal("flash_attn_decode_i8: invalid shapes");
+    int HKV = DKV / DH;
+    if (HKV < 1 || HQ % HKV != 0)
+        kerna_fatal("flash_attn_decode_i8: query head count must be a multiple of kv head count");
+    int rowWords = DKV / 4 + HKV;
+    if ((DKV & 3) != 0 || kcache->cols != rowWords)
+        kerna_fatal("flash_attn_decode_i8: cache width must be DKV/4 + HKV (packed int8 + per-head f32 scale)");
+    int G = HQ / HKV;
+    if (pos < 0 || pos >= CAP) kerna_fatal("flash_attn_decode_i8: pos out of cache range");
+    if (period <= 0) period = CAP;
+    if (!(scale > 0.0f)) scale = 1.0f / sqrtf((float)DH);
+    int L = (int)pos + 1;
+    size_t off = KERNA_FA_ALIGN16((size_t)L);
+    float *scr = kerna_v9_reserve(off + (size_t)HQ * DH + (size_t)HKV * DH,
+                                  "could not allocate flash decode scratch");
+    float *scores = scr;
+    float *qrot = scr + off;
+    float *krot = qrot + HQ * DH;
+    KernaRopeCache *tab = kerna_rope_get_table(period, DH);
+    int ppos = (int)pos % period;
+    const float *cf = tab->fc + (size_t)ppos * DH;
+    const float *sf = tab->fs + (size_t)ppos * DH;
+    for (int h = 0; h < HQ; ++h) {
+        const float *xr = q->d + (size_t)h * DH;
+        float *yr = qrot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    for (int h = 0; h < HKV; ++h) {
+        const float *xr = k->d + (size_t)h * DH;
+        float *yr = krot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    /* append quantized K (post-RoPE) and V at row `pos` */
+    {
+        uint8_t *krow = (uint8_t *)(kcache->d + (size_t)pos * rowWords);
+        uint8_t *vrow = (uint8_t *)(vcache->d + (size_t)pos * rowWords);
+        float *ksc = kcache->d + (size_t)pos * rowWords + DKV / 4;
+        float *vsc = vcache->d + (size_t)pos * rowWords + DKV / 4;
+        for (int h = 0; h < HKV; ++h) {
+            ksc[h] = kerna_kv_quant_head(krot + (size_t)h * DH, DH, krow + (size_t)h * DH);
+            vsc[h] = kerna_kv_quant_head(v->d + (size_t)h * DH, DH, vrow + (size_t)h * DH);
+        }
+    }
+    int use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    for (int h = 0; h < HQ; ++h) {
+        int hk = h / G;
+        const float *qh = qrot + (size_t)h * DH;
+        float m = -1.0e30f;
+#if KERNA_HAS_AVX512
+        if (use_avx && DH == 16) {
+            /* dh=16: one 16-wide product per key row, in-register V accumulator */
+            __m512 qv = _mm512_loadu_ps(qh);
+            for (int j = 0; j < L; ++j) {
+                const uint8_t *kb = (const uint8_t *)(kcache->d + (size_t)j * rowWords) + (size_t)hk * 16;
+                __m128i b = _mm_loadu_si128((const __m128i *)(const void *)kb);
+                __m512 p = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)), qv);
+                float s = _mm512_reduce_add_ps(p) * kcache->d[(size_t)j * rowWords + DKV / 4 + hk] * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        } else if (use_avx && DH == 8) {
+            /* dh=8: 8-wide product per key row (256-bit), scalar-free hsum */
+            __m256 qv = _mm256_loadu_ps(qh);
+            for (int j = 0; j < L; ++j) {
+                const uint8_t *kb = (const uint8_t *)(kcache->d + (size_t)j * rowWords) + (size_t)hk * 8;
+                __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)kb);
+                __m256 p = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)), qv);
+                __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+                s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+                float s = _mm_cvtss_f32(s4) * kcache->d[(size_t)j * rowWords + DKV / 4 + hk] * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        } else
+#endif
+        {
+            for (int j = 0; j < L; ++j) {
+                const uint8_t *kb = (const uint8_t *)(kcache->d + (size_t)j * rowWords) + (size_t)hk * DH;
+                float ksc = kcache->d[(size_t)j * rowWords + DKV / 4 + hk];
+#if KERNA_HAS_AVX512
+                float ak = use_avx ? kerna_i8_dot_avx512(kb, qh, DH) : kerna_i8_dot_scalar(kb, qh, DH);
+#else
+                float ak = kerna_i8_dot_scalar(kb, qh, DH);
+#endif
+                float s = ak * ksc * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        }
+        double sum = 0.0;
+        float *orow = out->d + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d) orow[d] = 0.0f;
+#if KERNA_HAS_AVX512
+        if (use_avx && (DH == 16 || DH == 8)) {
+            if (DH == 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int j = 0; j < L; ++j) {
+                    float x = scores[j] - m;
+                    float e = (x < -88.0f) ? 0.0f : expf(x);
+                    sum += (double)e;
+                    const uint8_t *vb = (const uint8_t *)(vcache->d + (size_t)j * rowWords) + (size_t)hk * 16;
+                    float w = e * vcache->d[(size_t)j * rowWords + DKV / 4 + hk];
+                    __m128i b = _mm_loadu_si128((const __m128i *)(const void *)vb);
+                    acc = _mm512_fmadd_ps(_mm512_set1_ps(w),
+                                          _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)), acc);
+                }
+                _mm512_storeu_ps(orow, acc);
+            } else {
+                __m256 acc = _mm256_setzero_ps();
+                for (int j = 0; j < L; ++j) {
+                    float x = scores[j] - m;
+                    float e = (x < -88.0f) ? 0.0f : expf(x);
+                    sum += (double)e;
+                    const uint8_t *vb = (const uint8_t *)(vcache->d + (size_t)j * rowWords) + (size_t)hk * 8;
+                    float w = e * vcache->d[(size_t)j * rowWords + DKV / 4 + hk];
+                    __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)vb);
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(w),
+                                          _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)), acc);
+                }
+                _mm256_storeu_ps(orow, acc);
+            }
+        } else
+#endif
+        {
+            for (int j = 0; j < L; ++j) {
+                float x = scores[j] - m;
+                float e = (x < -88.0f) ? 0.0f : expf(x);
+                sum += (double)e;
+                const uint8_t *vb = (const uint8_t *)(vcache->d + (size_t)j * rowWords) + (size_t)hk * DH;
+                float vscv = vcache->d[(size_t)j * rowWords + DKV / 4 + hk];
+                float w = e * vscv;
+#if KERNA_HAS_AVX512
+                if (use_avx) kerna_i8_vacc_avx512(orow, vb, DH, w);
+                else kerna_i8_vacc_scalar(orow, vb, DH, w);
+#else
+                kerna_i8_vacc_scalar(orow, vb, DH, w);
+#endif
+            }
+        }
+        float inv = (float)(1.0 / sum);
+        for (int d = 0; d < DH; ++d) orow[d] *= inv;
+    }
+}
+
+/* ========================================================================= */
+/* v1.2.0: fused top-k partial select / argmax (logits candidate stage)      */
+/* ========================================================================= */
+/*
+ * top_k_idx(x, k) -> [rows, k] f32 token indices (per row, descending logit
+ * order; ties keep the smaller index first — stable). k is a literal
+ * (1 <= k <= 128, k <= x.cols).
+ *
+ * Follows llama.cpp b13735 (#32458: take top-k candidates straight from the
+ * logits): keep the sorted top-k threshold array and scan the row in 64-wide
+ * blocks; a block whose vector max is <= the current k-th largest logit is
+ * skipped without touching the insertion path. The scalar path
+ * (KERNA_SIMD=scalar) is the plain O(V*k) insertion scan. NaN entries never
+ * enter the candidate set (IEEE comparisons are false).
+ *
+ * argmax(x) -> i32: flattened row-major index of the first maximum value
+ * (NaN skipped; -1 if every entry is NaN).
+ */
+#define KERNA_TOPK_MAX 128
+
+static void kerna_topk_insert(float *vals, int *ids, int n, int id, float v) {
+    int j = n;
+    while (j > 0 && vals[j - 1] < v) {
+        vals[j] = vals[j - 1];
+        ids[j] = ids[j - 1];
+        --j;
+    }
+    vals[j] = v;
+    ids[j] = id;
+}
+
+static void kerna_top_k_idx(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x, int32_t k) {
+    (void)ctx;
+    int R = x->rows, V = x->cols;
+    if (k < 1 || k > KERNA_TOPK_MAX || k > V) kerna_fatal("top_k_idx: k out of range");
+    int use_fast = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    for (int r = 0; r < R; ++r) {
+        const float *row = x->d + (size_t)r * V;
+        float *orow = out->d + (size_t)r * k;
+        float vals[KERNA_TOPK_MAX];
+        int ids[KERNA_TOPK_MAX];
+        for (int i = 0; i < k; ++i) kerna_topk_insert(vals, ids, i, i, row[i]);
+        float thr = vals[k - 1];
+        int i = k;
+#if KERNA_HAS_AVX512
+        if (use_fast) {
+            for (; i + 64 <= V; i += 64) {
+                const float *p = row + i;
+                __m512 r0 = _mm512_loadu_ps(p + 0);
+                __m512 r1 = _mm512_loadu_ps(p + 16);
+                __m512 r2 = _mm512_loadu_ps(p + 32);
+                __m512 r3 = _mm512_loadu_ps(p + 48);
+                __m512 mx = _mm512_max_ps(_mm512_max_ps(r0, r1), _mm512_max_ps(r2, r3));
+                float bmax = _mm512_reduce_max_ps(mx);
+                if (bmax <= thr) continue;   /* block can hold no new candidate */
+                for (int j = i; j < i + 64; ++j) {
+                    float v = row[j];
+                    if (v > thr) {
+                        kerna_topk_insert(vals, ids, k - 1, j, v);
+                        thr = vals[k - 1];
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < V; ++i) {
+            float v = row[i];
+            if (v > thr) {
+                kerna_topk_insert(vals, ids, k - 1, i, v);
+                thr = vals[k - 1];
+            }
+        }
+        for (int j = 0; j < k; ++j) orow[j] = (float)ids[j];
+    }
+}
+
+static int32_t kerna_argmax_scalar(const float *x, int n) {
+    float best = 0.0f;
+    int32_t bi = -1;
+    for (int i = 0; i < n; ++i) {
+        float v = x[i];
+        if (v != v) continue;           /* skip NaN */
+        if (bi < 0 || v > best) { best = v; bi = i; }
+    }
+    return bi;
+}
+
+static int32_t kerna_argmax(const KernaTensor *x) {
+    int n = x->size;
+#if KERNA_HAS_AVX512
+    if (n >= 16 && kerna_simd_enabled()) {
+        const float *p = x->d;
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 v = _mm512_loadu_ps(p + i);
+            __mmask16 nanm = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            if (nanm) v = _mm512_mask_blend_ps(nanm, v, _mm512_set1_ps(-INFINITY));
+            vmax = _mm512_max_ps(vmax, v);
+        }
+        float best = _mm512_reduce_max_ps(vmax);
+        for (; i < n; ++i) {
+            float v = p[i];
+            if (v != v) continue;
+            if (v > best) best = v;
+        }
+        if (best != -INFINITY) {
+            __m512 vb = _mm512_set1_ps(best);
+            for (int b = 0; b < n; b += 16) {
+                int rem = n - b < 16 ? n - b : 16;
+                __mmask16 m = rem == 16 ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+                __m512 v = _mm512_maskz_loadu_ps(m, p + b);
+                __mmask16 eq = _mm512_mask_cmp_ps_mask(m, v, vb, _CMP_EQ_OQ);
+                if (eq) return (int32_t)(b + __builtin_ctz((unsigned)eq));
+            }
+        }
+    }
+#endif
+    return kerna_argmax_scalar(x->d, n);
 }
 
 /* Engram: deterministic multi-head n-gram hash conditional memory.

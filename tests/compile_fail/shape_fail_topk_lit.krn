@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [1, 32]> = rand(1, 0.3);
+    let k: i32 = 4;
+    let t = top_k_idx(x, k);
+    return 0;
+}

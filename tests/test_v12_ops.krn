@@ -1,0 +1,347 @@
+// v1.2.0 runtime test: INT8 quantized streaming KV decode (flash_attn_decode_i8)
+// and fused top-k / argmax (top_k_idx, argmax).
+//
+// flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])
+//   kcache/vcache: [CAP, DKV/4 + HKV] f32 (packed int8 codes + per-head f32 scales)
+// top_k_idx(x, k) -> [rows, k] f32 token indices (descending, ties -> smaller index)
+// argmax(x) -> i32 flattened index of the first maximum
+//
+// Fixtures (deterministic xorshift rand streams):
+//   I8D42   T=64  DQ=64 DKV=32 hq=4 hkv=2 dh=16 INT8 decode vs f32 flash/decode
+//   I8D82   T=32  DQ=64 DKV=16 hq=8 hkv=2 dh=8  INT8 decode vs f32 flash/decode
+//   I8D1    T=16  DQ=16 DKV=16 hq=1            INT8 decode, default args
+//   TOPK257 [1,257] k=40/5/1 vs Kerna selection reference + argmax
+//   TOPK2R  [2,129] k=8  (two rows, 2 full 64-blocks + 1 tail element)
+//   TIES    [1,130] k=6  tied logits (stability: smaller index first)
+//   ARGMAX  one-hot / all-tied / short (<16 lanes, scalar path) / 2-row
+//
+// Runner builds once and runs KERNA_SIMD=scalar, default AVX-512, KERNA_THREADS=1
+// and a -DKERNA_NO_PTHREAD build, comparing every printed numeric value
+// (normalized 1e-5). tests/test_v12_parity.py checks the same keys against a
+// PyTorch reference (quantization rule + top-k + argmax) and NumPy.
+
+fn ref_check_257_k40(x: Tensor<f32, [1, 257]>, got: Tensor<f32, [1, 40]>) -> f32 {
+    let mut ref: [i32; 40] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for r in 0..40 {
+        let mut best: f32 = 0.0;
+        let mut bi: i32 = -1;
+        for j in 0..257 {
+            let mut used: i32 = 0;
+            for u in 0..r {
+                if ref[u] == j { used = 1; }
+            }
+            if used == 0 {
+                let v = tensor_at(x, j);
+                if bi < 0 {
+                    best = v;
+                    bi = j;
+                } else {
+                    if v > best { best = v; bi = j; }
+                }
+            }
+        }
+        ref[r] = bi;
+    }
+    let mut mism: f32 = 0.0;
+    for r in 0..40 {
+        let d = i2f(ref[r]) - tensor_at(got, r);
+        if d != 0.0 { mism = mism + 1.0; }
+    }
+    return mism;
+}
+
+fn ref_check_129_k8(x: Tensor<f32, [2, 129]>, got: Tensor<f32, [2, 8]>) -> f32 {
+    let mut ref: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut mism: f32 = 0.0;
+    for row in 0..2 {
+        for r in 0..8 {
+            let mut best: f32 = 0.0;
+            let mut bi: i32 = -1;
+            for j in 0..129 {
+                let mut used: i32 = 0;
+                for u in 0..r {
+                    if ref[u] == j { used = 1; }
+                }
+                if used == 0 {
+                    let v = tensor_at(x, row * 129 + j);
+                    if bi < 0 {
+                        best = v;
+                        bi = j;
+                    } else {
+                        if v > best { best = v; bi = j; }
+                    }
+                }
+            }
+            ref[r] = bi;
+            let d = i2f(bi) - tensor_at(got, row * 8 + r);
+            if d != 0.0 { mism = mism + 1.0; }
+        }
+    }
+    return mism;
+}
+
+fn ref_check_130_k6(x: Tensor<f32, [1, 130]>, got: Tensor<f32, [1, 6]>) -> f32 {
+    let mut ref: [i32; 6] = [0, 0, 0, 0, 0, 0];
+    for r in 0..6 {
+        let mut best: f32 = 0.0;
+        let mut bi: i32 = -1;
+        for j in 0..130 {
+            let mut used: i32 = 0;
+            for u in 0..r {
+                if ref[u] == j { used = 1; }
+            }
+            if used == 0 {
+                let v = tensor_at(x, j);
+                if bi < 0 {
+                    best = v;
+                    bi = j;
+                } else {
+                    if v > best { best = v; bi = j; }
+                }
+            }
+        }
+        ref[r] = bi;
+    }
+    let mut mism: f32 = 0.0;
+    for r in 0..6 {
+        let d = i2f(ref[r]) - tensor_at(got, r);
+        if d != 0.0 { mism = mism + 1.0; }
+    }
+    return mism;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- I8D42: INT8 KV decode T=64 DQ=64 DKV=32 hq=4 hkv=2 dh=16 ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1201, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1202, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1203, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kc: Tensor<f32, [64, 32]> = zeros();
+        let vc: Tensor<f32, [64, 32]> = zeros();
+        let kc8: Tensor<f32, [64, 10]> = zeros();
+        let vc8: Tensor<f32, [64, 10]> = zeros();
+        let mut maxd: f32 = 0.0;
+        let mut qmaxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut fsum: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        let mut ilast: f32 = 0.0;
+        let mut flast: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let of = flash_attn_decode(qt, kt, vt, kc, vc, t, 64, 0.25, 4);
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t, 64, 0.25, 4);
+            fsum = fsum + tensor_sum(of);
+            isum = isum + tensor_sum(oi);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dq: f32 = tensor_at(oi, d) - rv;
+                if dq < 0.0 { dq = -dq; }
+                if dq > maxd { maxd = dq; }
+                sumabs = sumabs + dq;
+                sumsq = sumsq + dq * dq;
+                refsq = refsq + rv * rv;
+                let mut di: f32 = tensor_at(oi, d) - tensor_at(of, d);
+                if di < 0.0 { di = -di; }
+                if di > qmaxd { qmaxd = di; }
+            }
+            ilast = tensor_at(oi, 63);
+            flast = tensor_at(of, 63);
+        }
+        println("I8D42_MAXDIFF=", maxd);
+        println("I8D42_QMAX=", qmaxd);
+        println("I8D42_MAE=", sumabs / 4096.0);
+        println("I8D42_RMSE_SQ=", sumsq / 4096.0);
+        println("I8D42_REL_L2_SQ=", sumsq / refsq);
+        println("I8D42_SUM=", isum);
+        println("I8D42_LAST=", ilast);
+        println("I8D42_F32_SUM=", fsum);
+        println("I8D42_F32_LAST=", flast);
+        println("I8D42_CACHE_BYTES=", 2.0 * 64.0 * 10.0 * 4.0);
+        println("I8D42_F32_CACHE_BYTES=", 2.0 * 64.0 * 32.0 * 4.0);
+        println("I8D42_MHA_BYTES=", 2.0 * 64.0 * 64.0 * 4.0);
+        println("I8D42_SAVED_PCT=", (1.0 - (5120.0 / 32768.0)) * 100.0);
+        println("I8D42_RATIO_VS_F32=", 16384.0 / 5120.0);
+    }
+
+    // ---- I8D82: INT8 KV decode T=32 DQ=64 DKV=16 hq=8 hkv=2 dh=8 ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(1211, 0.4);
+        let k: Tensor<f32, [32, 16]> = rand(1212, 0.4);
+        let v: Tensor<f32, [32, 16]> = rand(1213, 0.4);
+        let full = flash_attn_rope(q, k, v, 32, 0.35355339059, 1, 8);
+        let kc: Tensor<f32, [32, 16]> = zeros();
+        let vc: Tensor<f32, [32, 16]> = zeros();
+        let kc8: Tensor<f32, [32, 6]> = zeros();
+        let vc8: Tensor<f32, [32, 6]> = zeros();
+        let mut maxd: f32 = 0.0;
+        let mut qmaxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        let mut fsum: f32 = 0.0;
+        for t in 0..32 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..16 {
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let of = flash_attn_decode(qt, kt, vt, kc, vc, t, 32, 0.35355339059, 8);
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t, 32, 0.35355339059, 8);
+            fsum = fsum + tensor_sum(of);
+            isum = isum + tensor_sum(oi);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dq: f32 = tensor_at(oi, d) - rv;
+                if dq < 0.0 { dq = -dq; }
+                if dq > maxd { maxd = dq; }
+                sumabs = sumabs + dq;
+                sumsq = sumsq + dq * dq;
+                refsq = refsq + rv * rv;
+                let mut di: f32 = tensor_at(oi, d) - tensor_at(of, d);
+                if di < 0.0 { di = -di; }
+                if di > qmaxd { qmaxd = di; }
+            }
+        }
+        println("I8D82_MAXDIFF=", maxd);
+        println("I8D82_QMAX=", qmaxd);
+        println("I8D82_MAE=", sumabs / 2048.0);
+        println("I8D82_RMSE_SQ=", sumsq / 2048.0);
+        println("I8D82_REL_L2_SQ=", sumsq / refsq);
+        println("I8D82_SUM=", isum);
+        println("I8D82_F32_SUM=", fsum);
+        println("I8D82_CACHE_BYTES=", 2.0 * 32.0 * 6.0 * 4.0);
+        println("I8D82_F32_CACHE_BYTES=", 2.0 * 32.0 * 16.0 * 4.0);
+        println("I8D82_MHA_BYTES=", 2.0 * 32.0 * 64.0 * 4.0);
+        println("I8D82_SAVED_PCT=", (1.0 - (1536.0 / 16384.0)) * 100.0);
+        println("I8D82_RATIO_VS_F32=", 4096.0 / 1536.0);
+    }
+
+    // ---- I8D1: INT8 KV decode T=16 single head D=16, default args ----
+    arena {
+        let q: Tensor<f32, [16, 16]> = rand(1221, 0.4);
+        let k: Tensor<f32, [16, 16]> = rand(1222, 0.4);
+        let v: Tensor<f32, [16, 16]> = rand(1223, 0.4);
+        let full = flash_attn_rope(q, k, v, 0, 0.0, 1);
+        let kc8: Tensor<f32, [16, 5]> = zeros();
+        let vc8: Tensor<f32, [16, 5]> = zeros();
+        let mut maxd: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        let mut ilast: f32 = 0.0;
+        for t in 0..16 {
+            let qt: Tensor<f32, [1, 16]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..16 {
+                tensor_set(qt, d, tensor_at(q, t * 16 + d));
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t);
+            isum = isum + tensor_sum(oi);
+            ilast = tensor_at(oi, 15);
+            for d in 0..16 {
+                let mut dq: f32 = tensor_at(oi, d) - tensor_at(full, t * 16 + d);
+                if dq < 0.0 { dq = -dq; }
+                if dq > maxd { maxd = dq; }
+            }
+        }
+        println("I8D1_MAXDIFF=", maxd);
+        println("I8D1_SUM=", isum);
+        println("I8D1_LAST=", ilast);
+        println("I8D1_CACHE_BYTES=", 2.0 * 16.0 * 5.0 * 4.0);
+        println("I8D1_F32_CACHE_BYTES=", 2.0 * 16.0 * 16.0 * 4.0);
+    }
+
+    // ---- TOPK257: [1, 257] random logits, k=40/5/1 + argmax ----
+    arena {
+        let x: Tensor<f32, [1, 257]> = rand(1401, 3.0);
+        let t40 = top_k_idx(x, 40);
+        let t5 = top_k_idx(x, 5);
+        let t1 = top_k_idx(x, 1);
+        println("TOPK257_MISMATCH=", ref_check_257_k40(x, t40));
+        let mut sub5: f32 = 0.0;
+        for i in 0..5 {
+            if tensor_at(t5, i) != tensor_at(t40, i) { sub5 = sub5 + 1.0; }
+        }
+        let am = argmax(x);
+        let k1 = tensor_at(t1, 0);
+        let mut k1m: f32 = 0.0;
+        if i2f(am) != k1 { k1m = 1.0; }
+        println("TOPK257_SUB5_MISMATCH=", sub5);
+        println("TOPK257_K1_MISMATCH=", k1m);
+        println("TOPK257_IDS_SUM=", tensor_sum(t40));
+        println("TOPK257_ID0=", tensor_at(t40, 0));
+        println("TOPK257_ID39=", tensor_at(t40, 39));
+        println("TOPK257_K1_ID=", k1);
+        println("TOPK257_ARGMAX=", i2f(am));
+    }
+
+    // ---- TOPK2R: [2, 129] random logits, k=8 ----
+    arena {
+        let x: Tensor<f32, [2, 129]> = rand(1411, 2.5);
+        let t8 = top_k_idx(x, 8);
+        println("TOPK2R_MISMATCH=", ref_check_129_k8(x, t8));
+        println("TOPK2R_SUM=", tensor_sum(t8));
+        println("TOPK2R_R0=", tensor_at(t8, 0));
+        println("TOPK2R_R1=", tensor_at(t8, 8));
+        let am = argmax(x);
+        println("TOPK2R_ARGMAX=", i2f(am));
+    }
+
+    // ---- TIES: [1, 130] tied logits, k=6 (stable: smaller index first) ----
+    arena {
+        let x: Tensor<f32, [1, 130]> = zeros();
+        tensor_set(x, 5, 2.0);
+        tensor_set(x, 70, 2.0);
+        tensor_set(x, 129, 2.0);
+        tensor_set(x, 3, 1.0);
+        tensor_set(x, 128, 1.0);
+        tensor_set(x, 64, 0.5);
+        let t6 = top_k_idx(x, 6);
+        println("TOPKTIES_MISMATCH=", ref_check_130_k6(x, t6));
+        println("TOPKTIES_IDS_SUM=", tensor_sum(t6));
+        println("TOPKTIES_ID0=", tensor_at(t6, 0));
+        println("TOPKTIES_ID1=", tensor_at(t6, 1));
+        println("TOPKTIES_ID2=", tensor_at(t6, 2));
+        println("TOPKTIES_ID3=", tensor_at(t6, 3));
+        println("TOPKTIES_ID4=", tensor_at(t6, 4));
+        println("TOPKTIES_ID5=", tensor_at(t6, 5));
+        println("TOPKTIES_ARGMAX=", i2f(argmax(x)));
+    }
+
+    // ---- ARGMAX: one-hot / all-tied / short (<16, scalar path) ----
+    arena {
+        let a: Tensor<f32, [1, 64]> = full(-3.0);
+        tensor_set(a, 37, -1.0);
+        println("ARGMAX_ONEHOT=", i2f(argmax(a)));
+        let b: Tensor<f32, [1, 64]> = full(-1.0);
+        println("ARGMAX_TIES=", i2f(argmax(b)));
+        let c: Tensor<f32, [1, 15]> = full(0.0);
+        tensor_set(c, 11, 5.0);
+        println("ARGMAX_SHORT=", i2f(argmax(c)));
+        println("ARGMAX_SHAPE=", 1.0);
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

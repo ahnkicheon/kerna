@@ -19,6 +19,36 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.2.0 (Phase 12)** is a runtime-engineering release on the same CPU S0-tiny
+> setup: (1) **GQA-batched flash dispatch** — `flash_attn_rope` work items are
+> now `(KV head, query block)`: all `G = HQ/HKV` query heads of a KV head run in
+> one pass and share the K-block transpose (the CPU analogue of llama.cpp PR
+> #35989 replacing many tiny per-matrix GEMM calls with one batched GEMM), with
+> **`dh=8` two-row full-16-lane** P·V / dQ / dK / dV AVX-512 microkernels,
+> **`dh=16` 4-row register-blocked** microkernels and **dynamic work stealing**
+> (atomic cursor, descending query-block order); (2) **`flash_attn_decode_i8`**
+> — INT8 quantized streaming KV cache (per (row, head) symmetric
+> `scale = amax/127`, 4 codes packed per f32 word + one f32 scale per head,
+> cache `[CAP, DKV/4 + HKV]`): cache **3.20× smaller** than f32 GQA at dh=16 /
+> **2.67×** at dh=8 (**−84.4% / −90.6%** vs MHA f32); measured output error vs
+> f32 flash **max abs 1.39e-03 / 1.52e-03, MAE 1.65e-04 / 1.88e-04, rel L2
+> 0.351% / 0.325%** (PyTorch reference matches the quantization rule to
+> 7.6e-06); per-token decode latency **+9–12% (dh=16)**, **−2–5% faster
+> (dh=8)**; (3) **`top_k_idx(x, k)` / `argmax(x)`** — fused logits-candidate
+> stage following llama.cpp b13735 (#32458: top-k straight from the logits,
+> sorted threshold + 64-wide vector block-max skip): **1.34–4.68×** faster than
+> the scalar insertion reference (V=32,768 k=40: **4.62 vs 11.36 µs**;
+> V=131,072: **7.62 vs 35.71 µs**), `argmax` **52–65×** faster, bit-identical to
+> stable `argsort` incl. ties. Paired v1.1.0→v1.2.0 (same model sources, 1T,
+> interleaved, loadavg windows recorded): **GQA_8to2 1.46× / 1.53× / 1.42×**
+> ms/step and **1.67× / 1.79× / 1.62×** inference at T=512/1024/2048 (isolated
+> kernel fwd **1.99× / 2.05×**, bwd **1.75× / 1.82×**), GQA_4to2 1.10–1.23×,
+> MHA 0.99–1.10×; **1T/2T/4T scaling** measured (2T 1.65–1.82×, efficiency
+> 0.83–0.91; 4T erratic 0.63–2.12× under external host load — see honest
+> notes); tests **15/15** (26/26 compile-fail, 18 grad fixtures, PyTorch parity
+> 54/54). See
+> [v1.2.0 results](#v120--phase-12-gqa-batched-flash-int8-kv-decode-fused-top-k--1t2t4t-scaling-cpu-s0-tiny).
+>
 > **v1.1.0 (Phase 11)** closes the three structural bottlenecks v1.0.0 named:
 > **`flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])`** now
 > supports the **causal lower-triangular mask** and **GQA** (query heads `hq`,
@@ -195,7 +225,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.1.0 — cumulative evolution
+## Kerna v0.1.0 → v1.2.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -210,6 +240,7 @@ small/medium CPU training loops.
 | **v0.9.0** | Auto-sized static arena + fused tiled `flash_attn_rope` + real T=512/1024 three-arm bench | Flash parity 4.47e-08 fwd / 2.91e-11 grad; T=1024 `ATTN4` 25.37 ms / 144.40 MB → `ATTN4_flash` **16.17 ms / 37.45 MB** (0.637× / 0.259×), `GDN_3to1` 15.99 ms / 64.40 MB / −74.4% KV; `arch_v9_flash` 100.0% / 0.000464 CE |
 | **v1.0.0** | **Milestone**: `GDN_3to1_flash` (3 GDN + 1 `flash_attn_rope`), T=512/1024/2048 4-arm bench, `arch_v10_hybrid_flash`, 13/13 tests, tag `v1.0.0` | T=2048 `GDN_3to1_flash` **31.51 ms/step** (min; 54.10 med) / **73.84 MB** arena / **92.7 MB** RSS / **−74.7% KV** (standard `ATTN4` skipped: predicted 488.67 MB > 256 MB; `ATTN4_flash` 53.87 ms / 73.44 MB; `GDN_3to1` 43.02 ms / 177.65 MB); T=1024 **13.05 ms** / 37.66 MB / −74.4% KV (vs `ATTN4` 27.57 ms / 144.40 MB, `ATTN4_flash` 18.61 ms / 37.45 MB, `GDN_3to1` 15.42 ms / 64.40 MB); example `arch_v10_hybrid_flash` **100.0% / 0.000658 CE**, verify-grad 2.192e-05, arena 2,040,192 B == plan |
 | **v1.1.0** | Causal + GQA `flash_attn_rope`, streaming `flash_attn_decode` KV cache, PyTorch parity (`test_v11_parity.py`), T=512/1024/2048 MHA-vs-GQA bench, 14/14 tests & tag `v1.1.0` | Kerna ref parity 5.22e-08, decode==full 4.47e-08, scalar-vs-AVX 2.38e-07, NO_PTHREAD 2.30e-10 (81 keys); PyTorch flash fwd/bwd/decode 63/63 (max 3.84e-06) + GDN_3to1_flash full model 49/49 (max 3.95e-05); KV cache **−50% / −75%** (GQA 4:2 / 8:2), arena `19,456,256 → 18,276,608 → 17,686,784 B` at T=512 / `73,437,440 → 69,112,064 → 66,949,376 B` at T=2048 == memplan; single-thread paired GQA_4to2 **0.92–0.99×** vs MHA, GQA_8to2 1.65–2.13× slower |
+| **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
 
@@ -225,6 +256,7 @@ small/medium CPU training loops.
 | v0.7.0 builtins & runtime improvements | ✅ **`sigmoid(x)` / `silu(x)`** elementwise builtins (fwd+bwd, AVX-512 fast-exp 16-wide, scalar clamp `-x∈[-88,88]`), **AVX-512 RMSNorm** (fwd float FMA sum + `vrsqrt14ps`/Newton, bwd 16-wide; scalar double fallback), **AVX-512 SwiGLU** (forward-only 16-column gate/up dot blocks + `silu512`; backward `kerna_sigmoid512` `dg/du`, 16-wide `dx` FMA reduction, 16-wide `dWg`/`dWu` rank-1 updates), `KERNA_NO_PTHREAD` bit-identical build, scalar parity `2.16e-07` (87 keys); **ops microbench** `benchmarks/bench_ops_v070.py`; **compute-matched ablation** `harness/arch_v6.py` (`GDN_3to1` vs `ATTN4` at D=64, verdict REJECT, T=64/T=128 latency + KV bytes, logged to `harness/ledger.jsonl`) |
 | v0.8.0/v0.9.0 primitives & runtime | ✅ **v0.8.0:** row-blocked parallel + AVX-512 `kerna_grad_swiglu` (per-thread `[K,N]` dW partials, `rg=8` row groups, spin-then-sleep barrier + parallel reduce; threshold `M*K*N ≥ 200,000`), StoreLoad (Dekker) fence fix in the pool and both barriers, `examples/kerna_arch_v8_attn4.krn` (ATTN4 champion), real T=64..512 `ATTN4` vs `GDN_3to1` crossover (`harness/bench_longctx_v080.py`). **v0.9.0:** **auto-sized static arena** (compiler emits the static-plan peak + `max(64 KiB, peak/16)` headroom, floor 1 MiB, single `aligned_alloc` slab, `KERNA_ARENA_MB` override, verifier auto arena, `arena_cap()`), **`flash_attn_rope(q, k, v [, period [, scale]])`** fused tiled online-softmax flash attention + RoPE (Br=32/Bc=64, no [T,T] matrix in forward or backward, AVX-512 forward + memory-efficient 2-pass backward, cached RoPE tables, scalar fallback, static `@grad` backward), `examples/kerna_arch_v9_flash.krn`, `harness/bench_longctx_v090.py` (T=512/1024 `ATTN4` vs `ATTN4_flash` vs `GDN_3to1`). **v1.0.0:** milestone release (no runtime change) — `examples/kerna_arch_v10_hybrid_flash.krn` (3×`gdn_scan` + 1×`flash_attn_rope`), `harness/bench_longctx_v100.py` (T=512/1024/2048 four-arm incl. `GDN_3to1_flash`), 13/13 tests, tag `v1.0.0` |
 | v1.1.0 primitives & runtime | ✅ **`flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])`** causal mask + GQA (`hq` query heads, `hkv = k.cols/dh`, contiguous grouping, per-head RoPE from a 4-slot `(period, dh)` cache, Br=32/Bc=64 online softmax, AVX-512 dh=16 + masked-lane dh=8 GEMM paths, static backward with per-thread dK/dV partials); **`flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** single-token streaming KV decode (in-place `[CAP, HKV*dh]` K/V caches, causal attention over `0..pos`, `--print-mem-plan` decode KV report); `tests/test_v11_ops.krn`, `tests/test_v11_parity.py` (PyTorch parity for flash fwd+bwd, decode, GDN_3to1_flash), `tests/grad_ops_v11.krn`, `harness/arch_v11.py` + `harness/bench_v110.py` (T=512/1024/2048 MHA vs GQA) |
+| v1.2.0 primitives & runtime | ✅ **GQA-batched `flash_attn_rope`**: work item = (KV head, query block), all `G` query heads share the K-block transpose, round-robin + atomic work-stealing cursor over the pool, `dh=8` two-row full-16-lane AVX-512 P·V/dQ/dK/dV microkernels (`_mm512_broadcast_f32x8`), `dh=16` 4-row register-blocked microkernels; **`flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** INT8 quantized streaming KV decode (cache `[CAP, DKV/4 + HKV]` = packed int8 + per-head f32 scale, per-(row,head) `scale = amax/127`, in-register dequant); **`top_k_idx(x, k)`** -> `[rows, k]` f32 indices (descending, stable ties) and **`argmax(x)`** -> i32 (sorted top-k threshold + 64-wide AVX-512 block-max skip, `KERNA_SIMD=scalar` reference); `--print-mem-plan` INT8 KV report; `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`, `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin sweep) |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -356,6 +388,16 @@ KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 14/14 i
 KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v11_parity.py
 KERNAC_CC=/path/to/zig python3 harness/bench_v110.py --tlens 512,1024 --trials 5 --lat-steps 200 --threads 4
 KERNAC_CC=/path/to/zig python3 harness/bench_v110.py --tlens 2048 --trials 2 --lat-steps 200 --threads 4 --resume --reuse
+
+# 6l) v1.2.0: GQA-batched flash + dh=8/dh=16 microkernels + INT8 KV decode + top_k_idx/argmax, paired v1.1.0-vs-v1.2.0 bench
+KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v12_parity.py
+KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 15/15 incl. v1.2 ops + PyTorch parity
+git worktree add /tmp/kerna_v110 v1.1.0                                 # baseline checkout for the paired bench
+KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage paired  --old-kernac /tmp/kerna_v110/kernac --tlens 512,1024 --threads 1 --lat-steps 100 --trials 2 --merge
+KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage paired  --old-kernac /tmp/kerna_v110/kernac --tlens 2048 --threads 1 --lat-steps 30 --trials 2 --merge
+KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage scaling --old-kernac /tmp/kerna_v110/kernac --tlens 512 --lat-steps 50 --trials 4 --thread-list 1,2,4 --merge
+KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage micro   --old-kernac /tmp/kerna_v110/kernac --merge
+KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage finalize
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -496,6 +538,24 @@ verification now covers **17 fixtures / 50 `@grad` functions**. Compile-fail
 18/18, all v2–v9 parity sections unchanged (`test_v9_ops.krn` 11/11, forward
 parity 4.470e-08, gradient parity 2.910e-11). Raw JSON:
 [`harness/tests_v100.json`](harness/tests_v100.json).
+
+**v1.2.0 suite summary (`ALL_TESTS_PASSED`):** all **15/15** sections PASS —
+everything in v1.1.0 unchanged (section 14 still 12/12; the v1.1 grad fixture
+re-verifies the rewritten `flash_attn_rope` kernels: 18 fixtures passed), plus the
+new `[15/15]` section: `tests/test_v12_ops.krn` **13/13** checks (59 parity keys,
+scalar-vs-AVX **1.630e-09**, 1T-vs-4T **0.0**, `KERNA_NO_PTHREAD` **0.0**;
+`top_k_idx`/`argmax` mismatch = 0 on TOPK257 / TOPK2R / TIES / ARGMAX fixtures;
+INT8 decode error bounds: I8D42 max **1.392e-03** relL2 **3.514e-03**, I8D82 max
+**1.516e-03** relL2 **3.254e-03**, I8D1 max **1.528e-03**; cache bytes 5,120 /
+16,384 / 32,768 B and 1,536 / 4,096 / 16,384 B and 640 / 2,048 B exact; memplan
+INT8 KV report lines; `arena_cap()` == auto plan 1,048,576 B and `arena_peak()`
+== static plan 71,680 B) and PyTorch parity `tests/test_v12_parity.py`
+**54/54** (quantization-rule reference max abs 7.593e-06; top-k/argmax exact
+0.0; scheme analysis). Compile-fail **26/26** (4 new: `flash_attn_decode_i8`
+cache width / DKV%4, `top_k_idx` k literal / k > row length); gradient
+verification **18 fixtures** PASS (no new differentiable op; the v1.1
+`grad_ops_v11.krn` re-verifies the rewritten flash kernels). Raw JSON:
+[`harness/tests_v120.json`](harness/tests_v120.json).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -1329,6 +1389,236 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
   `KERNA_ENGRAM_HEADS` for build/run/verify.
 
 ---
+
+## v1.2.0 — Phase 12: GQA-batched flash, INT8 KV decode, fused top-k & 1T/2T/4T scaling (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+shared 4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI,
+zig 0.15.2 `zig cc`, f32, no GPU; PyTorch 2.16.0+cpu for the parity/accuracy
+reference). The **v1.1.0 baseline** is a `git worktree` checkout of tag
+`v1.1.0` (commit `5dad95d`) compiled against its own runtime header
+(`--old-kernac`). Raw data:
+[`harness/paired_v120_results.json`](harness/paired_v120_results.json),
+[`benchmarks/v120_release_results.json`](benchmarks/v120_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_2_0_release_bench`),
+[`harness/tests_v120.json`](harness/tests_v120.json).
+
+**Host load warning (read with every table):** this shared host carried other
+workloads throughout (1-min loadavg **3.4–5.1** during the 1-thread paired
+runs and **2.5–4.4** during the scaling runs, on 4 vCPUs). Every run records
+`/proc/loadavg` BEFORE and AFTER; all raw trials are in the JSON. The
+1-thread paired comparisons are stable across trials; 4-thread measurements
+are not (see honest notes).
+
+### What changed in v1.2.0
+
+| Change (v1.2.0) | What it does | Verified |
+|---|---|---|
+| **GQA-batched `flash_attn_rope` dispatch + work stealing** | Work item is now `(KV head hk, query block qb)` instead of `(query head, query block)`: all `G = HQ/HKV` query heads sharing a KV head are computed in one pass over the key blocks, so the K-block transpose (forward, backward pass A and the K/V transposes of pass B) is done **once per KV head** instead of once per query head — the CPU analogue of llama.cpp PR #35989 (replace many tiny per-matrix GEMM calls with one batched GEMM; +78% prefill there). Items are handed out in descending query-block order (the causal triangle's cost grows with `qb`) through an **atomic work-stealing cursor** (`__atomic_fetch_add` on the job's `next_w`, relaxed), so a preempted thread only delays its current item instead of a statically assigned share. dK/dV still accumulate into per-thread `[T, HKV*dh]` partials and reduce in fixed tid order | `test_v11_ops.krn` still 12/12 (81 keys, scalar-vs-AVX **2.38e-07**, 1T-vs-4T **2.30e-10**, NO_PTHREAD **2.30e-10**, reference parity 5.22e-08); `grad_ops_v11.krn` re-verifies the rewritten kernels (finite differences PASS); per-thread partial grouping is now run-order dependent (run-to-run differences ~1e-9 relative, well inside 1e-5) |
+| **`dh=8` full-16-lane AVX-512 microkernels** | The `dh=8` GQA_8to2 path packed only 8 active lanes of a zmm in the P·V / dQ / dK / dV accumulation GEMMs (`kerna_fa_gemm_acc_avx512` / `kerna_fa_gemm_t_acc_avx512`) and in `kerna_fa_scale_rows_avx512`. v1.2.0 packs **two output rows per zmm** (lanes 0–7 = row `ii`, 8–15 = row `ii+1`): B row loaded once per pair via `_mm512_broadcast_f32x8`, p-vector built by `_mm512_mask_blend_ps`, full 16-lane FMA (2× fewer vector instructions per MAC) | same 12/12 parity above (`GQA82*` fixtures use the new path) |
+| **`dh=16` 4-row register-blocked microkernels** | Both accumulation GEMMs (`D == 16`: MHA_4to4 and GQA_4to2) now block **4 output rows**: one B-row load feeds 4 FMAs (4× fewer B loads than the 1-row loop) | same parity above (`MHA44*`, `GQA42*` fixtures) |
+| **NEW `flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** | INT8 quantized streaming KV decode. Cache tensors are `[CAP, DKV/4 + HKV]` f32: row bytes `[0, DKV)` hold `DKV` signed int8 codes (4 per f32 word, little-endian) and the `HKV` floats at word offset `DKV/4` are per-(row, kv-head) dequant scales. Quantization per (row, head): `scale = amax/127`, `code = clamp(round_half_away(x/scale), -127, 127)` (same `kerna_q8_round` rule as the v0.4.0 W8A8 weight quantizer). K/V dequantize on the fly in registers (`dh=16`: 16-wide products + in-register V accumulator; `dh=8`: 256-bit products + 256-bit V accumulator; scalar fallback); no f32 cache copy exists. Inference-only (`@grad` rejects it). `--print-mem-plan` reports the INT8 cache vs f32 GQA and MHA-equivalent bytes | `test_v12_ops.krn` **13/13**: I8D42 max abs **1.392e-03** MAE **1.652e-04** rel L2 **3.514e-03**; I8D82 max **1.516e-03** MAE **1.876e-04** rel L2 **3.254e-03**; I8D1 max **1.528e-03**; cache bytes exact 5,120 / 1,536 / 640 B; PyTorch reference of the same quantization rule agrees with Kerna outputs to **7.59e-06** (`test_v12_parity.py` 54/54) |
+| **NEW `top_k_idx(x, k)` + `argmax(x)`** | Fused logits-candidate stage following llama.cpp b13735 / PR #32458 ("take top-k candidates straight from the logits"): `top_k_idx` returns `[rows, k]` f32 token indices (descending logit order, ties keep the smaller index first — stable), `k` a literal `1..128`; implementation keeps a sorted top-k threshold array and scans rows in **64-wide AVX-512 blocks**, skipping any block whose vector max is `<=` the current k-th largest logit (`kerna_topk_insert` only on hits). `argmax` returns the i32 flattened index of the first maximum (AVX-512 max + first-equal mask, scalar fallback for `< 16` elements). `KERNA_SIMD=scalar` gives the plain insertion-scan / scalar-argmax reference | `test_v12_ops.krn`: TOPK257 (k=40/5/1), TOPK2R `[2,129]`, TIES `[1,130]` (ids `[5,70,129,3,128,64]`) and ARGMAX fixtures all **0 mismatches** vs a Kerna selection reference; `test_v12_parity.py` matches `torch.argsort(stable=True)` **exactly (diff 0.0)** on every key; scalar-vs-AVX 1.63e-09 |
+| **Tests 15/15** | New `[15/15]` section (`test_v12_ops.krn` 13/13 checks: scalar/AVX, 1T/4T, NO_PTHREAD, top-k exact, INT8 error bounds, cache bytes, memplan INT8 KV report, auto arena == plan) + PyTorch parity step (`test_v12_parity.py` 54/54 + quantization-scheme analysis); 4 new compile-fail diagnostics → **26/26**; existing sections 1–14 unchanged and passing | `ALL_TESTS_PASSED` **15/15**; `arena_peak()` 71,680 B == plan, `arena_cap()` 1,048,576 B == auto plan |
+| **Benchmark `harness/bench_v120.py`** | Paired v1.1.0-vs-v1.2.0 model bench (same `arch_v11.py` sources, alternating order, loadavg before/after), 1T/2T/4T scaling stage, isolated `flash_attn_rope`/decode/top-k microbenchmarks, pool spin sweep, and `finalize` → `benchmarks/v120_release_results.json` + `v1_2_0_release_bench` in `results.json` | see tables below |
+
+### Engine reference comparison (verified details, 2026-12-27/28)
+
+| Reference | Verified detail | What v1.2.0 took / rejected |
+|---|---|---|
+| **llama.cpp PR #35989** (merged 2026-12-27, in b13731) | "CUDA: use strided batched GEMM for MUL_MAT broadcast across dim 3": batched MUL_MAT fell back to one `cublasGemmEx` per tiny matrix; one strided batched call lifted Qwen4-35B-A3B multi-user prefill **12,450 → 22,250 t/s (+78%)**, decode flat (2,535 t/s); prompt processing 1,085 → 555 ms at 48 clients | **Took the pattern**: GQA heads sharing a KV head now run as one (KV head, query block) work item with one shared K-block transpose instead of per-head tiny GEMMs. **Rejected** CUDA-specific strided-batched plumbing (no GPU backend) |
+| **llama.cpp Q8_0 KV cache** (PR #7372 merged 2024; #30792 native q8_0 FA tile kernel; #31802 fused q8_0 dequant in MMA kernels) | Q8_0 block = 32 int8 values + one 2-byte f16 scale (34 B / 32 values), `scale = amax/127`; q8_0 KV with `-fa on` was 19–62% slower than f16 until fused dequant into the tile kernel, then +19–77% t/s at 16K–63K context (only because it avoided an f16 scratch expansion pass) | **Took**: amax/127 symmetric INT8 rule, fused on-the-fly dequant (no f32 scratch copy). **Changed**: scale per (row, head) in f32 (block = dh = 8/16 < Q8_0's 32 → finer, 32/dh scale bits), not f16; no GPU tiles |
+| **Atomic Engine / `strata`** | `--kv int8` is the default 8-bit KV cache; `--kv q4_0` halves KV memory with a Hadamard rotation before 4-bit rounding (perplexity +8–12% on long docs); `--kv k8v4` = 8-bit keys + rotated 4-bit values (23% less than 8-bit); `--kv-streaming` keeps context KV in RAM | **Took**: INT8 KV as the default quantized cache (not q4); tested Walsh–Hadamard rotation + 4-bit in `test_v12_parity.py` analysis (section below) and **rejected shipping** WHT/q4: WHT helps outlier-heavy KV (rel L2 0.768% → 0.285%) but is worse on uniform data (0.351% → 0.436%), and per-head q4 collapses to 6.4–15.5% rel L2 |
+| **MFlashKV** (arXiv 2612.09588, 2026-12-06) | Sparse-attention KV on HBM–SSD: 4 KiB page-aligned KV blocks, trained 2-layer lookahead indexer, exact-LRU shared HBM cache planner, GPU-driven batched async SSD I/O; 1.5–1.8× throughput vs Janus, −48–52% latency/token | **Not implemented** (no GPU/HBM tier in this CPU language). Its page-aligned block idea is the reason a future paged cache is listed as next work |
+| **SGLang RadixAttention** (arXiv 2312.07104) | Non-contiguous **paged KV cache** (page = 1 token) in a radix tree with LRU eviction for prefix reuse | **Not implemented**; Kerna's caches remain explicit contiguous rank-2 buffers (documented limit) |
+| **llama.cpp b13735 / PR #32458** (2026-12-27) | "sampling: take top-k candidates straight from the logits when possible": sorted top-k array + 64-wide block `hit |= !(logits[j] <= thr)` skip before per-element insertion; gemma-3-270m f16 logits k=40: **486 → 105 µs**/position (283 µs without fast path); ties fall back | **Took**: the threshold + 64-wide block-max skip and stable ties (smaller index first). **Not added**: temperature/top-p sampling RNG chain (no RNG builtin beyond deterministic `rand`), penalties, grammar — out of scope for a clean v1.2.0 |
+
+### Paired benchmark: v1.1.0 vs v1.2.0 (1 thread, same model sources, interleaved)
+
+Same `harness/arch_v11.py` model.krn per (T, arm) compiled once with the
+v1.1.0 kernac/runtime and once with v1.2.0; runs alternate (order rotated per
+trial), `KERNA_THREADS=1`, `lat_steps` 100 (T=512/1024) / 30 (T=2048), 2
+trials; headline = **min**, median also given. Raw trials and every loadavg
+value: `harness/paired_v120_results.json` `model_paired`. `arena_peak()` ==
+`--print-mem-plan` predicted peak for every arm/T (checked).
+
+| T | arm | ms/step old → new (min) | train speedup min / median | infer µs old → new | infer speedup | load1 window |
+|---:|---|---:|---:|---:|---:|---|
+| 512 | MHA_4to4 | 15.83 → 16.02 | 0.99× / 1.07× | 3,803 → 3,592 | 1.06× | 4.54–5.10 |
+| 512 | GQA_4to2 | 16.69 → 15.17 | **1.10×** / 1.03× | 4,093 → 3,650 | **1.12×** | 4.84–5.09 |
+| 512 | GQA_8to2 | 26.50 → **18.17** | **1.46×** / 1.49× | 8,215 → **4,909** | **1.67×** | 4.82–5.07 |
+| 1024 | MHA_4to4 | 51.64 → 48.52 | 1.06× / 1.11× | 12,964 → 12,584 | 1.03× | 4.22–4.79 |
+| 1024 | GQA_4to2 | 52.44 → 45.24 | **1.16×** / 1.16× | 12,163 → 11,823 | 1.03× | 4.44–4.72 |
+| 1024 | GQA_8to2 | 101.06 → **65.99** | **1.53×** / 1.54× | 32,206 → **17,949** | **1.79×** | 4.57–4.81 |
+| 2048 | MHA_4to4 | 144.13 → 130.75 | **1.10×** / 1.13× | 38,171 → 36,116 | 1.06× | 3.45–4.87 |
+| 2048 | GQA_4to2 | 141.64 → 115.24 | **1.23×** / 1.24× | 38,437 → 31,319 | **1.23×** | 3.68–4.87 |
+| 2048 | GQA_8to2 | 302.89 → **212.60** | **1.42×** / 1.53× | 103,034 → **63,428** | **1.62×** | 4.05–4.90 |
+
+### Isolated kernel microbenchmark (`flash_attn_rope` fwd + `@grad` step, 1 thread)
+
+Same generated source per (T, arm) built against both runtimes (min over 3
+interleaved trials; `harness/paired_v120_results.json` `flash_micro`).
+
+| T | arm | fwd µs old → new | fwd speedup | bwd µs old → new | bwd speedup |
+|---:|---|---:|---:|---:|---:|
+| 512 | MHA_4to4 | 517 → 460 | 1.13× | 1,835 → 1,564 | 1.17× |
+| 512 | GQA_4to2 | 517 → 426 | 1.21× | 1,818 → 1,409 | 1.29× |
+| 512 | GQA_8to2 | 1,604 → 806 | **1.99×** | 4,498 → 2,569 | **1.75×** |
+| 1024 | MHA_4to4 | 1,950 → 1,734 | 1.12× | 6,898 → 5,891 | 1.17× |
+| 1024 | GQA_4to2 | 1,936 → 1,562 | 1.24× | 6,816 → 5,169 | 1.32× |
+| 1024 | GQA_8to2 | 6,145 → 2,997 | **2.05×** | 17,244 → 9,464 | **1.82×** |
+
+The v1.1.0 `GQA_8to2` gap (1.65–2.13× slower than MHA) was this `dh=8` half-lane
+GEMM + 4× redundant K transposes; after v1.2.0 `GQA_8to2` is ~1.4× faster
+than `MHA_4to4` in wall-clock at T=1024 (6.1 → 3.0 ms fwd) while still using
+¼ of the KV bytes.
+
+### INT8 KV decode: accuracy vs f32, bytes, latency
+
+**Accuracy** (identical inputs, vs full f32 causal flash — Kerna and the
+PyTorch reference agree to 7.6e-06; `tests/test_v12_parity.py`):
+
+| Fixture | shape | max abs err | MAE | RMSE | rel L2 |
+|---|---|---:|---:|---:|---:|
+| I8D42 | T=64, DQ=64, DKV=32, hq=4 hkv=2 dh=16 | **1.392e-03** | 1.652e-04 | 2.357e-04 | **0.351%** |
+| I8D82 | T=32, DQ=64, DKV=16, hq=8 hkv=2 dh=8 | **1.516e-03** | 1.876e-04 | 2.854e-04 | **0.325%** |
+| I8D1 | T=16, D=16 single head | 1.528e-03 | 2.554e-04 | 3.922e-04 | 0.380% |
+
+**Cache bytes** (exact, memplan + runtime tensors):
+
+| config | INT8 cache | f32 GQA cache | ratio | MHA-eq f32 | saved vs MHA |
+|---|---:|---:|---:|---:|---:|
+| T=64, 4:2, dh=16 | **5,120 B** | 16,384 B | 3.20× | 32,768 B | **−84.4%** |
+| T=32, 8:2, dh=8 | **1,536 B** | 4,096 B | 2.67× | 16,384 B | **−90.6%** |
+| T=16, 1:1, D=16 | 640 B | 2,048 B | 3.20× | 2,048 B | −68.8% |
+
+**Streaming decode latency** (new runtime, `KERNA_THREADS=1`, net of the
+token-copy baseline, min over 3 trials; µs per token over T sequential tokens;
+`decode_micro`):
+
+| T | arm | f32 decode µs/tok | INT8 decode µs/tok | i8/f32 | cache bytes f32 → i8 |
+|---:|---|---:|---:|---:|---:|
+| 256 | MHA_4to4 | 2.22 | 2.47 | 1.11× | 131,072 → 40,960 |
+| 256 | GQA_4to2 | 2.25 | 2.45 | 1.09× | 65,536 → 20,480 |
+| 256 | GQA_8to2 | 4.32 | **4.10** | **0.95×** | 32,768 → 12,288 |
+| 512 | MHA_4to4 | 4.35 | 4.86 | 1.12× | 262,144 → 81,920 |
+| 512 | GQA_4to2 | 4.39 | 4.83 | 1.10× | 131,072 → 40,960 |
+| 512 | GQA_8to2 | 8.31 | **8.13** | **0.98×** | 65,536 → 24,576 |
+| 1024 | MHA_4to4 | 8.66 | 9.65 | 1.11× | 524,288 → 163,840 |
+| 1024 | GQA_4to2 | 8.69 | 9.77 | 1.12× | 262,144 → 81,920 |
+| 1024 | GQA_8to2 | 16.50 | **16.16** | **0.98×** | 131,072 → 49,152 |
+
+Honest reading: on this CPU (all caches fit L2/L3, no memory-bandwidth wall)
+INT8 KV is a **size win** (2.67–3.20× smaller), a **tie/slight win at dh=8**
+and a **9–12% per-token cost at dh=16** from on-the-fly dequantization. The
+byte reduction is what matters on memory-bound long-context serving (see the
+cited llama.cpp #30792 / Atomic Engine results), which is not measurable here.
+
+### INT8 KV quantization scheme analysis (`tests/test_v12_parity.py`, not runtime features)
+
+Attention-output error vs f32 on the GQA 4:2 dh=16 fixture (T=64) and the
+same fixture with one dominant channel per head (10× scale):
+
+| scheme | uniform: max abs / rel L2 | outlier 10×: max abs / rel L2 |
+|---|---|---|
+| f32 | 0 / 0 | 0 / 0 |
+| **i8 per-(row,head) amax (shipped)** | **1.392e-03 / 0.351%** | 1.305e-02 / 0.768% |
+| i8 per-row amax (one scale per DKV row) | 1.432e-03 / 0.407% | 1.432e-02 / 0.954% |
+| i8 per-head 3σ clipping | 1.392e-03 / 0.351% (no outliers to clip) | **0.875 / 20.6%** (clips the signal → catastrophic) |
+| i8 per-head after orthonormal Walsh–Hadamard rotation | 2.137e-03 / 0.436% (worse) | **5.946e-03 / 0.285%** (2.7× better) |
+| i4 per-head amax (context) | 2.609e-02 / 6.37% | 2.148e-01 / 15.5% |
+
+Conclusions (honest): per-head scaling beats per-row on both distributions
+(finer block); clipping is **rejected** (it destroys outlier-heavy KV);
+Hadamard rotation is **not shipped** — it would cut outlier-heavy error 2.7×
+but costs accuracy on uniform data; q4 is far outside acceptable error here.
+
+### Fused top-k / argmax (`top_k_idx` / `argmax`, AVX-512 block-skip vs `KERNA_SIMD=scalar` reference)
+
+Same binary, interleaved 3 trials, min; µs per call on `[1, V]` logits;
+`topk_micro` in the JSON:
+
+| V | k | fast `top_k_idx` µs | scalar insertion µs | speedup | fast `argmax` µs | scalar `argmax` µs | speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 40 | 2.88 | 4.05 | 1.41× | 0.58 | 30.11 | **51.9×** |
+| 32,768 | 40 | **4.62** | 11.36 | **2.46×** | **1.86** | 120.22 | **64.8×** |
+| 32,768 | 128 | 18.96 | 25.44 | 1.34× | 1.86 | 118.28 | **63.6×** |
+| 131,072 | 40 | **7.62** | 35.71 | **4.68×** | **7.99** | 471.75 | **59.0×** |
+
+k=40 (llama.cpp's default top-k) hits the block-skip path best; k=128 fills
+the sorted array more often (1.34×). Results are exact token ids
+(0 mismatches against torch stable argsort).
+
+### Parallel scaling: 1T vs 2T vs 4T (papered with loadavg windows)
+
+Model-level scaling on `arch_v11.py` sources (lat_steps 50 for T=512 with 4
+trials, 40 for T=1024 with 2 trials; interleaved per arm; min over trials;
+`model_scaling` in `harness/paired_v120_results.json`):
+
+| T | arm | old 1T / 2T / 4T ms/step (speedup vs 1T) | new 1T / 2T / 4T ms/step (speedup vs 1T) | load1 window (new) |
+|---:|---|---|---|---|
+| 512 | MHA_4to4 | 15.68 / 8.76 (1.79×) / 14.34 (1.09×) | 14.46 / 8.12 (**1.78×**) / 23.05 (0.63×)* | 3.37–3.83 |
+| 512 | GQA_4to2 | 15.32 / 9.16 (1.67×) / 7.86 (1.95×) | 13.59 / 8.21 (**1.65×**) / 8.87 (1.53×) | 3.63–4.01 |
+| 512 | GQA_8to2 | 25.96 / 14.50 (1.79×) / 8.83 (2.94×) | **17.83** / 10.44 (1.71×) / **8.40** (**2.12×**) | 2.91–3.68 |
+| 1024 | MHA_4to4 | 45.07 / 24.92 (1.81×) / 41.67 (1.08×) | 40.91 / 22.45 (**1.82×**) / 36.97 (1.11×) | 2.50–3.69 |
+| 1024 | GQA_4to2 | 44.31 / 24.85 (1.78×) / 42.49 (1.04×) | 37.91 / 21.65 (**1.75×**) / 34.61 (1.10×) | 3.50–4.08 |
+| 1024 | GQA_8to2 | 86.01 / 46.76 (1.84×) / 59.92 (1.44×) | **55.62** / 30.52 (1.82×) / 44.33 (1.25×) | 3.58–4.39 |
+
+*\*the v1.2.0 MHA 4T value landed in a heavy external-load window; a separate
+run saw the same binary at 2.5–3.0× at 4T (see v1.1.0-era 4T numbers), which
+is exactly why this table carries its load windows and raw trials.*
+
+Honest reading of scaling: **2 threads scale cleanly and reproducibly**
+(1.65–1.82×, efficiency 0.83–0.91, old and new alike). **4 threads do not
+scale reproducibly on this host**: the box had 2.5–4.4 external runnable
+tasks throughout (1-min loadavg, 4 vCPUs), and 4-thread runs swing between
+0.63× and 3.6× between identical invocations (per-trial values in the JSON).
+What v1.2.0 did for this: (a) balanced causal work handed out with an atomic
+work-stealing cursor (a preempted thread delays one ~15 µs item, not a static
+1/4 share); (b) GQA-batched items (G× fewer pool items for the same work);
+(c) `dh=8`/`dh=16` microkernels that cut per-item time. A dedicated pool spin
+sweep (`pool_spin_sweep`: `KERNA_POOL_SPIN` 0/64/4000/20000, 4T, 2
+interleaved trials) was **inconclusive** — one trial ranked large spin best,
+the reversed trial ranked small spin best (8.1–45.2 ms/step across modes at
+loadavg 5.5–6.0) — so an adaptive spin heuristic that had been prototyped was
+**reverted** and the v0.5.0 spin-then-sleep default stays (no unsupported
+change shipped). Isolated `flash_attn_rope` scaling at T=1024 (new runtime)
+shows 2T 1.36–1.97× and 4T 0.96–1.80× (`flash_micro` `new_*_t_speedup`).
+
+### Honest notes and limits on v1.2.0
+
+- **Shared-host noise.** Every number in the scaling section and all 4-thread
+  numbers are window-dependent (loadavg 2.5–5.6 on 4 vCPUs from other
+  workloads). The 1-thread paired comparison is the reliable relative
+  measurement and agrees across its 2 trials (median speedups within 0.05 of
+  min except MHA T512). Absolute ms/step cannot be compared across rows with
+  different load windows.
+- **MHA_4to4 gain is small (1.06–1.10× train)** — expected: it has `G=1` (no
+  transpose sharing) and only benefits from the `dh=16` 4-row microkernel.
+- **GQA_4to2 train gain (1.10–1.23×) is larger than its isolated kernel gain
+  (1.21–1.32×) minus non-attention cost** — the model also pays attention
+  less in `wk`/`wv` (same as v1.1.0), the kernel gain is the main driver.
+- **INT8 KV is not a speed win at dh=16 on this CPU** (+9–12% per token);
+  it is a 2.67–3.20× cache-size win with measured error (rel L2 0.33–0.35%,
+  max abs ~1.5e-3). Accuracy was measured on random fixtures (K/Q/V ~ U(-0.4,
+  0.4)), T ≤ 64 — **not** on a trained model's real KV distribution or long
+  contexts; the outlier-10× analysis shows per-head scaling degrades ~2.2× on
+  heavy-tailed KV and that WHT rotation would help there but is not shipped.
+- **INT8 KV cache contents are packed int8 inside f32 tensors** — reading
+  `tensor_sum()` of a packed cache is meaningless (documented); tests never
+  sum raw i8 caches. There is no separate int8 tensor type in the language.
+- **`top_k_idx`/`argmax` NaN behavior:** NaN entries never enter the candidate
+  set (IEEE comparisons false); a NaN inside the first `k` elements of a row
+  is unspecified. No top-p / temperature / RNG sampling chain was added.
+- **`flash_attn_decode_i8` is single-threaded** (same as `flash_attn_decode`)
+  and inference-only (no autodiff); `MHA`/`GQA_4to2`/`GQA_8to2` only, `dkv%4==0`.
+- **Not tested:** GPU/CUDA (still source-emission only), paged/batched KV
+  caches, chunked prefill, `mmap`/`__builtin_prefetch` weight streaming
+  (rejected as not fitting the arena model in this round), quantized
+  activations for attention, T≥4096, real multi-sequence serving.
+- **Work-stealing trade-off:** per-thread dK/dV partial grouping now depends
+  on which thread claimed which item, so 4T runs are not bitwise-identical
+  run-to-run (observed differences ≤ 2e-9 normalized, inside the 1e-5 tests).
 
 ## v1.1.0 — Phase 11: causal + GQA flash attention, streaming KV decode & PyTorch parity (CPU S0-tiny)
 
@@ -2508,6 +2798,11 @@ kerna/
     test_v9_ops.krn          v0.9 flash_attn_rope parity vs reference RoPE attention (scalar/AVX, 1T/4T,
                              NO_PTHREAD) + auto arena (memplan == arena_cap, KERNA_ARENA_MB)
     grad_ops_v9.krn          v0.9 flash_attn_rope gradient verification (64/tail37/d24/ps/256/chain)
+    test_v11_ops.krn         v1.1 causal/GQA flash_attn_rope + flash_attn_decode parity (scalar/AVX, 1T/4T, NO_PTHREAD)
+    test_v11_parity.py       v1.1 PyTorch parity (flash fwd+bwd+decode, GDN_3to1_flash model)
+    grad_ops_v11.krn         v1.1 causal/GQA flash gradient verification
+    test_v12_ops.krn         v1.2 INT8 KV decode accuracy vs f32 + top_k_idx/argmax exact checks
+    test_v12_parity.py       v1.2 PyTorch/NumPy parity: i8 quantization rule, top-k/argmax, quantization-scheme analysis
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
@@ -2530,6 +2825,11 @@ kerna/
                              GDN_3to1_flash (ms/step, infer_us, arena_peak, auto arena_cap, RSS, KV, loadavg;
                              ATTN4 skipped when predicted arena > 256 MB; --resume merge)
     longctx_v100_results.json v1.0 T=512/1024/2048 four-arm raw results (33 runs + 1 skipped ATTN4 T=2048 record)
+    tests_v110.json          v1.1 full test-suite JSON (14/14 sections, 18 grad fixtures)
+    tests_v120.json          v1.2 full test-suite JSON (15/15 sections, 26/26 compile-fail, 18 grad fixtures, v12 PyTorch parity)
+    arch_v11.py              v1.1 causal/GQA flash model generator (MHA_4to4 / GQA_4to2 / GQA_8to2)
+    bench_v110.py            v1.1 T=512/1024/2048 MHA-vs-GQA bench + paired_v110_results.json
+    bench_v120.py            v1.2 paired v1.1.0-vs-v1.2.0 bench (paired/scaling/micro/spin/finalize) -> paired_v120_results.json
     tests_v100.json          v1.0 full test-suite JSON (13/13 sections, 17 grad fixtures / 50 @grad fns)
     v10_seed_check_results.json  v1.0 5-seed T=16 paired check GDN_3to1 vs GDN_3to1_flash + T=16 op parity spot check
     rsi_loop_v4.py           v0.4 RSI gens 4-6: >1 sigma screen -> automatic 5-seed confirmation -> ledger
@@ -2565,6 +2865,8 @@ kerna/
     bench_ops_v080.py        v0.8.0 bench driver (v0.7.0 runtime from git commit 5c4d7d5 vs v0.8.0, interleaved)
     flash_results_v090.json  v0.9.0 T=512/1024 ATTN4 vs ATTN4_flash vs GDN_3to1 raw + unit-test summary
                              (same data embedded in results.json as v0_9_0_flash_bench)
+    v110_release_results.json v1.1.0 release bundle: causal MHA-vs-GQA T=512/1024/2048 + test summary (v1_1_0_release_bench)
+    v120_release_results.json v1.2.0 release bundle: paired v1.1.0-vs-v1.2.0, 1T/2T/4T scaling, INT8 KV decode, top-k/argmax, spin sweep (v1_2_0_release_bench)
     v100_release_results.json v1.0.0 release bundle: T=512/1024/2048 four-arm raw + test summary (results.json has it as v1_0_0_release_bench)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
@@ -2964,3 +3266,11 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   v1.0.0 이후(v1.1+): 실제 GPU 백엔드(CUDA/HIP 커널을 컴파일·실행 — 현재 `--backend cuda`는 소스 방출만),
   멀티헤드/GQA/causal `flash_attn_rope`, T≥4096용 스트리밍 KV 캐시, D≥256 규모에서의
   5시드 재소거, 조용한 호스트에서 T=2048 벤치 재측정.
+
+- **v1.2.0 (Phase 12) 추가:**
+  - **GQA 배치 flash 디스패치**: `flash_attn_rope` 작업 단위를 (KV 헤드, 쿼리 블록)으로 바꿔 같은 KV 헤드를 쓰는 `G = HQ/HKV`개 쿼리 헤드가 K 블록 전치를 한 번만 하도록 공유(CPU판 llama.cpp PR #35989 배치 GEMM), `dh=8` 두 행 16레인 포장 AVX-512 P·V/dQ/dK/dV 마이크로커널, `dh=16` 4행 레지스터 블로킹, 원자 커서 기반 **동적 워크 스틸링**(내림차순 쿼리 블록).
+    v1.1.0 대비 1스레드 페어드: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step, 추론 **1.67× / 1.79× / 1.62×** (T=512/1024/2048), 격리 커널 fwd **1.99–2.05×**·bwd **1.75–1.82×**, GQA_4to2 1.10–1.23×, MHA 0.99–1.10×.
+  - **`flash_attn_decode_i8`**: per-(행,헤드) `amax/127` 대칭 INT8 스트리밍 KV 캐시(4코드/ f32워드 + 헤드별 f32 스케일, `[CAP, DKV/4+HKV]`) — 캐시 f32 GQA 대비 **3.20×(dh16) / 2.67×(dh8)** 작음(MHA f32 대비 **−84.4% / −90.6%**), f32 대비 오차 max abs **1.39e-03 / 1.52e-03**, rel L2 **0.351% / 0.325%**; 토큰당 디코드 지연 **+9–12%(dh16)** / **−2–5%(dh8)**.
+  - **`top_k_idx(x, k)` / `argmax(x)`**: 정렬된 top-k 임계값 + 64-wide AVX-512 블록 최댓값 스킵(llama.cpp b13735/#32458 패턴) — 스칼라 삽입 스캔 대비 top-k **1.34–4.68×**, argmax **52–65×** 빠름, torch stable argsort와 비트 동일(타이 포함).
+  - **1T/2T/4T 스케일링**: 2T는 1.65–1.82× (효율 0.83–0.91)로 안정; 4T는 공유 호스트 외부 부하(loadavg 2.5–4.4, 4 vCPU)로 0.63–2.12× 진동(모든 raw trial·loadavg JSON 기록). 풀 spin 스윕(0/64/4000/20000)은 결론 불명확 → 적응형 spin 시도는 되돌림.
+  - 테스트 **15/15** (`ALL_TESTS_PASSED`), compile-fail 26/26, grad 18 픽스처, PyTorch 패리티 54/54. 한계: INT8 KV는 CPU에선 크기 이득이지 속도 이득 아님(dh16), 실모델 KV 분포·장문맥 미검증, WHT 회전·q4는 분석만 하고 미탑재.
