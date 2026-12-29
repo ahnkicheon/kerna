@@ -1,0 +1,62 @@
+// v1.1.0 finite-difference gradient verification for causal + GQA flash_attn_rope:
+//   - loss_causal64   : T=64 D=64 single-head causal (masked diagonal block)
+//   - loss_gqa42_48   : T=48 DQ=64 DKV=32 hq=4 hkv=2 dh=16 causal GQA
+//   - loss_gqa82_40   : T=40 DQ=64 DKV=16 hq=8 hkv=2 dh=8  causal GQA (scalar-tail GEMM)
+//   - loss_mha44_nc32 : T=32 DQ=64 DKV=64 hq=4 hkv=4 dh=16 non-causal MHA
+//   - loss_gqa42_chain: flash output feeds two ops (accumulated dout)
+//   - loss_gqa42_256  : T=256 causal GQA parallel work split (4 threads)
+// Run: kernac verify-grad tests/grad_ops_v11.krn -o build/grad_ops_v11_verify
+
+@grad(q, k, v)
+fn loss_causal64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>,
+                 v: Tensor<f32, [64, 64]>, tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 64, 0.125, 1, 1);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_gqa42_48(q: Tensor<f32, [48, 64]>, k: Tensor<f32, [48, 32]>,
+                 v: Tensor<f32, [48, 32]>, tgt: Tensor<f32, [48, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 48, 0.25, 1, 4);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_gqa82_40(q: Tensor<f32, [40, 64]>, k: Tensor<f32, [40, 16]>,
+                 v: Tensor<f32, [40, 16]>, tgt: Tensor<f32, [40, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 40, 0.35355339059, 1, 8);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_mha44_nc32(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>,
+                   v: Tensor<f32, [32, 64]>, tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 32, 0.25, 0, 4);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_gqa42_chain(q: Tensor<f32, [48, 64]>, k: Tensor<f32, [48, 32]>,
+                    v: Tensor<f32, [48, 32]>, tgt: Tensor<f32, [48, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 48, 0.25, 1, 4);
+    let d = add(c, scale(c, 0.5));
+    let loss = mse_loss(d, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn loss_gqa42_256(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 32]>,
+                  v: Tensor<f32, [256, 32]>, tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 256, 0.25, 1, 4);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v1.1 flash attention causal+GQA gradient ops test binary");
+    return 0;
+}

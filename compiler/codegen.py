@@ -278,6 +278,20 @@ class Codegen:
                     v.scale_cname = sc
                 else:
                     v.scale_cname = "0.0f"
+                if v.causal_expr is not None:
+                    cc = f"causal{v.id}"
+                    cexpr = self.emit_expr(v.causal_expr)
+                    self.emit(f"int32_t {cc} = (int32_t)({cexpr});")
+                    v.causal_cname = cc
+                else:
+                    v.causal_cname = "0"
+                if v.hq_expr is not None:
+                    hc = f"hq{v.id}"
+                    hexpr = self.emit_expr(v.hq_expr)
+                    self.emit(f"int32_t {hc} = (int32_t)({hexpr});")
+                    v.hq_cname = hc
+                else:
+                    v.hq_cname = "1"
             if v.op == "swiglu":
                 v.gate_cname = f"s{v.id}_gate"
                 v.up_cname = f"s{v.id}_up"
@@ -336,7 +350,7 @@ class Codegen:
         elif op == "flash_attn_rope":
             self.emit(
                 f"kerna_flash_attn_rope(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, "
-                f"{v.period_cname}, {v.scale_cname});")
+                f"{v.period_cname}, {v.scale_cname}, {v.causal_cname}, {v.hq_cname});")
         elif op == "engram_lookup":
             self.emit(f"kerna_engram_lookup(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]});")
         elif op == "gdn_scan":
@@ -379,7 +393,7 @@ class Codegen:
             self.emit(
                 f"kerna_grad_flash_attn_rope(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, "
                 f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{v.var_cname}, "
-                f"{v.period_cname}, {v.scale_cname});")
+                f"{v.period_cname}, {v.scale_cname}, {v.causal_cname}, {v.hq_cname});")
         elif op == "engram_lookup":
             # ids (adjs[0]) is a non-differentiable integer token tensor: no adjoint update.
             self.emit(f"kerna_grad_engram(ctx, &{adjs[1]}, &{adjs[2]}, &{out_adj}, &{args[0]}, &{args[1]}, &{args[2]});")
@@ -700,12 +714,32 @@ class Codegen:
             v = self.emit_expr(args[2])
             period = self.emit_expr(args[3]) if len(args) > 3 else "0"
             scale = self.emit_expr(args[4]) if len(args) > 4 else "0.0f"
+            causal = self.emit_expr(args[5]) if len(args) > 5 else "0"
+            hq = self.emit_expr(args[6]) if len(args) > 6 else "1"
             rows, cols = self.tdims(expr.type)
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(
                 f"kerna_flash_attn_rope(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
-                f"(int32_t)({period}), (float)({scale}));")
+                f"(int32_t)({period}), (float)({scale}), (int32_t)({causal}), (int32_t)({hq}));")
+            return tmp
+        if name == "flash_attn_decode":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            kc = self.emit_expr(args[3])
+            vc = self.emit_expr(args[4])
+            pos = self.emit_expr(args[5])
+            period = self.emit_expr(args[6]) if len(args) > 6 else "0"
+            scale = self.emit_expr(args[7]) if len(args) > 7 else "0.0f"
+            hq = self.emit_expr(args[8]) if len(args) > 8 else "1"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_decode(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(kc)}, {self.addr(vc)}, (int32_t)({pos}), (int32_t)({period}), "
+                f"(float)({scale}), (int32_t)({hq}));")
             return tmp
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])

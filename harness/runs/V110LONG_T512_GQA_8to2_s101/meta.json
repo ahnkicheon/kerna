@@ -1,0 +1,49 @@
+{
+  "run_id": "V110LONG_T512_GQA_8to2_s101",
+  "arm": "GQA_8to2",
+  "seed": 101,
+  "steps": 200,
+  "T": 512,
+  "task": {
+    "name": "random_tokens_latency_T512",
+    "T": 512,
+    "V": 8
+  },
+  "threads": 4,
+  "cc": "zig",
+  "source_sha256": "654b78f58cd21bc72c2da2c81442cba615b323c48c76144680d18c812700b863",
+  "head_layout": {
+    "hq": 8,
+    "hkv": 2,
+    "dh": 8
+  },
+  "params_active": 141840,
+  "params_inactive_table": 16384,
+  "train_macs_per_step_nominal": 418775040,
+  "infer_macs_per_seq": 139591680,
+  "flash_extra_macs_per_step": 33619968,
+  "kv_bytes": {
+    "T512": {
+      "T": 512,
+      "n_layers": 4,
+      "hq": 8,
+      "hkv": 2,
+      "dh": 8,
+      "kv_per_layer_bytes": 65536,
+      "total_bytes": 262144,
+      "mha_equivalent_bytes": 1048576,
+      "saved_vs_mha_pct": 75.0
+    }
+  },
+  "memplan": {
+    "predicted_peak_arena": 17686784,
+    "predicted_auto_arena_cap": 18792256
+  },
+  "hardware": {
+    "cpu": "x86_64",
+    "logical_cpus": 4,
+    "platform": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41"
+  },
+  "build_wall_s": 2.6160695240000678,
+  "built_at": "2026-12-29T10:49:51.210843+00:00"
+}

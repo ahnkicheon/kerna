@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.0.0)
+# Kerna Language Specification (v1.1.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -317,6 +317,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `flash_attn_rope(q, k, v)` / `flash_attn_rope(q, k, v, period: i32)` / `flash_attn_rope(q, k, v, period: i32, scale: f32)` | same shape `[T, D]` | fused tiled online-softmax attention with RoPE: `out = softmax(scale · rope(q,period) @ rope(k,period)^T) @ v`. `q, k, v` identical rank-2 `[T, D]` shapes, `D` even; default `period = T`, default `scale = 1/sqrt(D)`. Block-tiled **Br=32 query rows × Bc=64 keys** online `(m, l, O)` rescale — the `[T, T]` score/probability matrices are never materialized (forward or backward). AVX-512 forward (4-row×4-zmm score kernel, 16-wide across D for O/P@V and gradients) + scalar fallback (`KERNA_SIMD=scalar` or `D % 16 != 0` tails); double-precision online `m/l` with `kerna_exp512`; RoPE via the v0.6.0 cached `(period, D)` cos/sin tables. Differentiable for all three inputs: static backward recomputes block scores in two passes per query block (pass A row max/sum; pass B `dP = dO·Vᵀ`, `dR = scale·P·(dP − delta)`, `dQ/dK/dV`), dK/dV use per-thread `[T, D]` partials reduced in fixed tid order, inverse RoPE via `kerna_grad_rope`. Query blocks parallel when `T >= 64` and `T²·D >= 2,000,000`; cached heap scratch O(T·D) grown on first use and freed in `kerna_ctx_free`; the arena only receives the `[T, D]` output slab. Executes 7·T²·D MACs per layer fwd+bwd (standard stored-P attention: 6·T²·D — one extra score pass) |
 | `arena_cap()` | i64 | active arena slab capacity in bytes: the compiler's auto size (`--print-mem-plan` peak + headroom) or the `KERNA_ARENA_MB` / `KERNA_ARENA_BYTES` override |
 
+#### v1.1.0 builtins (causal + GQA flash attention, streaming KV decode)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])` | `[T, HQ*dh]` (same shape as `q`) | v1.1.0 extension of the v0.9.0 fused tiled flash attention. `q:[T, DQ]`, `k,v:[T, DKV]` (k and v identical, same row count T); `hq` is a **positive integer literal** (compile-time head count, default 1): `HQ = hq`, `dh = DQ / HQ`, `HKV = DKV / dh`, `HQ % HKV == 0` (GQA group `G = HQ/HKV`, query head `h` reads KV head `h / G`, contiguous grouping); `dh` must be even. When `hq` is omitted (3–5 args) `q/k/v` must have identical shapes (legacy single-head `dh = DQ`). `causal != 0` applies the lower-triangular mask (query row `i` attends keys `j <= i`, diagonal included); diagonal-crossing blocks are clamped to the causal frontier and key blocks past the frontier are skipped. Output `[T, DQ]`, head `hq` slice written at columns `hq*dh ..`. Per-head RoPE uses the cached `(period, dh)` table (4-slot cache; default `period = T`), default `scale = 1/sqrt(dh)`. Same Br=32/Bc=64 online softmax (no `[T,T]` matrix), AVX-512 scores/GEMM for `dh % 16 == 0`, masked-lane AVX-512 GEMM for `dh == 8`, scalar fallback otherwise (`KERNA_SIMD=scalar`). Differentiable for `q, k, v`: static backward recomputes per-(head, query block) two-pass scores; dK/dV accumulate into per-thread `[T, DKV]` partials (GQA query heads sharing a KV head sum) and reduce in fixed tid order; per-head inverse RoPE. Parallel when `T >= 64` and `T*T*dh*HQ >= 2,000,000`. Executes 7·T(T+1)/2·DQ MACs per layer fwd+bwd when causal (6·…·DQ standard stored-P) |
+| `flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])` | `[1, DQ]` (same shape as `q_t`) | v1.1.0 single-token streaming KV decode (inference-only, not allowed in `@grad`). `q_t:[1, DQ]`, `k_t,v_t:[1, DKV]`, `kcache,vcache:[CAP, DKV]` (identical shapes, in/out), `pos: i32` (`0 <= pos < CAP`), `period: i32` (`<= 0` → `CAP`), `scale: f32` (`<= 0` → `1/sqrt(dh)`), `hq` literal as above (`HQ % HKV == 0`, `dh` even). One call rotates `q_t`/`k_t` per head at absolute position `pos`, stores rotated K and raw V into `kcache[pos]`/`vcache[pos]`, then computes causal attention of the single query over cache rows `0..pos` (softmax over `pos+1` keys per query head). Cost `O(pos·HQ·dh)` per token; no `[T,T]` recompute. Cache footprint `2·CAP·HKV·dh·4` B (reported by `--print-mem-plan` with the MHA-equivalent saving) |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
@@ -361,6 +368,13 @@ Other rules:
   other; `H >= 1`, `D % H == 0`, and per-head dim `D/H <= 64`; result `[T, D]`.
 - `gram_cos_loss`: both inputs rank-2 with the **same row count** `N`; column
   counts may differ; result `[1]`.
+- `flash_attn_rope` (v1.1.0): `q`, `k`, `v` rank-2 with the same row count `T`,
+  `k`/`v` identical; `hq` must be an integer literal with `DQ % hq == 0`,
+  `DKV % dh == 0`, `hq % HKV == 0` (`dh = DQ/hq`, `HKV = DKV/dh`), and `dh`
+  even; with `hq` omitted or 1, `q/k/v` must be identical shapes.
+- `flash_attn_decode` (v1.1.0): `q/k/v` — first dimension must be 1 (`[1, D]`),
+  `k`/`v` identical, `kcache`/`vcache` identical `[CAP, DKV]`, cache width ==
+  k/v width, `hq` rules as `flash_attn_rope`.
 - `cross_entropy`: shapes must be identical rank-2 `[batch, classes]`; result `[1]`.
 - `sgd`/`adamw`: parameter and gradient shapes must be identical.
 - Function calls: argument count and exact types (including tensor shapes) must match
@@ -614,7 +628,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.0.0
+## 8. Limits of v1.1.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -688,6 +702,25 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
   flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
   `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v1.1.0 caveats:** `flash_attn_rope` now supports causal masking and GQA
+  (head layout must be fixed by an integer-literal `hq`; no runtime head count),
+  and `flash_attn_decode` provides a single-token KV cache (cache tensors are
+  explicit rank-2 `[CAP, HKV*dh]` buffers; no paged/batched cache, no
+  sliding-window attention, no decode autodiff — decode is inference-only).
+  RoPE caches 4 `(period, D)` tables (LRU-by-round-robin eviction); GQA
+  requires the query head count to be a multiple of the KV head count with
+  contiguous grouping. The AVX-512 GEMM fast paths cover `dh % 16 == 0` plus a
+  masked-lane path for `dh == 8`; other head dims (e.g. 24) use the scalar
+  GEMM tail (correct but slow). The T=512/1024/2048 MHA-vs-GQA benchmark was
+  recorded on a noisy shared 4-vCPU host (loadavg 3.2–7.0; 4-thread per-trial
+  ms/step was bimodal) — all loadavg windows and raw trials are stored in
+  `harness/longctx_v110_results.json`, and a stable single-thread alternating
+  paired check is stored in `harness/paired_v110_results.json`. GQA's measured
+  win is KV cache bytes (50% / 75%) and arena/RSS, not step latency (GQA_4to2
+  ≈ 0.92–0.99× MHA single-thread; GQA_8to2 1.65–2.13× slower with `dh=8`).
+  PyTorch parity (flash fwd+bwd+decode 63 metrics max 3.84e-06; GDN_3to1_flash
+  full model 49 metrics max 3.95e-05) is CPU-only; GPU/CUDA and Kaggle
+  T4/TPU were not run in this version (zero paid compute).
 - **v1.0.0 caveats:** no compiler/runtime changes (milestone release); the
   T=512/1024/2048 4-arm benchmark (`harness/longctx_v100_results.json`,
   `benchmarks/v100_release_results.json`) is a single-seed (101) random-token

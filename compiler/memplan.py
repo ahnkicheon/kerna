@@ -30,7 +30,7 @@ TENSOR_RESULT_BUILTINS = {
     "sigmoid", "silu",
     "swiglu", "rope", "engram_lookup", "int8_quant_eval", "int8_dequant",
     "gdn_scan", "gram_cos_loss",
-    "flash_attn_rope",
+    "flash_attn_rope", "flash_attn_decode",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -407,6 +407,52 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_flash_decode(self):
+        """v1.1.0: analytic streaming KV-cache footprint of flash_attn_decode
+        call sites. Per call the caches are kcache + vcache = 2 * CAP * DKV * 4
+        bytes (f32); the MHA-equivalent cache for the same query width DQ is
+        2 * CAP * DQ * 4 bytes, so GQA (DKV < DQ) saves the difference."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == "flash_attn_decode" and len(n.args) >= 6:
+                    qty = getattr(n.args[0], "type", None)
+                    kc = getattr(n.args[3], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(kc, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(kc.shape) == 2 and qty.shape[1] > 0):
+                        DQ = qty.shape[1]
+                        CAP, DKV = kc.shape
+                        hq = 1
+                        if len(n.args) >= 9 and getattr(n.args[8], "kind", None) == "IntLit":
+                            hq = int(n.args[8].value)
+                        if hq < 1 or DQ % hq != 0:
+                            hq = 1
+                        dh = DQ // hq
+                        if dh <= 0 or DKV % dh != 0:
+                            return
+                        hkv = DKV // dh
+                        sites += 1
+                        key = (CAP, DQ, DKV, hq)
+                        if key not in unique:
+                            cache = 2 * CAP * DKV * 4
+                            mha = 2 * CAP * DQ * 4
+                            unique[key] = {
+                                "CAP": CAP, "DQ": DQ, "DKV": DKV, "Hq": hq, "Hkv": hkv, "dh": dh,
+                                "cache_bytes": cache, "mha_kv_bytes": mha,
+                                "savings_pct": (1.0 - cache / mha) * 100.0 if mha else 0.0,
+                            }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def verifier_peak(self):
         """Peak arena bytes needed by the generated --verify-grad main():
         every @grad function's parameter slabs + max(grad call, forward call)."""
@@ -429,6 +475,7 @@ class MemPlan:
         self._collect_decl_types()
         self._scan_engram_tables()
         gdn_sites, gdn_shapes = self._scan_gdn_layers()
+        decode_sites, decode_shapes = self._scan_flash_decode()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -458,6 +505,8 @@ class MemPlan:
             "gdn_shapes": gdn_shapes,
             "gdn_state_bytes": sum(s["state_bytes"] for s in gdn_shapes),
             "gdn_attn_kv_bytes": sum(s["attn_kv_bytes"] for s in gdn_shapes),
+            "flash_decode_sites": decode_sites,
+            "flash_decode_shapes": decode_shapes,
             "peak_arena": peak_arena,
             "auto_arena": auto_arena_bytes(peak_arena),
             "verifier_peak": vpeak,
@@ -491,21 +540,33 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         f"  INT8 packed weights (malloc)    : {plan['q8_heap']:,} B "
         f"(int8 + per-channel f32 scales, {plan['q8_tensors']} quantized tensor(s))"
     )
-    if plan.get("gdn_shapes"):
+    if plan.get("gdn_shapes") or plan.get("flash_decode_shapes"):
         lines.append("  KV cache / linear-attn state (analytic, per sequence, f32):")
-        for s in plan["gdn_shapes"]:
+        for s in plan.get("gdn_shapes", []):
             lines.append(
                 f"    - gdn_scan [T={s['T']}, D={s['D']}, H={s['H']}, dh={s['dh']}]: state {s['state_bytes']:,} B "
                 f"(constant in T) vs full RoPE attention KV {s['attn_kv_bytes']:,} B at T={s['T']} -> "
                 f"-{s['savings_pct']:.1f}%"
             )
-        tot_state = plan["gdn_state_bytes"]
-        tot_kv = plan["gdn_attn_kv_bytes"]
-        pct = (1.0 - tot_state / tot_kv) * 100.0 if tot_kv else 0.0
-        lines.append(
-            f"    - total ({plan['gdn_call_sites']} gdn_scan call site(s), {len(plan['gdn_shapes'])} unique shape(s)): "
-            f"{tot_state:,} B GDN state vs {tot_kv:,} B full-attention KV per sequence -> -{pct:.1f}%"
-        )
+        if plan.get("gdn_shapes"):
+            tot_state = plan["gdn_state_bytes"]
+            tot_kv = plan["gdn_attn_kv_bytes"]
+            pct = (1.0 - tot_state / tot_kv) * 100.0 if tot_kv else 0.0
+            lines.append(
+                f"    - total ({plan['gdn_call_sites']} gdn_scan call site(s), {len(plan['gdn_shapes'])} unique shape(s)): "
+                f"{tot_state:,} B GDN state vs {tot_kv:,} B full-attention KV per sequence -> -{pct:.1f}%"
+            )
+        for s in plan.get("flash_decode_shapes", []):
+            saved_txt = f"-{s['savings_pct']:.1f}%" if s['savings_pct'] > 0.05 else "0.0%"
+            lines.append(
+                f"    - flash_attn_decode [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, Hkv={s['Hkv']}, dh={s['dh']}]: "
+                f"KV cache {s['cache_bytes']:,} B vs MHA-equivalent {s['mha_kv_bytes']:,} B -> {saved_txt}"
+            )
+        if plan.get("flash_decode_sites"):
+            lines.append(
+                f"    - decode sites: {plan['flash_decode_sites']} call site(s), "
+                f"{len(plan.get('flash_decode_shapes', []))} unique cache shape(s)"
+            )
     else:
         lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")
     if plan["grad_largest"] is not None:

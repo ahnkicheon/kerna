@@ -1,0 +1,196 @@
+{
+  "note": "controlled single-thread paired check on the same built model.bin binaries (KERNA_THREADS=1, alternate order per round); shared-host loadavg recorded before/after every run",
+  "arms": [
+    "MHA_4to4",
+    "GQA_4to2",
+    "GQA_8to2"
+  ],
+  "results": {
+    "T512": {
+      "MHA_4to4": {
+        "min_ms_per_step": 17.575441955,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 18.97880632,
+            "infer_us": 4975.13605,
+            "load1_before": 5.79,
+            "load1_after": 5.73,
+            "arena_peak_bytes": 19456256.0,
+            "arena_cap_bytes": 20672320.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 17.575441955,
+            "infer_us": 4412.337235,
+            "load1_before": 5.48,
+            "load1_after": 5.2,
+            "arena_peak_bytes": 19456256.0,
+            "arena_cap_bytes": 20672320.0
+          }
+        ]
+      },
+      "GQA_4to2": {
+        "min_ms_per_step": 16.111839789999998,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 16.111839789999998,
+            "infer_us": 4670.06252,
+            "load1_before": 5.73,
+            "load1_after": 5.67,
+            "arena_peak_bytes": 18276608.0,
+            "arena_cap_bytes": 19418944.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 17.552085505,
+            "infer_us": 3967.60456,
+            "load1_before": 5.52,
+            "load1_after": 5.48,
+            "arena_peak_bytes": 18276608.0,
+            "arena_cap_bytes": 19418944.0
+          }
+        ]
+      },
+      "GQA_8to2": {
+        "min_ms_per_step": 29.008801469999998,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 29.807933724999998,
+            "infer_us": 9714.23932,
+            "load1_before": 5.67,
+            "load1_after": 5.61,
+            "arena_peak_bytes": 17686784.0,
+            "arena_cap_bytes": 18792256.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 29.008801469999998,
+            "infer_us": 9681.785775,
+            "load1_before": 5.61,
+            "load1_after": 5.52,
+            "arena_peak_bytes": 17686784.0,
+            "arena_cap_bytes": 18792256.0
+          }
+        ]
+      }
+    },
+    "T1024": {
+      "MHA_4to4": {
+        "min_ms_per_step": 51.652915125,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 51.652915125,
+            "infer_us": 14160.085705,
+            "load1_before": 5.2,
+            "load1_after": 5.17,
+            "arena_peak_bytes": 37449984.0,
+            "arena_cap_bytes": 39790656.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 53.767229745,
+            "infer_us": 12269.04062,
+            "load1_before": 4.91,
+            "load1_after": 4.93,
+            "arena_peak_bytes": 37449984.0,
+            "arena_cap_bytes": 39790656.0
+          }
+        ]
+      },
+      "GQA_4to2": {
+        "min_ms_per_step": 51.17258035,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 53.935690735,
+            "infer_us": 12823.482085,
+            "load1_before": 5.17,
+            "load1_after": 5.13,
+            "arena_peak_bytes": 35221760.0,
+            "arena_cap_bytes": 37423168.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 51.17258035,
+            "infer_us": 14132.543705,
+            "load1_before": 4.89,
+            "load1_after": 4.91,
+            "arena_peak_bytes": 35221760.0,
+            "arena_cap_bytes": 37423168.0
+          }
+        ]
+      },
+      "GQA_8to2": {
+        "min_ms_per_step": 101.03634867999999,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 101.03634867999999,
+            "infer_us": 32062.59679,
+            "load1_before": 5.13,
+            "load1_after": 5.08,
+            "arena_peak_bytes": 34107648.0,
+            "arena_cap_bytes": 36239424.0
+          },
+          {
+            "round": 1,
+            "ms_per_step": 101.98554742,
+            "infer_us": 32192.18303,
+            "load1_before": 5.08,
+            "load1_after": 4.89,
+            "arena_peak_bytes": 34107648.0,
+            "arena_cap_bytes": 36239424.0
+          }
+        ]
+      }
+    },
+    "T2048": {
+      "MHA_4to4": {
+        "min_ms_per_step": 169.318857555,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 169.318857555,
+            "infer_us": 45484.95944,
+            "load1_before": 4.86,
+            "load1_after": 4.76,
+            "arena_peak_bytes": 73437440.0,
+            "arena_cap_bytes": 78027328.0
+          }
+        ]
+      },
+      "GQA_4to2": {
+        "min_ms_per_step": 164.87247682,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 164.87247682,
+            "infer_us": 44974.70862,
+            "load1_before": 4.76,
+            "load1_after": 4.88,
+            "arena_peak_bytes": 69112064.0,
+            "arena_cap_bytes": 73431616.0
+          }
+        ]
+      },
+      "GQA_8to2": {
+        "min_ms_per_step": 360.42010862,
+        "trials": [
+          {
+            "round": 0,
+            "ms_per_step": 360.42010862,
+            "infer_us": 128147.10266,
+            "load1_before": 4.88,
+            "load1_after": 4.49,
+            "arena_peak_bytes": 66949376.0,
+            "arena_cap_bytes": 71133760.0
+          }
+        ]
+      }
+    }
+  }
+}

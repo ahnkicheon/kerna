@@ -28,6 +28,8 @@ class SSAVal:
         self.alpha_expr = alpha_expr     # AST for scale()
         self.period_expr = None          # AST for rope(x, period) / flash_attn_rope
         self.scale_expr = None           # AST for flash_attn_rope(q,k,v,period,scale)
+        self.causal_expr = None          # AST for flash_attn_rope(..., causal)
+        self.hq_expr = None              # AST for flash_attn_rope(..., hq)
         self.arg_types = []
         self.var_cname = f"s{vid}"
         self.adj_cname = f"a{vid}"
@@ -80,6 +82,8 @@ def build_plan(fn, fn_info, sema):
         alpha_expr = None
         period_expr = None
         scale_expr = None
+        causal_expr = None
+        hq_expr = None
         if op == "scale":
             tensor_args = [expr.args[0]]
             alpha_expr = expr.args[1]
@@ -93,6 +97,10 @@ def build_plan(fn, fn_info, sema):
                 period_expr = expr.args[3]
             if len(expr.args) > 4:
                 scale_expr = expr.args[4]
+            if len(expr.args) > 5:
+                causal_expr = expr.args[5]
+            if len(expr.args) > 6:
+                hq_expr = expr.args[6]
         inputs = []
         atypes = []
         for a in tensor_args:
@@ -105,6 +113,8 @@ def build_plan(fn, fn_info, sema):
         v.arg_types = atypes
         v.period_expr = period_expr
         v.scale_expr = scale_expr
+        v.causal_expr = causal_expr
+        v.hq_expr = hq_expr
         v.var_name = None
         return vid
 

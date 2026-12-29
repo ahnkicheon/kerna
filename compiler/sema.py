@@ -65,6 +65,8 @@ BUILTIN_NAMES = {
     "sigmoid", "silu",
     # v0.9 primitives (fused tiled online-softmax flash attention + RoPE, arena introspection)
     "flash_attn_rope", "arena_cap",
+    # v1.1 primitives (causal + GQA flash attention, streaming KV decode)
+    "flash_attn_decode",
 }
 
 
@@ -1072,32 +1074,156 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return res
-        # ---- v0.9 primitives ----
+        # ---- v0.9 / v1.1 primitives: causal + GQA flash attention ----
         if name == "flash_attn_rope":
-            if len(args) not in (3, 4, 5):
-                self.error(f"'flash_attn_rope' expects 3 to 5 arguments (q, k, v [, period [, scale]]), got {len(args)}", expr)
+            if len(args) not in (3, 4, 5, 6, 7):
+                self.error(
+                    "'flash_attn_rope' expects 3 to 7 arguments "
+                    "(q, k, v [, period [, scale [, causal [, hq]]]]), got "
+                    f"{len(args)}", expr)
             q = self.infer_tensor_arg(args[0], "flash_attn_rope")
             k = self.infer_tensor_arg(args[1], "flash_attn_rope")
             v = self.infer_tensor_arg(args[2], "flash_attn_rope")
             for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
                 if len(ty.shape) != 2:
                     self.error(f"flash_attn_rope requires rank-2 tensors, got {nm}={ty}", expr)
-            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+            T, DQ = q.shape
+            if k.shape[0] != T or v.shape[0] != T:
                 self.error(
-                    "shape mismatch in flash_attn_rope: q/k/v must have identical shapes, got "
+                    "shape mismatch in flash_attn_rope: q/k/v must have the same row count T, got "
                     f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
-            if q.shape[1] % 2 != 0:
-                self.error(f"flash_attn_rope requires an even head dimension (for RoPE), got dim={q.shape[1]} in {q}", expr)
+            if k.shape[1] != v.shape[1]:
+                self.error(
+                    "shape mismatch in flash_attn_rope: k and v must have identical shapes, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
             if len(args) >= 4:
                 pt = self.infer_expr(args[3], expected=I32)
                 if pt != I32:
                     if not self.coerce_literal(args[3], I32):
                         self.error(f"flash_attn_rope period must be i32, got {pt}", args[3])
-            if len(args) == 5:
+            if len(args) >= 5:
                 st = self.infer_expr(args[4], expected=F32)
                 if not st.is_float():
                     if not self.coerce_literal(args[4], F32):
                         self.error(f"flash_attn_rope scale must be f32, got {st}", args[4])
+            if len(args) >= 6:
+                ct = self.infer_expr(args[5], expected=I32)
+                if ct != I32:
+                    if not self.coerce_literal(args[5], I32):
+                        self.error(f"flash_attn_rope causal flag must be i32 (0/1), got {ct}", args[5])
+            hq = 1
+            if len(args) == 7:
+                if args[6].kind != "IntLit" or args[6].value < 1:
+                    self.error(
+                        "flash_attn_rope hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[6])
+                self.infer_expr(args[6], expected=I32)
+                hq = args[6].value
+            if hq == 1:
+                if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                    self.error(
+                        "shape mismatch in flash_attn_rope: q/k/v must have identical shapes when hq=1, got "
+                        f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+                dh = DQ
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_rope: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if k.shape[1] % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_rope: k/v width {k.shape[1]} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = k.shape[1] // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_rope: query heads hq={hq} must be a multiple of "
+                        f"kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(f"flash_attn_rope requires an even head dimension (for RoPE), got head dim={dh} in {q}", expr)
+            expr.type = q
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = q, k, v
+            return q
+        if name == "flash_attn_decode":
+            if len(args) not in (6, 7, 8, 9):
+                self.error(
+                    "'flash_attn_decode' expects 6 to 9 arguments "
+                    "(q, k, v, kcache, vcache, pos [, period [, scale [, hq]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if tuple(kc.shape) != tuple(vc.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode: kcache and vcache must be identical "
+                    f"[CAP, HKV*dh], got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            if kc.shape[1] != k.shape[1]:
+                self.error(
+                    f"shape mismatch in flash_attn_decode: cache width {kc.shape[1]} must equal "
+                    f"k/v width {k.shape[1]}", expr)
+            pos_t = self.infer_expr(args[5], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[5], I32):
+                    self.error(f"flash_attn_decode pos must be i32, got {pos_t}", args[5])
+            if len(args) >= 7:
+                pt = self.infer_expr(args[6], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[6], I32):
+                        self.error(f"flash_attn_decode period must be i32, got {pt}", args[6])
+            if len(args) >= 8:
+                st = self.infer_expr(args[7], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[7], F32):
+                        self.error(f"flash_attn_decode scale must be f32, got {st}", args[7])
+            hq = 1
+            if len(args) == 9:
+                if args[8].kind != "IntLit" or args[8].value < 1:
+                    self.error(
+                        "flash_attn_decode hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[8])
+                self.infer_expr(args[8], expected=I32)
+                hq = args[8].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(f"flash_attn_decode requires an even head dimension (for RoPE), got head dim={dh} in {q}", expr)
             expr.type = q
             expr.target_kind = "builtin"
             expr.builtin = name

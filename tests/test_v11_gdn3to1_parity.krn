@@ -1,0 +1,495 @@
+// v1.1.0 PyTorch parity fixture for GDN_3to1_flash (the official v1.0.0
+// examples/kerna_arch_v10_hybrid_flash.krn model: Engram prelude + 3 x gdn_scan
+// + 1 x flash_attn_rope block + SwiGLU + LayerScale, T=16, D=64, V=8).
+//
+// Same model/weights/init stream as the v1.0.0 example (seed-202 offsets 6435..6751,
+// LayerScale 0.1, AdamW lr 0.006 / beta1 0.9 / beta2 0.999 / eps 1e-8 / wd 0.01).
+// Prints forward (CE, logits) + backward (gradient sums / selected entries /
+// max-abs of all GDN-block and flash-block weights, emb, etable, head) for the
+// step-1 batch (seed 11101), then 4 AdamW steps (batches 11101..11104) with the
+// summed loss and updated-weight checksums.
+//
+// tests/test_v11_parity.py mirrors this model in PyTorch (gdn_scan_ref,
+// per-head RoPE + softmax attention, engram splitmix64 hash, RMSNorm eps 1e-6,
+// SwiGLU, LayerScale, soft-target cross-entropy, decoupled AdamW) and compares
+// every P_* key. This file is not run standalone in run_tests.py checks other
+// than through the parity script.
+
+// Kerna v1.0.0 example: "Kerna-Arch v10 Hybrid-Flash" - 3:1 GDN : flash-attn hybrid.
+//
+//   prelude: token embedding + Engram hash n-gram conditional memory (1024 x 16 table)
+//   core   : 3 x Gated DeltaNet block (fused C11 gdn_scan: per-head L2-normalized
+//            q/k, sigmoid write/decay gates, delta-rule state, per-head RMSNorm)
+//          + 1 x full RoPE attention block computed with the fused tiled
+//            online-softmax builtin flash_attn_rope(q_raw, k_raw, v) (v0.9.0):
+//            RoPE inside the builtin, scale 1/sqrt(64)=0.125, Br=32/Bc=64
+//            tiling, NO [T, T] score/probability matrix in forward or backward.
+//            Every residual branch is scaled by a learnable LayerScale gamma
+//            (init 0.1); FFN = SwiGLU(d=64, d_ff=128).
+//   coda   : RMSNorm + LM head (d=64 -> V=8)
+//   loss   : cross-entropy + watchdog (NaN/Inf/max|w|) + AdamW(lr=0.006, wd=0.01)
+//   stats  : analytic KV/state bytes (hybrid vs 4-layer full attention at
+//            T=16/64/128/512) + arena_peak() / arena_cap()
+//
+// Why this is the official v1.0.0 example: it combines the two v0.9.0 long-context
+// winners into one model - the 3:1 Gated DeltaNet hybrid (smallest KV/state:
+// 3 x 4,096 B GDN state + one attention layer KV = -37.5% / -65.6% / -70.3% /
+// -73.8% at T=16/64/128/512 vs 4 full-attention layers) and the fused tiled
+// flash_attn_rope attention (no [T, T] activations; v0.9.0 parity 4.47e-08 fwd /
+// 2.91e-11 grad vs the reference pipeline). Same model/weights/init stream as
+// examples/kerna_arch_v5_gdn.krn (167,952 dense params + 16,384 table); block 3
+// alone is rewritten from rope->qk^T->softmax->pv to flash_attn_rope(qr3, kr3, v3).
+// Init/train use the seed-202 streams of the arch_v6 generator: init
+// rand(202*17 + offset), train batches 1000 + 202*50 + step = 11100 + step. (At T=16 the flash op is numerically equivalent to the reference
+// pipeline to 3e-8 forward / 1.5e-11 gradient, but this 1200-step AdamW run is
+// chaotic: on the v0.5.0 example's seed-101 stream that tiny path shift lands in a
+// non-converging basin - see the v1.0.0 honest notes / 5-seed paired check in
+// README.md; on seeds 202/505 both paths reach 100%.)
+// See harness/bench_longctx_v100.py for the real T=512/1024/2048 4-arm benchmark
+// (ATTN4 vs ATTN4_flash vs GDN_3to1 vs GDN_3to1_flash).
+//
+// Task (same harder mix_induction as v4/v5/v8/v9): T=16, V=8, full causal-free
+// attention:
+//   x[0..7] = random tokens, x[8..15] = x[0..7] (the block repeats);
+//   tgt[t] = x[t+1] for t<8, tgt[t] = x[t-7] for t>=8.
+//
+// Build/run:  ./kernac build examples/kerna_arch_v10_hybrid_flash.krn -o build/kerna_arch_v10_hybrid_flash
+// Verify:     ./kernac verify-grad examples/kerna_arch_v10_hybrid_flash.krn -o build/kerna_arch_v10_hybrid_flash_verify
+// Mem plan:   ./kernac check examples/kerna_arch_v10_hybrid_flash.krn --print-mem-plan
+//
+// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).
+
+fn make_batch(seed: i32, ids: Tensor<f32, [16]>, xoh: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) {
+    let mut st: i32 = seed;
+    st = st % 65536;
+    if st <= 0 { st = 1; }
+    let mut seq: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for t in 0..8 {
+        st = (st * 25173 + 13849) % 65536;
+        let tok: i32 = (st / 256) % 8;
+        seq[t] = tok;
+        seq[t + 8] = tok;
+    }
+    for t in 0..16 {
+        tensor_set(ids, t, i2f(seq[t]));
+        tensor_set(xoh, t * 8 + seq[t], 1.0);
+    }
+    for t in 0..8 {
+        let tt: i32 = seq[t + 1];
+        tensor_set(tgt, t * 8 + tt, 1.0);
+    }
+    for t in 8..16 {
+        let tt: i32 = seq[t - 7];
+        tensor_set(tgt, t * 8 + tt, 1.0);
+    }
+}
+
+fn accuracy(logits: Tensor<f32, [16, 8]>, tgt: Tensor<f32, [16, 8]>) -> f32 {
+    let mut correct: i32 = 0;
+    for t in 0..16 {
+        let mut best: f32 = -1000000000.0;
+        let mut bestj: i32 = 0;
+        for j in 0..8 {
+            let v = tensor_at(logits, t * 8 + j);
+            if v > best { best = v; bestj = j; }
+        }
+        if tensor_at(tgt, t * 8 + bestj) > 0.5 { correct = correct + 1; }
+    }
+    return i2f(correct) / 16.0;
+}
+
+@grad(emb, etable, egate, ewE, whead, wq0, wk0, wv0, wbg0, wag0, wo0, wg0, wu0, w20, lso0, lsf0, wq1, wk1, wv1, wbg1, wag1, wo1, wg1, wu1, w21, lso1, lsf1, wq2, wk2, wv2, wbg2, wag2, wo2, wg2, wu2, w22, lso2, lsf2, wq3, wk3, wv3, wo3, wg3, wu3, w23, lso3, lsf3)
+fn model_loss(ids: Tensor<f32, [16]>,
+    xoh: Tensor<f32, [16, 8]>,
+    tgt: Tensor<f32, [16, 8]>,
+    emb: Tensor<f32, [8, 64]>,
+    etable: Tensor<f32, [1024, 16]>,
+    egate: Tensor<f32, [16]>,
+    ewE: Tensor<f32, [16, 64]>,
+    whead: Tensor<f32, [64, 8]>,
+    wq0: Tensor<f32, [64, 64]>,
+    wk0: Tensor<f32, [64, 64]>,
+    wv0: Tensor<f32, [64, 64]>,
+    wbg0: Tensor<f32, [64, 4]>,
+    wag0: Tensor<f32, [64, 4]>,
+    wo0: Tensor<f32, [64, 64]>,
+    wg0: Tensor<f32, [64, 128]>,
+    wu0: Tensor<f32, [64, 128]>,
+    w20: Tensor<f32, [128, 64]>,
+    lso0: Tensor<f32, [1, 64]>,
+    lsf0: Tensor<f32, [1, 64]>,
+    wq1: Tensor<f32, [64, 64]>,
+    wk1: Tensor<f32, [64, 64]>,
+    wv1: Tensor<f32, [64, 64]>,
+    wbg1: Tensor<f32, [64, 4]>,
+    wag1: Tensor<f32, [64, 4]>,
+    wo1: Tensor<f32, [64, 64]>,
+    wg1: Tensor<f32, [64, 128]>,
+    wu1: Tensor<f32, [64, 128]>,
+    w21: Tensor<f32, [128, 64]>,
+    lso1: Tensor<f32, [1, 64]>,
+    lsf1: Tensor<f32, [1, 64]>,
+    wq2: Tensor<f32, [64, 64]>,
+    wk2: Tensor<f32, [64, 64]>,
+    wv2: Tensor<f32, [64, 64]>,
+    wbg2: Tensor<f32, [64, 4]>,
+    wag2: Tensor<f32, [64, 4]>,
+    wo2: Tensor<f32, [64, 64]>,
+    wg2: Tensor<f32, [64, 128]>,
+    wu2: Tensor<f32, [64, 128]>,
+    w22: Tensor<f32, [128, 64]>,
+    lso2: Tensor<f32, [1, 64]>,
+    lsf2: Tensor<f32, [1, 64]>,
+    wq3: Tensor<f32, [64, 64]>,
+    wk3: Tensor<f32, [64, 64]>,
+    wv3: Tensor<f32, [64, 64]>,
+    wo3: Tensor<f32, [64, 64]>,
+    wg3: Tensor<f32, [64, 128]>,
+    wu3: Tensor<f32, [64, 128]>,
+    w23: Tensor<f32, [128, 64]>,
+    lso3: Tensor<f32, [1, 64]>,
+    lsf3: Tensor<f32, [1, 64]>) -> Tensor<f32, [1]> {
+    let x0 = matmul(xoh, emb);
+    let ee = engram_lookup(ids, etable, egate);
+    let ep = matmul(ee, ewE);
+    let h0 = add(x0, ep);
+    // ---- block 0: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n0 = rmsnorm(h0);
+    let q0 = matmul(n0, wq0);
+    let k0 = matmul(n0, wk0);
+    let v0 = matmul(n0, wv0);
+    let bg0 = matmul(n0, wbg0);
+    let ag0 = matmul(n0, wag0);
+    let o0 = gdn_scan(q0, k0, v0, bg0, ag0);
+    let a0 = add(mul(matmul(o0, wo0), lso0), h0);
+    let m0 = rmsnorm(a0);
+    let u0 = swiglu(m0, wg0, wu0);
+    let f0 = matmul(u0, w20);
+    let h1 = add(a0, mul(f0, lsf0));
+    // ---- block 1: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n1 = rmsnorm(h1);
+    let q1 = matmul(n1, wq1);
+    let k1 = matmul(n1, wk1);
+    let v1 = matmul(n1, wv1);
+    let bg1 = matmul(n1, wbg1);
+    let ag1 = matmul(n1, wag1);
+    let o1 = gdn_scan(q1, k1, v1, bg1, ag1);
+    let a1 = add(mul(matmul(o1, wo1), lso1), h1);
+    let m1 = rmsnorm(a1);
+    let u1 = swiglu(m1, wg1, wu1);
+    let f1 = matmul(u1, w21);
+    let h2 = add(a1, mul(f1, lsf1));
+    // ---- block 2: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n2 = rmsnorm(h2);
+    let q2 = matmul(n2, wq2);
+    let k2 = matmul(n2, wk2);
+    let v2 = matmul(n2, wv2);
+    let bg2 = matmul(n2, wbg2);
+    let ag2 = matmul(n2, wag2);
+    let o2 = gdn_scan(q2, k2, v2, bg2, ag2);
+    let a2 = add(mul(matmul(o2, wo2), lso2), h2);
+    let m2 = rmsnorm(a2);
+    let u2 = swiglu(m2, wg2, wu2);
+    let f2 = matmul(u2, w22);
+    let h3 = add(a2, mul(f2, lsf2));
+    // ---- block 3: full RoPE attention via fused flash_attn_rope (v0.9.0 builtin) ----
+    let n3 = rmsnorm(h3);
+    let qr3 = matmul(n3, wq3);
+    let kr3 = matmul(n3, wk3);
+    let v3 = matmul(n3, wv3);
+    let c3 = flash_attn_rope(qr3, kr3, v3);
+    let a3 = add(mul(matmul(c3, wo3), lso3), h3);
+    let m3 = rmsnorm(a3);
+    let u3 = swiglu(m3, wg3, wu3);
+    let f3 = matmul(u3, w23);
+    let h4 = add(a3, mul(f3, lsf3));
+    let hz = rmsnorm(h4);
+    let logits = matmul(hz, whead);
+    let loss = cross_entropy(logits, tgt);
+    return loss;
+}
+
+fn forward_logits(ids: Tensor<f32, [16]>,
+    xoh: Tensor<f32, [16, 8]>,
+    emb: Tensor<f32, [8, 64]>,
+    etable: Tensor<f32, [1024, 16]>,
+    egate: Tensor<f32, [16]>,
+    ewE: Tensor<f32, [16, 64]>,
+    whead: Tensor<f32, [64, 8]>,
+    wq0: Tensor<f32, [64, 64]>,
+    wk0: Tensor<f32, [64, 64]>,
+    wv0: Tensor<f32, [64, 64]>,
+    wbg0: Tensor<f32, [64, 4]>,
+    wag0: Tensor<f32, [64, 4]>,
+    wo0: Tensor<f32, [64, 64]>,
+    wg0: Tensor<f32, [64, 128]>,
+    wu0: Tensor<f32, [64, 128]>,
+    w20: Tensor<f32, [128, 64]>,
+    lso0: Tensor<f32, [1, 64]>,
+    lsf0: Tensor<f32, [1, 64]>,
+    wq1: Tensor<f32, [64, 64]>,
+    wk1: Tensor<f32, [64, 64]>,
+    wv1: Tensor<f32, [64, 64]>,
+    wbg1: Tensor<f32, [64, 4]>,
+    wag1: Tensor<f32, [64, 4]>,
+    wo1: Tensor<f32, [64, 64]>,
+    wg1: Tensor<f32, [64, 128]>,
+    wu1: Tensor<f32, [64, 128]>,
+    w21: Tensor<f32, [128, 64]>,
+    lso1: Tensor<f32, [1, 64]>,
+    lsf1: Tensor<f32, [1, 64]>,
+    wq2: Tensor<f32, [64, 64]>,
+    wk2: Tensor<f32, [64, 64]>,
+    wv2: Tensor<f32, [64, 64]>,
+    wbg2: Tensor<f32, [64, 4]>,
+    wag2: Tensor<f32, [64, 4]>,
+    wo2: Tensor<f32, [64, 64]>,
+    wg2: Tensor<f32, [64, 128]>,
+    wu2: Tensor<f32, [64, 128]>,
+    w22: Tensor<f32, [128, 64]>,
+    lso2: Tensor<f32, [1, 64]>,
+    lsf2: Tensor<f32, [1, 64]>,
+    wq3: Tensor<f32, [64, 64]>,
+    wk3: Tensor<f32, [64, 64]>,
+    wv3: Tensor<f32, [64, 64]>,
+    wo3: Tensor<f32, [64, 64]>,
+    wg3: Tensor<f32, [64, 128]>,
+    wu3: Tensor<f32, [64, 128]>,
+    w23: Tensor<f32, [128, 64]>,
+    lso3: Tensor<f32, [1, 64]>,
+    lsf3: Tensor<f32, [1, 64]>) -> Tensor<f32, [16, 8]> {
+    let x0 = matmul(xoh, emb);
+    let ee = engram_lookup(ids, etable, egate);
+    let ep = matmul(ee, ewE);
+    let h0 = add(x0, ep);
+    // ---- block 0: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n0 = rmsnorm(h0);
+    let q0 = matmul(n0, wq0);
+    let k0 = matmul(n0, wk0);
+    let v0 = matmul(n0, wv0);
+    let bg0 = matmul(n0, wbg0);
+    let ag0 = matmul(n0, wag0);
+    let o0 = gdn_scan(q0, k0, v0, bg0, ag0);
+    let a0 = add(mul(matmul(o0, wo0), lso0), h0);
+    let m0 = rmsnorm(a0);
+    let u0 = swiglu(m0, wg0, wu0);
+    let f0 = matmul(u0, w20);
+    let h1 = add(a0, mul(f0, lsf0));
+    // ---- block 1: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n1 = rmsnorm(h1);
+    let q1 = matmul(n1, wq1);
+    let k1 = matmul(n1, wk1);
+    let v1 = matmul(n1, wv1);
+    let bg1 = matmul(n1, wbg1);
+    let ag1 = matmul(n1, wag1);
+    let o1 = gdn_scan(q1, k1, v1, bg1, ag1);
+    let a1 = add(mul(matmul(o1, wo1), lso1), h1);
+    let m1 = rmsnorm(a1);
+    let u1 = swiglu(m1, wg1, wu1);
+    let f1 = matmul(u1, w21);
+    let h2 = add(a1, mul(f1, lsf1));
+    // ---- block 2: GDN (fused final C11 gdn_scan, 3:1 hybrid) ----
+    let n2 = rmsnorm(h2);
+    let q2 = matmul(n2, wq2);
+    let k2 = matmul(n2, wk2);
+    let v2 = matmul(n2, wv2);
+    let bg2 = matmul(n2, wbg2);
+    let ag2 = matmul(n2, wag2);
+    let o2 = gdn_scan(q2, k2, v2, bg2, ag2);
+    let a2 = add(mul(matmul(o2, wo2), lso2), h2);
+    let m2 = rmsnorm(a2);
+    let u2 = swiglu(m2, wg2, wu2);
+    let f2 = matmul(u2, w22);
+    let h3 = add(a2, mul(f2, lsf2));
+    // ---- block 3: full RoPE attention via fused flash_attn_rope (v0.9.0 builtin) ----
+    let n3 = rmsnorm(h3);
+    let qr3 = matmul(n3, wq3);
+    let kr3 = matmul(n3, wk3);
+    let v3 = matmul(n3, wv3);
+    let c3 = flash_attn_rope(qr3, kr3, v3);
+    let a3 = add(mul(matmul(c3, wo3), lso3), h3);
+    let m3 = rmsnorm(a3);
+    let u3 = swiglu(m3, wg3, wu3);
+    let f3 = matmul(u3, w23);
+    let h4 = add(a3, mul(f3, lsf3));
+    let hz = rmsnorm(h4);
+    let logits = matmul(hz, whead);
+    return logits;
+}
+
+fn main() -> i32 {
+    let lr: f32 = 0.006;
+    let beta1: f32 = 0.9;
+    let beta2: f32 = 0.999;
+    let eps: f32 = 0.00000001;
+    let wd: f32 = 0.01;
+
+    let emb: Tensor<f32, [8, 64]> = rand(6435, 0.9);
+    let etable: Tensor<f32, [1024, 16]> = rand(6436, 0.05);
+    let egate: Tensor<f32, [16]> = zeros();
+    let ewE: Tensor<f32, [16, 64]> = rand(6438, 0.1);
+    let whead: Tensor<f32, [64, 8]> = rand(6439, 0.15);
+    let wq0: Tensor<f32, [64, 64]> = rand(6718, 0.15);
+    let wk0: Tensor<f32, [64, 64]> = rand(6719, 0.15);
+    let wv0: Tensor<f32, [64, 64]> = rand(6720, 0.15);
+    let wo0: Tensor<f32, [64, 64]> = rand(6721, 0.15);
+    let wbg0: Tensor<f32, [64, 4]> = rand(6722, 0.15);
+    let wag0: Tensor<f32, [64, 4]> = rand(6723, 0.15);
+    let wg0: Tensor<f32, [64, 128]> = rand(6724, 0.15);
+    let wu0: Tensor<f32, [64, 128]> = rand(6725, 0.15);
+    let w20: Tensor<f32, [128, 64]> = rand(6726, 0.15);
+    let lso0: Tensor<f32, [1, 64]> = full(0.1);
+    let lsf0: Tensor<f32, [1, 64]> = full(0.1);
+    let wq1: Tensor<f32, [64, 64]> = rand(6727, 0.15);
+    let wk1: Tensor<f32, [64, 64]> = rand(6728, 0.15);
+    let wv1: Tensor<f32, [64, 64]> = rand(6729, 0.15);
+    let wo1: Tensor<f32, [64, 64]> = rand(6730, 0.15);
+    let wbg1: Tensor<f32, [64, 4]> = rand(6731, 0.15);
+    let wag1: Tensor<f32, [64, 4]> = rand(6732, 0.15);
+    let wg1: Tensor<f32, [64, 128]> = rand(6733, 0.15);
+    let wu1: Tensor<f32, [64, 128]> = rand(6734, 0.15);
+    let w21: Tensor<f32, [128, 64]> = rand(6735, 0.15);
+    let lso1: Tensor<f32, [1, 64]> = full(0.1);
+    let lsf1: Tensor<f32, [1, 64]> = full(0.1);
+    let wq2: Tensor<f32, [64, 64]> = rand(6736, 0.15);
+    let wk2: Tensor<f32, [64, 64]> = rand(6737, 0.15);
+    let wv2: Tensor<f32, [64, 64]> = rand(6738, 0.15);
+    let wo2: Tensor<f32, [64, 64]> = rand(6739, 0.15);
+    let wbg2: Tensor<f32, [64, 4]> = rand(6740, 0.15);
+    let wag2: Tensor<f32, [64, 4]> = rand(6741, 0.15);
+    let wg2: Tensor<f32, [64, 128]> = rand(6742, 0.15);
+    let wu2: Tensor<f32, [64, 128]> = rand(6743, 0.15);
+    let w22: Tensor<f32, [128, 64]> = rand(6744, 0.15);
+    let lso2: Tensor<f32, [1, 64]> = full(0.1);
+    let lsf2: Tensor<f32, [1, 64]> = full(0.1);
+    let wq3: Tensor<f32, [64, 64]> = rand(6745, 0.15);
+    let wk3: Tensor<f32, [64, 64]> = rand(6746, 0.15);
+    let wv3: Tensor<f32, [64, 64]> = rand(6747, 0.15);
+    let wo3: Tensor<f32, [64, 64]> = rand(6748, 0.15);
+    let wg3: Tensor<f32, [64, 128]> = rand(6749, 0.15);
+    let wu3: Tensor<f32, [64, 128]> = rand(6750, 0.15);
+    let w23: Tensor<f32, [128, 64]> = rand(6751, 0.15);
+    let lso3: Tensor<f32, [1, 64]> = full(0.1);
+    let lsf3: Tensor<f32, [1, 64]> = full(0.1);
+
+    arena {
+        let ids: Tensor<f32, [16]> = zeros();
+        let xoh: Tensor<f32, [16, 8]> = zeros();
+        let tgt: Tensor<f32, [16, 8]> = zeros();
+        make_batch(11101, ids, xoh, tgt);
+        let logits = forward_logits(ids, xoh, emb, etable, egate, ewE, whead, wq0, wk0, wv0, wbg0, wag0, wo0, wg0, wu0, w20, lso0, lsf0, wq1, wk1, wv1, wbg1, wag1, wo1, wg1, wu1, w21, lso1, lsf1, wq2, wk2, wv2, wbg2, wag2, wo2, wg2, wu2, w22, lso2, lsf2, wq3, wk3, wv3, wo3, wg3, wu3, w23, lso3, lsf3);
+        let ce = cross_entropy(logits, tgt);
+        println("P_INIT_CE=", tensor_at(ce, 0));
+        println("P_INIT_LOGITS_SUM=", tensor_sum(logits));
+        println("P_INIT_LOGITS_0=", tensor_at(logits, 0));
+        println("P_INIT_LOGITS_LAST=", tensor_at(logits, 127));
+        let g = model_loss_grad(ids, xoh, tgt, emb, etable, egate, ewE, whead, wq0, wk0, wv0, wbg0, wag0, wo0, wg0, wu0, w20, lso0, lsf0, wq1, wk1, wv1, wbg1, wag1, wo1, wg1, wu1, w21, lso1, lsf1, wq2, wk2, wv2, wbg2, wag2, wo2, wg2, wu2, w22, lso2, lsf2, wq3, wk3, wv3, wo3, wg3, wu3, w23, lso3, lsf3);
+        println("P_STEP1_LOSS=", g.loss);
+        println("P_DEMB_SUM=", tensor_sum(g.d_emb));
+        println("P_DETABLE_SUM=", tensor_sum(g.d_etable));
+        println("P_DEGATE_SUM=", tensor_sum(g.d_egate));
+        println("P_DWHEAD_SUM=", tensor_sum(g.d_whead));
+        println("P_DWQ0_SUM=", tensor_sum(g.d_wq0));
+        println("P_DWK0_SUM=", tensor_sum(g.d_wk0));
+        println("P_DWV0_SUM=", tensor_sum(g.d_wv0));
+        println("P_DWBG0_SUM=", tensor_sum(g.d_wbg0));
+        println("P_DWAG0_SUM=", tensor_sum(g.d_wag0));
+        println("P_DWO0_SUM=", tensor_sum(g.d_wo0));
+        println("P_DWG0_SUM=", tensor_sum(g.d_wg0));
+        println("P_DWU0_SUM=", tensor_sum(g.d_wu0));
+        println("P_DW20_SUM=", tensor_sum(g.d_w20));
+        println("P_DWQ1_SUM=", tensor_sum(g.d_wq1));
+        println("P_DWK1_SUM=", tensor_sum(g.d_wk1));
+        println("P_DWQ2_SUM=", tensor_sum(g.d_wq2));
+        println("P_DWQ3_SUM=", tensor_sum(g.d_wq3));
+        println("P_DWK3_SUM=", tensor_sum(g.d_wk3));
+        println("P_DWV3_SUM=", tensor_sum(g.d_wv3));
+        println("P_DWO3_SUM=", tensor_sum(g.d_wo3));
+        println("P_DWG3_SUM=", tensor_sum(g.d_wg3));
+        println("P_DWU3_SUM=", tensor_sum(g.d_wu3));
+        println("P_DW23_SUM=", tensor_sum(g.d_w23));
+        println("P_DWQ3_0=", tensor_at(g.d_wq3, 0));
+        println("P_DWK3_0=", tensor_at(g.d_wk3, 0));
+        println("P_DWK3_LAST=", tensor_at(g.d_wk3, 4095));
+        println("P_DWV3_0=", tensor_at(g.d_wv3, 0));
+        println("P_DWQ3_MA=", max_abs(g.d_wq3));
+        println("P_DWK3_MA=", max_abs(g.d_wk3));
+        println("P_DWV3_MA=", max_abs(g.d_wv3));
+        println("P_DEMB_0=", tensor_at(g.d_emb, 0));
+        println("P_DETABLE_0=", tensor_at(g.d_etable, 0));
+        println("P_DWQ0_0=", tensor_at(g.d_wq0, 0));
+        println("P_DWBG0_0=", tensor_at(g.d_wbg0, 0));
+    }
+    let mut loss_sum4: f32 = 0.0;
+    let mut last_loss: f32 = 0.0;
+    for step in 1..5 {
+        arena {
+            let ids: Tensor<f32, [16]> = zeros();
+            let xoh: Tensor<f32, [16, 8]> = zeros();
+            let tgt: Tensor<f32, [16, 8]> = zeros();
+            make_batch(11100 + step, ids, xoh, tgt);
+            let g = model_loss_grad(ids, xoh, tgt, emb, etable, egate, ewE, whead, wq0, wk0, wv0, wbg0, wag0, wo0, wg0, wu0, w20, lso0, lsf0, wq1, wk1, wv1, wbg1, wag1, wo1, wg1, wu1, w21, lso1, lsf1, wq2, wk2, wv2, wbg2, wag2, wo2, wg2, wu2, w22, lso2, lsf2, wq3, wk3, wv3, wo3, wg3, wu3, w23, lso3, lsf3);
+            last_loss = g.loss;
+            loss_sum4 = loss_sum4 + g.loss;
+                adamw(emb, g.d_emb, lr, beta1, beta2, eps, wd, step);
+                adamw(etable, g.d_etable, lr, beta1, beta2, eps, wd, step);
+                adamw(egate, g.d_egate, lr, beta1, beta2, eps, wd, step);
+                adamw(ewE, g.d_ewE, lr, beta1, beta2, eps, wd, step);
+                adamw(whead, g.d_whead, lr, beta1, beta2, eps, wd, step);
+                adamw(wq0, g.d_wq0, lr, beta1, beta2, eps, wd, step);
+                adamw(wk0, g.d_wk0, lr, beta1, beta2, eps, wd, step);
+                adamw(wv0, g.d_wv0, lr, beta1, beta2, eps, wd, step);
+                adamw(wbg0, g.d_wbg0, lr, beta1, beta2, eps, wd, step);
+                adamw(wag0, g.d_wag0, lr, beta1, beta2, eps, wd, step);
+                adamw(wo0, g.d_wo0, lr, beta1, beta2, eps, wd, step);
+                adamw(wg0, g.d_wg0, lr, beta1, beta2, eps, wd, step);
+                adamw(wu0, g.d_wu0, lr, beta1, beta2, eps, wd, step);
+                adamw(w20, g.d_w20, lr, beta1, beta2, eps, wd, step);
+                adamw(lso0, g.d_lso0, lr, beta1, beta2, eps, wd, step);
+                adamw(lsf0, g.d_lsf0, lr, beta1, beta2, eps, wd, step);
+                adamw(wq1, g.d_wq1, lr, beta1, beta2, eps, wd, step);
+                adamw(wk1, g.d_wk1, lr, beta1, beta2, eps, wd, step);
+                adamw(wv1, g.d_wv1, lr, beta1, beta2, eps, wd, step);
+                adamw(wbg1, g.d_wbg1, lr, beta1, beta2, eps, wd, step);
+                adamw(wag1, g.d_wag1, lr, beta1, beta2, eps, wd, step);
+                adamw(wo1, g.d_wo1, lr, beta1, beta2, eps, wd, step);
+                adamw(wg1, g.d_wg1, lr, beta1, beta2, eps, wd, step);
+                adamw(wu1, g.d_wu1, lr, beta1, beta2, eps, wd, step);
+                adamw(w21, g.d_w21, lr, beta1, beta2, eps, wd, step);
+                adamw(lso1, g.d_lso1, lr, beta1, beta2, eps, wd, step);
+                adamw(lsf1, g.d_lsf1, lr, beta1, beta2, eps, wd, step);
+                adamw(wq2, g.d_wq2, lr, beta1, beta2, eps, wd, step);
+                adamw(wk2, g.d_wk2, lr, beta1, beta2, eps, wd, step);
+                adamw(wv2, g.d_wv2, lr, beta1, beta2, eps, wd, step);
+                adamw(wbg2, g.d_wbg2, lr, beta1, beta2, eps, wd, step);
+                adamw(wag2, g.d_wag2, lr, beta1, beta2, eps, wd, step);
+                adamw(wo2, g.d_wo2, lr, beta1, beta2, eps, wd, step);
+                adamw(wg2, g.d_wg2, lr, beta1, beta2, eps, wd, step);
+                adamw(wu2, g.d_wu2, lr, beta1, beta2, eps, wd, step);
+                adamw(w22, g.d_w22, lr, beta1, beta2, eps, wd, step);
+                adamw(lso2, g.d_lso2, lr, beta1, beta2, eps, wd, step);
+                adamw(lsf2, g.d_lsf2, lr, beta1, beta2, eps, wd, step);
+                adamw(wq3, g.d_wq3, lr, beta1, beta2, eps, wd, step);
+                adamw(wk3, g.d_wk3, lr, beta1, beta2, eps, wd, step);
+                adamw(wv3, g.d_wv3, lr, beta1, beta2, eps, wd, step);
+                adamw(wo3, g.d_wo3, lr, beta1, beta2, eps, wd, step);
+                adamw(wg3, g.d_wg3, lr, beta1, beta2, eps, wd, step);
+                adamw(wu3, g.d_wu3, lr, beta1, beta2, eps, wd, step);
+                adamw(w23, g.d_w23, lr, beta1, beta2, eps, wd, step);
+                adamw(lso3, g.d_lso3, lr, beta1, beta2, eps, wd, step);
+                adamw(lsf3, g.d_lsf3, lr, beta1, beta2, eps, wd, step);
+        }
+    }
+    println("P_LOSS_SUM_4STEPS=", loss_sum4);
+    println("P_LAST_LOSS=", last_loss);
+    println("P_WQ3_SUM=", tensor_sum(wq3));
+    println("P_WK3_SUM=", tensor_sum(wk3));
+    println("P_WV3_SUM=", tensor_sum(wv3));
+    println("P_WO3_SUM=", tensor_sum(wo3));
+    println("P_WQ0_SUM=", tensor_sum(wq0));
+    println("P_DUMMY_DONE=", 1);
+    println("P_EMB_SUM=", tensor_sum(emb));
+    println("P_ETABLE_SUM=", tensor_sum(etable));
+    println("P_WHEAD_SUM=", tensor_sum(whead));
+    return 0;
+}

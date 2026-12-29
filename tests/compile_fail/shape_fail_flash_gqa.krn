@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [8, 64]> = rand(1, 0.3);
+    let k: Tensor<f32, [8, 48]> = rand(2, 0.3);
+    let v: Tensor<f32, [8, 48]> = rand(3, 0.3);
+    let o = flash_attn_rope(q, k, v, 8, 0.25, 1, 4);
+    return 0;
+}

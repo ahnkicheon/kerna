@@ -1,0 +1,487 @@
+// v1.1.0 runtime test: causal + GQA flash_attn_rope and streaming KV decode.
+//
+// flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])
+//   q: [T, HQ*dh]  k,v: [T, HKV*dh]  out: [T, HQ*dh]  (HQ % HKV == 0, GQA group G=HQ/HKV)
+// flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])
+//   single-token causal attention over a KV cache (rows 0..pos) that is appended in place.
+//
+// Fixtures (all deterministic xorshift rand streams):
+//   C64          T=64 D=64 single-head causal + Kerna masked reference
+//   C37          T=37 D=64 single-head causal, partial blocks
+//   GQA42C48     T=48 DQ=64 DKV=32 hq=4 hkv=2 dh=16 causal + per-head reference
+//   GQA82C40     T=40 DQ=64 DKV=16 hq=8 hkv=2 dh=8  causal + per-head reference
+//   MHA44NC32    T=32 DQ=64 DKV=64 hq=4 hkv=4 dh=16 non-causal + per-head reference
+//   GQA42NC48    T=48 DQ=64 DKV=32 hq=4 hkv=2 dh=16 non-causal + per-head reference
+//   C37G         causal single-head @grad (loss, dq/dk/dv)
+//   GQA42G48     causal GQA 4:2 @grad  (keys consumed by tests/test_v11_parity.py)
+//   GQA82G40     causal GQA 8:2 dh=8 @grad (scalar-tail GEMM path)
+//   GQA42G256    causal GQA 4:2 T=256 parallel query/head work split (1T vs 4T parity)
+//   DEC42        T=24 hq=4 hkv=2 dh=16 streaming decode == full causal flash
+//   DEC1         T=16 single-head decode with default period/scale args
+//   DEC82        T=12 hq=8 hkv=2 dh=8 streaming decode (75% KV saving vs MHA)
+//
+// Runner builds this once and runs: KERNA_SIMD=scalar, default AVX-512,
+// KERNA_THREADS=1, and a -DKERNA_NO_PTHREAD build of the emitted C, comparing
+// every printed numeric value (normalized tolerance 1e-5). The same keys are
+// compared against PyTorch in tests/test_v11_parity.py.
+
+fn masked_ref_c64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>) -> Tensor<f32, [64, 64]> {
+    let mask: Tensor<f32, [64, 64]> = zeros();
+    for i in 0..64 {
+        for j in 0..64 {
+            if j > i { tensor_set(mask, i * 64 + j, -1000000000.0); }
+        }
+    }
+    let qr = rope(q, 64);
+    let kr = rope(k, 64);
+    let kt = transpose(kr);
+    let sc = add(scale(matmul(qr, kt), 0.125), mask);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+fn masked_ref_c37(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>, v: Tensor<f32, [37, 64]>) -> Tensor<f32, [37, 64]> {
+    let mask: Tensor<f32, [37, 37]> = zeros();
+    for i in 0..37 {
+        for j in 0..37 {
+            if j > i { tensor_set(mask, i * 37 + j, -1000000000.0); }
+        }
+    }
+    let qr = rope(q, 37);
+    let kr = rope(k, 37);
+    let kt = transpose(kr);
+    let sc = add(scale(matmul(qr, kt), 0.125), mask);
+    let p = softmax(sc);
+    let c = matmul(p, v);
+    return c;
+}
+
+fn masked_ref_gqa42_48(q: Tensor<f32, [48, 64]>, k: Tensor<f32, [48, 32]>, v: Tensor<f32, [48, 32]>) -> Tensor<f32, [48, 64]> {
+    let mask: Tensor<f32, [48, 48]> = zeros();
+    for i in 0..48 {
+        for j in 0..48 {
+            if j > i { tensor_set(mask, i * 48 + j, -1000000000.0); }
+        }
+    }
+    let out: Tensor<f32, [48, 64]> = zeros();
+    for h in 0..4 {
+        let hk: i32 = h / 2;
+        let qh: Tensor<f32, [48, 16]> = zeros();
+        let kh: Tensor<f32, [48, 16]> = zeros();
+        let vh: Tensor<f32, [48, 16]> = zeros();
+        for t in 0..48 {
+            for d in 0..16 {
+                tensor_set(qh, t * 16 + d, tensor_at(q, t * 64 + h * 16 + d));
+                tensor_set(kh, t * 16 + d, tensor_at(k, t * 32 + hk * 16 + d));
+                tensor_set(vh, t * 16 + d, tensor_at(v, t * 32 + hk * 16 + d));
+            }
+        }
+        let qr = rope(qh, 48);
+        let kr = rope(kh, 48);
+        let kt = transpose(kr);
+        let sc = add(scale(matmul(qr, kt), 0.25), mask);
+        let p = softmax(sc);
+        let ch = matmul(p, vh);
+        for t in 0..48 {
+            for d in 0..16 {
+                tensor_set(out, t * 64 + h * 16 + d, tensor_at(ch, t * 16 + d));
+            }
+        }
+    }
+    return out;
+}
+
+fn ref_gqa42_nc48(q: Tensor<f32, [48, 64]>, k: Tensor<f32, [48, 32]>, v: Tensor<f32, [48, 32]>) -> Tensor<f32, [48, 64]> {
+    let out: Tensor<f32, [48, 64]> = zeros();
+    for h in 0..4 {
+        let hk: i32 = h / 2;
+        let qh: Tensor<f32, [48, 16]> = zeros();
+        let kh: Tensor<f32, [48, 16]> = zeros();
+        let vh: Tensor<f32, [48, 16]> = zeros();
+        for t in 0..48 {
+            for d in 0..16 {
+                tensor_set(qh, t * 16 + d, tensor_at(q, t * 64 + h * 16 + d));
+                tensor_set(kh, t * 16 + d, tensor_at(k, t * 32 + hk * 16 + d));
+                tensor_set(vh, t * 16 + d, tensor_at(v, t * 32 + hk * 16 + d));
+            }
+        }
+        let qr = rope(qh, 48);
+        let kr = rope(kh, 48);
+        let kt = transpose(kr);
+        let sc = scale(matmul(qr, kt), 0.25);
+        let p = softmax(sc);
+        let ch = matmul(p, vh);
+        for t in 0..48 {
+            for d in 0..16 {
+                tensor_set(out, t * 64 + h * 16 + d, tensor_at(ch, t * 16 + d));
+            }
+        }
+    }
+    return out;
+}
+
+fn masked_ref_gqa82_40(q: Tensor<f32, [40, 64]>, k: Tensor<f32, [40, 16]>, v: Tensor<f32, [40, 16]>) -> Tensor<f32, [40, 64]> {
+    let mask: Tensor<f32, [40, 40]> = zeros();
+    for i in 0..40 {
+        for j in 0..40 {
+            if j > i { tensor_set(mask, i * 40 + j, -1000000000.0); }
+        }
+    }
+    let out: Tensor<f32, [40, 64]> = zeros();
+    for h in 0..8 {
+        let hk: i32 = h / 4;
+        let qh: Tensor<f32, [40, 8]> = zeros();
+        let kh: Tensor<f32, [40, 8]> = zeros();
+        let vh: Tensor<f32, [40, 8]> = zeros();
+        for t in 0..40 {
+            for d in 0..8 {
+                tensor_set(qh, t * 8 + d, tensor_at(q, t * 64 + h * 8 + d));
+                tensor_set(kh, t * 8 + d, tensor_at(k, t * 16 + hk * 8 + d));
+                tensor_set(vh, t * 8 + d, tensor_at(v, t * 16 + hk * 8 + d));
+            }
+        }
+        let qr = rope(qh, 40);
+        let kr = rope(kh, 40);
+        let kt = transpose(kr);
+        let sc = add(scale(matmul(qr, kt), 0.35355339059), mask);
+        let p = softmax(sc);
+        let ch = matmul(p, vh);
+        for t in 0..40 {
+            for d in 0..8 {
+                tensor_set(out, t * 64 + h * 8 + d, tensor_at(ch, t * 8 + d));
+            }
+        }
+    }
+    return out;
+}
+
+fn ref_mha44_nc32(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>, v: Tensor<f32, [32, 64]>) -> Tensor<f32, [32, 64]> {
+    let out: Tensor<f32, [32, 64]> = zeros();
+    for h in 0..4 {
+        let qh: Tensor<f32, [32, 16]> = zeros();
+        let kh: Tensor<f32, [32, 16]> = zeros();
+        let vh: Tensor<f32, [32, 16]> = zeros();
+        for t in 0..32 {
+            for d in 0..16 {
+                tensor_set(qh, t * 16 + d, tensor_at(q, t * 64 + h * 16 + d));
+                tensor_set(kh, t * 16 + d, tensor_at(k, t * 64 + h * 16 + d));
+                tensor_set(vh, t * 16 + d, tensor_at(v, t * 64 + h * 16 + d));
+            }
+        }
+        let qr = rope(qh, 32);
+        let kr = rope(kh, 32);
+        let kt = transpose(kr);
+        let sc = scale(matmul(qr, kt), 0.25);
+        let p = softmax(sc);
+        let ch = matmul(p, vh);
+        for t in 0..32 {
+            for d in 0..16 {
+                tensor_set(out, t * 64 + h * 16 + d, tensor_at(ch, t * 16 + d));
+            }
+        }
+    }
+    return out;
+}
+
+@grad(q, k, v)
+fn c37_g(q: Tensor<f32, [37, 64]>, k: Tensor<f32, [37, 64]>, v: Tensor<f32, [37, 64]>,
+         tgt: Tensor<f32, [37, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 37, 0.125, 1, 1);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn gqa42_g48(q: Tensor<f32, [48, 64]>, k: Tensor<f32, [48, 32]>, v: Tensor<f32, [48, 32]>,
+             tgt: Tensor<f32, [48, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 48, 0.25, 1, 4);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn gqa82_g40(q: Tensor<f32, [40, 64]>, k: Tensor<f32, [40, 16]>, v: Tensor<f32, [40, 16]>,
+             tgt: Tensor<f32, [40, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 40, 0.35355339059, 1, 8);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+@grad(q, k, v)
+fn gqa42_g256(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 32]>, v: Tensor<f32, [256, 32]>,
+              tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let c = flash_attn_rope(q, k, v, 256, 0.25, 1, 4);
+    let loss = mse_loss(c, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- C64: T=64, D=64 single-head causal vs Kerna masked reference ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1001, 0.4);
+        let k: Tensor<f32, [64, 64]> = rand(1002, 0.4);
+        let v: Tensor<f32, [64, 64]> = rand(1003, 0.4);
+        let r = masked_ref_c64(q, k, v);
+        let f = flash_attn_rope(q, k, v, 64, 0.125, 1, 1);
+        println("C64_REF_SUM=", tensor_sum(r));
+        println("C64_FLASH_SUM=", tensor_sum(f));
+        println("C64_MAXDIFF=", max_abs(sub(r, f)));
+        println("C64_FLASH_MA=", max_abs(f));
+        println("C64_FLASH_0=", tensor_at(f, 0));
+        println("C64_FLASH_LAST=", tensor_at(f, 4095));
+    }
+
+    // ---- C37: T=37, D=64 single-head causal, partial blocks ----
+    arena {
+        let q: Tensor<f32, [37, 64]> = rand(1011, 0.4);
+        let k: Tensor<f32, [37, 64]> = rand(1012, 0.4);
+        let v: Tensor<f32, [37, 64]> = rand(1013, 0.4);
+        let r = masked_ref_c37(q, k, v);
+        let f = flash_attn_rope(q, k, v, 37, 0.125, 1, 1);
+        println("C37_REF_SUM=", tensor_sum(r));
+        println("C37_FLASH_SUM=", tensor_sum(f));
+        println("C37_MAXDIFF=", max_abs(sub(r, f)));
+        println("C37_FLASH_MA=", max_abs(f));
+        println("C37_FLASH_LAST=", tensor_at(f, 2367));
+    }
+
+    // ---- GQA42C48: T=48 DQ=64 DKV=32 hq=4 hkv=2 dh=16 causal ----
+    arena {
+        let q: Tensor<f32, [48, 64]> = rand(1021, 0.4);
+        let k: Tensor<f32, [48, 32]> = rand(1022, 0.4);
+        let v: Tensor<f32, [48, 32]> = rand(1023, 0.4);
+        let r = masked_ref_gqa42_48(q, k, v);
+        let f = flash_attn_rope(q, k, v, 48, 0.25, 1, 4);
+        println("GQA42_REF_SUM=", tensor_sum(r));
+        println("GQA42_FLASH_SUM=", tensor_sum(f));
+        println("GQA42_MAXDIFF=", max_abs(sub(r, f)));
+        println("GQA42_FLASH_MA=", max_abs(f));
+        println("GQA42_FLASH_0=", tensor_at(f, 0));
+        println("GQA42_FLASH_LAST=", tensor_at(f, 3071));
+    }
+
+    // ---- GQA82C40: T=40 DQ=64 DKV=16 hq=8 hkv=2 dh=8 causal (scalar-tail GEMM) ----
+    arena {
+        let q: Tensor<f32, [40, 64]> = rand(1031, 0.4);
+        let k: Tensor<f32, [40, 16]> = rand(1032, 0.4);
+        let v: Tensor<f32, [40, 16]> = rand(1033, 0.4);
+        let r = masked_ref_gqa82_40(q, k, v);
+        let f = flash_attn_rope(q, k, v, 40, 0.35355339059, 1, 8);
+        println("GQA82_REF_SUM=", tensor_sum(r));
+        println("GQA82_FLASH_SUM=", tensor_sum(f));
+        println("GQA82_MAXDIFF=", max_abs(sub(r, f)));
+        println("GQA82_FLASH_MA=", max_abs(f));
+        println("GQA82_FLASH_LAST=", tensor_at(f, 2559));
+    }
+
+    // ---- MHA44NC32: T=32 DQ=64 DKV=64 hq=4 hkv=4 dh=16 non-causal ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(1041, 0.4);
+        let k: Tensor<f32, [32, 64]> = rand(1042, 0.4);
+        let v: Tensor<f32, [32, 64]> = rand(1043, 0.4);
+        let r = ref_mha44_nc32(q, k, v);
+        let f = flash_attn_rope(q, k, v, 32, 0.25, 0, 4);
+        println("MHA44_REF_SUM=", tensor_sum(r));
+        println("MHA44_FLASH_SUM=", tensor_sum(f));
+        println("MHA44_MAXDIFF=", max_abs(sub(r, f)));
+        println("MHA44_FLASH_MA=", max_abs(f));
+    }
+
+    // ---- GQA42NC48: T=48 DQ=64 DKV=32 hq=4 hkv=2 dh=16 non-causal ----
+    arena {
+        let q: Tensor<f32, [48, 64]> = rand(1051, 0.4);
+        let k: Tensor<f32, [48, 32]> = rand(1052, 0.4);
+        let v: Tensor<f32, [48, 32]> = rand(1053, 0.4);
+        let r = ref_gqa42_nc48(q, k, v);
+        let f = flash_attn_rope(q, k, v, 48, 0.25, 0, 4);
+        println("GQA42NC_REF_SUM=", tensor_sum(r));
+        println("GQA42NC_FLASH_SUM=", tensor_sum(f));
+        println("GQA42NC_MAXDIFF=", max_abs(sub(r, f)));
+        println("GQA42NC_FLASH_MA=", max_abs(f));
+    }
+
+    // ---- C37G: causal single-head gradient keys ----
+    arena {
+        let q: Tensor<f32, [37, 64]> = rand(1061, 0.4);
+        let k: Tensor<f32, [37, 64]> = rand(1062, 0.4);
+        let v: Tensor<f32, [37, 64]> = rand(1063, 0.4);
+        let tgt: Tensor<f32, [37, 64]> = rand(1064, 0.4);
+        let g = c37_g_grad(q, k, v, tgt);
+        println("C37G_LOSS=", g.loss);
+        println("C37G_DQ_SUM=", tensor_sum(g.d_q));
+        println("C37G_DK_SUM=", tensor_sum(g.d_k));
+        println("C37G_DV_SUM=", tensor_sum(g.d_v));
+        println("C37G_DQ_0=", tensor_at(g.d_q, 0));
+        println("C37G_DK_LAST=", tensor_at(g.d_k, 2367));
+        println("C37G_DQ_MA=", max_abs(g.d_q));
+    }
+
+    // ---- GQA42G48: causal GQA 4:2 gradient keys (PyTorch parity fixture) ----
+    arena {
+        let q: Tensor<f32, [48, 64]> = rand(1071, 0.4);
+        let k: Tensor<f32, [48, 32]> = rand(1072, 0.4);
+        let v: Tensor<f32, [48, 32]> = rand(1073, 0.4);
+        let tgt: Tensor<f32, [48, 64]> = rand(1074, 0.4);
+        let g = gqa42_g48_grad(q, k, v, tgt);
+        println("GQA42G_LOSS=", g.loss);
+        println("GQA42G_DQ_SUM=", tensor_sum(g.d_q));
+        println("GQA42G_DK_SUM=", tensor_sum(g.d_k));
+        println("GQA42G_DV_SUM=", tensor_sum(g.d_v));
+        println("GQA42G_DQ_0=", tensor_at(g.d_q, 0));
+        println("GQA42G_DK_LAST=", tensor_at(g.d_k, 1535));
+        println("GQA42G_DV_17=", tensor_at(g.d_v, 17));
+        println("GQA42G_DQ_MA=", max_abs(g.d_q));
+        println("GQA42G_DK_MA=", max_abs(g.d_k));
+        println("GQA42G_DV_MA=", max_abs(g.d_v));
+    }
+
+    // ---- GQA82G40: causal GQA 8:2 dh=8 gradient keys ----
+    arena {
+        let q: Tensor<f32, [40, 64]> = rand(1081, 0.4);
+        let k: Tensor<f32, [40, 16]> = rand(1082, 0.4);
+        let v: Tensor<f32, [40, 16]> = rand(1083, 0.4);
+        let tgt: Tensor<f32, [40, 64]> = rand(1084, 0.4);
+        let g = gqa82_g40_grad(q, k, v, tgt);
+        println("GQA82G_LOSS=", g.loss);
+        println("GQA82G_DQ_SUM=", tensor_sum(g.d_q));
+        println("GQA82G_DK_SUM=", tensor_sum(g.d_k));
+        println("GQA82G_DV_SUM=", tensor_sum(g.d_v));
+        println("GQA82G_DQ_0=", tensor_at(g.d_q, 0));
+        println("GQA82G_DK_LAST=", tensor_at(g.d_k, 639));
+        println("GQA82G_DV_MA=", max_abs(g.d_v));
+    }
+
+    // ---- GQA42G256: T=256 causal GQA 4:2 parallel path (work 4.19M) ----
+    arena {
+        let q: Tensor<f32, [256, 64]> = rand(1091, 0.25);
+        let k: Tensor<f32, [256, 32]> = rand(1092, 0.25);
+        let v: Tensor<f32, [256, 32]> = rand(1093, 0.25);
+        let tgt: Tensor<f32, [256, 64]> = rand(1094, 0.25);
+        let g = gqa42_g256_grad(q, k, v, tgt);
+        println("GQA42G256_LOSS=", g.loss);
+        println("GQA42G256_DQ_SUM=", tensor_sum(g.d_q));
+        println("GQA42G256_DK_SUM=", tensor_sum(g.d_k));
+        println("GQA42G256_DV_SUM=", tensor_sum(g.d_v));
+        println("GQA42G256_DQ_MA=", max_abs(g.d_q));
+        println("GQA42G256_DK_MA=", max_abs(g.d_k));
+        println("GQA42G256_DV_MA=", max_abs(g.d_v));
+    }
+
+    // ---- DEC42: streaming single-token KV decode == causal full flash (T=24, 4:2, dh=16) ----
+    arena {
+        let q: Tensor<f32, [24, 64]> = rand(1101, 0.4);
+        let k: Tensor<f32, [24, 32]> = rand(1102, 0.4);
+        let v: Tensor<f32, [24, 32]> = rand(1103, 0.4);
+        let full = flash_attn_rope(q, k, v, 24, 0.25, 1, 4);
+        let kc: Tensor<f32, [24, 32]> = zeros();
+        let vc: Tensor<f32, [24, 32]> = zeros();
+        let mut dmax: f32 = 0.0;
+        let mut dsum: f32 = 0.0;
+        let mut dlast: f32 = 0.0;
+        for t in 0..24 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let ot = flash_attn_decode(qt, kt, vt, kc, vc, t, 24, 0.25, 4);
+            dsum = dsum + tensor_sum(ot);
+            dlast = tensor_at(ot, 63);
+            for d in 0..64 {
+                let mut df: f32 = tensor_at(ot, d) - tensor_at(full, t * 64 + d);
+                if df < 0.0 { df = -df; }
+                if df > dmax { dmax = df; }
+            }
+        }
+        println("DEC42_MAXDIFF=", dmax);
+        println("DEC42_SUM=", dsum);
+        println("DEC42_LAST=", dlast);
+        println("DEC42_KC_SUM=", tensor_sum(kc));
+        println("DEC42_VC_SUM=", tensor_sum(vc));
+        println("DEC42_CACHE_BYTES=", 2.0 * 24.0 * 32.0 * 4.0);
+        println("DEC42_MHA_BYTES=", 2.0 * 24.0 * 64.0 * 4.0);
+        println("DEC42_SAVED_PCT=", (1.0 - (32.0 / 64.0)) * 100.0);
+    }
+
+    // ---- DEC1: single-head decode with default period/scale arguments ----
+    arena {
+        let q: Tensor<f32, [16, 16]> = rand(1111, 0.4);
+        let k: Tensor<f32, [16, 16]> = rand(1112, 0.4);
+        let v: Tensor<f32, [16, 16]> = rand(1113, 0.4);
+        let full = flash_attn_rope(q, k, v, 0, 0.0, 1);
+        let kc: Tensor<f32, [16, 16]> = zeros();
+        let vc: Tensor<f32, [16, 16]> = zeros();
+        let mut dmax: f32 = 0.0;
+        let mut dsum: f32 = 0.0;
+        let mut dlast: f32 = 0.0;
+        for t in 0..16 {
+            let qt: Tensor<f32, [1, 16]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..16 {
+                tensor_set(qt, d, tensor_at(q, t * 16 + d));
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let ot = flash_attn_decode(qt, kt, vt, kc, vc, t);
+            dsum = dsum + tensor_sum(ot);
+            dlast = tensor_at(ot, 15);
+            for d in 0..16 {
+                let mut df: f32 = tensor_at(ot, d) - tensor_at(full, t * 16 + d);
+                if df < 0.0 { df = -df; }
+                if df > dmax { dmax = df; }
+            }
+        }
+        println("DEC1_MAXDIFF=", dmax);
+        println("DEC1_SUM=", dsum);
+        println("DEC1_LAST=", dlast);
+        println("DEC1_CACHE_BYTES=", 2.0 * 16.0 * 16.0 * 4.0);
+        println("DEC1_MHA_BYTES=", 2.0 * 16.0 * 16.0 * 4.0);
+    }
+
+    // ---- DEC82: streaming decode, 8 query heads / 2 kv heads, dh=8 (75% KV saving) ----
+    arena {
+        let q: Tensor<f32, [12, 64]> = rand(1121, 0.4);
+        let k: Tensor<f32, [12, 16]> = rand(1122, 0.4);
+        let v: Tensor<f32, [12, 16]> = rand(1123, 0.4);
+        let full = flash_attn_rope(q, k, v, 12, 0.35355339059, 1, 8);
+        let kc: Tensor<f32, [12, 16]> = zeros();
+        let vc: Tensor<f32, [12, 16]> = zeros();
+        let mut dmax: f32 = 0.0;
+        let mut dsum: f32 = 0.0;
+        for t in 0..12 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..16 {
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let ot = flash_attn_decode(qt, kt, vt, kc, vc, t, 12, 0.35355339059, 8);
+            dsum = dsum + tensor_sum(ot);
+            for d in 0..64 {
+                let mut df: f32 = tensor_at(ot, d) - tensor_at(full, t * 64 + d);
+                if df < 0.0 { df = -df; }
+                if df > dmax { dmax = df; }
+            }
+        }
+        println("DEC82_MAXDIFF=", dmax);
+        println("DEC82_SUM=", dsum);
+        println("DEC82_CACHE_BYTES=", 2.0 * 12.0 * 16.0 * 4.0);
+        println("DEC82_MHA_BYTES=", 2.0 * 12.0 * 64.0 * 4.0);
+        println("DEC82_SAVED_PCT=", (1.0 - (16.0 / 64.0)) * 100.0);
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}
