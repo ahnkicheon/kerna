@@ -4002,6 +4002,329 @@ static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
     }
 }
 
+
+/* ========================================================================= */
+/* v1.3.0: mixed-precision GALA-style KV decode (base INT8 + stage INT4)     */
+/* ========================================================================= */
+/*
+ * flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos
+ *                            [, period [, scale [, hq [, pos_dims]]]])
+ *
+ * Same argument contract as flash_attn_decode_i8, but every quantized cache
+ * row stores a per-(row, kv-head) symmetric INT8 "base" plus a symmetric
+ * INT4 "stage" residual on the content channels (GALA-8 style base 8-bit +
+ * stage 4-bit, Track B KV-compression result).
+ *
+ *   kcache : [CAP, ROW_WK] f32, vcache : [CAP, ROW_WV] f32 (in/out).
+ *     ROW_WK = DKV/4 + ceil(HKV*(dh - pos_dims)/8) + HKV + (HKV if HKV*(dh-pos_dims) > 0)
+ *     ROW_WV = DKV/4 + ceil(HKV*dh/8)             + HKV + HKV
+ *     Row layout (f32 words):
+ *       [0, DKV/4)                    base INT8 codes, 4 per f32 word
+ *                                     (little-endian: byte b = component b,
+ *                                     head-major: head h, dim d -> h*DH + d)
+ *       [DKV/4, DKV/4 + SW)           stage INT4 residual nibbles, 8 per f32
+ *                                     word: nibble n -> byte n/2, low nibble
+ *                                     if n is even else high nibble; 4-bit
+ *                                     two's complement value in [-7, 7]
+ *       [DKV/4 + SW, + HKV)           base scale per (row, kv head), f32
+ *       [DKV/4 + SW + HKV, + HKV)     stage scale per (row, kv head), f32
+ *
+ *   Positional (RoPE) channels exist in the KEY only: per head, K dims
+ *   [0, NC) with NC = DH - POS_D are the "content" dims (base + stage); the
+ *   LAST POS_D dims of every head are the slowest-rotating RoPE channels and
+ *   stay at base INT8 only (no stage nibble) -> the positional key component
+ *   is never below 8 bits (Track B TALA finding: low-precision positional
+ *   keys collapse long-range lookup).  V has no positional component, so all
+ *   DH dims of V are stage-refined (NCV = DH).
+ *
+ * Quantization per (row, kv head), round half away from zero (kerna_q8_round
+ * rule for the base, the same rule clamped to +-7 for the stage):
+ *   s8 = amax(x)/127;  c = clamp(round(x/s8), -127, 127);  base = c * s8
+ *   r  = x - base on the content dims [0, NC)
+ *   s4 = amax(r)/7;    w = clamp(round(r/s4), -7, 7);      stage = w * s4
+ *   recon[d] = base[d] + (d < NC ? stage[d] : 0)       (s8=0 -> c=0, s4=0 -> w=0)
+ *
+ * K/V are reconstructed on the fly in registers (code * s8 + stage code * s4);
+ * no f32 cache copy exists.  Inference-only.
+ */
+static inline int kerna_i4_round(float v) {
+    if (v >= 7.0f) return 7;
+    if (v <= -7.0f) return -7;
+    return (int)(v >= 0.0f ? (int)(v + 0.5f) : (int)(v - 0.5f));
+}
+
+static inline int kerna_i4_get(const uint8_t *stage, int slot) {
+    uint8_t b = stage[slot >> 1];
+    int v = (slot & 1) ? (int)(b >> 4) : (int)(b & 0x0F);
+    return (v & 8) ? v - 16 : v;
+}
+
+#if KERNA_HAS_AVX512
+/* 8 bytes (16 nibbles) -> 16 sign-extended int8 lanes (lane n = nibble n). */
+static inline __m128i kerna_i4_unpack16(const uint8_t *p) {
+    __m128i x = _mm_loadl_epi64((const __m128i *)(const void *)p);
+    __m128i lo = _mm_and_si128(x, _mm_set1_epi8(0x0F));
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(0x0F));
+    __m128i nib = _mm_unpacklo_epi8(lo, hi);
+    __m128i neg = _mm_and_si128(
+        _mm_cmpeq_epi8(_mm_and_si128(nib, _mm_set1_epi8(8)), _mm_set1_epi8(8)),
+        _mm_set1_epi8((char)0xF8));
+    return _mm_or_si128(nib, neg);
+}
+#endif
+
+/* Quantize one DKV-wide row (HKV heads) of `src` into the GALA i8+4 layout.
+ * `NC` is the per-head content width (dims [0, NC) get the stage residual);
+ * NC must be even; NC == 0 stores the base INT8 field only. */
+static void kerna_gala_quant_row(const float *src, int DH, int HKV, int NC,
+                                 uint8_t *base_codes, uint8_t *stage_bytes,
+                                 float *base_scale, float *stage_scale) {
+    for (int h = 0; h < HKV; ++h) {
+        const float *x = src + (size_t)h * DH;
+        float amax = 0.0f;
+        for (int d = 0; d < DH; ++d) {
+            float a = x[d] < 0.0f ? -x[d] : x[d];
+            if (a > amax) amax = a;
+        }
+        float s8 = amax / 127.0f;
+        float inv8 = (s8 > 0.0f) ? (1.0f / s8) : 0.0f;
+        uint8_t *codes = base_codes + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d)
+            codes[d] = (uint8_t)(int8_t)kerna_q8_round(x[d] * inv8);
+        float s4 = 0.0f;
+        if (NC > 0) {
+            float amax_r = 0.0f;
+            for (int d = 0; d < NC; ++d) {
+                float r = x[d] - (float)(int8_t)codes[d] * s8;
+                float a = r < 0.0f ? -r : r;
+                if (a > amax_r) amax_r = a;
+            }
+            s4 = amax_r / 7.0f;
+            float inv4 = (s4 > 0.0f) ? (1.0f / s4) : 0.0f;
+            uint8_t *st = stage_bytes + (size_t)h * (NC / 2);
+            for (int d = 0; d < NC; d += 2) {
+                int w0 = 0, w1 = 0;
+                if (s4 > 0.0f) {
+                    w0 = kerna_i4_round((x[d] - (float)(int8_t)codes[d] * s8) * inv4);
+                    w1 = kerna_i4_round((x[d + 1] - (float)(int8_t)codes[d + 1] * s8) * inv4);
+                }
+                st[d >> 1] = (uint8_t)((w0 & 0x0F) | ((w1 & 0x0F) << 4));
+            }
+        }
+        base_scale[h] = s8;
+        if (stage_scale) stage_scale[h] = s4;
+    }
+}
+
+static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
+                                             const KernaTensor *q, const KernaTensor *k,
+                                             const KernaTensor *v,
+                                             KernaTensor *kcache, KernaTensor *vcache,
+                                             int32_t pos, int32_t period, float scale,
+                                             int32_t hq, int32_t pos_dims) {
+    (void)ctx;
+    int DQ = q->cols;
+    int HQ = hq > 0 ? (int)hq : 1;
+    if (HQ < 1 || DQ % HQ != 0 || (DQ & 1) != 0)
+        kerna_fatal("flash_attn_decode_gala_i84: invalid query shape / head count");
+    int DH = DQ / HQ;
+    int DKV = k->cols;
+    int CAP = kcache->rows;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || v->cols != DKV ||
+        vcache->rows != CAP || (DH & 1) != 0 || DKV % DH != 0)
+        kerna_fatal("flash_attn_decode_gala_i84: invalid shapes");
+    int HKV = DKV / DH;
+    if (HKV < 1 || HQ % HKV != 0)
+        kerna_fatal("flash_attn_decode_gala_i84: query head count must be a multiple of kv head count");
+    int PD = (int)pos_dims;
+    if (PD < 0 || PD > DH || (PD & 1) != 0)
+        kerna_fatal("flash_attn_decode_gala_i84: pos_dims must be an even integer in [0, dh]");
+    int NC = DH - PD;                 /* key content dims per head (stage-quantized) */
+    int NCV = DH;                     /* value: all dims (no RoPE positional part) */
+    int ncontK = HKV * NC, ncontV = HKV * NCV;
+    int SWK = (ncontK + 7) / 8, SWV = (ncontV + 7) / 8;
+    int SSK = ncontK > 0 ? HKV : 0, SSV = HKV;
+    int rowWordsK = DKV / 4 + SWK + HKV + SSK;
+    int rowWordsV = DKV / 4 + SWV + HKV + SSV;
+    if ((DKV & 3) != 0 || kcache->cols != rowWordsK || vcache->cols != rowWordsV)
+        kerna_fatal("flash_attn_decode_gala_i84: cache width must be ROW_WK=Dkv/4+ceil(HKV*(dh-pos_dims)/8)+HKV(+HKV) and ROW_WV=Dkv/4+ceil(HKV*dh/8)+2*HKV");
+    int G = HQ / HKV;
+    if (pos < 0 || pos >= CAP) kerna_fatal("flash_attn_decode_gala_i84: pos out of cache range");
+    if (period <= 0) period = CAP;
+    if (!(scale > 0.0f)) scale = 1.0f / sqrtf((float)DH);
+    int L = (int)pos + 1;
+    size_t off = KERNA_FA_ALIGN16((size_t)L);
+    float *scr = kerna_v9_reserve(off + (size_t)HQ * DH + (size_t)HKV * DH,
+                                  "could not allocate flash decode scratch");
+    float *scores = scr;
+    float *qrot = scr + off;
+    float *krot = qrot + HQ * DH;
+    KernaRopeCache *tab = kerna_rope_get_table(period, DH);
+    int ppos = (int)pos % period;
+    const float *cf = tab->fc + (size_t)ppos * DH;
+    const float *sf = tab->fs + (size_t)ppos * DH;
+    for (int h = 0; h < HQ; ++h) {
+        const float *xr = q->d + (size_t)h * DH;
+        float *yr = qrot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    for (int h = 0; h < HKV; ++h) {
+        const float *xr = k->d + (size_t)h * DH;
+        float *yr = krot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    int sbaseK = DKV / 4 + SWK, sstageK = sbaseK + HKV;
+    int sbaseV = DKV / 4 + SWV, sstageV = sbaseV + HKV;
+    /* append mixed-precision K (post-RoPE, last pos_dims dims base-only) and V (all dims) */
+    {
+        float *krow = kcache->d + (size_t)pos * rowWordsK;
+        float *vrow = vcache->d + (size_t)pos * rowWordsV;
+        kerna_gala_quant_row(krot, DH, HKV, NC,
+                             (uint8_t *)krow, (uint8_t *)krow + DKV,
+                             krow + sbaseK, SSK ? krow + sstageK : NULL);
+        kerna_gala_quant_row(v->d, DH, HKV, NCV,
+                             (uint8_t *)vrow, (uint8_t *)vrow + DKV,
+                             vrow + sbaseV, vrow + sstageV);
+    }
+    int use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    for (int h = 0; h < HQ; ++h) {
+        int hk = h / G;
+        const float *qh = qrot + (size_t)h * DH;
+        int slotK = hk * NC;
+        int slotV = hk * NCV;
+        float m = -1.0e30f;
+#if KERNA_HAS_AVX512
+        if (use_avx && DH == 16) {
+            /* dh=16 fast path: one 16-wide base + one masked 16-wide stage */
+            __m512 qv = _mm512_loadu_ps(qh);
+            __mmask16 cm = (NC >= 16) ? (__mmask16)0xFFFFu
+                                      : (__mmask16)(NC ? ((1u << NC) - 1u) : 0u);
+            for (int j = 0; j < L; ++j) {
+                const float *row = kcache->d + (size_t)j * rowWordsK;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                __m128i b = _mm_loadu_si128((const __m128i *)(const void *)codes);
+                __m512 kvv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                                           _mm512_set1_ps(row[sbaseK + hk]));
+                if (NC > 0) {
+                    __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotK >> 1));
+                    __m512 sv = _mm512_maskz_mov_ps(cm, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn)));
+                    kvv = _mm512_fmadd_ps(sv, _mm512_set1_ps(row[sstageK + hk]), kvv);
+                }
+                float s = _mm512_reduce_add_ps(_mm512_mul_ps(kvv, qv)) * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        } else if (use_avx && DH == 8) {
+            /* dh=8 fast path: 256-bit base + masked stage */
+            __m256 qv = _mm256_loadu_ps(qh);
+            __mmask8 cm = (NC >= 8) ? (__mmask8)0xFFu : (__mmask8)(NC ? ((1u << NC) - 1u) : 0u);
+            for (int j = 0; j < L; ++j) {
+                const float *row = kcache->d + (size_t)j * rowWordsK;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)codes);
+                __m256 kvv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)),
+                                           _mm256_set1_ps(row[sbaseK + hk]));
+                if (NC > 0) {
+                    __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotK >> 1));
+                    __m256 sv = _mm256_maskz_mov_ps(cm, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sn)));
+                    kvv = _mm256_fmadd_ps(sv, _mm256_set1_ps(row[sstageK + hk]), kvv);
+                }
+                __m256 p = _mm256_mul_ps(kvv, qv);
+                __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+                s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+                float s = _mm_cvtss_f32(s4) * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        } else
+#endif
+        {
+            for (int j = 0; j < L; ++j) {
+                const float *row = kcache->d + (size_t)j * rowWordsK;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                float s8 = row[sbaseK + hk];
+                float dot = 0.0f;
+                for (int d = 0; d < DH; ++d) dot += qh[d] * (float)(int8_t)codes[d];
+                float ak = dot * s8;
+                if (NC > 0) {
+                    const uint8_t *st = (const uint8_t *)row + DKV + (size_t)(slotK >> 1);
+                    float dot4 = 0.0f;
+                    for (int d = 0; d < NC; ++d) dot4 += qh[d] * (float)kerna_i4_get(st, d);
+                    ak += dot4 * row[sstageK + hk];
+                }
+                float s = ak * scale;
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        }
+        double sum = 0.0;
+        float *orow = out->d + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d) orow[d] = 0.0f;
+#if KERNA_HAS_AVX512
+        if (use_avx && DH == 16) {
+            __m512 acc = _mm512_setzero_ps();
+            for (int j = 0; j < L; ++j) {
+                float x = scores[j] - m;
+                float e = (x < -88.0f) ? 0.0f : expf(x);
+                sum += (double)e;
+                const float *row = vcache->d + (size_t)j * rowWordsV;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                __m128i b = _mm_loadu_si128((const __m128i *)(const void *)codes);
+                __m512 vf = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                                          _mm512_set1_ps(row[sbaseV + hk]));
+                __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotV >> 1));
+                __m512 sv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn));
+                vf = _mm512_fmadd_ps(sv, _mm512_set1_ps(row[sstageV + hk]), vf);
+                acc = _mm512_fmadd_ps(_mm512_set1_ps(e), vf, acc);
+            }
+            _mm512_storeu_ps(orow, acc);
+        } else if (use_avx && DH == 8) {
+            __m256 acc = _mm256_setzero_ps();
+            for (int j = 0; j < L; ++j) {
+                float x = scores[j] - m;
+                float e = (x < -88.0f) ? 0.0f : expf(x);
+                sum += (double)e;
+                const float *row = vcache->d + (size_t)j * rowWordsV;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)codes);
+                __m256 vf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)),
+                                          _mm256_set1_ps(row[sbaseV + hk]));
+                __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotV >> 1));
+                __m256 sv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sn));
+                vf = _mm256_fmadd_ps(sv, _mm256_set1_ps(row[sstageV + hk]), vf);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(e), vf, acc);
+            }
+            _mm256_storeu_ps(orow, acc);
+        } else
+#endif
+        {
+            for (int j = 0; j < L; ++j) {
+                float x = scores[j] - m;
+                float e = (x < -88.0f) ? 0.0f : expf(x);
+                sum += (double)e;
+                const float *row = vcache->d + (size_t)j * rowWordsV;
+                const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
+                float w8 = e * row[sbaseV + hk];
+                for (int d = 0; d < DH; ++d) orow[d] += w8 * (float)(int8_t)codes[d];
+                const uint8_t *st = (const uint8_t *)row + DKV + (size_t)(slotV >> 1);
+                float w4 = e * row[sstageV + hk];
+                for (int d = 0; d < NCV; ++d) orow[d] += w4 * (float)kerna_i4_get(st, d);
+            }
+        }
+        float inv = (float)(1.0 / sum);
+        for (int d = 0; d < DH; ++d) orow[d] *= inv;
+    }
+}
+
 /* ========================================================================= */
 /* v1.2.0: fused top-k partial select / argmax (logits candidate stage)      */
 /* ========================================================================= */

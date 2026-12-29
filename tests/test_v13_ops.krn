@@ -1,0 +1,321 @@
+// v1.3.0 runtime test: mixed-precision GALA-style KV decode
+// (flash_attn_decode_gala_i84: per-head symmetric INT8 base + per-head
+//  symmetric INT4 residual "stage" on the content dims; the positional
+//  (RoPE) dims stay at base INT8 only; pos_dims is an integer literal).
+//
+// flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos
+//                            [, period [, scale [, hq [, pos_dims]]]])
+//   kcache: [CAP, ROW_WK] f32, ROW_WK = DKV/4 + ceil(HKV*(dh-pos_dims)/8) + HKV (+ HKV stage scales)
+//   vcache: [CAP, ROW_WV] f32, ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV   (V has no RoPE positional part)
+//   default pos_dims = (dh/4) rounded down to even (dh=16 -> 4, dh=8 -> 2)
+//
+// Fixtures (deterministic xorshift rand streams):
+//   GL42   T=64 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4 uniform (K 15 + V 16 words)
+//          f32 flash vs INT8 decode vs mixed 8b/4b decode (same inputs as I8D42)
+//   GL42P  same as GL42 with pos_dims=16 (all key dims positional -> K has no stage, i8 width)
+//   GL82   T=32 DQ=64 DKV=16 hq=8 hkv=2 dh=8  pos_dims=2 uniform (K 10 + V 10 words)
+//   GL1    T=16 DQ=16 DKV=16 hq=1            default pos_dims=4, default args
+//   OUT42  T=64 same shape as GL42 with one dominant channel per head (10x):
+//          K dim (h*16+0) *= 10, V dim (h*16+3) *= 10  -> outlier-heavy KV
+//
+// Runner builds once and runs KERNA_SIMD=scalar, default AVX-512, KERNA_THREADS=1
+// and a -DKERNA_NO_PTHREAD build, comparing every printed numeric value
+// (normalized 1e-5). tests/test_v13_parity.py checks the same keys against a
+// PyTorch reference of the quantization rule (base INT8 + stage INT4 residual)
+// and builds the f32 vs i8 vs mixed A/B accuracy table (uniform + outlier 10x).
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- GL42: mixed 8b/4b KV decode T=64 DQ=64 DKV=32 hq=4 hkv=2 dh=16 pos_dims=4 ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1201, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1202, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1203, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kc8: Tensor<f32, [64, 10]> = zeros();
+        let vc8: Tensor<f32, [64, 10]> = zeros();
+        let kcg: Tensor<f32, [64, 15]> = zeros();
+        let vcg: Tensor<f32, [64, 16]> = zeros();
+        let mut gmaxd: f32 = 0.0;
+        let mut gsumabs: f32 = 0.0;
+        let mut gsumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut imaxd: f32 = 0.0;
+        let mut isumabs: f32 = 0.0;
+        let mut isumsq: f32 = 0.0;
+        let mut gsum: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        let mut glast: f32 = 0.0;
+        let mut ilast: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t, 64, 0.25, 4);
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.25, 4, 4);
+            isum = isum + tensor_sum(oi);
+            gsum = gsum + tensor_sum(og);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dg: f32 = tensor_at(og, d) - rv;
+                if dg < 0.0 { dg = -dg; }
+                if dg > gmaxd { gmaxd = dg; }
+                gsumabs = gsumabs + dg;
+                gsumsq = gsumsq + dg * dg;
+                let mut di: f32 = tensor_at(oi, d) - rv;
+                if di < 0.0 { di = -di; }
+                if di > imaxd { imaxd = di; }
+                isumabs = isumabs + di;
+                isumsq = isumsq + di * di;
+                refsq = refsq + rv * rv;
+            }
+            glast = tensor_at(og, 63);
+            ilast = tensor_at(oi, 63);
+        }
+        println("GL42_MAXDIFF=", gmaxd);
+        println("GL42_MAE=", gsumabs / 4096.0);
+        println("GL42_RMSE_SQ=", gsumsq / 4096.0);
+        println("GL42_REL_L2_SQ=", gsumsq / refsq);
+        println("GL42_SUM=", gsum);
+        println("GL42_LAST=", glast);
+        println("I8_42_MAXDIFF=", imaxd);
+        println("I8_42_MAE=", isumabs / 4096.0);
+        println("I8_42_RMSE_SQ=", isumsq / 4096.0);
+        println("I8_42_REL_L2_SQ=", isumsq / refsq);
+        println("I8_42_SUM=", isum);
+        println("I8_42_LAST=", ilast);
+        println("GL42_CACHE_BYTES=", 64.0 * (15.0 + 16.0) * 4.0);
+        println("GL42_F32_CACHE_BYTES=", 2.0 * 64.0 * 32.0 * 4.0);
+        println("GL42_MHA_BYTES=", 2.0 * 64.0 * 64.0 * 4.0);
+        println("GL42_I8_CACHE_BYTES=", 2.0 * 64.0 * 10.0 * 4.0);
+        println("GL42_SAVED_PCT=", (1.0 - (7936.0 / 32768.0)) * 100.0);
+        println("GL42_RATIO_VS_F32=", 16384.0 / 7936.0);
+        println("GL42_VS_I8=", 7936.0 / 5120.0);
+        println("GL42_BYTES_PER_TOK=", 7936.0 / 64.0);
+    }
+
+    // ---- GL42P: same as GL42 but pos_dims=16 (all key dims positional: K row = i8 width 10) ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1201, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1202, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1203, 0.4);
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kcg: Tensor<f32, [64, 10]> = zeros();
+        let vcg: Tensor<f32, [64, 16]> = zeros();
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut gsum: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.25, 4, 16);
+            gsum = gsum + tensor_sum(og);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dg: f32 = tensor_at(og, d) - rv;
+                if dg < 0.0 { dg = -dg; }
+                if dg > maxd { maxd = dg; }
+                sumabs = sumabs + dg;
+                sumsq = sumsq + dg * dg;
+                refsq = refsq + rv * rv;
+            }
+        }
+        println("GL42P_MAXDIFF=", maxd);
+        println("GL42P_MAE=", sumabs / 4096.0);
+        println("GL42P_REL_L2_SQ=", sumsq / refsq);
+        println("GL42P_SUM=", gsum);
+        println("GL42P_CACHE_BYTES=", 64.0 * (10.0 + 16.0) * 4.0);
+    }
+
+    // ---- OUT42: same shape as GL42, outlier-heavy KV (10x dominant channel per head) ----
+    arena {
+        let q: Tensor<f32, [64, 64]> = rand(1301, 0.4);
+        let k: Tensor<f32, [64, 32]> = rand(1302, 0.4);
+        let v: Tensor<f32, [64, 32]> = rand(1303, 0.4);
+        for t in 0..64 {
+            for h in 0..2 {
+                tensor_set(k, t * 32 + h * 16, tensor_at(k, t * 32 + h * 16) * 10.0);
+                tensor_set(v, t * 32 + h * 16 + 3, tensor_at(v, t * 32 + h * 16 + 3) * 10.0);
+            }
+        }
+        let full = flash_attn_rope(q, k, v, 64, 0.25, 1, 4);
+        let kc8: Tensor<f32, [64, 10]> = zeros();
+        let vc8: Tensor<f32, [64, 10]> = zeros();
+        let kcg: Tensor<f32, [64, 15]> = zeros();
+        let vcg: Tensor<f32, [64, 16]> = zeros();
+        let mut gmaxd: f32 = 0.0;
+        let mut gsumabs: f32 = 0.0;
+        let mut gsumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut imaxd: f32 = 0.0;
+        let mut isumabs: f32 = 0.0;
+        let mut isumsq: f32 = 0.0;
+        let mut gsum: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        for t in 0..64 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(k, t * 32 + d));
+                tensor_set(vt, d, tensor_at(v, t * 32 + d));
+            }
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t, 64, 0.25, 4);
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 64, 0.25, 4, 4);
+            isum = isum + tensor_sum(oi);
+            gsum = gsum + tensor_sum(og);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dg: f32 = tensor_at(og, d) - rv;
+                if dg < 0.0 { dg = -dg; }
+                if dg > gmaxd { gmaxd = dg; }
+                gsumabs = gsumabs + dg;
+                gsumsq = gsumsq + dg * dg;
+                let mut di: f32 = tensor_at(oi, d) - rv;
+                if di < 0.0 { di = -di; }
+                if di > imaxd { imaxd = di; }
+                isumabs = isumabs + di;
+                isumsq = isumsq + di * di;
+                refsq = refsq + rv * rv;
+            }
+        }
+        println("OUT42_MAXDIFF=", gmaxd);
+        println("OUT42_MAE=", gsumabs / 4096.0);
+        println("OUT42_RMSE_SQ=", gsumsq / 4096.0);
+        println("OUT42_REL_L2_SQ=", gsumsq / refsq);
+        println("OUT42_SUM=", gsum);
+        println("OUT42_I8_MAXDIFF=", imaxd);
+        println("OUT42_I8_MAE=", isumabs / 4096.0);
+        println("OUT42_I8_RMSE_SQ=", isumsq / 4096.0);
+        println("OUT42_I8_REL_L2_SQ=", isumsq / refsq);
+        println("OUT42_I8_SUM=", isum);
+    }
+
+    // ---- GL82: mixed 8b/4b KV decode T=32 DQ=64 DKV=16 hq=8 hkv=2 dh=8 pos_dims=2 ----
+    arena {
+        let q: Tensor<f32, [32, 64]> = rand(1211, 0.4);
+        let k: Tensor<f32, [32, 16]> = rand(1212, 0.4);
+        let v: Tensor<f32, [32, 16]> = rand(1213, 0.4);
+        let full = flash_attn_rope(q, k, v, 32, 0.35355339059, 1, 8);
+        let kc8: Tensor<f32, [32, 6]> = zeros();
+        let vc8: Tensor<f32, [32, 6]> = zeros();
+        let kcg: Tensor<f32, [32, 10]> = zeros();
+        let vcg: Tensor<f32, [32, 10]> = zeros();
+        let mut gmaxd: f32 = 0.0;
+        let mut gsumabs: f32 = 0.0;
+        let mut gsumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut imaxd: f32 = 0.0;
+        let mut isumabs: f32 = 0.0;
+        let mut isumsq: f32 = 0.0;
+        let mut gsum: f32 = 0.0;
+        let mut isum: f32 = 0.0;
+        let mut glast: f32 = 0.0;
+        for t in 0..32 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(q, t * 64 + d)); }
+            for d in 0..16 {
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let oi = flash_attn_decode_i8(qt, kt, vt, kc8, vc8, t, 32, 0.35355339059, 8);
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t, 32, 0.35355339059, 8, 2);
+            isum = isum + tensor_sum(oi);
+            gsum = gsum + tensor_sum(og);
+            for d in 0..64 {
+                let rv = tensor_at(full, t * 64 + d);
+                let mut dg: f32 = tensor_at(og, d) - rv;
+                if dg < 0.0 { dg = -dg; }
+                if dg > gmaxd { gmaxd = dg; }
+                gsumabs = gsumabs + dg;
+                gsumsq = gsumsq + dg * dg;
+                let mut di: f32 = tensor_at(oi, d) - rv;
+                if di < 0.0 { di = -di; }
+                if di > imaxd { imaxd = di; }
+                isumabs = isumabs + di;
+                isumsq = isumsq + di * di;
+                refsq = refsq + rv * rv;
+            }
+            glast = tensor_at(og, 63);
+        }
+        println("GL82_MAXDIFF=", gmaxd);
+        println("GL82_MAE=", gsumabs / 2048.0);
+        println("GL82_RMSE_SQ=", gsumsq / 2048.0);
+        println("GL82_REL_L2_SQ=", gsumsq / refsq);
+        println("GL82_SUM=", gsum);
+        println("GL82_LAST=", glast);
+        println("I8_82_MAXDIFF=", imaxd);
+        println("I8_82_MAE=", isumabs / 2048.0);
+        println("I8_82_RMSE_SQ=", isumsq / 2048.0);
+        println("I8_82_REL_L2_SQ=", isumsq / refsq);
+        println("I8_82_SUM=", isum);
+        println("GL82_CACHE_BYTES=", 2.0 * 32.0 * 10.0 * 4.0);
+        println("GL82_F32_CACHE_BYTES=", 2.0 * 32.0 * 16.0 * 4.0);
+        println("GL82_MHA_BYTES=", 2.0 * 32.0 * 64.0 * 4.0);
+        println("GL82_I8_CACHE_BYTES=", 2.0 * 32.0 * 6.0 * 4.0);
+        println("GL82_SAVED_PCT=", (1.0 - (2560.0 / 16384.0)) * 100.0);
+        println("GL82_RATIO_VS_F32=", 4096.0 / 2560.0);
+        println("GL82_VS_I8=", 2560.0 / 1536.0);
+        println("GL82_BYTES_PER_TOK=", 2560.0 / 32.0);
+    }
+
+    // ---- GL1: mixed 8b/4b KV decode T=16 single head D=16, default args (pos_dims=4) ----
+    arena {
+        let q: Tensor<f32, [16, 16]> = rand(1221, 0.4);
+        let k: Tensor<f32, [16, 16]> = rand(1222, 0.4);
+        let v: Tensor<f32, [16, 16]> = rand(1223, 0.4);
+        let full = flash_attn_rope(q, k, v, 0, 0.0, 1);
+        let kcg: Tensor<f32, [16, 8]> = zeros();
+        let vcg: Tensor<f32, [16, 8]> = zeros();
+        let mut maxd: f32 = 0.0;
+        let mut gsum: f32 = 0.0;
+        let mut glast: f32 = 0.0;
+        for t in 0..16 {
+            let qt: Tensor<f32, [1, 16]> = zeros();
+            let kt: Tensor<f32, [1, 16]> = zeros();
+            let vt: Tensor<f32, [1, 16]> = zeros();
+            for d in 0..16 {
+                tensor_set(qt, d, tensor_at(q, t * 16 + d));
+                tensor_set(kt, d, tensor_at(k, t * 16 + d));
+                tensor_set(vt, d, tensor_at(v, t * 16 + d));
+            }
+            let og = flash_attn_decode_gala_i84(qt, kt, vt, kcg, vcg, t);
+            gsum = gsum + tensor_sum(og);
+            glast = tensor_at(og, 15);
+            for d in 0..16 {
+                let mut dq: f32 = tensor_at(og, d) - tensor_at(full, t * 16 + d);
+                if dq < 0.0 { dq = -dq; }
+                if dq > maxd { maxd = dq; }
+            }
+        }
+        println("GL1_MAXDIFF=", maxd);
+        println("GL1_SUM=", gsum);
+        println("GL1_LAST=", glast);
+        println("GL1_CACHE_BYTES=", 2.0 * 16.0 * 8.0 * 4.0);
+        println("GL1_F32_CACHE_BYTES=", 2.0 * 16.0 * 16.0 * 4.0);
+        println("GL1_I8_CACHE_BYTES=", 2.0 * 16.0 * 5.0 * 4.0);
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

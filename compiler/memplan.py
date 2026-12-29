@@ -32,6 +32,7 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_scan", "gram_cos_loss",
     "flash_attn_rope", "flash_attn_decode",
     "flash_attn_decode_i8", "top_k_idx",
+    "flash_attn_decode_gala_i84",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -514,6 +515,103 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_flash_decode_gala(self):
+        """v1.3.0: analytic mixed-precision (base INT8 + stage INT4) streaming
+        KV-cache footprint of flash_attn_decode_gala_i84.
+        Row words ROW_W = DKV/4 base + ceil(HKV*(dh-pos_dims)/8) stage nibble
+        words + HKV base scales + HKV stage scales (when content dims > 0);
+        both caches = 2 * CAP * ROW_W * 4 bytes. Compared with the f32 GQA
+        cache (2*CAP*DKV*4), the MHA-equivalent f32 cache (2*CAP*DQ*4) and
+        the v1.2.0 INT8 cache (2*CAP*(DKV/4 + HKV)*4)."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if (n.kind == "Call" and getattr(n, "builtin", None) == "flash_attn_decode_gala_i84"
+                        and len(n.args) >= 6):
+                    qty = getattr(n.args[0], "type", None)
+                    kc = getattr(n.args[3], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(kc, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(kc.shape) == 2 and qty.shape[1] > 0):
+                        DQ = qty.shape[1]
+                        CAP, row_words = kc.shape
+                        vc = getattr(n.args[4], "type", None)
+                        row_words_v = getattr(vc, "shape", [0, 0])[1] if getattr(vc, "kind", None) == "tensor" else 0
+                        hq = 1
+                        if len(n.args) >= 9 and getattr(n.args[8], "kind", None) == "IntLit":
+                            hq = int(n.args[8].value)
+                        if hq < 1 or DQ % hq != 0:
+                            hq = 1
+                        dh = DQ // hq
+                        if dh <= 0 or (dh & 1) != 0:
+                            return
+                        if len(n.args) >= 10 and getattr(n.args[9], "kind", None) == "IntLit":
+                            pos_dims = int(n.args[9].value)
+                        else:
+                            pos_dims = (dh // 4) & ~1
+                        if pos_dims < 0 or pos_dims > dh or (pos_dims & 1) != 0:
+                            return
+                        nc = dh - pos_dims
+                        DKV = 0
+                        HKV = 0
+                        for cand in range(4, row_words * 4 + 1, 4):
+                            if cand % dh != 0:
+                                continue
+                            hkv_c = cand // dh
+                            if hkv_c < 1 or hq % hkv_c != 0:
+                                continue
+                            ncont = hkv_c * nc
+                            sw = (ncont + 7) // 8
+                            rw = cand // 4 + sw + hkv_c + (hkv_c if ncont > 0 else 0)
+                            ncont_v = hkv_c * dh
+                            sw_v = (ncont_v + 7) // 8
+                            rw_v = cand // 4 + sw_v + 2 * hkv_c
+                            if rw == row_words and (row_words_v <= 0 or rw_v == row_words_v):
+                                DKV = cand
+                                HKV = hkv_c
+                                break
+                        if DKV == 0:
+                            return
+                        sites += 1
+                        key = (CAP, DQ, DKV, hq, pos_dims)
+                        if key not in unique:
+                            ncont = HKV * nc
+                            sw = (ncont + 7) // 8
+                            stage_words_k = sw + (HKV if ncont > 0 else 0)
+                            ncont_v = HKV * dh
+                            sw_v = (ncont_v + 7) // 8
+                            row_words_k = row_words
+                            row_words_vv = row_words_v if row_words_v else (DKV // 4 + sw_v + 2 * HKV)
+                            cache = CAP * (row_words_k + row_words_vv) * 4
+                            f32_gqa = 2 * CAP * DKV * 4
+                            mha = 2 * CAP * DQ * 4
+                            i8_cache = 2 * CAP * (DKV // 4 + HKV) * 4
+                            unique[key] = {
+                                "CAP": CAP, "DQ": DQ, "DKV": DKV, "Hq": hq, "Hkv": HKV, "dh": dh,
+                                "pos_dims": pos_dims, "content_dims": ncont, "content_dims_v": ncont_v,
+                                "row_words_k": row_words_k, "row_words_v": row_words_vv,
+                                "stage_words_k": stage_words_k, "stage_words_v": sw_v + HKV,
+                                "cache_bytes": cache, "f32_gqa_bytes": f32_gqa, "mha_kv_bytes": mha,
+                                "i8_cache_bytes": i8_cache,
+                                "vs_f32_gqa_x": (f32_gqa / cache) if cache else 0.0,
+                                "vs_i8_x": (cache / i8_cache) if i8_cache else 0.0,
+                                "i8_delta_bytes": cache - i8_cache,
+                                "savings_pct": (1.0 - cache / mha) * 100.0 if mha else 0.0,
+                                "bytes_per_tok": (cache / CAP) if CAP else 0.0,
+                                "f32_bytes_per_tok": (f32_gqa / CAP) if CAP else 0.0,
+                                "i8_bytes_per_tok": (i8_cache / CAP) if CAP else 0.0,
+                            }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def verifier_peak(self):
         """Peak arena bytes needed by the generated --verify-grad main():
         every @grad function's parameter slabs + max(grad call, forward call)."""
@@ -538,6 +636,7 @@ class MemPlan:
         gdn_sites, gdn_shapes = self._scan_gdn_layers()
         decode_sites, decode_shapes = self._scan_flash_decode()
         decode_i8_sites, decode_i8_shapes = self._scan_flash_decode_i8()
+        decode_gala_sites, decode_gala_shapes = self._scan_flash_decode_gala()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -571,6 +670,8 @@ class MemPlan:
             "flash_decode_shapes": decode_shapes,
             "flash_decode_i8_sites": decode_i8_sites,
             "flash_decode_i8_shapes": decode_i8_shapes,
+            "flash_decode_gala_sites": decode_gala_sites,
+            "flash_decode_gala_shapes": decode_gala_shapes,
             "peak_arena": peak_arena,
             "auto_arena": auto_arena_bytes(peak_arena),
             "verifier_peak": vpeak,
@@ -604,7 +705,8 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         f"  INT8 packed weights (malloc)    : {plan['q8_heap']:,} B "
         f"(int8 + per-channel f32 scales, {plan['q8_tensors']} quantized tensor(s))"
     )
-    if plan.get("gdn_shapes") or plan.get("flash_decode_shapes") or plan.get("flash_decode_i8_shapes"):
+    if (plan.get("gdn_shapes") or plan.get("flash_decode_shapes") or plan.get("flash_decode_i8_shapes")
+            or plan.get("flash_decode_gala_shapes")):
         lines.append("  KV cache / linear-attn state (analytic, per sequence, f32):")
         for s in plan.get("gdn_shapes", []):
             lines.append(
@@ -641,6 +743,19 @@ def format_mem_plan(plan, filename, grad_info_all=None):
             lines.append(
                 f"    - decode_i8 sites: {plan['flash_decode_i8_sites']} call site(s), "
                 f"{len(plan.get('flash_decode_i8_shapes', []))} unique cache shape(s)"
+            )
+        for s in plan.get("flash_decode_gala_shapes", []):
+            lines.append(
+                f"    - flash_attn_decode_gala_i84 [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, Hkv={s['Hkv']}, dh={s['dh']}, pos_dims={s['pos_dims']}]: "
+                f"mixed 8b/4b KV cache {s['cache_bytes']:,} B (K row {s['row_words_k']} + V row {s['row_words_v']} words) vs f32 GQA {s['f32_gqa_bytes']:,} B "
+                f"({s['vs_f32_gqa_x']:.2f}x smaller) vs MHA-equivalent {s['mha_kv_bytes']:,} B -> -{s['savings_pct']:.1f}%; "
+                f"vs INT8 (v1.2) {s['i8_cache_bytes']:,} B -> {s['vs_i8_x']:.2f}x larger (4-bit residual stage on {s['content_dims']} key / {s['content_dims_v']} value content dims); "
+                f"{s['bytes_per_tok']:.0f} B/tok vs f32 {s['f32_bytes_per_tok']:.0f} B/tok, INT8 {s['i8_bytes_per_tok']:.0f} B/tok"
+            )
+        if plan.get("flash_decode_gala_sites"):
+            lines.append(
+                f"    - decode_gala sites: {plan['flash_decode_gala_sites']} call site(s), "
+                f"{len(plan.get('flash_decode_gala_shapes', []))} unique cache shape(s)"
             )
     else:
         lines.append("  KV cache                        : 0 B (no kv_cache primitive in this program)")

@@ -69,6 +69,8 @@ BUILTIN_NAMES = {
     "flash_attn_decode",
     # v1.2 primitives (INT8 quantized KV decode, fused top-k / argmax)
     "flash_attn_decode_i8", "top_k_idx", "argmax",
+    # v1.3 primitives (mixed-precision GALA-style INT8 base + INT4 stage KV decode)
+    "flash_attn_decode_gala_i84",
 }
 
 
@@ -1314,6 +1316,125 @@ class Sema:
                 self.error(
                     f"shape mismatch in flash_attn_decode_i8: kcache/vcache width must be DKV/4 + HKV = "
                     f"{row_words} (packed int8 payload + per-head f32 scale), got {kc.shape[1]}", expr)
+            expr.type = q
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type, expr.c_type = q, k, v
+            return q
+        if name == "flash_attn_decode_gala_i84":
+            if len(args) not in (6, 7, 8, 9, 10):
+                self.error(
+                    "'flash_attn_decode_gala_i84' expects 6 to 10 arguments "
+                    "(q, k, v, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode_gala_i84")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode_gala_i84")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode_gala_i84")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode_gala_i84")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode_gala_i84")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode_gala_i84 requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode_gala_i84 expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_gala_i84: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if kc.shape[0] != vc.shape[0]:
+                self.error(
+                    "shape mismatch in flash_attn_decode_gala_i84: kcache and vcache must have the same row count "
+                    f"CAP, got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            pos_t = self.infer_expr(args[5], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[5], I32):
+                    self.error(f"flash_attn_decode_gala_i84 pos must be i32, got {pos_t}", args[5])
+            if len(args) >= 7:
+                pt = self.infer_expr(args[6], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[6], I32):
+                        self.error(f"flash_attn_decode_gala_i84 period must be i32, got {pt}", args[6])
+            if len(args) >= 8:
+                st = self.infer_expr(args[7], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[7], F32):
+                        self.error(f"flash_attn_decode_gala_i84 scale must be f32, got {st}", args[7])
+            hq = 1
+            if len(args) >= 9:
+                if args[8].kind != "IntLit" or args[8].value < 1:
+                    self.error(
+                        "flash_attn_decode_gala_i84 hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[8])
+                self.infer_expr(args[8], expected=I32)
+                hq = args[8].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+                hkv = 1
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_i84: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(
+                    f"flash_attn_decode_gala_i84 requires an even head dimension (for RoPE), got head dim={dh} in {q}",
+                    expr)
+            if DKV % 4 != 0:
+                self.error(
+                    f"flash_attn_decode_gala_i84 requires k/v width {DKV} divisible by 4 "
+                    "(int8 base payload is packed 4 codes per f32 word)", expr)
+            if len(args) == 10:
+                if args[9].kind != "IntLit" or args[9].value < 0:
+                    self.error(
+                        "flash_attn_decode_gala_i84 pos_dims (positional dims per head, kept at base INT8 only) "
+                        "must be a non-negative integer literal", args[9])
+                self.infer_expr(args[9], expected=I32)
+                pos_dims = args[9].value
+            else:
+                pos_dims = (dh // 4) & ~1
+            if pos_dims % 2 != 0:
+                self.error(
+                    f"flash_attn_decode_gala_i84 pos_dims={pos_dims} must be even "
+                    "(positional dims are RoPE pairs; content dims are stage-nibble packed in pairs)", args[9] if len(args) == 10 else expr)
+            if pos_dims > dh:
+                self.error(
+                    f"flash_attn_decode_gala_i84 pos_dims={pos_dims} exceeds head dim dh={dh}", args[9] if len(args) == 10 else expr)
+            # key keeps the last pos_dims dims of every head at base INT8 only;
+            # value has no positional part so all dh dims are stage-refined.
+            ncont_k = hkv * (dh - pos_dims)
+            sw_k = (ncont_k + 7) // 8
+            row_words_k = DKV // 4 + sw_k + hkv + (hkv if ncont_k > 0 else 0)
+            ncont_v = hkv * dh
+            sw_v = (ncont_v + 7) // 8
+            row_words_v = DKV // 4 + sw_v + hkv + hkv
+            if kc.shape[1] != row_words_k:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_i84: kcache width must be DKV/4 + "
+                    f"ceil(HKV*(dh-pos_dims)/8) + HKV (+ HKV stage scales) = {row_words_k} "
+                    f"(DKV={DKV}, hkv={hkv}, dh={dh}, pos_dims={pos_dims}), got {kc.shape[1]}", expr)
+            if vc.shape[1] != row_words_v:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_i84: vcache width must be DKV/4 + "
+                    f"ceil(HKV*dh/8) + 2*HKV = {row_words_v} "
+                    f"(DKV={DKV}, hkv={hkv}, dh={dh}), got {vc.shape[1]}", expr)
             expr.type = q
             expr.target_kind = "builtin"
             expr.builtin = name

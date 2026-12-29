@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [1, 64]> = rand(1, 0.3);
+    let k: Tensor<f32, [1, 32]> = rand(2, 0.3);
+    let v: Tensor<f32, [1, 32]> = rand(3, 0.3);
+    let kc: Tensor<f32, [8, 16]> = zeros();
+    let vc: Tensor<f32, [8, 16]> = zeros();
+    let o = flash_attn_decode_gala_i84(q, k, v, kc, vc, 0, 8, 0.25, 4, 3);
+    return 0;
+}

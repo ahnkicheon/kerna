@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.2.0)
+# Kerna Language Specification (v1.3.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -175,6 +175,35 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > INT8 decode cache vs f32 GQA and MHA-equivalent bytes. New tests
 > `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`; bench
 > `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin).
+>
+> v1.3.0 adds Phase 13, a mixed-precision **GALA-style KV decode** builtin (no
+> syntax change): **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache,
+> pos [, period [, scale [, hq [, pos_dims]]]])`**. Every cache row stores a
+> per-(row, kv-head) symmetric **INT8 base** (`scale = amax/127`, round half
+> away from zero, clamp ±127) plus a per-(row, kv-head) symmetric **INT4 stage
+> residual** on the content dims (`r = x − base`, `s4 = amax(r)/7`, 4-bit
+> two's-complement nibbles packed 8 per f32 word, clamp ±7). The positional
+> (RoPE) channels exist in the KEY only: per head the **last `pos_dims` dims**
+> (slowest-rotating RoPE pair(s); default `pos_dims = (dh/4)` rounded down to
+> an even number: 4 for dh=16, 2 for dh=8) stay at base INT8 only (no stage
+> nibble), so the positional key component is never below 8 bits; because the
+> value has no positional part, all value dims are stage-refined. The cache is
+> therefore asymmetric: `kcache : [CAP, ROW_WK]` with
+> `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + HKV + (HKV if content > 0)` and
+> `vcache : [CAP, ROW_WV]` with `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV`.
+> K/V are reconstructed on the fly in registers (base code × s8 + stage code ×
+> s4); AVX-512 fast paths for dh=16 (16-wide base + masked 16-wide stage, nibble
+> unpack via SSE `_mm_unpacklo_epi8`) and dh=8 (256-bit), scalar fallback;
+> inference-only (`@grad` rejects it at build time); single-threaded like the
+> other decode kernels. `--print-mem-plan` reports the mixed 8b/4b cache vs
+> f32 GQA, MHA-equivalent and v1.2 INT8 bytes (K/V row words, content dims,
+> B/token). Measured on identical fixtures (GQA 4:2 dh=16 T=64, uniform):
+> rel L2 0.0220% vs 0.3514% for INT8 (16× better) at 124 B/tok vs 80 B/tok
+> INT8 and 256 B/tok f32 (2.06× smaller than f32 GQA, −75.8% vs MHA);
+> outlier-10× KV: rel L2 0.0664% vs 0.8126% INT8; per-token decode latency
+> +56% vs f32 dh=16 / +35% vs f32 dh=8 (on-the-fly nibble unpack + second
+> FMA). New tests `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`;
+> bench `harness/bench_v130.py`; test suite **16/16**.
 
 ---
 
@@ -357,6 +386,12 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `top_k_idx(x, k)` | `[rows, k]` f32 | v1.2.0 fused top-k partial select on rank-2 logits `[rows, vocab]`. `k` is a **positive integer literal** (`1 <= k <= 128`, `k <= vocab`). Returns per row the `k` largest entries' column indices in descending logit order; ties keep the smaller index first (stable, same as `argsort(stable=True)`). Implementation: sorted top-k threshold array + 64-wide AVX-512 block scan that skips a block when its vector max `<=` the k-th largest logit (llama.cpp b13735 pattern); `KERNA_SIMD=scalar` runs the plain O(V·k) insertion scan. NaN entries never enter the candidate set |
 | `argmax(x)` | `i32` | v1.2.0 flattened row-major index of the first maximum over all `rows*cols` elements (AVX-512 max + first-equal mask, scalar fallback for `< 16` elements; NaN entries skipped, `-1` if every entry is NaN) |
 
+#### v1.3.0 builtins (mixed-precision GALA-style KV decode: INT8 base + INT4 stage)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])` | `[1, DQ]` (same shape as `q_t`) | v1.3.0 mixed-precision streaming KV decode (inference-only, rejected inside `@grad`). Same argument contract as `flash_attn_decode_i8` except the two caches have **different row widths** and an optional `pos_dims` literal: `kcache : [CAP, ROW_WK]`, `vcache : [CAP, ROW_WV]` f32 with `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + HKV + (HKV if HKV*(dh−pos_dims) > 0 else 0)` and `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV`; `DKV % 4 == 0`, `dh` even, `0 <= pos_dims <= dh` even literal (default `(dh/4) & ~1` → dh=16: 4, dh=8: 2). Row layout (f32 words): `[0, DKV/4)` base INT8 codes (4 per word, byte `b` = component `b`, head-major `h*DH + d`); `[DKV/4, DKV/4+SW)` stage INT4 residual nibbles (8 per word, nibble `n` → byte `n/2`, low nibble if `n` even else high nibble, 4-bit two's complement in `[-7, 7]`); then `HKV` base scales (f32); then `HKV` stage scales (f32, present when content dims > 0). Per (row, kv head): `s8 = amax(x)/127`, `c = clamp(round_half_away(x/s8), -127, 127)`, `base = c*s8`; on the per-head content dims `r = x − base`, `s4 = amax(r)/7`, `w = clamp(round_half_away(r/s4), -7, 7)`, `stage = w*s4`; `recon[d] = base[d] + stage[d]` (content) / `base[d]` (positional). **Key** content dims are `[0, dh − pos_dims)` per head (the last `pos_dims` dims are the slowest-rotating RoPE pair(s) and stay at base INT8 only — the positional key component never drops below 8 bits); **value** content dims are all `dh` dims (no RoPE positional part). One call rotates `q_t`/`k_t`, appends the quantized key (post-RoPE) at `kcache[pos]` and value at `vcache[pos]`, then attends over rows `0..pos` with on-the-fly reconstruction in registers (dh=16: 16-wide base + masked 16-wide stage from an SSE nibble unpack; dh=8: 256-bit; scalar fallback). Measured error vs f32 flash (T≤64 random fixtures, PyTorch reference of the same rule agrees to 7.66e-06 over 57 metrics): uniform dh=16 max abs 1.01e-04 / MAE 9.96e-06 / rel L2 0.0220% (INT8: 1.39e-03 / 1.65e-04 / 0.3514%); uniform dh=8 max abs 9.27e-05 / rel L2 0.0193% (INT8: 1.52e-03 / 0.3254%); outlier-10× dh=16 max abs 1.84e-03 / rel L2 0.0664% (INT8: 1.25e-02 / 0.8126%). Cache bytes: dh=16 GQA 4:2 7,936 B (124 B/tok) = 2.06× smaller than f32 GQA 16,384 B, −75.8% vs MHA 32,768 B, 1.55× **larger** than the v1.2 INT8 cache 5,120 B (the 4-bit stage + its per-head f32 scale cost 0.55 B/elem at dh=16); dh=8 GQA 8:2 2,560 B (80 B/tok) = 1.60× vs f32, 1.67× larger than INT8 1,536 B. Per-token decode latency (same binary, 1T, net of token copy): 0.999 vs 0.640 µs/tok f32 vs 0.673 INT8 (dh=16), 0.887 vs 0.656 f32 vs 0.615 INT8 (dh=8) — +56% / +35% vs f32 for the nibble unpack + second FMA. `--print-mem-plan` report line: `mixed 8b/4b KV cache N B (K row a + V row b words) vs f32 GQA ... (x smaller) vs MHA-equivalent ... -> -p%; vs INT8 (v1.2) ... -> yx larger (4-bit residual stage on n key / m value content dims); B/tok ...` |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
   SIMD binary (used for in-process A/B parity and benchmark comparison).
@@ -499,6 +534,10 @@ per-channel f32 scales, malloc), KV cache bytes (0 in v0.2.0), the largest
 **KV / linear-attention state report** for every `gdn_scan` call site (per
 unique `[T, D, H]` shape: delta-rule state `H·dh·dh·4` B constant in T versus
 full RoPE attention K/V `2·T·D·4` B at the same T and the percentage saved),
+the analytic cache footprints of `flash_attn_decode` (v1.1.0),
+`flash_attn_decode_i8` (v1.2.0: INT8 cache vs f32 GQA vs MHA-equivalent) and
+`flash_attn_decode_gala_i84` (v1.3.0: mixed 8b/4b cache with K/V row words,
+content dims per K/V, vs f32 GQA / MHA / v1.2 INT8 and B per token),
 the peak arena usage from an abstract simulation of every allocation (loop bodies and
 `arena { }` blocks reset their bump mark), and an estimated total peak RSS
 (baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
@@ -667,7 +706,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.2.0
+## 8. Limits of v1.3.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -741,6 +780,32 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
   flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
   `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v1.3.0 caveats:** `flash_attn_decode_gala_i84` packs int8 base codes and
+  4-bit stage nibbles inside f32 tensors (no int8/int4 tensor type; `tensor_sum`
+  on a packed cache is meaningless), requires `DKV % 4 == 0`, is single-threaded
+  and inference-only. The mixed cache is **larger than the v1.2 INT8 cache**
+  (1.55× at dh=16, 1.67× at dh=8) — it is an accuracy upgrade (rel L2 16×
+  smaller), not a byte saving over INT8; vs f32 GQA it is 2.06× (dh=16) / 1.60×
+  (dh=8) smaller. At this tiny head dim the two per-head f32 scales cost
+  8/dh B/elem (0.5 B/elem at dh=16, 1.0 at dh=8), so 124 B/tok (dh=16) is
+  roughly what a hypothetical fp16 cache (128 B/tok) would cost; the packing
+  only beats fp16 for dh ≥ 64 or with a half-precision scale type (not
+  implemented). The 4-bit stage is an **additive residual refinement**, not
+  GALA's shared low-rank base amortized over visits/layers (this single-layer
+  decode kernel has no visit dimension and no learned up-projection), so the
+  GALA-8 38-vs-50 B/token byte win does not carry over directly. Accuracy was
+  measured on random fixtures (T ≤ 64, uniform + one 10×-outlier channel per
+  head) only — not on trained-model KV distributions or long contexts; the
+  `pos_dims` choice (key positional dims kept at base INT8 only) costs almost
+  nothing in the measured fixtures (rel L2 0.0220% at pos_dims=4 vs 0.0208% at
+  pos_dims=0) because the value quantization dominates the output error, but
+  protecting the same dims in the **value** as well costs ~5–9× accuracy
+  (symmetric protection: rel L2 0.104% at pd=2, 0.201% at pd=4). Per-token
+  decode is +56% (dh=16) / +35% (dh=8) slower than f32 decode on this CPU
+  (nibble unpack + second FMA), measured on a loaded shared host (loadavg
+  4.21, 3 interleaved trials, 1T/2T/4T identical within ~2% because the decode
+  kernels are single-threaded). `@grad` rejects the builtin at build time
+  (`inference-only`), covered by `tests/compile_fail/grad_fail_decode_gala.krn`.
 - **v1.2.0 caveats:** `flash_attn_decode_i8` stores packed int8 codes inside
   f32 tensors (no int8 tensor type; `tensor_sum` on a packed cache is
   meaningless), requires `DKV % 4 == 0`, is single-threaded and inference-only;

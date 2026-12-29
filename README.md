@@ -19,6 +19,37 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.3.0 (Phase 13)** adds a mixed-precision **GALA-style KV decode** builtin,
+> **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period
+> [, scale [, hq [, pos_dims]]]])`**: every cache row stores a per-(row, kv-head)
+> symmetric **INT8 base** (`scale = amax/127`, round half away from zero) plus a
+> symmetric **INT4 stage residual** on the content dims (`r = x − base`,
+> `s4 = amax(r)/7`, nibbles packed 8 per f32 word, clamp ±7). The positional
+> (RoPE) channels exist in the **key** only: the last `pos_dims` dims of every
+> head (slowest-rotating RoPE pair(s); default `(dh/4)&~1` → 4 at dh=16, 2 at
+> dh=8) stay at base INT8 only, so the positional key component never drops
+> below 8 bits (Track B TALA finding); the value has no RoPE, so all its dims
+> are stage-refined. Caches are asymmetric: `kcache [CAP, ROW_WK]` (15 words per
+> row at dh=16 pos_dims=4) and `vcache [CAP, ROW_WV]` (16 words), K/V
+> reconstructed on the fly in AVX-512 (dh=16 16-wide base + masked 16-wide
+> stage from an SSE nibble unpack; dh=8 256-bit) or scalar; inference-only
+> (`@grad` rejects it at build time); `--print-mem-plan` reports the mixed
+> 8b/4b cache vs f32 GQA, MHA-equivalent and v1.2 INT8. Honest same-input A/B
+> (GQA 4:2 dh=16 T=64, uniform, f32 flash reference): **max abs 1.01e-04, MAE
+> 9.96e-06, rel L2 0.0220%** vs v1.2 INT8 **1.39e-03 / 1.65e-04 / 0.3514%**
+> (**16× lower rel L2**); outlier-10× KV: **1.84e-03 / 0.0664%** vs **1.25e-02 /
+> 0.8126%**; dh=8 8:2: **9.27e-05 / 0.0193%** vs **1.52e-03 / 0.3254%**. Cache:
+> **7,936 B (124 B/tok) = 2.06× smaller than f32 GQA** (16,384 B) and −75.8%
+> vs MHA, but **1.55× larger than the v1.2 INT8 cache** (5,120 B) — an accuracy
+> upgrade, not a byte saving over INT8 (dh=8: 2,560 B = 1.60× vs f32, 1.67×
+> vs INT8). Per-token decode latency (same binary, net of token copy): **0.999
+> vs 0.640 µs f32 vs 0.673 i8** (dh=16, **+56% vs f32**), **0.887 vs 0.656 f32
+> vs 0.615 i8** (dh=8, **+35%**); 1T/2T/4T identical within ~2% (decode is
+> single-threaded; loadavg 4.21 recorded). PyTorch parity **57/57** (max
+> **7.66e-06**), tests **16/16** (`ALL_TESTS_PASSED`, 28/28 compile-fail,
+> 18 grad fixtures). See
+> [v1.3.0 results](#v130--phase-13-mixed-8b4b-gala-style-kv-decode-flash_attn_decode_gala_i84-cpu-s0-tiny).
+>
 > **v1.2.0 (Phase 12)** is a runtime-engineering release on the same CPU S0-tiny
 > setup: (1) **GQA-batched flash dispatch** — `flash_attn_rope` work items are
 > now `(KV head, query block)`: all `G = HQ/HKV` query heads of a KV head run in
@@ -225,7 +256,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.2.0 — cumulative evolution
+## Kerna v0.1.0 → v1.3.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -240,6 +271,7 @@ small/medium CPU training loops.
 | **v0.9.0** | Auto-sized static arena + fused tiled `flash_attn_rope` + real T=512/1024 three-arm bench | Flash parity 4.47e-08 fwd / 2.91e-11 grad; T=1024 `ATTN4` 25.37 ms / 144.40 MB → `ATTN4_flash` **16.17 ms / 37.45 MB** (0.637× / 0.259×), `GDN_3to1` 15.99 ms / 64.40 MB / −74.4% KV; `arch_v9_flash` 100.0% / 0.000464 CE |
 | **v1.0.0** | **Milestone**: `GDN_3to1_flash` (3 GDN + 1 `flash_attn_rope`), T=512/1024/2048 4-arm bench, `arch_v10_hybrid_flash`, 13/13 tests, tag `v1.0.0` | T=2048 `GDN_3to1_flash` **31.51 ms/step** (min; 54.10 med) / **73.84 MB** arena / **92.7 MB** RSS / **−74.7% KV** (standard `ATTN4` skipped: predicted 488.67 MB > 256 MB; `ATTN4_flash` 53.87 ms / 73.44 MB; `GDN_3to1` 43.02 ms / 177.65 MB); T=1024 **13.05 ms** / 37.66 MB / −74.4% KV (vs `ATTN4` 27.57 ms / 144.40 MB, `ATTN4_flash` 18.61 ms / 37.45 MB, `GDN_3to1` 15.42 ms / 64.40 MB); example `arch_v10_hybrid_flash` **100.0% / 0.000658 CE**, verify-grad 2.192e-05, arena 2,040,192 B == plan |
 | **v1.1.0** | Causal + GQA `flash_attn_rope`, streaming `flash_attn_decode` KV cache, PyTorch parity (`test_v11_parity.py`), T=512/1024/2048 MHA-vs-GQA bench, 14/14 tests & tag `v1.1.0` | Kerna ref parity 5.22e-08, decode==full 4.47e-08, scalar-vs-AVX 2.38e-07, NO_PTHREAD 2.30e-10 (81 keys); PyTorch flash fwd/bwd/decode 63/63 (max 3.84e-06) + GDN_3to1_flash full model 49/49 (max 3.95e-05); KV cache **−50% / −75%** (GQA 4:2 / 8:2), arena `19,456,256 → 18,276,608 → 17,686,784 B` at T=512 / `73,437,440 → 69,112,064 → 66,949,376 B` at T=2048 == memplan; single-thread paired GQA_4to2 **0.92–0.99×** vs MHA, GQA_8to2 1.65–2.13× slower |
+| **v1.3.0** | Mixed-precision GALA-style KV decode `flash_attn_decode_gala_i84` (per-head INT8 base + INT4 residual stage; key positional dims kept at base INT8 only; V fully staged), `--print-mem-plan` mixed 8b/4b KV report, same-input f32/i8/mixed A/B bench, 16/16 tests & tag `v1.3.0` | rel L2 **0.0220%** (dh16 uniform) / **0.0193%** (dh8) / **0.0664%** (outlier 10×) vs INT8 0.351% / 0.325% / 0.813% (**16× / 17× / 12×** better); cache **124 B/tok** dh16 (2.06× smaller than f32 GQA, −75.8% vs MHA, **1.55× larger than INT8**), 80 B/tok dh8 (1.60× vs f32, 1.67× vs INT8); decode latency **+56% (dh16) / +35% (dh8)** vs f32; PyTorch parity 57/57 max 7.66e-06; scalar-vs-AVX 8.07e-07, 1T-vs-4T / NO_PTHREAD 0.0; `arena_peak()` 63,232 B == plan |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -257,6 +289,7 @@ small/medium CPU training loops.
 | v0.8.0/v0.9.0 primitives & runtime | ✅ **v0.8.0:** row-blocked parallel + AVX-512 `kerna_grad_swiglu` (per-thread `[K,N]` dW partials, `rg=8` row groups, spin-then-sleep barrier + parallel reduce; threshold `M*K*N ≥ 200,000`), StoreLoad (Dekker) fence fix in the pool and both barriers, `examples/kerna_arch_v8_attn4.krn` (ATTN4 champion), real T=64..512 `ATTN4` vs `GDN_3to1` crossover (`harness/bench_longctx_v080.py`). **v0.9.0:** **auto-sized static arena** (compiler emits the static-plan peak + `max(64 KiB, peak/16)` headroom, floor 1 MiB, single `aligned_alloc` slab, `KERNA_ARENA_MB` override, verifier auto arena, `arena_cap()`), **`flash_attn_rope(q, k, v [, period [, scale]])`** fused tiled online-softmax flash attention + RoPE (Br=32/Bc=64, no [T,T] matrix in forward or backward, AVX-512 forward + memory-efficient 2-pass backward, cached RoPE tables, scalar fallback, static `@grad` backward), `examples/kerna_arch_v9_flash.krn`, `harness/bench_longctx_v090.py` (T=512/1024 `ATTN4` vs `ATTN4_flash` vs `GDN_3to1`). **v1.0.0:** milestone release (no runtime change) — `examples/kerna_arch_v10_hybrid_flash.krn` (3×`gdn_scan` + 1×`flash_attn_rope`), `harness/bench_longctx_v100.py` (T=512/1024/2048 four-arm incl. `GDN_3to1_flash`), 13/13 tests, tag `v1.0.0` |
 | v1.1.0 primitives & runtime | ✅ **`flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])`** causal mask + GQA (`hq` query heads, `hkv = k.cols/dh`, contiguous grouping, per-head RoPE from a 4-slot `(period, dh)` cache, Br=32/Bc=64 online softmax, AVX-512 dh=16 + masked-lane dh=8 GEMM paths, static backward with per-thread dK/dV partials); **`flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** single-token streaming KV decode (in-place `[CAP, HKV*dh]` K/V caches, causal attention over `0..pos`, `--print-mem-plan` decode KV report); `tests/test_v11_ops.krn`, `tests/test_v11_parity.py` (PyTorch parity for flash fwd+bwd, decode, GDN_3to1_flash), `tests/grad_ops_v11.krn`, `harness/arch_v11.py` + `harness/bench_v110.py` (T=512/1024/2048 MHA vs GQA) |
 | v1.2.0 primitives & runtime | ✅ **GQA-batched `flash_attn_rope`**: work item = (KV head, query block), all `G` query heads share the K-block transpose, round-robin + atomic work-stealing cursor over the pool, `dh=8` two-row full-16-lane AVX-512 P·V/dQ/dK/dV microkernels (`_mm512_broadcast_f32x8`), `dh=16` 4-row register-blocked microkernels; **`flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** INT8 quantized streaming KV decode (cache `[CAP, DKV/4 + HKV]` = packed int8 + per-head f32 scale, per-(row,head) `scale = amax/127`, in-register dequant); **`top_k_idx(x, k)`** -> `[rows, k]` f32 indices (descending, stable ties) and **`argmax(x)`** -> i32 (sorted top-k threshold + 64-wide AVX-512 block-max skip, `KERNA_SIMD=scalar` reference); `--print-mem-plan` INT8 KV report; `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`, `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin sweep) |
+| v1.3.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** mixed-precision streaming KV decode: per-(row, kv-head) symmetric INT8 base (`amax/127`) + symmetric INT4 stage residual on the content dims (`amax(r)/7`, 4-bit two's-complement nibbles 8 per f32 word); key positional (slowest-RoPE) dims `[dh-pos_dims, dh)` kept at base INT8 only, value all staged; asymmetric caches `kcache [CAP, ROW_WK]` / `vcache [CAP, ROW_WV]`; AVX-512 dh=16/dh=8 + scalar paths; inference-only (`@grad` build-time rejection); `--print-mem-plan` mixed 8b/4b report; `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`, `harness/bench_v130.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -398,6 +431,12 @@ KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage paired  --old-kerna
 KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage scaling --old-kernac /tmp/kerna_v110/kernac --tlens 512 --lat-steps 50 --trials 4 --thread-list 1,2,4 --merge
 KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage micro   --old-kernac /tmp/kerna_v110/kernac --merge
 KERNAC_CC=/path/to/zig python3 harness/bench_v120.py --stage finalize
+
+# 6m) v1.3.0: mixed 8b/4b GALA-style KV decode (flash_attn_decode_gala_i84) + f32/i8/mixed A/B bench
+KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v13_parity.py --json-out harness/v130_parity.json
+KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 16/16 incl. v1.3 ops + PyTorch parity
+KERNAC_CC=/path/to/zig python3 harness/bench_v130.py --stage decode     # 1T/2T/4T decode micro, loadavg recorded
+python3 harness/bench_v130.py --stage finalize                          # benchmarks/v130_release_results.json
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -556,6 +595,26 @@ cache width / DKV%4, `top_k_idx` k literal / k > row length); gradient
 verification **18 fixtures** PASS (no new differentiable op; the v1.1
 `grad_ops_v11.krn` re-verifies the rewritten flash kernels). Raw JSON:
 [`harness/tests_v120.json`](harness/tests_v120.json).
+
+**v1.3.0 suite summary (`ALL_TESTS_PASSED`):** all **16/16** sections PASS —
+everything in v1.2.0 unchanged (section 15 still 13/13 checks, v1.2 PyTorch
+parity PASS), plus the new `[16/16]` section: `tests/test_v13_ops.krn`
+**15/15** checks (62 parity keys; scalar-vs-AVX **8.066e-07** normalized
+(OUT42_SUM), 1T-vs-4T **0.0**, `KERNA_NO_PTHREAD` **0.0**; GL42 max
+**1.012e-04** rel L2 **2.204e-04** vs INT8 **1.392e-03 / 3.514e-03**; OUT42
+(outlier 10×) **1.844e-03 / 6.641e-04** vs INT8 **1.251e-02 / 6.604e-03**;
+GL82 (dh=8) **9.272e-05 / 1.932e-04** vs INT8 **1.516e-03 / 1.058e-03**;
+GL42P (pos_dims=16, K base-only) **1.129e-04 / 6.377e-04**; GL1 (default args)
+**1.051e-04**; cache bytes **7,936 / 16,384 / 32,768 / 5,120 B** and **2,560 /
+4,096 / 16,384 / 1,536 B** and **1,024 / 2,048 B** exact; memplan mixed 8b/4b
+report lines for 4 shapes; `arena_cap()` == auto plan 1,048,576 B and
+`arena_peak()` == static plan **63,232 B**; build-time `@grad` rejection of
+`flash_attn_decode_gala_i84` with the `inference-only` diagnostic) and PyTorch
+parity `tests/test_v13_parity.py` **57/57** (max abs diff **7.658e-06**;
+A/B table + pos_dims sweep in `harness/v130_parity.json`). Compile-fail
+**28/28** (2 new: `flash_attn_decode_gala_i84` kcache width, odd `pos_dims`);
+gradient verification **18 fixtures** PASS (no new differentiable op). Raw JSON:
+[`harness/tests_v130.json`](harness/tests_v130.json).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -1389,6 +1448,150 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
   `KERNA_ENGRAM_HEADS` for build/run/verify.
 
 ---
+
+## v1.3.0 — Phase 13: mixed 8b/4b GALA-style KV decode (`flash_attn_decode_gala_i84`) (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+shared 4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI,
+zig 0.15.2 `zig cc`, f32, no GPU; PyTorch 2.16.0+cpu for the reference). The
+baseline for the A/B is the **same binary's** `flash_attn_decode` (f32) and
+v1.2.0 `flash_attn_decode_i8` (INT8) — no worktree needed. Raw data:
+[`harness/v130_bench_results.json`](harness/v130_bench_results.json),
+[`harness/v130_parity.json`](harness/v130_parity.json),
+[`benchmarks/v130_release_results.json`](benchmarks/v130_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_3_0_release_bench`),
+[`harness/tests_v130.json`](harness/tests_v130.json).
+
+**Host load warning (read with every table):** the decode microbench ran on a
+shared host at 1-min loadavg **4.21** (4 vCPUs); every run records
+`/proc/loadavg` BEFORE and AFTER (all 4.21–4.21 in this window; one trial-2
+T32 f32 sample spiked to 0.884 µs/tok vs 0.656 — raw trials in the JSON).
+
+### What changed in v1.3.0
+
+| Change (v1.3.0) | What it does | Verified |
+|---|---|---|
+| **NEW `flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** | Mixed-precision **GALA-style** streaming KV decode (Track B `KV_COMPRESSION_2026-12-29.md` `base 8-bit + stage 4-bit` idea, minimal C11 form). Per (row, kv-head): **base** = symmetric INT8 (`scale = amax/127`, `code = clamp(round_half_away(x/scale), -127, 127)`, same `kerna_q8_round` rule as v1.2) and **stage** = symmetric INT4 residual on the content dims (`r = x − base`, `s4 = amax(r)/7`, `w = clamp(round_half_away(r/s4), -7, 7)`, 4-bit two's-complement nibbles packed 8 per f32 word: nibble `n` → byte `n/2`, low nibble if `n` even). Row layout (f32 words): `[0, DKV/4)` base int8 codes (byte `b` = head-major component `b`), `[DKV/4, DKV/4+SW)` stage nibbles, then `HKV` base scales, then `HKV` stage scales. **Positional (RoPE) channels exist in the key only**: the last `pos_dims` dims of every head (slowest-rotating RoPE pair(s); default `(dh/4)&~1` → 4 at dh=16, 2 at dh=8) stay at **base INT8 only** (no stage nibble — the positional key component never drops below 8 bits); the value has no RoPE positional part so **all** value dims are stage-refined. Caches are therefore asymmetric: `kcache [CAP, ROW_WK]`, `ROW_WK = DKV/4 + ceil(HKV*(dh-pos_dims)/8) + HKV (+ HKV if content>0)`; `vcache [CAP, ROW_WV]`, `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV`. K/V reconstructed on the fly in registers (`code*s8 + stage_code*s4`, no f32 cache copy). AVX-512 fast paths: dh=16 (16-wide base + masked 16-wide stage from an SSE `_mm_unpacklo_epi8` nibble unpack) and dh=8 (256-bit), scalar fallback (`KERNA_SIMD=scalar`). `pos_dims` is a compile-time integer literal (even, `0..dh`); `@grad` rejects the builtin at build time (`inference-only`, `tests/compile_fail/grad_fail_decode_gala.krn`) | `test_v13_ops.krn` **15/15**: GL42 max abs **1.012e-04** MAE **9.959e-06** rel L2 **2.204e-04** (vs INT8 1.392e-03 / 1.652e-04 / 3.514e-03); GL82 **9.272e-05 / 1.104e-05 / 1.932e-04** (vs INT8 1.516e-03 / 1.876e-04 / 3.254e-03); OUT42 (outlier 10×) **1.844e-03 / 8.170e-05 / 6.641e-04** (vs INT8 1.251e-02 / 9.593e-04 / 8.126e-03); GL42P (pos_dims=16, no key stage) 1.129e-04; GL1 (default args) 1.051e-04; scalar-vs-AVX **8.07e-07**, 1T-vs-4T **0.0**, `KERNA_NO_PTHREAD` **0.0** over 62 keys; PyTorch reference of the exact rule agrees to **7.66e-06** (`test_v13_parity.py` 57/57) |
+| **`--print-mem-plan` mixed 8b/4b KV report** | For every `flash_attn_decode_gala_i84` call site: `mixed 8b/4b KV cache N B (K row a + V row b words) vs f32 GQA ... (x smaller) vs MHA-equivalent ... -> -p%; vs INT8 (v1.2) ... -> yx larger (4-bit residual stage on n key / m value content dims); B/tok vs f32 ..., INT8 ...` plus a `decode_gala sites` count. The scanner inverts `(CAP, ROW_WK, ROW_WV, hq, pos_dims)` to `(DKV, HKV)` and checks both row widths; the new builtin was also added to `TENSOR_RESULT_BUILTINS` so the static peak simulation matches `arena_peak()` | report lines asserted verbatim for 4 shapes; `arena_peak()` **63,232 B == plan**, `arena_cap()` 1,048,576 B == auto plan |
+| **Compiler/sema** | `flash_attn_decode_gala_i84` registered in `BUILTIN_NAMES`; full shape checking (rank-2, single-token q/k/v, k==v, same CAP, `hq`/`dh`/`hkv` GQA rules, `dh` even, `DKV%4==0`, `pos_dims` literal even in `[0, dh]`, `kcache` and `vcache` row widths checked separately); `memplan.TENSOR_RESULT_BUILTINS` + `_scan_flash_decode_gala`; `autodiff` error message now names all inference-only builtins | 2 new compile-fail diagnostics (`shape_fail_gala_kw.krn` kcache width, `shape_fail_gala_pos.krn` odd pos_dims) → **28/28**; build-time `@grad` rejection check inside section 16 |
+| **Tests 16/16** | New `[16/16]` section: `test_v13_ops.krn` 15/15 checks (scalar/AVX, 1T/4T, NO_PTHREAD, accuracy bounds vs INT8 for uniform/outlier/dh8, `pos_dims=16` no-key-stage path, default args, exact cache bytes, memplan report lines, auto arena == plan, `@grad` rejection) + PyTorch parity step (`test_v13_parity.py` 57/57 + f32/i8/mixed A/B table + `pos_dims` sweep) | `ALL_TESTS_PASSED` **16/16**; sections 1–15 unchanged and passing |
+| **Benchmark `harness/bench_v130.py`** | Same-binary decode microbenchmark: f32 vs i8 vs gala for GQA 4:2 dh=16 (T=64) and GQA 8:2 dh=8 (T=32) at `KERNA_THREADS` 1/2/4, 3 interleaved trials, net of the token-copy baseline, `/proc/loadavg` before/after every run; `finalize` → `benchmarks/v130_release_results.json` + `v1_3_0_release_bench` in `results.json` | see tables below |
+
+### Engine / research reference comparison
+
+| Source | Verified detail | What v1.3.0 took / rejected |
+|---|---|---|
+| **Track B `KV_COMPRESSION_2026-12-29.md` §6.1 — GALA-8 mixed precision** (arXiv:2612.10105; `results/kv_extra_2026-12-29.json`) | On the lab GALA_4L model the best cost/quality point was **base FP8 + stage INT4 = 38 B/token** vs FP8-all 50 B/token: norm loss +0.0009, **13.5× KV reduction** vs the 512 B/token M0 baseline. Key qualifier: the GALA **base is a per-token low-rank latent shared across V=4 visits** (`d_b=16` amortized over 4 layers) and the stage is the per-visit residual (`d_s=6`) quantized after subtracting the base up-projection — the model was also **FP8/INT4 QAT-trained** | **Took**: the `base 8-bit + stage 4-bit` mixed-precision decomposition and its per-component symmetric scales (base `amax/127`, stage `amax_r/7`, round half away from zero). **Changed/rejected**: this single-layer decode kernel has no visit dimension and no learned up-projection weights, so the "stage" is an **additive residual refinement of the same dims** (`x = base + stage`) rather than a shared low-rank base + down-projected residual — hence mixed 8b/4b is **larger than INT8** (1.55× at dh=16), not smaller as in Track B's 38-vs-50 B/token. The QAT condition is restated as a limit: there is no training loop in Kerna's runtime (inference kernels only) |
+| **Track B §6.2 — TALA positional-key finding** (arXiv:2611.39694) | Quantizing the decoupled positional key `k_pos` (`d_p=4`) to FP8/INT4 collapsed 256-distance induction (norm loss 0.1816 → 0.4672 at FP8, → 0.7936 at INT4); base and stage tolerated INT4. Design rule: **positional state stays ≥INT8/fp16, only base/stage go low-bit** | **Took**: the last `pos_dims` key dims (the slowest-rotating RoPE pairs — the component that carries long-range position in RoPE) are excluded from the 4-bit stage and stay at base **INT8**; `pos_dims` is a literal so the exclusion is statically checkable and visible in the memplan report. **Measured cost of the protection**: negligible on the fixtures (rel L2 0.0220% at pos_dims=4 vs 0.0208% at pos_dims=0) because value quantization dominates; protecting the same dims in **V** too costs 5–9× accuracy, so V is fully staged |
+| **v1.2.0 `flash_attn_decode_i8`** (this repo) | Per-(row, head) INT8 `amax/127` streaming KV decode, cache `[CAP, DKV/4 + HKV]` | **Reused** the base quantizer (`kerna_q8_round`), the RoPE/q/k rotation and online softmax skeleton; the INT8 arm stays the same-binary baseline for the A/B and the byte reference in memplan |
+
+### Honest A/B: f32 vs INT8 (v1.2) vs mixed 8b/4b (v1.3) on identical inputs
+
+Accuracy vs the f32 flash reference (`tests/test_v13_parity.py`, torch reference
+of the exact quantization rule; Kerna and torch agree to 7.66e-06):
+
+| Fixture | arm | max abs | MAE | RMSE | rel L2 | cache bytes | B/tok |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **uniform** GQA 4:2 dh=16, T=64 | f32 | 0 | 0 | 0 | 0 | 16,384 | 256 |
+| (GL42, pos_dims=4) | i8 (v1.2) | 1.392e-03 | 1.652e-04 | 2.357e-04 | 0.3514% | 5,120 | 80 |
+| | **gala_i84** | **1.012e-04** | **9.959e-06** | **1.479e-05** | **0.0220%** | 7,936 | 124 |
+| | × vs i8 | **13.7×** lower | **16.6×** | **15.9×** | **15.9×** | 1.55× larger | |
+| **outlier 10×** GQA 4:2 dh=16, T=64 | i8 (v1.2) | 1.251e-02 | 9.593e-04 | 1.635e-03 | 0.8126% | 5,120 | 80 |
+| (OUT42, K dim0 / V dim3 per head ×10) | **gala_i84** | **1.844e-03** | **8.170e-05** | **1.336e-04** | **0.0664%** | 7,936 | 124 |
+| | × vs i8 | **6.8×** lower | **11.7×** | **12.2×** | **12.2×** | 1.55× larger | |
+| **uniform** GQA 8:2 dh=8, T=32 | f32 | 0 | 0 | 0 | 0 | 4,096 | 128 |
+| (GL82, pos_dims=2) | i8 (v1.2) | 1.516e-03 | 1.876e-04 | 2.854e-04 | 0.3254% | 1,536 | 48 |
+| | **gala_i84** | **9.272e-05** | **1.104e-05** | **1.694e-05** | **0.0193%** | 2,560 | 80 |
+| | × vs i8 | **16.4×** lower | **17.0×** | **16.8×** | **16.8×** | 1.67× larger | |
+| **uniform** GQA 4:2 dh=16, pos_dims=16 | gala_i84 | 1.129e-04 | 1.173e-05 | 1.694e-05 | 0.0253% | 6,656 | 104 |
+| (GL42P: all key dims positional, K row = i8 width 10) | | | | | | | |
+
+Cache bytes (exact, memplan + runtime tensors):
+
+| config | gala 8b/4b | f32 GQA | ratio vs f32 | MHA-eq f32 | saved vs MHA | INT8 (v1.2) | ratio vs INT8 | fp16-equivalent |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| T=64, 4:2, dh=16, pos_dims=4 (K 15 + V 16 words) | **7,936 B** (124 B/tok) | 16,384 B | **2.06×** | 32,768 B | **−75.8%** | 5,120 B | **1.55× larger** | 128 B/tok |
+| T=32, 8:2, dh=8, pos_dims=2 (K 10 + V 10 words) | **2,560 B** (80 B/tok) | 4,096 B | **1.60×** | 16,384 B | **−84.4%** | 1,536 B | **1.67× larger** | 64 B/tok |
+| T=16, 1:1, D=16, default pos_dims=4 (K 8 + V 8) | **1,024 B** (64 B/tok) | 2,048 B | **2.00×** | 2,048 B | −50.0% | 640 B | 1.60× larger | 64 B/tok |
+
+Reading the bytes honestly: at dh=8/16 the two per-head f32 scales cost
+`8/dh` B/elem (0.5 B/elem at dh=16, 1.0 at dh=8), so the mixed cache lands at
+**124 B/tok — essentially the 128 B/tok a hypothetical fp16 cache would cost**
+(there is no fp16 tensor type in Kerna) — and is **larger than INT8**. The
+mixed format buys accuracy (16× lower rel L2), not size, at this head dim.
+
+**Streaming decode latency** (`harness/bench_v130.py --stage decode`, same
+binary, net of the token-copy baseline, min over 3 interleaved trials, µs per
+token over T sequential tokens; loadavg 4.21 throughout):
+
+| shape | threads | f32 µs/tok | i8 µs/tok | gala µs/tok | i8/f32 | gala/f32 | gala/i8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| T=64 GQA 4:2 dh=16 | 1T | 0.640 | 0.673 | 0.999 | 1.05× | **1.56×** | 1.48× |
+| | 2T | 0.630 | 0.675 | 1.001 | 1.07× | 1.59× | 1.48× |
+| | 4T | 0.632 | 0.675 | 1.001 | 1.07× | 1.58× | 1.48× |
+| T=32 GQA 8:2 dh=8 | 1T | 0.656 | 0.615 | 0.887 | 0.94× | **1.35×** | 1.44× |
+| | 2T | 0.672 | 0.617 | 0.894 | 0.92× | 1.33× | 1.45× |
+| | 4T | 0.661 | 0.618 | 0.893 | 0.94× | 1.35× | 1.44× |
+
+The decode kernels are **single-threaded** (same as `flash_attn_decode` /
+`flash_attn_decode_i8`), so 1T/2T/4T differ only by host noise (≤ ~2% here;
+median across trials: T64 f32 0.646 / i8 0.676 / gala 1.004, T32 0.666 / 0.622
+/ 0.905). The mixed decode costs **+56% (dh=16) / +35% (dh=8) vs f32** and
+**+48% / +44% vs i8** from the extra nibble unpack + second FMA per key/value
+row.
+
+### `pos_dims` sweep (key positional protection; uniform dh=16 T=64 fixture)
+
+| pos_dims | key content dims | max abs | MAE | rel L2 | cache bytes | B/tok |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 (no protection) | 32 | 9.708e-05 | 9.238e-06 | 0.0208% | 8,192 | 128 |
+| 2 | 28 | 9.708e-05 | 9.630e-06 | 0.0214% | 8,192 | 128 |
+| **4 (default)** | 24 | 1.012e-04 | 9.959e-06 | 0.0220% | 7,936 | 124 |
+| 8 | 16 | 1.021e-04 | 1.055e-05 | 0.0230% | 7,680 | 120 |
+| 16 (K base-only) | 0 | 1.129e-04 | 1.173e-05 | 0.0253% | 6,656 | 104 |
+| symmetric K+V protection, pd=2 | — | — | — | 0.1036% | — | — |
+| symmetric K+V protection, pd=4 | — | — | — | 0.2007% | — | — |
+
+Protecting the key's positional pair(s) costs almost nothing here because the
+value error dominates the attention output; protecting **V** as well (what a
+"both K and V keep the positional dims at INT8" reading would do) costs 5–9×
+accuracy. pos_dims=4 is the default because it also packs the key's 24 nibbles
+into exactly 3 words (124 B/tok).
+
+### Honest notes and limits on v1.3.0
+
+- **Not a compression win over INT8.** The mixed 8b/4b cache is 1.55× (dh=16) /
+  1.67× (dh=8) **larger** than the v1.2 INT8 cache; it is a 2.06× / 1.60× win
+  over the f32 GQA cache and a 16× accuracy improvement over INT8. Track B's
+  38-vs-50 B/token saving came from GALA's per-token shared base amortized over
+  visits (and QAT); this single-layer decode kernel cannot reproduce that
+  amortization without a multi-layer latent cache and learned up-projections.
+- **Scale overhead at small dh.** Two per-head f32 scales cost `8/dh` B/elem;
+  at dh=16 that is 0.5 B/elem and the cache equals a hypothetical fp16 cache
+  (128 B/tok). The packing would only beat fp16 for dh ≥ 64 or with a
+  half-precision scale type (not implemented: the language has f32 tensors
+  only). Nibble packing is word-aligned per row, so e.g. 24 nibbles still take
+  3 full f32 words.
+- **Residual refinement, not GALA's low-rank stage.** No learned down/up
+  projections and no QAT-trained model exist in Kerna; the stage is the
+  quantization residual of the same dims. The "GALA-style" label refers to the
+  base-8/stage-4 mixed-precision decomposition and its per-component symmetric
+  scales only.
+- **Accuracy fixtures are random (T ≤ 64)**, uniform `U(-0.4, 0.4)` and one
+  10×-outlier channel per head — not trained-model KV distributions or long
+  contexts. The outlier-10× gain (12×) is smaller than uniform (16×) because
+  the per-head base `amax` is set by the 10× channel, so the small channels'
+  residuals are quantized relative to a larger stage scale.
+- **Latency measured on a loaded shared host** (loadavg 4.21, 4 vCPUs); T ≤ 64
+  caches fit L2/L3 so this is arithmetic cost (nibble unpack + second FMA), not
+  memory-bandwidth behavior; absolute µs/tok are window-specific.
+- **Single-threaded and inference-only** (`@grad` rejected at build time; no
+  autodiff for the decode kernels, same as v1.1/v1.2). `kcache`/`vcache` are
+  f32 tensors holding packed nibbles/codes — `tensor_sum` on a packed cache is
+  meaningless; caches must be `zeros()`-initialized before the first call.
+- **Not tested:** GPU/CUDA, trained-model perplexity with the mixed cache,
+  Walsh–Hadamard rotation before the stage (Track B showed it helps the stage's
+  outlier tail), fp16 scale packing, paged/batched caches.
 
 ## v1.2.0 — Phase 12: GQA-batched flash, INT8 KV decode, fused top-k & 1T/2T/4T scaling (CPU S0-tiny)
 
@@ -2803,10 +3006,13 @@ kerna/
     grad_ops_v11.krn         v1.1 causal/GQA flash gradient verification
     test_v12_ops.krn         v1.2 INT8 KV decode accuracy vs f32 + top_k_idx/argmax exact checks
     test_v12_parity.py       v1.2 PyTorch/NumPy parity: i8 quantization rule, top-k/argmax, quantization-scheme analysis
+    test_v13_ops.krn         v1.3 mixed 8b/4b KV decode accuracy vs f32/INT8 (uniform + outlier 10x, dh16/dh8, pos_dims=16, default args)
+    test_v13_parity.py       v1.3 PyTorch parity: base INT8 + stage INT4 residual rule, f32/i8/mixed A/B table, pos_dims sweep
+    compile_fail/grad_fail_decode_gala.krn  v1.3 inference-only builtin must be rejected inside @grad (build-time diagnostic)
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
-    compile_fail/            18 compile-time diagnostics tests (8 v0.1 + 5 v0.2 + 2 v0.3 + 3 v0.5)
+    compile_fail/            28 compile-time diagnostics tests (v0.1-v0.3 + v0.5 + v0.9-v1.3 shape/type/grad diagnostics; list in tests/run_tests.py)
   harness/
     closed_loop.py           Tesla-style closed loop: generate .krn -> build -> run -> ledger
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
@@ -2827,6 +3033,10 @@ kerna/
     longctx_v100_results.json v1.0 T=512/1024/2048 four-arm raw results (33 runs + 1 skipped ATTN4 T=2048 record)
     tests_v110.json          v1.1 full test-suite JSON (14/14 sections, 18 grad fixtures)
     tests_v120.json          v1.2 full test-suite JSON (15/15 sections, 26/26 compile-fail, 18 grad fixtures, v12 PyTorch parity)
+    tests_v130.json          v1.3 full test-suite JSON (16/16 sections, 28/28 compile-fail, 18 grad fixtures, v13 + parity)
+    v130_parity.json         v1.3 PyTorch parity JSON: 57 rows, accuracy A/B (f32/i8/mixed) + pos_dims sweep + symmetric protection
+    v130_bench_results.json  v1.3 decode microbench raw trials (f32/i8/gala, 1T/2T/4T, loadavg before/after)
+    bench_v130.py            v1.3 f32-vs-i8-vs-mixed decode bench (decode/finalize) -> v130_bench_results.json
     arch_v11.py              v1.1 causal/GQA flash model generator (MHA_4to4 / GQA_4to2 / GQA_8to2)
     bench_v110.py            v1.1 T=512/1024/2048 MHA-vs-GQA bench + paired_v110_results.json
     bench_v120.py            v1.2 paired v1.1.0-vs-v1.2.0 bench (paired/scaling/micro/spin/finalize) -> paired_v120_results.json
@@ -3274,3 +3484,11 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **`top_k_idx(x, k)` / `argmax(x)`**: 정렬된 top-k 임계값 + 64-wide AVX-512 블록 최댓값 스킵(llama.cpp b13735/#32458 패턴) — 스칼라 삽입 스캔 대비 top-k **1.34–4.68×**, argmax **52–65×** 빠름, torch stable argsort와 비트 동일(타이 포함).
   - **1T/2T/4T 스케일링**: 2T는 1.65–1.82× (효율 0.83–0.91)로 안정; 4T는 공유 호스트 외부 부하(loadavg 2.5–4.4, 4 vCPU)로 0.63–2.12× 진동(모든 raw trial·loadavg JSON 기록). 풀 spin 스윕(0/64/4000/20000)은 결론 불명확 → 적응형 spin 시도는 되돌림.
   - 테스트 **15/15** (`ALL_TESTS_PASSED`), compile-fail 26/26, grad 18 픽스처, PyTorch 패리티 54/54. 한계: INT8 KV는 CPU에선 크기 이득이지 속도 이득 아님(dh16), 실모델 KV 분포·장문맥 미검증, WHT 회전·q4는 분석만 하고 미탑재.
+
+- **v1.3.0 (Phase 13) 추가:**
+  - **`flash_attn_decode_gala_i84(q, k, v, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** — 혼합정밀 GALA식 KV 디코드: (행, KV헤드)별 대칭 **INT8 base**(`amax/127`, 반올림 0에서 먼쪽) + content 차원의 대칭 **INT4 stage 잔차**(`r = x − base`, `s4 = amax(r)/7`, 4비트 2의 보수 니블 8개/f32 워드). **RoPE 위치 성분은 키에만** 존재하므로 각 헤드의 마지막 `pos_dims` 차원(가장 느리게 회전하는 RoPE 쌍; 기본 `(dh/4)&~1` → dh16=4, dh8=2)은 **base INT8 전용**(4비트 stage 제외 → 위치 키는 8비트 미만으로 내려가지 않음), 값(V)은 RoPE가 없어 전체 차원 stage 적용. 캐시 비대칭: `kcache [CAP, ROW_WK]`(dh16·pd4에서 행 15워드), `vcache [CAP, ROW_WV]`(행 16워드); AVX-512 dh16(16-wide base + 마스크 16-wide stage, SSE `_mm_unpacklo_epi8` 니블 언팩)/dh8(256비트) + 스칼라; 추론 전용(`@grad` 빌드 시 거부).
+  - **정직한 A/B (동일 입력, f32 flash 기준):** uniform dh16 — rel L2 **0.0220%** (INT8 0.3514% → **15.9× 양호**), max abs **1.012e-04** (INT8 1.392e-03); outlier 10× — rel L2 **0.0664%** (INT8 0.8126% → 12.2×), max abs 1.844e-03 (INT8 1.251e-02); dh8 — rel L2 **0.0193%** (INT8 0.3254% → 16.8×).
+  - **바이트:** dh16 4:2 **7,936 B = 124 B/tok** (f32 GQA 16,384 B 대비 **2.06× 작음**, MHA 대비 **−75.8%**, **INT8 5,120 B 대비 1.55× 큼**), dh8 8:2 **2,560 B = 80 B/tok** (f32 대비 1.60×, INT8 대비 1.67× 큼). dh16에서 헤드당 f32 스케일 2개가 0.5 B/elem을 차지해 **가상의 fp16 캐시(128 B/tok)와 사실상 같은 크기** — INT8보다 크고 정확도만 16× 높이는 트레이드(트랙 B의 38 vs 50 B/tok 이득은 visit 공유 base 상각·QAT 덕분이라 단일층 디코드에선 재현 불가, 정직하게 명시).
+  - **속도:** 토큰당 순 디코드 지연(1T, copy 제외) dh16 f32 0.640 / i8 0.673 / gala **0.999 µs/tok** (**f32 대비 +56%**), dh8 f32 0.656 / i8 0.615 / gala **0.887 µs/tok** (+35%); 디코드 커널은 단일 스레드라 1T/2T/4T 차이는 ≤2% 노이즈(loadavg 4.21 기록).
+  - `--print-mem-plan` 혼합 8b/4b KV 리포트(K/V 행 워드·content dim·B/tok·f32/MHA/INT8 비교), `pos_dims` 스윕은 0/2/4/8/16에서 rel L2 0.0208–0.0253%로 거의 무비용(K·V 둘 다 보호 시 0.104–0.201%로 악화).
+  - 테스트 **16/16** (`ALL_TESTS_PASSED`, compile-fail 28/28, grad 18 픽스처, PyTorch 패리티 57/57 max 7.66e-06), scalar-vs-AVX 8.07e-07, 1T-vs-4T·NO_PTHREAD 0.0, `arena_peak()` 63,232 B == plan. 한계: INT8보다 큰 캐시, dh≤16에서 fp16과 동일 크기, 랜덤 픽스처(T≤64)·실모델/장문맥 미검증, QAT·공유 base 없음, 단일 스레드·추론 전용.

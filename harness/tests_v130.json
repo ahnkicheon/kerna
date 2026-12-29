@@ -1,0 +1,1500 @@
+{
+  "cc": "/workspace/scratch/toolchain/zig-x86_64-linux-0.15.2/zig",
+  "threads": 4,
+  "general": {
+    "passed": true,
+    "expected": [
+      "fib(10)=55",
+      "p=3,4",
+      "p.x=13",
+      "sum=15 arr2=30",
+      "area=20",
+      "acc=18",
+      "tmp=3",
+      "tile_sum=28",
+      "branch-ok"
+    ],
+    "actual": [
+      "fib(10)=55",
+      "p=3,4",
+      "p.x=13",
+      "sum=15 arr2=30",
+      "area=20",
+      "acc=18",
+      "tmp=3",
+      "tile_sum=28",
+      "branch-ok"
+    ]
+  },
+  "compile_fail": [
+    {
+      "file": "shape_fail_matmul.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in matmul",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_matmul.krn:5:13: error: shape mismatch in matmul: [4, 8] @ [9, 4] requires inner dimensions 8 == 9"
+    },
+    {
+      "file": "shape_fail_add.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in add",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_add.krn:5:13: error: shape mismatch in add: cannot broadcast [4, 8] with [4, 7]"
+    },
+    {
+      "file": "shape_fail_bias.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in add",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_bias.krn:5:13: error: shape mismatch in add: cannot broadcast [4, 8] with [7]"
+    },
+    {
+      "file": "shape_fail_mse.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in mse_loss",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_mse.krn:5:16: error: shape mismatch in mse_loss: [4, 8] vs [4, 7] (must be identical)"
+    },
+    {
+      "file": "shape_fail_return.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "return type mismatch",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_return.krn:4:5: error: return type mismatch: expected Tensor<f32, [1]>, got Tensor<f32, [4]>"
+    },
+    {
+      "file": "shape_fail_grad_output.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "must return a scalar loss",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_grad_output.krn:3:1: error: @grad functions must return a scalar loss Tensor<f32, [1]>"
+    },
+    {
+      "file": "immutable_assign.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "cannot assign to immutable",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/immutable_assign.krn:4:5: error: cannot assign to immutable variable 'x' (declare it with 'mut')"
+    },
+    {
+      "file": "shape_fail_rank.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "requires rank-2 tensors",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_rank.krn:5:13: error: matmul requires rank-2 tensors, got Tensor<f32, [8]> and Tensor<f32, [8, 2]>"
+    },
+    {
+      "file": "shape_fail_swiglu.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in swiglu",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_swiglu.krn:5:13: error: shape mismatch in swiglu: x [4, 6] @ w_gate [5, 8] requires inner dimensions 6 == 5"
+    },
+    {
+      "file": "shape_fail_swiglu_up.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "must have identical shapes",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_swiglu_up.krn:5:13: error: shape mismatch in swiglu: w_gate [6, 8] and w_up [6, 9] must have identical shapes"
+    },
+    {
+      "file": "shape_fail_rope_odd.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "rope requires an even head dimension",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_rope_odd.krn:3:13: error: rope requires an even head dimension, got dim=5 in Tensor<f32, [4, 5]>"
+    },
+    {
+      "file": "shape_fail_engram_gate.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in engram_lookup",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_engram_gate.krn:5:13: error: shape mismatch in engram_lookup: gate [7] must match table width 8"
+    },
+    {
+      "file": "shape_fail_q8.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in int8_quant_eval",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_q8.krn:4:13: error: shape mismatch in int8_quant_eval: [4, 6] @ [5, 8] requires inner dimensions 6 == 5"
+    },
+    {
+      "file": "shape_fail_net2net.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in net2net_grow_mlp",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_net2net.krn:6:5: error: shape mismatch in net2net_grow_mlp: expected w1 [D,H], w2 [H,D], w1_wide [D,2H], w2_wide [2H,D]; got [4, 6], [6, 4], [4, 9], [9, 4]"
+    },
+    {
+      "file": "shape_fail_tensor_copy.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in tensor_copy",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_tensor_copy.krn:4:5: error: shape mismatch in tensor_copy: [4, 6] vs [4, 5] (must be identical)"
+    },
+    {
+      "file": "shape_fail_gdn.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in gdn_scan",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_gdn.krn:7:13: error: shape mismatch in gdn_scan: q/k/v must have identical shapes, got [4, 32], [4, 32], [4, 16]"
+    },
+    {
+      "file": "shape_fail_gdn_gate.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "must be divisible by head count",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_gdn_gate.krn:7:13: error: shape mismatch in gdn_scan: q width D=32 must be divisible by head count H=3 (gate shape [4, 3])"
+    },
+    {
+      "file": "shape_fail_gram.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "shape mismatch in gram_cos_loss",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_gram.krn:4:13: error: shape mismatch in gram_cos_loss: student [4, 8] and teacher [5, 8] must have the same number of rows"
+    },
+    {
+      "file": "shape_fail_flash_gqa.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "must be a multiple of kv heads",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_flash_gqa.krn:5:13: error: shape mismatch in flash_attn_rope: query heads hq=4 must be a multiple of kv heads hkv=3 (GQA grouping dh=16)"
+    },
+    {
+      "file": "shape_fail_flash_hq.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "not divisible by head count",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_flash_hq.krn:5:13: error: shape mismatch in flash_attn_rope: query width 64 is not divisible by head count hq=5"
+    },
+    {
+      "file": "shape_fail_flash_decode.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "flash_attn_decode expects single-token",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_flash_decode.krn:7:13: error: flash_attn_decode expects single-token q/k/v of shape [1, D], got q [2, 64], k [2, 32], v [2, 32]"
+    },
+    {
+      "file": "shape_fail_flash_decode.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "flash_attn_decode expects single-token",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_flash_decode.krn:7:13: error: flash_attn_decode expects single-token q/k/v of shape [1, D], got q [2, 64], k [2, 32], v [2, 32]"
+    },
+    {
+      "file": "shape_fail_decode_i8.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "kcache/vcache width must be DKV/4 + HKV",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_decode_i8.krn:7:13: error: shape mismatch in flash_attn_decode_i8: kcache/vcache width must be DKV/4 + HKV = 10 (packed int8 payload + per-head f32 scale), got 8"
+    },
+    {
+      "file": "shape_fail_i8_dkv4.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "divisible by 4",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_i8_dkv4.krn:7:13: error: flash_attn_decode_i8 requires k/v width 6 divisible by 4 (int8 payload is packed 4 codes per f32 word)"
+    },
+    {
+      "file": "shape_fail_topk_k.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "exceeds the row length 32",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_topk_k.krn:3:26: error: top_k_idx k=40 exceeds the row length 32 of Tensor<f32, [1, 32]>"
+    },
+    {
+      "file": "shape_fail_topk_lit.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "positive integer literal",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_topk_lit.krn:4:26: error: top_k_idx k must be a positive integer literal so the result shape is statically known"
+    },
+    {
+      "file": "shape_fail_gala_kw.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "kcache width must be DKV/4",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_gala_kw.krn:7:13: error: shape mismatch in flash_attn_decode_gala_i84: kcache width must be DKV/4 + ceil(HKV*(dh-pos_dims)/8) + HKV (+ HKV stage scales) = 15 (DKV=32, hkv=2, dh=16, pos_dims=4), got 10"
+    },
+    {
+      "file": "shape_fail_gala_pos.krn",
+      "passed": true,
+      "exit_code": 1,
+      "expected": "pos_dims=3 must be even",
+      "diagnostic": "/workspace/projects/kerna/tests/compile_fail/shape_fail_gala_pos.krn:7:72: error: flash_attn_decode_gala_i84 pos_dims=3 must be even (positional dims are RoPE pairs; content dims are stage-nibble packed in pairs)"
+    }
+  ],
+  "grad_verify": [
+    {
+      "file": "tests/grad_ops.krn",
+      "label": "all v0.1 tensor ops",
+      "passed": true,
+      "functions": 7,
+      "max_abs_err": 3.026e-05,
+      "output": [
+        "VERIFY_GRAD loss_matmul_gelu max_abs_err=3.369e-07 tol=1.000e-03 samples=22 worst_param=x worst_idx=3 numeric=-0.0006696209 analytic=-0.000669284 PASS",
+        "VERIFY_GRAD loss_relu max_abs_err=3.286e-07 tol=1.000e-03 samples=12 worst_param=x worst_idx=6 numeric=0.01539057 analytic=0.0153909 PASS",
+        "VERIFY_GRAD loss_rmsnorm max_abs_err=3.026e-05 tol=1.000e-03 samples=15 worst_param=x worst_idx=7 numeric=-0.131309 analytic=-0.1313393 PASS",
+        "VERIFY_GRAD loss_softmax max_abs_err=1.644e-06 tol=1.000e-03 samples=15 worst_param=x worst_idx=8 numeric=-0.000571832 analytic=-0.0005701878 PASS",
+        "VERIFY_GRAD loss_cross_entropy max_abs_err=2.900e-06 tol=1.000e-03 samples=30 worst_param=logits worst_idx=1 numeric=-0.009736977 analytic=-0.009734077 PASS",
+        "VERIFY_GRAD loss_attention max_abs_err=2.049e-06 tol=1.000e-03 samples=24 worst_param=q worst_idx=6 numeric=0.0002440065 analytic=0.0002460556 PASS",
+        "VERIFY_GRAD loss_broadcast max_abs_err=2.233e-06 tol=1.000e-03 samples=16 worst_param=a worst_idx=5 numeric=0.002216548 analytic=0.002214314 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v2.krn",
+      "label": "v0.2 swiglu/rope/engram ops",
+      "passed": true,
+      "functions": 5,
+      "max_abs_err": 7.163e-06,
+      "output": [
+        "VERIFY_GRAD loss_swiglu max_abs_err=6.434e-07 tol=1.000e-03 samples=52 worst_param=x worst_idx=2 numeric=0.0001266599 analytic=0.0001273033 PASS",
+        "VERIFY_GRAD loss_swiglu_chain max_abs_err=7.163e-06 tol=1.000e-03 samples=32 worst_param=x worst_idx=7 numeric=0.09951181 analytic=0.09950465 PASS",
+        "VERIFY_GRAD loss_rope max_abs_err=4.205e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=17 numeric=-0.009514391 analytic=-0.00951397 PASS",
+        "VERIFY_GRAD loss_rope_batched max_abs_err=1.851e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=48 numeric=-0.005148118 analytic=-0.005148303 PASS",
+        "VERIFY_GRAD loss_engram max_abs_err=4.283e-07 tol=1.000e-03 samples=32 worst_param=table worst_idx=10 numeric=0.0006663613 analytic=0.0006667896 PASS"
+      ]
+    },
+    {
+      "file": "examples/mlp_train.krn",
+      "label": "MLP ReLU/AdamW example",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 7.24e-07,
+      "output": [
+        "VERIFY_GRAD mlp_loss max_abs_err=7.240e-07 tol=1.000e-03 samples=130 worst_param=b1 worst_idx=96 numeric=-0.0001098961 analytic=-0.0001106201 PASS"
+      ]
+    },
+    {
+      "file": "examples/transformer_block.krn",
+      "label": "Transformer block example",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 1.54e-06,
+      "output": [
+        "VERIFY_GRAD block_loss max_abs_err=1.540e-06 tol=1.000e-03 samples=288 worst_param=b2 worst_idx=58 numeric=0.001521781 analytic=0.001520241 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v2.krn",
+      "label": "Kerna-Arch v2 (looped+SwiGLU+RoPE+Engram)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 5.917e-06,
+      "output": [
+        "VERIFY_GRAD arch_v2_loss max_abs_err=5.917e-06 tol=1.000e-03 samples=280 worst_param=egate worst_idx=2 numeric=-0.0002067536 analytic=-0.0002126707 PASS"
+      ]
+    },
+    {
+      "file": "examples/rsi_early_exit.krn",
+      "label": "v0.3 RSI early-exit looped model (k=4)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 5.214e-06,
+      "output": [
+        "VERIFY_GRAD arch_loss max_abs_err=5.214e-06 tol=1.000e-03 samples=280 worst_param=wg worst_idx=784 numeric=0.003097579 analytic=0.003102793 PASS"
+      ]
+    },
+    {
+      "file": "examples/rsi_self_grow.krn",
+      "label": "v0.3 RSI Net2Net self-growth example (small+wide @grad)",
+      "passed": true,
+      "functions": 2,
+      "max_abs_err": 4.066e-06,
+      "output": [
+        "VERIFY_GRAD loss_small max_abs_err=3.744e-06 tol=1.000e-03 samples=280 worst_param=emb worst_idx=117 numeric=0.0067465 analytic=0.006742756 PASS",
+        "VERIFY_GRAD loss_wide max_abs_err=4.066e-06 tol=1.000e-03 samples=280 worst_param=ewE worst_idx=234 numeric=1.117587e-05 analytic=1.52423e-05 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v4.krn",
+      "label": "v0.4 unified champion (Engram+looped k=4+LayerScale+SwiGLU+multi-exit)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 4.686e-06,
+      "output": [
+        "VERIFY_GRAD model_loss max_abs_err=4.686e-06 tol=1.000e-03 samples=304 worst_param=wv0 worst_idx=469 numeric=0.002305955 analytic=0.002310641 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v5.krn",
+      "label": "v0.5 gdn_scan + gram_cos_loss ops (incl. chained + AVX-512 dh=16)",
+      "passed": true,
+      "functions": 5,
+      "max_abs_err": 0.0002541,
+      "output": [
+        "VERIFY_GRAD loss_gdn_small max_abs_err=1.834e-04 tol=1.000e-03 samples=112 worst_param=k worst_idx=13 numeric=-0.08953362 analytic=-0.08971704 PASS",
+        "VERIFY_GRAD loss_gdn_avx16 max_abs_err=9.493e-05 tol=1.000e-03 samples=104 worst_param=v worst_idx=74 numeric=-0.008523464 analytic=-0.008618392 PASS",
+        "VERIFY_GRAD loss_gdn_chain max_abs_err=1.617e-04 tol=1.000e-03 samples=136 worst_param=k worst_idx=13 numeric=-0.02014637 analytic=-0.01998472 PASS",
+        "VERIFY_GRAD loss_gram max_abs_err=4.342e-05 tol=1.000e-03 samples=48 worst_param=t worst_idx=6 numeric=0.4926175 analytic=0.4926609 PASS",
+        "VERIFY_GRAD loss_gdn_to_gram max_abs_err=2.541e-04 tol=1.000e-03 samples=144 worst_param=q worst_idx=72 numeric=0.5377978 analytic=0.5375437 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v6.krn",
+      "label": "v0.6 cached RoPE tables + AVX-512 fast-exp softmax (incl. attention)",
+      "passed": true,
+      "functions": 4,
+      "max_abs_err": 6.066e-07,
+      "output": [
+        "VERIFY_GRAD loss_rope_avx max_abs_err=3.513e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=0 numeric=4.656613e-07 analytic=1.143198e-07 PASS",
+        "VERIFY_GRAD loss_rope_avx_period max_abs_err=1.862e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=128 numeric=0.0002575107 analytic=0.0002576968 PASS",
+        "VERIFY_GRAD loss_softmax_avx max_abs_err=6.066e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=138 numeric=-4.284084e-05 analytic=-4.223426e-05 PASS",
+        "VERIFY_GRAD loss_attn_v6 max_abs_err=8.883e-08 tol=1.000e-03 samples=120 worst_param=wo worst_idx=128 numeric=-1.629814e-06 analytic=-1.540982e-06 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v7.krn",
+      "label": "v0.7 AVX-512 sigmoid/silu/rmsnorm/swiglu fwd+bwd (incl. tail shapes)",
+      "passed": true,
+      "functions": 8,
+      "max_abs_err": 3.171e-05,
+      "output": [
+        "VERIFY_GRAD loss_rmsnorm_avx max_abs_err=2.108e-05 tol=1.000e-03 samples=24 worst_param=x worst_idx=256 numeric=0.005960464 analytic=0.005981543 PASS",
+        "VERIFY_GRAD loss_rmsnorm_tail max_abs_err=3.171e-05 tol=1.000e-03 samples=24 worst_param=x worst_idx=9 numeric=-0.001728535 analytic=-0.001696827 PASS",
+        "VERIFY_GRAD loss_sigmoid_avx max_abs_err=6.367e-06 tol=1.000e-03 samples=24 worst_param=x worst_idx=405 numeric=0.00051409 analytic=0.0005204575 PASS",
+        "VERIFY_GRAD loss_silu_avx max_abs_err=7.795e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=362 numeric=0.0009918585 analytic=0.000991079 PASS",
+        "VERIFY_GRAD loss_silu_tail max_abs_err=3.971e-07 tol=1.000e-03 samples=24 worst_param=x worst_idx=92 numeric=-2.793968e-06 analytic=-3.191097e-06 PASS",
+        "VERIFY_GRAD loss_swiglu_avx128 max_abs_err=1.927e-07 tol=1.000e-03 samples=72 worst_param=x worst_idx=298 numeric=-2.328306e-07 analytic=-4.010699e-08 PASS",
+        "VERIFY_GRAD loss_swiglu_tail40 max_abs_err=1.521e-07 tol=1.000e-03 samples=72 worst_param=x worst_idx=0 numeric=-1.629814e-06 analytic=-1.781908e-06 PASS",
+        "VERIFY_GRAD loss_swiglu_chain max_abs_err=2.329e-07 tol=1.000e-03 samples=72 worst_param=wg worst_idx=4096 numeric=0.0002945308 analytic=0.0002942979 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v8.krn",
+      "label": "v0.8 parallel row-blocked SwiGLU backward (par64/tail40/odd71/accum2)",
+      "passed": true,
+      "functions": 4,
+      "max_abs_err": 2.488e-08,
+      "output": [
+        "VERIFY_GRAD loss_swiglu_par64 max_abs_err=2.285e-08 tol=1.000e-03 samples=72 worst_param=wg worst_idx=0 numeric=-2.910383e-08 analytic=-6.25512e-09 PASS",
+        "VERIFY_GRAD loss_swiglu_par_tail40 max_abs_err=1.025e-08 tol=1.000e-03 samples=72 worst_param=wg worst_idx=1280 numeric=1.455191e-08 analytic=4.303514e-09 PASS",
+        "VERIFY_GRAD loss_swiglu_par_odd71 max_abs_err=2.488e-08 tol=1.000e-03 samples=72 worst_param=wg worst_idx=6485 numeric=-2.910383e-08 analytic=-4.220971e-09 PASS",
+        "VERIFY_GRAD loss_swiglu_accum2 max_abs_err=1.830e-08 tol=1.000e-03 samples=72 worst_param=x worst_idx=2730 numeric=0 analytic=-1.829772e-08 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v5_gdn.krn",
+      "label": "v0.5 3:1 GDN:attn hybrid (gdn_scan+Engram+LayerScale+SwiGLU)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 2.006e-05,
+      "output": [
+        "VERIFY_GRAD model_loss max_abs_err=2.006e-05 tol=1.000e-03 samples=1120 worst_param=emb worst_idx=234 numeric=0.007750466 analytic=0.007730408 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v8_attn4.krn",
+      "label": "v0.8 ATTN4 champion (4 distinct full RoPE attn layers, D=64)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 4.608e-06,
+      "output": [
+        "VERIFY_GRAD model_loss max_abs_err=4.608e-06 tol=1.000e-03 samples=976 worst_param=ewE worst_idx=682 numeric=-3.72529e-05 analytic=-4.186129e-05 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v9.krn",
+      "label": "v0.9 flash_attn_rope fwd+bwd (64/tail37/d24/period-scale/256/chain)",
+      "passed": true,
+      "functions": 6,
+      "max_abs_err": 4.913e-08,
+      "output": [
+        "VERIFY_GRAD loss_flash64 max_abs_err=1.299e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=3584 numeric=-6.402842e-07 analytic=-6.53273e-07 PASS",
+        "VERIFY_GRAD loss_flash_tail max_abs_err=4.913e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=1381 numeric=-6.111804e-06 analytic=-6.062675e-06 PASS",
+        "VERIFY_GRAD loss_flash_d24 max_abs_err=1.989e-08 tol=1.000e-03 samples=72 worst_param=q worst_idx=1056 numeric=2.910383e-08 analytic=9.209601e-09 PASS",
+        "VERIFY_GRAD loss_flash_ps max_abs_err=4.471e-08 tol=1.000e-03 samples=72 worst_param=q worst_idx=1024 numeric=0 analytic=-4.471203e-08 PASS",
+        "VERIFY_GRAD loss_flash_256 max_abs_err=6.195e-09 tol=1.000e-03 samples=72 worst_param=v worst_idx=8874 numeric=-1.018634e-07 analytic=-9.566863e-08 PASS",
+        "VERIFY_GRAD loss_flash_chain max_abs_err=1.121e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=2048 numeric=-1.455191e-06 analytic=-1.443984e-06 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v9_flash.krn",
+      "label": "v0.9 ATTN4-Flash example (4 flash_attn_rope layers, D=64)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 5.583e-06,
+      "output": [
+        "VERIFY_GRAD model_loss max_abs_err=5.583e-06 tol=1.000e-03 samples=976 worst_param=wk0 worst_idx=2730 numeric=-2.421439e-05 analytic=-2.979734e-05 PASS"
+      ]
+    },
+    {
+      "file": "examples/kerna_arch_v10_hybrid_flash.krn",
+      "label": "v1.0 GDN_3to1_flash hybrid example (3 GDN + 1 flash_attn_rope, D=64)",
+      "passed": true,
+      "functions": 1,
+      "max_abs_err": 2.192e-05,
+      "output": [
+        "VERIFY_GRAD model_loss max_abs_err=2.192e-05 tol=1.000e-03 samples=1120 worst_param=emb worst_idx=234 numeric=0.007752329 analytic=0.007730409 PASS"
+      ]
+    },
+    {
+      "file": "tests/grad_ops_v11.krn",
+      "label": "v1.1 causal + GQA flash_attn_rope (4:2 dh=16, 8:2 dh=8, MHA 4:4 nc, chain, T=256)",
+      "passed": true,
+      "functions": 6,
+      "max_abs_err": 5.522e-08,
+      "output": [
+        "VERIFY_GRAD loss_causal64 max_abs_err=2.551e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=0 numeric=-5.238689e-07 analytic=-4.983594e-07 PASS",
+        "VERIFY_GRAD loss_gqa42_48 max_abs_err=1.740e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=512 numeric=-8.81846e-06 analytic=-8.801057e-06 PASS",
+        "VERIFY_GRAD loss_gqa82_40 max_abs_err=5.522e-08 tol=1.000e-03 samples=72 worst_param=k worst_idx=426 numeric=5.820766e-08 analytic=2.988932e-09 PASS",
+        "VERIFY_GRAD loss_mha44_nc32 max_abs_err=4.665e-08 tol=1.000e-03 samples=72 worst_param=k worst_idx=1365 numeric=-5.820766e-08 analytic=-1.156217e-08 PASS",
+        "VERIFY_GRAD loss_gqa42_chain max_abs_err=4.845e-08 tol=1.000e-03 samples=72 worst_param=v worst_idx=0 numeric=-0.0001757289 analytic=-0.0001757774 PASS",
+        "VERIFY_GRAD loss_gqa42_256 max_abs_err=5.854e-09 tol=1.000e-03 samples=72 worst_param=v worst_idx=3072 numeric=1.74623e-07 analytic=1.687688e-07 PASS"
+      ]
+    }
+  ],
+  "v2": {
+    "passed": true,
+    "checks": {
+      "swiglu_00": true,
+      "swiglu_01": true,
+      "swiglu_10": true,
+      "swiglu_11": true,
+      "rope_10": true,
+      "rope_11": true,
+      "rope_12": true,
+      "rope_13": true,
+      "rope_00": true,
+      "ropeb_20": true,
+      "engram_00": true,
+      "engram_01": true,
+      "engram_10": true,
+      "engram_11": true,
+      "engram_det": true,
+      "engram_zero": true,
+      "engram_gated": true,
+      "q8_drift_f32": true,
+      "q8_drift_deq": true,
+      "q8_det": true,
+      "q8_wmax": true,
+      "max_abs": true,
+      "finite_true": true
+    },
+    "q8_maxdiff_f32": 0.00223258138,
+    "q8_maxdiff_deq": 0.00156360865
+  },
+  "memplan": {
+    "passed": true,
+    "predicted_arena_peak": 243584
+  },
+  "arch_v2": {
+    "passed": true,
+    "eval_ce": 0.157371163,
+    "eval_acc": 0.96875,
+    "arena_peak_actual": 243584,
+    "arena_peak_predicted": 243584,
+    "watchdog_ok": "true"
+  },
+  "parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python"
+  },
+  "v2_parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python"
+  },
+  "v3": {
+    "passed": true,
+    "simd_available": true,
+    "checks": {
+      "runs_ok": true,
+      "avx_enabled": true,
+      "copy_exact": true,
+      "mlp_grow_invariance": true,
+      "swiglu_grow_invariance": true,
+      "scalar_invariance": true,
+      "f32_parity_le_1e-4": true,
+      "int8_parity_near_exact": true
+    },
+    "max_f32_abs_diff": 0.0,
+    "max_int8_abs_diff": 0.0,
+    "parity_keys": 16,
+    "scalar": {
+      "SIMD_AVAILABLE": "true",
+      "SIMD_ENABLED": "false",
+      "COPY_MAXDIFF": "0",
+      "COPY_SUM": "-3.76537442",
+      "MLP_GROW_MAXDIFF": "2.98023224e-08",
+      "MLP_GROW_INVARIANT_ERR": "0",
+      "SWIGLU_GROW_MAXDIFF": "2.98023224e-08",
+      "SWIGLU_GROW_INVARIANT_ERR": "0",
+      "MM17x35x42_SUM": "16.8764935",
+      "MM17x35x42_M0": "-0.270132571",
+      "MM17x35x42_M713": "-0.378990859",
+      "MM17x35x42_MAXABS": "1.63773406",
+      "Q8_17x35x42_SUM": "16.8700409",
+      "Q8_17x35x42_M0": "-0.273566931",
+      "Q8_17x35x42_M713": "-0.377758414",
+      "Q8_17x35x42_MAXABS": "1.63682282",
+      "MM64x32x42_SUM": "11.4409904",
+      "MM64x32x42_MAXABS": "2.09539104",
+      "Q8_64x32x42_SUM": "11.4860125",
+      "Q8_64x32x42_MAXABS": "2.0975399",
+      "MM33x64x64_SUM": "20.7159691",
+      "MM33x64x64_MAXABS": "3.30675268",
+      "Q8_33x64x64_SUM": "20.5996361",
+      "Q8_33x64x64_MAXABS": "3.30815601"
+    },
+    "avx": {
+      "SIMD_AVAILABLE": "true",
+      "SIMD_ENABLED": "true",
+      "COPY_MAXDIFF": "0",
+      "COPY_SUM": "-3.76537442",
+      "MLP_GROW_MAXDIFF": "2.98023224e-08",
+      "MLP_GROW_INVARIANT_ERR": "0",
+      "SWIGLU_GROW_MAXDIFF": "2.98023224e-08",
+      "SWIGLU_GROW_INVARIANT_ERR": "0",
+      "MM17x35x42_SUM": "16.8764935",
+      "MM17x35x42_M0": "-0.270132571",
+      "MM17x35x42_M713": "-0.378990859",
+      "MM17x35x42_MAXABS": "1.63773406",
+      "Q8_17x35x42_SUM": "16.8700409",
+      "Q8_17x35x42_M0": "-0.273566931",
+      "Q8_17x35x42_M713": "-0.377758414",
+      "Q8_17x35x42_MAXABS": "1.63682282",
+      "MM64x32x42_SUM": "11.4409904",
+      "MM64x32x42_MAXABS": "2.09539104",
+      "Q8_64x32x42_SUM": "11.4860125",
+      "Q8_64x32x42_MAXABS": "2.0975399",
+      "MM33x64x64_SUM": "20.7159691",
+      "MM33x64x64_MAXABS": "3.30675268",
+      "Q8_33x64x64_SUM": "20.5996361",
+      "Q8_33x64x64_MAXABS": "3.30815601"
+    }
+  },
+  "v4": {
+    "passed": true,
+    "simd_available": true,
+    "simd_level_default": "512",
+    "simd_level_scalar": "0",
+    "keys_checked": 42,
+    "max_abs_diff": {
+      "F32": 0.0,
+      "Q8": 0.0,
+      "RAW": 0.0
+    },
+    "checks": {
+      "runs_ok": true,
+      "simd_level": true,
+      "f32_parity_le_1e-4": true,
+      "int8_parity_le_1e-5": true,
+      "raw_int8_parity_le_1e-5": true
+    },
+    "scalar": {
+      "SIMD_AVAILABLE": "true",
+      "SIMD_ENABLED": "false",
+      "SIMD_LEVEL": "0",
+      "F32_64_SUM": "10.7235565",
+      "F32_64_M0": "0.206700981",
+      "F32_64_ML": "-0.515709221",
+      "F32_64_MA": "2.46374273",
+      "Q8_64_SUM": "10.2360048",
+      "Q8_64_M0": "0.212257668",
+      "Q8_64_ML": "-0.510349691",
+      "Q8_64_MA": "2.46032739",
+      "RAW_64_SUM": "7943.54004",
+      "RAW_64_M0": "190.890152",
+      "RAW_64_ML": "-244.647766",
+      "RAW_64_MA": "583.264343",
+      "RAW_64_FS": "-8673",
+      "F32_TAIL_SUM": "-11.2775135",
+      "F32_TAIL_M0": "1.08380651",
+      "F32_TAIL_ML": "-0.243390813",
+      "F32_TAIL_MA": "2.66557336",
+      "Q8_TAIL_SUM": "-11.1536474",
+      "Q8_TAIL_M0": "1.0790695",
+      "Q8_TAIL_ML": "-0.249589443",
+      "Q8_TAIL_MA": "2.6689837",
+      "RAW_TAIL_SUM": "18835.8242",
+      "RAW_TAIL_M0": "87.3523331",
+      "RAW_TAIL_ML": "-140.70285",
+      "RAW_TAIL_MA": "664.050659",
+      "RAW_TAIL_FS": "982",
+      "F32_MTAIL_SUM": "41.3610382",
+      "F32_MTAIL_M0": "1.54039288",
+      "F32_MTAIL_ML": "0.907583117",
+      "F32_MTAIL_MA": "2.94049764",
+      "Q8_MTAIL_SUM": "40.8846512",
+      "Q8_MTAIL_M0": "1.53552353",
+      "Q8_MTAIL_ML": "0.911014438",
+      "Q8_MTAIL_MA": "2.94309187",
+      "F32_MT_SUM": "-188.21373",
+      "F32_MT_M0": "-0.0512024201",
+      "F32_MT_ML": "-0.485195965",
+      "F32_MT_MA": "5.4328804",
+      "Q8_MT_SUM": "-189.276382",
+      "Q8_MT_M0": "-0.0556505807",
+      "Q8_MT_ML": "-0.487733185",
+      "Q8_MT_MA": "5.41808987"
+    },
+    "simd": {
+      "SIMD_AVAILABLE": "true",
+      "SIMD_ENABLED": "true",
+      "SIMD_LEVEL": "512",
+      "F32_64_SUM": "10.7235565",
+      "F32_64_M0": "0.206700981",
+      "F32_64_ML": "-0.515709221",
+      "F32_64_MA": "2.46374273",
+      "Q8_64_SUM": "10.2360048",
+      "Q8_64_M0": "0.212257668",
+      "Q8_64_ML": "-0.510349691",
+      "Q8_64_MA": "2.46032739",
+      "RAW_64_SUM": "7943.54004",
+      "RAW_64_M0": "190.890152",
+      "RAW_64_ML": "-244.647766",
+      "RAW_64_MA": "583.264343",
+      "RAW_64_FS": "-8673",
+      "F32_TAIL_SUM": "-11.2775135",
+      "F32_TAIL_M0": "1.08380651",
+      "F32_TAIL_ML": "-0.243390813",
+      "F32_TAIL_MA": "2.66557336",
+      "Q8_TAIL_SUM": "-11.1536474",
+      "Q8_TAIL_M0": "1.0790695",
+      "Q8_TAIL_ML": "-0.249589443",
+      "Q8_TAIL_MA": "2.6689837",
+      "RAW_TAIL_SUM": "18835.8242",
+      "RAW_TAIL_M0": "87.3523331",
+      "RAW_TAIL_ML": "-140.70285",
+      "RAW_TAIL_MA": "664.050659",
+      "RAW_TAIL_FS": "982",
+      "F32_MTAIL_SUM": "41.3610382",
+      "F32_MTAIL_M0": "1.54039288",
+      "F32_MTAIL_ML": "0.907583117",
+      "F32_MTAIL_MA": "2.94049764",
+      "Q8_MTAIL_SUM": "40.8846512",
+      "Q8_MTAIL_M0": "1.53552353",
+      "Q8_MTAIL_ML": "0.911014438",
+      "Q8_MTAIL_MA": "2.94309187",
+      "F32_MT_SUM": "-188.21373",
+      "F32_MT_M0": "-0.0512024201",
+      "F32_MT_ML": "-0.485195965",
+      "F32_MT_MA": "5.4328804",
+      "Q8_MT_SUM": "-189.276382",
+      "Q8_MT_M0": "-0.0556505807",
+      "Q8_MT_ML": "-0.487733185",
+      "Q8_MT_MA": "5.41808987"
+    }
+  },
+  "arch_v4": {
+    "passed": true,
+    "eval_ce": 0.131837994,
+    "eval_acc": 0.9453125,
+    "ee_0_ce": "0.131834939",
+    "ee_2_ce": "0.287321746",
+    "ee_2_saved_pct": "63.839283",
+    "watchdog_bad": "0"
+  },
+  "v5": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 42,
+    "max_abs_diff": 3.800000001774606e-06,
+    "worst_key": "GDN_A_FWD_SUM",
+    "checks": {
+      "runs_ok": true,
+      "simd_level": true,
+      "gdn_scalar_vs_avx_le_1e-4": true,
+      "gram_self_zero": true,
+      "gram_fwd_positive": true
+    },
+    "gram_fwd": "0.127337322",
+    "gram_self": "0"
+  },
+  "v5_parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python"
+  },
+  "arch_v5": {
+    "passed": true,
+    "eval_ce": 0.000555811392,
+    "eval_acc": 1.0,
+    "ms_per_step": 0.4017054675,
+    "infer_us": 91.480495,
+    "arena_peak_actual": 2070912,
+    "arena_peak_predicted": 2070912,
+    "kv_saved_t16_pct": "37.5",
+    "kv_saved_t512_pct": "73.828125",
+    "watchdog_bad": "0"
+  },
+  "v6": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 43,
+    "max_abs_diff": 9.500000000883801e-06,
+    "worst_key": "GDN_FWD_SUM",
+    "checks": {
+      "runs_ok": true,
+      "simd_level": true,
+      "scalar_vs_simd_le_1e-4": true,
+      "softmax64_sum": true,
+      "softmax37_sum": true,
+      "softmax_extreme_finite": true,
+      "softmax_extreme_max_le1": true
+    },
+    "softmax64_sum": "64",
+    "softmax37_sum": "16",
+    "softmax_extreme_sum": "17"
+  },
+  "v7": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 87,
+    "max_abs_diff": 2.1579199290753744e-07,
+    "worst_key": "RMS37_SUM",
+    "checks": {
+      "runs_ok": true,
+      "simd_level": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "all_values_finite": true,
+      "sigmoid_bounded": true,
+      "sigmoid_extreme_finite": true,
+      "silu_identity": true,
+      "rmsnorm_unit_rms": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "sig64_sum": "2059.52417",
+    "silu64_sum": "2238.79419",
+    "rms64_sum": "23.3413391",
+    "swf128_sum": "0.872685432"
+  },
+  "v7_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 87,
+    "max_abs_diff": 0.0,
+    "worst_key": "",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "v8": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 62,
+    "max_abs_diff": 2.1344990647600676e-07,
+    "worst_key": "ACCUM2_RATIO_DWG",
+    "threads1_keys_checked": 62,
+    "threads1_max_abs_diff": 2.2420348651805308e-07,
+    "threads1_worst_key": "ACCUM2_RATIO_DWU",
+    "checks": {
+      "runs_ok": true,
+      "simd_level": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "threads1_vs_threads4_le_1e-5": true,
+      "all_values_finite": true,
+      "accum2_ratio_lt_3": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "par128_loss": "0.0828153566",
+    "par128_dwg_sum": "-0.000977350865",
+    "tail40_dwg_sum": "-0.000908996153",
+    "odd71_dwg_sum": "0.00222640089"
+  },
+  "v8_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 62,
+    "max_abs_diff": 2.24203436250861e-07,
+    "worst_key": "ACCUM2_RATIO_DWU",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "arch_v8": {
+    "passed": true,
+    "eval_ce": 0.000402061123,
+    "eval_acc": 1.0,
+    "ms_per_step": 0.30915894,
+    "infer_us": 86.229345,
+    "arena_peak_actual": 2147712,
+    "arena_peak_predicted": 2147712,
+    "kv_full4_t512_bytes": "1048576",
+    "watchdog_bad": "0"
+  },
+  "memplan_v8": {
+    "passed": true,
+    "predicted_arena_peak": 2147712
+  },
+  "v9": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 54,
+    "max_abs_diff": 1.7225843001619408e-07,
+    "worst_key": "F37_FLASH_SUM",
+    "threads1_keys_checked": 54,
+    "threads1_max_abs_diff": 1.0999999999414256e-10,
+    "threads1_worst_key": "G256_DV_SUM",
+    "checks": {
+      "runs_ok": true,
+      "simd_levels": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "threads1_vs_threads4_le_1e-5": true,
+      "all_values_finite": true,
+      "forward_parity_vs_reference_le_1e-5": true,
+      "grad_parity_vs_reference_le_1e-5": true,
+      "arena_auto_cap_matches_plan": true,
+      "arena_mb_override_8": true,
+      "arena_mb_too_small_fails": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "forward_parity_max": 4.47034836e-08,
+    "grad_parity_max": 7.27595761e-11,
+    "arena_cap_actual": 1048576,
+    "arena_cap_predicted": 1048576,
+    "arena_peak_actual": 721024,
+    "arena_peak_predicted": 721024,
+    "arena_mb_8_cap": "8388608",
+    "arena_too_small_rc": 1
+  },
+  "v9_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 54,
+    "max_abs_diff": 1.0999999999414256e-10,
+    "worst_key": "G256_DV_SUM",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "arch_v9": {
+    "passed": true,
+    "eval_ce": 0.000464441458,
+    "eval_acc": 1.0,
+    "ms_per_step": 0.321618789167,
+    "infer_us": 85.842995,
+    "arena_peak_actual": 2024832,
+    "arena_peak_predicted": 2024832,
+    "arena_cap_actual": 2151424,
+    "arena_cap_predicted": 2151424,
+    "watchdog_bad": "0"
+  },
+  "memplan_v9": {
+    "passed": true,
+    "predicted_arena_peak": 2024832,
+    "predicted_arena_cap": 2151424
+  },
+  "arch_v10": {
+    "passed": true,
+    "checks": {
+      "build_run_ok": true,
+      "structure_flash_block3": true,
+      "steps_done_1200": true,
+      "watchdog_bad_0": true,
+      "eval_acc_ge_0_95": true,
+      "eval_ce_le_0_01": true,
+      "arena_peak_matches_plan": true,
+      "arena_cap_matches_auto_plan": true,
+      "kv_gdn_3layer_12288": true,
+      "kv_saved_t16_37_5": true,
+      "kv_hybrid_t64_45056": true,
+      "kv_hybrid_t128_77824": true,
+      "kv_saved_t512_gt_73": true,
+      "kv_full4_t512_1048576": true
+    },
+    "structure": {
+      "has_flash_block3": true,
+      "no_ref_block3": true,
+      "has_gdn_scan": true,
+      "flash_sites": 2
+    },
+    "eval_ce": 0.000658415898,
+    "eval_acc": 1.0,
+    "ms_per_step": 0.555404384167,
+    "infer_us": 193.042335,
+    "arena_peak_actual": 2040192,
+    "arena_peak_predicted": 2040192,
+    "arena_cap_actual": 2167744,
+    "arena_cap_predicted": 2167744,
+    "kv_saved_t16_pct": "37.5",
+    "kv_saved_t64_pct": "65.625",
+    "kv_saved_t128_pct": "70.3125",
+    "kv_saved_t512_pct": "73.828125",
+    "watchdog_bad": "0"
+  },
+  "memplan_v10": {
+    "passed": true,
+    "predicted_arena_peak": 2040192,
+    "predicted_arena_cap": 2167744
+  },
+  "v11": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 81,
+    "max_abs_diff": 2.3799999993023846e-07,
+    "worst_key": "MHA44_REF_SUM",
+    "threads1_keys_checked": 81,
+    "threads1_max_abs_diff": 2.3999999990836907e-10,
+    "threads1_worst_key": "GQA42G256_DV_SUM",
+    "checks": {
+      "runs_ok": true,
+      "simd_levels": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "threads1_vs_threads4_le_1e-5": true,
+      "all_values_finite": true,
+      "causal_gqa_forward_vs_reference_le_1e-5": true,
+      "streaming_decode_vs_full_causal_le_1e-5": true,
+      "decode_kv_bytes_4to2": true,
+      "decode_kv_bytes_8to2": true,
+      "arena_cap_matches_auto_plan": true,
+      "memplan_decode_kv_report": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "forward_vs_reference_max": 5.21540642e-08,
+    "streaming_decode_vs_full_max": 4.47034836e-08,
+    "arena_cap_actual": 1048576,
+    "arena_cap_predicted": 1048576,
+    "arena_peak_actual": 524416,
+    "arena_peak_predicted": 524416,
+    "decode42_cache_bytes": "6144",
+    "decode82_cache_bytes": "1536"
+  },
+  "v11_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 81,
+    "max_abs_diff": 2.3999999990836907e-10,
+    "worst_key": "GQA42G256_DV_SUM",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "v11_parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python",
+    "flash_metrics": 63,
+    "model_metrics": 49,
+    "flash_max_abs_diff": 3.835888669811993e-06,
+    "model_max_abs_diff": 3.9495507519533846e-05,
+    "decode_maxdiff": {
+      "DEC42_MAXDIFF": 4.47034836e-08,
+      "DEC1_MAXDIFF": 2.98023224e-08,
+      "DEC82_MAXDIFF": 2.98023224e-08
+    }
+  },
+  "v11_memplan": {
+    "passed": true,
+    "predicted_arena_peak": 524416,
+    "predicted_arena_cap": 1048576
+  },
+  "v12": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 59,
+    "max_abs_diff": 1.6299999999920545e-09,
+    "worst_key": "I8D1_LAST",
+    "threads1_keys_checked": 59,
+    "threads1_max_abs_diff": 0.0,
+    "threads1_worst_key": "",
+    "checks": {
+      "runs_ok": true,
+      "simd_levels": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "threads1_vs_threads4_le_1e-5": true,
+      "all_values_finite": true,
+      "topk_argmax_exact": true,
+      "i8_decode_error_bound_42": true,
+      "i8_decode_error_bound_82": true,
+      "i8_decode_error_bound_1": true,
+      "i8_cache_bytes": true,
+      "arena_cap_matches_auto_plan": true,
+      "memplan_i8_kv_report": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "i8_accuracy": {
+      "I8D42_MAXDIFF": 0.00139166415,
+      "I8D42_MAE": 0.000165209756,
+      "I8D42_RMSE_SQ": 5.55707658e-08,
+      "I8D42_REL_L2_SQ": 1.23491809e-05,
+      "I8D82_MAXDIFF": 0.00151601434,
+      "I8D82_MAE": 0.000187554702,
+      "I8D82_RMSE_SQ": 8.14729333e-08,
+      "I8D82_REL_L2_SQ": 1.05874969e-05,
+      "I8D1_MAXDIFF": 0.00152783096
+    },
+    "arena_cap_actual": 1048576,
+    "arena_cap_predicted": 1048576,
+    "arena_peak_actual": 71680,
+    "arena_peak_predicted": 71680
+  },
+  "v12_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 59,
+    "max_abs_diff": 0.0,
+    "worst_key": "",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "v12_parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python",
+    "rows": 54,
+    "max_abs_diff": 7.592773435760591e-06,
+    "i8_accuracy": {
+      "I8D42": {
+        "max_abs": 0.0013916641473770142,
+        "mae": 0.00016520993085578084,
+        "rmse": 0.0002357345074415207,
+        "rel_l2": 0.003514139214530587
+      },
+      "I8D82": {
+        "max_abs": 0.0015160143375396729,
+        "mae": 0.0001875550369732082,
+        "rmse": 0.00028543570078909397,
+        "rel_l2": 0.003253855276852846
+      },
+      "I8D1": {
+        "max_abs": 0.001527830958366394,
+        "mae": 0.0002554214443080127,
+        "rmse": 0.00039221032056957483,
+        "rel_l2": 0.0038030303549021482
+      }
+    },
+    "quant_analysis": {
+      "uniform_GQA42_dh16": {
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0
+        },
+        "i8_per_head": {
+          "max_abs": 0.0013916641473770142,
+          "mae": 0.00016520993085578084,
+          "rmse": 0.0002357345074415207,
+          "rel_l2": 0.003514139214530587
+        },
+        "i8_per_row": {
+          "max_abs": 0.0014321506023406982,
+          "mae": 0.00018415719387121499,
+          "rmse": 0.0002729519037529826,
+          "rel_l2": 0.004068946000188589
+        },
+        "i8_clip3s_head": {
+          "max_abs": 0.0013916641473770142,
+          "mae": 0.00016520993085578084,
+          "rmse": 0.0002357345074415207,
+          "rel_l2": 0.003514139214530587
+        },
+        "i8_wht_head": {
+          "max_abs": 0.0021368712186813354,
+          "mae": 0.00020144094014540315,
+          "rmse": 0.0002924535656347871,
+          "rel_l2": 0.0043596611358225346
+        },
+        "i4_per_head": {
+          "max_abs": 0.026085704565048218,
+          "mae": 0.0029597270768135786,
+          "rmse": 0.004270173143595457,
+          "rel_l2": 0.063656285405159
+        }
+      },
+      "outlier10x_GQA42_dh16": {
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0
+        },
+        "i8_per_head": {
+          "max_abs": 0.01305040717124939,
+          "mae": 0.0009861765429377556,
+          "rmse": 0.0015483656898140907,
+          "rel_l2": 0.007683163974434137
+        },
+        "i8_per_row": {
+          "max_abs": 0.014321327209472656,
+          "mae": 0.001198585843667388,
+          "rmse": 0.001921957009471953,
+          "rel_l2": 0.009536965750157833
+        },
+        "i8_clip3s_head": {
+          "max_abs": 0.8749072551727295,
+          "mae": 0.0062897601164877415,
+          "rmse": 0.04143849387764931,
+          "rel_l2": 0.20562244951725006
+        },
+        "i8_wht_head": {
+          "max_abs": 0.005946487188339233,
+          "mae": 0.00037044446798972785,
+          "rmse": 0.0005737495375797153,
+          "rel_l2": 0.0028470095712691545
+        },
+        "i4_per_head": {
+          "max_abs": 0.21478919684886932,
+          "mae": 0.021279295906424522,
+          "rmse": 0.031281471252441406,
+          "rel_l2": 0.15522216260433197
+        }
+      }
+    }
+  },
+  "v12_memplan": {
+    "passed": true,
+    "predicted_arena_peak": 71680,
+    "predicted_arena_cap": 1048576
+  },
+  "v13": {
+    "passed": true,
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "keys_checked": 62,
+    "max_abs_diff": 8.065575595859389e-07,
+    "worst_key": "OUT42_SUM",
+    "threads1_keys_checked": 62,
+    "threads1_max_abs_diff": 0.0,
+    "threads1_worst_key": "",
+    "checks": {
+      "runs_ok": true,
+      "simd_levels": true,
+      "scalar_vs_simd_le_1e-5": true,
+      "threads1_vs_threads4_le_1e-5": true,
+      "all_values_finite": true,
+      "gala_beats_i8_accuracy_dh16": true,
+      "gala_beats_i8_accuracy_dh8": true,
+      "gala_beats_i8_accuracy_outlier": true,
+      "gala_pos_dims_16_no_key_stage": true,
+      "gala1_default_args": true,
+      "gala_cache_bytes": true,
+      "arena_cap_matches_auto_plan": true,
+      "memplan_gala_kv_report": true,
+      "grad_rejects_decode_gala": true,
+      "nopthread_parity_le_1e-5": true
+    },
+    "gala_accuracy": {
+      "GL42_MAXDIFF": 0.000101247802,
+      "GL42_MAE": 9.9591698e-06,
+      "GL42_REL_L2_SQ": 4.85886176e-08,
+      "I8_42_MAXDIFF": 0.00139166415,
+      "I8_42_REL_L2_SQ": 1.23491809e-05,
+      "OUT42_MAXDIFF": 0.00184364244,
+      "OUT42_MAE": 8.17030741e-05,
+      "OUT42_REL_L2_SQ": 4.40980642e-07,
+      "OUT42_I8_MAXDIFF": 0.0125142634,
+      "OUT42_I8_REL_L2_SQ": 6.60365549e-05,
+      "GL82_MAXDIFF": 9.27150249e-05,
+      "GL82_MAE": 1.1037806e-05,
+      "GL82_REL_L2_SQ": 3.7307867e-08,
+      "I8_82_MAXDIFF": 0.00151601434,
+      "I8_82_REL_L2_SQ": 1.05874969e-05,
+      "GL42P_MAXDIFF": 0.00011292845,
+      "GL1_MAXDIFF": 0.000105142593
+    },
+    "arena_cap_actual": 1048576,
+    "arena_cap_predicted": 1048576,
+    "arena_peak_actual": 63232,
+    "arena_peak_predicted": 63232
+  },
+  "v13_nopthread": {
+    "passed": true,
+    "rc": 0,
+    "keys_checked": 62,
+    "max_abs_diff": 0.0,
+    "worst_key": "",
+    "simd_level": "512",
+    "simd_enabled": "true"
+  },
+  "v13_parity": {
+    "ran": true,
+    "passed": true,
+    "python": "/workspace/scratch/torch-venv/bin/python",
+    "rows": 57,
+    "max_abs_diff": 7.658056638604194e-06,
+    "accuracy": {
+      "GL42": {
+        "gala_i84": {
+          "max_abs": 0.00010124407708644867,
+          "mae": 9.959009730664548e-06,
+          "rmse": 1.4786635802011006e-05,
+          "rel_l2": 0.00022042720229364932
+        },
+        "i8": {
+          "max_abs": 0.0013916641473770142,
+          "mae": 0.00016520993085578084,
+          "rmse": 0.0002357345074415207,
+          "rel_l2": 0.003514139214530587
+        }
+      },
+      "GL42P": {
+        "gala_i84": {
+          "max_abs": 0.00011290609836578369,
+          "mae": 1.1733458450180478e-05,
+          "rmse": 1.6939993656706065e-05,
+          "rel_l2": 0.0002525277086533606
+        }
+      },
+      "OUT42": {
+        "gala_i84": {
+          "max_abs": 0.0018437691032886505,
+          "mae": 8.170274668373168e-05,
+          "rmse": 0.00013360469893086702,
+          "rel_l2": 0.0006640668725594878
+        },
+        "i8": {
+          "max_abs": 0.012514263391494751,
+          "mae": 0.000959300494287163,
+          "rmse": 0.0016349413199350238,
+          "rel_l2": 0.008126288652420044
+        }
+      },
+      "GL82": {
+        "gala_i84": {
+          "max_abs": 9.271502494812012e-05,
+          "mae": 1.1038076991098933e-05,
+          "rmse": 1.6944035451160744e-05,
+          "rel_l2": 0.00019315538520459086
+        },
+        "i8": {
+          "max_abs": 0.0015160143375396729,
+          "mae": 0.0001875550369732082,
+          "rmse": 0.00028543570078909397,
+          "rel_l2": 0.003253855276852846
+        }
+      },
+      "GL1": {
+        "gala_i84": {
+          "max_abs": 0.00010514259338378906,
+          "mae": 2.010040043387562e-05,
+          "rmse": 2.812050843203906e-05,
+          "rel_l2": 0.0002726678503677249
+        }
+      }
+    },
+    "ab": {
+      "uniform_GQA42_dh16_T64": {
+        "shape": {
+          "T": 64,
+          "DQ": 64,
+          "DKV": 32,
+          "hq": 4,
+          "hkv": 2,
+          "dh": 16,
+          "pos_dims": 4,
+          "key_content_dims": 24,
+          "value_content_dims": 32,
+          "key_row_words": 15,
+          "value_row_words": 16
+        },
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0,
+          "cache_bytes": 16384.0,
+          "bytes_per_tok": 256.0
+        },
+        "i8": {
+          "max_abs": 0.0013916641473770142,
+          "mae": 0.00016520993085578084,
+          "rmse": 0.0002357345074415207,
+          "rel_l2": 0.003514139214530587,
+          "cache_bytes": 5120.0,
+          "bytes_per_tok": 80.0
+        },
+        "gala_i84": {
+          "max_abs": 0.00010124407708644867,
+          "mae": 9.959009730664548e-06,
+          "rmse": 1.4786635802011006e-05,
+          "rel_l2": 0.00022042720229364932,
+          "cache_bytes": 7936.0,
+          "bytes_per_tok": 124.0
+        },
+        "fp16_hypothetical_bytes_per_tok": 128.0
+      },
+      "outlier10x_GQA42_dh16_T64": {
+        "shape": {
+          "T": 64,
+          "DQ": 64,
+          "DKV": 32,
+          "hq": 4,
+          "hkv": 2,
+          "dh": 16,
+          "pos_dims": 4,
+          "key_content_dims": 24,
+          "value_content_dims": 32,
+          "key_row_words": 15,
+          "value_row_words": 16
+        },
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0,
+          "cache_bytes": 16384.0,
+          "bytes_per_tok": 256.0
+        },
+        "i8": {
+          "max_abs": 0.012514263391494751,
+          "mae": 0.000959300494287163,
+          "rmse": 0.0016349413199350238,
+          "rel_l2": 0.008126288652420044,
+          "cache_bytes": 5120.0,
+          "bytes_per_tok": 80.0
+        },
+        "gala_i84": {
+          "max_abs": 0.0018437691032886505,
+          "mae": 8.170274668373168e-05,
+          "rmse": 0.00013360469893086702,
+          "rel_l2": 0.0006640668725594878,
+          "cache_bytes": 7936.0,
+          "bytes_per_tok": 124.0
+        },
+        "fp16_hypothetical_bytes_per_tok": 128.0
+      },
+      "uniform_GQA82_dh8_T32": {
+        "shape": {
+          "T": 32,
+          "DQ": 64,
+          "DKV": 16,
+          "hq": 8,
+          "hkv": 2,
+          "dh": 8,
+          "pos_dims": 2,
+          "key_content_dims": 12,
+          "value_content_dims": 16,
+          "key_row_words": 10,
+          "value_row_words": 10
+        },
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0,
+          "cache_bytes": 4096.0,
+          "bytes_per_tok": 128.0
+        },
+        "i8": {
+          "max_abs": 0.0015160143375396729,
+          "mae": 0.0001875550369732082,
+          "rmse": 0.00028543570078909397,
+          "rel_l2": 0.003253855276852846,
+          "cache_bytes": 1536.0,
+          "bytes_per_tok": 48.0
+        },
+        "gala_i84": {
+          "max_abs": 9.271502494812012e-05,
+          "mae": 1.1038076991098933e-05,
+          "rmse": 1.6944035451160744e-05,
+          "rel_l2": 0.00019315538520459086,
+          "cache_bytes": 2560.0,
+          "bytes_per_tok": 80.0
+        },
+        "fp16_hypothetical_bytes_per_tok": 64.0
+      },
+      "uniform_GQA42_dh16_posdims16_T64": {
+        "shape": {
+          "T": 64,
+          "DQ": 64,
+          "DKV": 32,
+          "hq": 4,
+          "hkv": 2,
+          "dh": 16,
+          "pos_dims": 16,
+          "key_content_dims": 0,
+          "value_content_dims": 32,
+          "key_row_words": 10,
+          "value_row_words": 16
+        },
+        "f32": {
+          "max_abs": 0.0,
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rel_l2": 0.0,
+          "cache_bytes": 16384.0,
+          "bytes_per_tok": 256.0
+        },
+        "i8": {
+          "max_abs": 0.0013916641473770142,
+          "mae": 0.00016520993085578084,
+          "rmse": 0.0002357345074415207,
+          "rel_l2": 0.003514139214530587,
+          "cache_bytes": 5120.0,
+          "bytes_per_tok": 80.0
+        },
+        "gala_i84": {
+          "max_abs": 0.00011290609836578369,
+          "mae": 1.1733458450180478e-05,
+          "rmse": 1.6939993656706065e-05,
+          "rel_l2": 0.0002525277086533606,
+          "cache_bytes": 6656.0,
+          "bytes_per_tok": 104.0
+        },
+        "fp16_hypothetical_bytes_per_tok": 128.0
+      }
+    },
+    "pos_dims_sweep": {
+      "0": {
+        "max_abs": 9.708106517791748e-05,
+        "mae": 9.237592166755348e-06,
+        "rel_l2": 0.0002082452701870352,
+        "cache_bytes": 8192,
+        "bytes_per_tok": 128,
+        "key_content_dims": 32
+      },
+      "2": {
+        "max_abs": 9.708106517791748e-05,
+        "mae": 9.630000931792893e-06,
+        "rel_l2": 0.0002143487217836082,
+        "cache_bytes": 8192,
+        "bytes_per_tok": 128,
+        "key_content_dims": 28
+      },
+      "4": {
+        "max_abs": 0.00010124407708644867,
+        "mae": 9.959009730664548e-06,
+        "rel_l2": 0.00022042720229364932,
+        "cache_bytes": 7936,
+        "bytes_per_tok": 124,
+        "key_content_dims": 24
+      },
+      "8": {
+        "max_abs": 0.00010208971798419952,
+        "mae": 1.0550485967542045e-05,
+        "rel_l2": 0.00022997510677669197,
+        "cache_bytes": 7680,
+        "bytes_per_tok": 120,
+        "key_content_dims": 16
+      },
+      "16": {
+        "max_abs": 0.00011290609836578369,
+        "mae": 1.1733458450180478e-05,
+        "rel_l2": 0.0002525277086533606,
+        "cache_bytes": 6656,
+        "bytes_per_tok": 104,
+        "key_content_dims": 0
+      }
+    },
+    "symmetric_protection": {
+      "2": {
+        "max_abs": 0.0012319684028625488,
+        "mae": 2.3459344447473995e-05,
+        "rel_l2": 0.0010364565532654524
+      },
+      "4": {
+        "max_abs": 0.0013780593872070312,
+        "mae": 5.6282202422153205e-05,
+        "rel_l2": 0.002007291419431567
+      }
+    }
+  },
+  "v13_memplan": {
+    "passed": true,
+    "predicted_arena_peak": 63232,
+    "predicted_arena_cap": 1048576
+  },
+  "memplan_v5": {
+    "passed": true,
+    "predicted_arena_peak": 2070912
+  },
+  "passed": true,
+  "failures": []
+}

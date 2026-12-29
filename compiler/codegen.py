@@ -759,6 +759,32 @@ class Codegen:
                 f"{self.addr(kc)}, {self.addr(vc)}, (int32_t)({pos}), (int32_t)({period}), "
                 f"(float)({scale}), (int32_t)({hq}));")
             return tmp
+        if name == "flash_attn_decode_gala_i84":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            kc = self.emit_expr(args[3])
+            vc = self.emit_expr(args[4])
+            pos = self.emit_expr(args[5])
+            period = self.emit_expr(args[6]) if len(args) > 6 else "0"
+            scale = self.emit_expr(args[7]) if len(args) > 7 else "0.0f"
+            hq = self.emit_expr(args[8]) if len(args) > 8 else "1"
+            if len(args) > 9:
+                pd = self.emit_expr(args[9])
+            else:
+                # same default as sema: last dh/4 dims (rounded down to even) are positional
+                DQ = self.tdims(expr.type)[1]
+                hqv = args[8].value if len(args) > 8 and getattr(args[8], "kind", None) == "IntLit" else 1
+                dh = DQ // hqv if hqv > 0 else DQ
+                pd = str((dh // 4) & ~1)
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_decode_gala_i84(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(kc)}, {self.addr(vc)}, (int32_t)({pos}), (int32_t)({period}), "
+                f"(float)({scale}), (int32_t)({hq}), (int32_t)({pd}));")
+            return tmp
         if name == "top_k_idx":
             x = self.emit_expr(args[0])
             k = self.emit_expr(args[1])

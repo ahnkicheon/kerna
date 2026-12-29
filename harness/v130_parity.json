@@ -1,0 +1,737 @@
+{
+  "passed": true,
+  "rows": [
+    {
+      "metric": "GL42_I8_SUM",
+      "kerna": 45.6751022,
+      "torch": 45.67509841918945,
+      "abs_diff": 3.7808105446401896e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL42_I8_MAXDIFF",
+      "kerna": 0.00139166415,
+      "torch": 0.0013916641473770142,
+      "abs_diff": 2.6229858129250827e-12,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL42_I8_MAE",
+      "kerna": 0.000165209756,
+      "torch": 0.00016520993085578084,
+      "abs_diff": 1.7485578084194472e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL42_I8_REL_L2_SQ",
+      "kerna": 1.23491809e-05,
+      "torch": 1.2349174419101652e-05,
+      "abs_diff": 6.480898347686502e-12,
+      "tol": 2e-07,
+      "pass": true
+    },
+    {
+      "metric": "GL42_SUM",
+      "kerna": 45.7382812,
+      "torch": 45.73828125,
+      "abs_diff": 4.999999703159119e-08,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL42_LAST",
+      "kerna": 0.0427465774,
+      "torch": 0.042746566236019135,
+      "abs_diff": 1.1163980864759004e-08,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL42_MAXDIFF",
+      "kerna": 0.000101247802,
+      "torch": 0.00010124407708644867,
+      "abs_diff": 3.7249135513258216e-09,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL42_MAE",
+      "kerna": 9.9591698e-06,
+      "torch": 9.959009730664548e-06,
+      "abs_diff": 1.6006933545163098e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL42_RMSE_SQ",
+      "kerna": 2.18646629e-10,
+      "torch": 2.1864459834131365e-10,
+      "abs_diff": 2.03065868634732e-15,
+      "tol": 5e-10,
+      "pass": true
+    },
+    {
+      "metric": "GL42_REL_L2_SQ",
+      "kerna": 4.85886176e-08,
+      "torch": 4.85881515110054e-08,
+      "abs_diff": 4.660889946048279e-13,
+      "tol": 2e-08,
+      "pass": true
+    },
+    {
+      "metric": "GL42_CACHE_BYTES",
+      "kerna": 7936.0,
+      "torch": 7936.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42_F32_CACHE_BYTES",
+      "kerna": 16384.0,
+      "torch": 16384.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42_MHA_BYTES",
+      "kerna": 32768.0,
+      "torch": 32768.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42_I8_CACHE_BYTES",
+      "kerna": 5120.0,
+      "torch": 5120.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42_SAVED_PCT",
+      "kerna": 75.78125,
+      "torch": 75.78125,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "GL42_RATIO_VS_F32",
+      "kerna": 2.06451607,
+      "torch": 2.064516129032258,
+      "abs_diff": 5.903225819281488e-08,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL42_VS_I8",
+      "kerna": 1.54999995,
+      "torch": 1.55,
+      "abs_diff": 5.000000014021566e-08,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL42_BYTES_PER_TOK",
+      "kerna": 124.0,
+      "torch": 124.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42P_SUM",
+      "kerna": 45.7379494,
+      "torch": 45.73794174194336,
+      "abs_diff": 7.658056638604194e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL42P_MAXDIFF",
+      "kerna": 0.00011292845,
+      "torch": 0.00011290609836578369,
+      "abs_diff": 2.2351634216313246e-08,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL42P_MAE",
+      "kerna": 1.17333793e-05,
+      "torch": 1.1733458450180478e-05,
+      "abs_diff": 7.915018047918785e-11,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL42P_LAYOUT",
+      "kerna": 6656.0,
+      "torch": 6656.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL42P_CACHE_BYTES",
+      "kerna": 6656.0,
+      "torch": 6656.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_SUM",
+      "kerna": 1.47540617,
+      "torch": 1.4754016399383545,
+      "abs_diff": 4.530061645580119e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_MAXDIFF",
+      "kerna": 0.00184364244,
+      "torch": 0.0018437691032886505,
+      "abs_diff": 1.2666328865059903e-07,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_MAE",
+      "kerna": 8.17030741e-05,
+      "torch": 8.170274668373168e-05,
+      "abs_diff": 3.2741626831902116e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_RMSE_SQ",
+      "kerna": 1.78500574e-08,
+      "torch": 1.7850215576407618e-08,
+      "abs_diff": 1.5817640761858868e-13,
+      "tol": 5e-10,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_REL_L2_SQ",
+      "kerna": 4.40980642e-07,
+      "torch": 4.4098481123093904e-07,
+      "abs_diff": 4.169230939015514e-12,
+      "tol": 2e-07,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_I8_SUM",
+      "kerna": 1.01951385,
+      "torch": 1.0195086002349854,
+      "abs_diff": 5.2497650147032004e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_I8_MAXDIFF",
+      "kerna": 0.0125142634,
+      "torch": 0.012514263391494751,
+      "abs_diff": 8.505248588752679e-12,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_I8_MAE",
+      "kerna": 0.000959301018,
+      "torch": 0.000959300494287163,
+      "abs_diff": 5.237128369861566e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_I8_RMSE_SQ",
+      "kerna": 2.67303426e-06,
+      "torch": 2.673033119630878e-06,
+      "abs_diff": 1.140369122035515e-12,
+      "tol": 5e-10,
+      "pass": true
+    },
+    {
+      "metric": "OUT42_I8_REL_L2_SQ",
+      "kerna": 6.60365549e-05,
+      "torch": 6.603656726245077e-05,
+      "abs_diff": 1.2362450771191344e-11,
+      "tol": 2e-07,
+      "pass": true
+    },
+    {
+      "metric": "GL82_I8_SUM",
+      "kerna": 42.2372665,
+      "torch": 42.237266540527344,
+      "abs_diff": 4.0527346811813914e-08,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL82_I8_MAXDIFF",
+      "kerna": 0.00151601434,
+      "torch": 0.0015160143375396729,
+      "abs_diff": 2.460327080955338e-12,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL82_I8_MAE",
+      "kerna": 0.000187554702,
+      "torch": 0.0001875550369732082,
+      "abs_diff": 3.3497320818835427e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL82_I8_REL_L2_SQ",
+      "kerna": 1.05874969e-05,
+      "torch": 1.0587574162703112e-05,
+      "abs_diff": 7.726270311199639e-11,
+      "tol": 2e-07,
+      "pass": true
+    },
+    {
+      "metric": "GL82_SUM",
+      "kerna": 42.236927,
+      "torch": 42.23693084716797,
+      "abs_diff": 3.847167967307996e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL82_LAST",
+      "kerna": 0.00983598456,
+      "torch": 0.009835978969931602,
+      "abs_diff": 5.59006839775944e-09,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL82_MAXDIFF",
+      "kerna": 9.27150249e-05,
+      "torch": 9.271502494812012e-05,
+      "abs_diff": 4.812011791636983e-14,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL82_MAE",
+      "kerna": 1.1037806e-05,
+      "torch": 1.1038076991098933e-05,
+      "abs_diff": 2.7099109893359054e-10,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL82_RMSE_SQ",
+      "kerna": 2.870916e-10,
+      "torch": 2.8710033737019207e-10,
+      "abs_diff": 8.737370192090965e-15,
+      "tol": 5e-10,
+      "pass": true
+    },
+    {
+      "metric": "GL82_REL_L2_SQ",
+      "kerna": 3.7307867e-08,
+      "torch": 3.7309002833533877e-08,
+      "abs_diff": 1.1358335338769728e-12,
+      "tol": 2e-08,
+      "pass": true
+    },
+    {
+      "metric": "GL82_CACHE_BYTES",
+      "kerna": 2560.0,
+      "torch": 2560.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL82_F32_CACHE_BYTES",
+      "kerna": 4096.0,
+      "torch": 4096.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL82_MHA_BYTES",
+      "kerna": 16384.0,
+      "torch": 16384.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL82_I8_CACHE_BYTES",
+      "kerna": 1536.0,
+      "torch": 1536.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL82_SAVED_PCT",
+      "kerna": 84.375,
+      "torch": 84.375,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "GL82_RATIO_VS_F32",
+      "kerna": 1.60000002,
+      "torch": 1.6,
+      "abs_diff": 1.999999987845058e-08,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL82_VS_I8",
+      "kerna": 1.66666663,
+      "torch": 1.6666666666666667,
+      "abs_diff": 3.6666666813900406e-08,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "GL82_BYTES_PER_TOK",
+      "kerna": 80.0,
+      "torch": 80.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL1_SUM",
+      "kerna": -3.86759663,
+      "torch": -3.8675975799560547,
+      "abs_diff": 9.499560547077124e-07,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "GL1_LAST",
+      "kerna": -0.00188779959,
+      "torch": -0.0018878011032938957,
+      "abs_diff": 1.5132938957929803e-09,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL1_MAXDIFF",
+      "kerna": 0.000105142593,
+      "torch": 0.00010514259338378906,
+      "abs_diff": 3.837890563077734e-13,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "GL1_CACHE_BYTES",
+      "kerna": 1024.0,
+      "torch": 1024.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL1_F32_CACHE_BYTES",
+      "kerna": 2048.0,
+      "torch": 2048.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "GL1_I8_CACHE_BYTES",
+      "kerna": 640.0,
+      "torch": 640.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    }
+  ],
+  "accuracy": {
+    "GL42": {
+      "gala_i84": {
+        "max_abs": 0.00010124407708644867,
+        "mae": 9.959009730664548e-06,
+        "rmse": 1.4786635802011006e-05,
+        "rel_l2": 0.00022042720229364932
+      },
+      "i8": {
+        "max_abs": 0.0013916641473770142,
+        "mae": 0.00016520993085578084,
+        "rmse": 0.0002357345074415207,
+        "rel_l2": 0.003514139214530587
+      }
+    },
+    "GL42P": {
+      "gala_i84": {
+        "max_abs": 0.00011290609836578369,
+        "mae": 1.1733458450180478e-05,
+        "rmse": 1.6939993656706065e-05,
+        "rel_l2": 0.0002525277086533606
+      }
+    },
+    "OUT42": {
+      "gala_i84": {
+        "max_abs": 0.0018437691032886505,
+        "mae": 8.170274668373168e-05,
+        "rmse": 0.00013360469893086702,
+        "rel_l2": 0.0006640668725594878
+      },
+      "i8": {
+        "max_abs": 0.012514263391494751,
+        "mae": 0.000959300494287163,
+        "rmse": 0.0016349413199350238,
+        "rel_l2": 0.008126288652420044
+      }
+    },
+    "GL82": {
+      "gala_i84": {
+        "max_abs": 9.271502494812012e-05,
+        "mae": 1.1038076991098933e-05,
+        "rmse": 1.6944035451160744e-05,
+        "rel_l2": 0.00019315538520459086
+      },
+      "i8": {
+        "max_abs": 0.0015160143375396729,
+        "mae": 0.0001875550369732082,
+        "rmse": 0.00028543570078909397,
+        "rel_l2": 0.003253855276852846
+      }
+    },
+    "GL1": {
+      "gala_i84": {
+        "max_abs": 0.00010514259338378906,
+        "mae": 2.010040043387562e-05,
+        "rmse": 2.812050843203906e-05,
+        "rel_l2": 0.0002726678503677249
+      }
+    }
+  },
+  "ab": {
+    "uniform_GQA42_dh16_T64": {
+      "shape": {
+        "T": 64,
+        "DQ": 64,
+        "DKV": 32,
+        "hq": 4,
+        "hkv": 2,
+        "dh": 16,
+        "pos_dims": 4,
+        "key_content_dims": 24,
+        "value_content_dims": 32,
+        "key_row_words": 15,
+        "value_row_words": 16
+      },
+      "f32": {
+        "max_abs": 0.0,
+        "mae": 0.0,
+        "rmse": 0.0,
+        "rel_l2": 0.0,
+        "cache_bytes": 16384.0,
+        "bytes_per_tok": 256.0
+      },
+      "i8": {
+        "max_abs": 0.0013916641473770142,
+        "mae": 0.00016520993085578084,
+        "rmse": 0.0002357345074415207,
+        "rel_l2": 0.003514139214530587,
+        "cache_bytes": 5120.0,
+        "bytes_per_tok": 80.0
+      },
+      "gala_i84": {
+        "max_abs": 0.00010124407708644867,
+        "mae": 9.959009730664548e-06,
+        "rmse": 1.4786635802011006e-05,
+        "rel_l2": 0.00022042720229364932,
+        "cache_bytes": 7936.0,
+        "bytes_per_tok": 124.0
+      },
+      "fp16_hypothetical_bytes_per_tok": 128.0
+    },
+    "outlier10x_GQA42_dh16_T64": {
+      "shape": {
+        "T": 64,
+        "DQ": 64,
+        "DKV": 32,
+        "hq": 4,
+        "hkv": 2,
+        "dh": 16,
+        "pos_dims": 4,
+        "key_content_dims": 24,
+        "value_content_dims": 32,
+        "key_row_words": 15,
+        "value_row_words": 16
+      },
+      "f32": {
+        "max_abs": 0.0,
+        "mae": 0.0,
+        "rmse": 0.0,
+        "rel_l2": 0.0,
+        "cache_bytes": 16384.0,
+        "bytes_per_tok": 256.0
+      },
+      "i8": {
+        "max_abs": 0.012514263391494751,
+        "mae": 0.000959300494287163,
+        "rmse": 0.0016349413199350238,
+        "rel_l2": 0.008126288652420044,
+        "cache_bytes": 5120.0,
+        "bytes_per_tok": 80.0
+      },
+      "gala_i84": {
+        "max_abs": 0.0018437691032886505,
+        "mae": 8.170274668373168e-05,
+        "rmse": 0.00013360469893086702,
+        "rel_l2": 0.0006640668725594878,
+        "cache_bytes": 7936.0,
+        "bytes_per_tok": 124.0
+      },
+      "fp16_hypothetical_bytes_per_tok": 128.0
+    },
+    "uniform_GQA82_dh8_T32": {
+      "shape": {
+        "T": 32,
+        "DQ": 64,
+        "DKV": 16,
+        "hq": 8,
+        "hkv": 2,
+        "dh": 8,
+        "pos_dims": 2,
+        "key_content_dims": 12,
+        "value_content_dims": 16,
+        "key_row_words": 10,
+        "value_row_words": 10
+      },
+      "f32": {
+        "max_abs": 0.0,
+        "mae": 0.0,
+        "rmse": 0.0,
+        "rel_l2": 0.0,
+        "cache_bytes": 4096.0,
+        "bytes_per_tok": 128.0
+      },
+      "i8": {
+        "max_abs": 0.0015160143375396729,
+        "mae": 0.0001875550369732082,
+        "rmse": 0.00028543570078909397,
+        "rel_l2": 0.003253855276852846,
+        "cache_bytes": 1536.0,
+        "bytes_per_tok": 48.0
+      },
+      "gala_i84": {
+        "max_abs": 9.271502494812012e-05,
+        "mae": 1.1038076991098933e-05,
+        "rmse": 1.6944035451160744e-05,
+        "rel_l2": 0.00019315538520459086,
+        "cache_bytes": 2560.0,
+        "bytes_per_tok": 80.0
+      },
+      "fp16_hypothetical_bytes_per_tok": 64.0
+    },
+    "uniform_GQA42_dh16_posdims16_T64": {
+      "shape": {
+        "T": 64,
+        "DQ": 64,
+        "DKV": 32,
+        "hq": 4,
+        "hkv": 2,
+        "dh": 16,
+        "pos_dims": 16,
+        "key_content_dims": 0,
+        "value_content_dims": 32,
+        "key_row_words": 10,
+        "value_row_words": 16
+      },
+      "f32": {
+        "max_abs": 0.0,
+        "mae": 0.0,
+        "rmse": 0.0,
+        "rel_l2": 0.0,
+        "cache_bytes": 16384.0,
+        "bytes_per_tok": 256.0
+      },
+      "i8": {
+        "max_abs": 0.0013916641473770142,
+        "mae": 0.00016520993085578084,
+        "rmse": 0.0002357345074415207,
+        "rel_l2": 0.003514139214530587,
+        "cache_bytes": 5120.0,
+        "bytes_per_tok": 80.0
+      },
+      "gala_i84": {
+        "max_abs": 0.00011290609836578369,
+        "mae": 1.1733458450180478e-05,
+        "rmse": 1.6939993656706065e-05,
+        "rel_l2": 0.0002525277086533606,
+        "cache_bytes": 6656.0,
+        "bytes_per_tok": 104.0
+      },
+      "fp16_hypothetical_bytes_per_tok": 128.0
+    }
+  },
+  "pos_dims_sweep": {
+    "0": {
+      "max_abs": 9.708106517791748e-05,
+      "mae": 9.237592166755348e-06,
+      "rel_l2": 0.0002082452701870352,
+      "cache_bytes": 8192,
+      "bytes_per_tok": 128,
+      "key_content_dims": 32
+    },
+    "2": {
+      "max_abs": 9.708106517791748e-05,
+      "mae": 9.630000931792893e-06,
+      "rel_l2": 0.0002143487217836082,
+      "cache_bytes": 8192,
+      "bytes_per_tok": 128,
+      "key_content_dims": 28
+    },
+    "4": {
+      "max_abs": 0.00010124407708644867,
+      "mae": 9.959009730664548e-06,
+      "rel_l2": 0.00022042720229364932,
+      "cache_bytes": 7936,
+      "bytes_per_tok": 124,
+      "key_content_dims": 24
+    },
+    "8": {
+      "max_abs": 0.00010208971798419952,
+      "mae": 1.0550485967542045e-05,
+      "rel_l2": 0.00022997510677669197,
+      "cache_bytes": 7680,
+      "bytes_per_tok": 120,
+      "key_content_dims": 16
+    },
+    "16": {
+      "max_abs": 0.00011290609836578369,
+      "mae": 1.1733458450180478e-05,
+      "rel_l2": 0.0002525277086533606,
+      "cache_bytes": 6656,
+      "bytes_per_tok": 104,
+      "key_content_dims": 0
+    }
+  },
+  "symmetric_protection": {
+    "2": {
+      "max_abs": 0.0012319684028625488,
+      "mae": 2.3459344447473995e-05,
+      "rel_l2": 0.0010364565532654524
+    },
+    "4": {
+      "max_abs": 0.0013780593872070312,
+      "mae": 5.6282202422153205e-05,
+      "rel_l2": 0.002007291419431567
+    }
+  }
+}
