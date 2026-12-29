@@ -795,7 +795,39 @@ class Codegen:
             return tmp
         if name == "argmax":
             x = self.emit_expr(args[0])
-            return f"kerna_argmax({self.addr(x)})"
+            return f"kerna_argmax(ctx, {self.addr(x)})"
+        if name == "sample_topk_topp":
+            x = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            tp = self.emit_expr(args[2])
+            temp = self.emit_expr(args[3])
+            seed = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_sample_topk_topp(ctx, &{tmp}, {self.addr(x)}, (int32_t)({k}), "
+                f"(float)({tp}), (float)({temp}), (int32_t)({seed}));")
+            return tmp
+        if name == "gdn_verify_tree":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            parents = self.emit_expr(args[5])
+            state0 = self.emit_expr(args[6])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_verify_tree(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
+                f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(parents)}, "
+                f"{self.addr(state0)});")
+            return tmp
+        if name == "gdn_tree_slots":
+            parents = self.emit_expr(args[0])
+            return f"kerna_gdn_tree_slots({self.addr(parents)})"
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])
             table = self.emit_expr(args[1])

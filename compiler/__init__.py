@@ -1,3 +1,3 @@
 """Kerna compiler package (zero third-party Python dependencies)."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"

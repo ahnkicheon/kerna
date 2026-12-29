@@ -33,6 +33,7 @@ TENSOR_RESULT_BUILTINS = {
     "flash_attn_rope", "flash_attn_decode",
     "flash_attn_decode_i8", "top_k_idx",
     "flash_attn_decode_gala_i84",
+    "sample_topk_topp", "gdn_verify_tree",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -45,6 +46,8 @@ NO_ARENA_BUILTINS = {
     "tensor_copy", "net2net_grow_mlp", "net2net_grow_swiglu",
     "net2net_break_symmetry_mlp", "net2net_break_symmetry_swiglu",
     "simd_available", "simd_enabled",
+    # v1.4 primitives (no arena allocation)
+    "gdn_tree_slots",
 }
 
 

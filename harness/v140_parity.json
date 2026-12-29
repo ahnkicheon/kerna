@@ -1,0 +1,805 @@
+{
+  "passed": true,
+  "rows": [
+    {
+      "metric": "CH16_SLOTS",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "CH8_SLOTS",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_SLOTS",
+      "engine": "torch",
+      "kerna": 4.0,
+      "ref": 4.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "STAR6_SLOTS",
+      "engine": "torch",
+      "kerna": 4.0,
+      "ref": 4.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREEST6_SLOTS",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_PEAK_STATES",
+      "engine": "torch",
+      "kerna": 5.0,
+      "ref": 5.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_STATE_BYTES",
+      "engine": "torch",
+      "kerna": 4096.0,
+      "ref": 4096.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_STACK_BYTES",
+      "engine": "torch",
+      "kerna": 20480.0,
+      "ref": 20480.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_NAIVE_BYTES",
+      "engine": "torch",
+      "kerna": 126976.0,
+      "ref": 126976.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_DET",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_K1_VS_AM",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_K1_VS_ARGMAX",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I0",
+      "engine": "torch",
+      "kerna": 17.0,
+      "ref": 17.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I1",
+      "engine": "torch",
+      "kerna": 32767.0,
+      "ref": 32767.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I2",
+      "engine": "torch",
+      "kerna": 32768.0,
+      "ref": 32768.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I3",
+      "engine": "torch",
+      "kerna": 65535.0,
+      "ref": 65535.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I4",
+      "engine": "torch",
+      "kerna": 65536.0,
+      "ref": 65536.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I5",
+      "engine": "torch",
+      "kerna": 90000.0,
+      "ref": 90000.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I6",
+      "engine": "torch",
+      "kerna": 98304.0,
+      "ref": 98304.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_I7",
+      "engine": "torch",
+      "kerna": 131071.0,
+      "ref": 131071.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_AM",
+      "engine": "torch",
+      "kerna": 17.0,
+      "ref": 17.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TOKTIE_SUM",
+      "engine": "torch",
+      "kerna": 515998.0,
+      "ref": 515998.0,
+      "abs_diff": 0.0,
+      "tol": 1e-09,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_SAVING_X",
+      "engine": "torch",
+      "kerna": 6.19999981,
+      "ref": 6.2,
+      "abs_diff": 1.9000000062163735e-07,
+      "tol": 1e-05,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_SUM",
+      "engine": "numpy",
+      "kerna": 2781473.0,
+      "ref": 2781473.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_ID0",
+      "engine": "numpy",
+      "kerna": 102648.0,
+      "ref": 102648.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_ID1",
+      "engine": "numpy",
+      "kerna": 78698.0,
+      "ref": 78698.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_ID39",
+      "engine": "numpy",
+      "kerna": 97239.0,
+      "ref": 97239.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_AM",
+      "engine": "numpy",
+      "kerna": 102648.0,
+      "ref": 102648.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_SUM",
+      "engine": "torch",
+      "kerna": 2781473.0,
+      "ref": 2781473.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_ID0",
+      "engine": "torch",
+      "kerna": 102648.0,
+      "ref": 102648.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_ID39",
+      "engine": "torch",
+      "kerna": 97239.0,
+      "ref": 97239.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKPAR_AM",
+      "engine": "torch",
+      "kerna": 102648.0,
+      "ref": 102648.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKMID_SUM",
+      "engine": "numpy",
+      "kerna": 1209488.0,
+      "ref": 1209488.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKMID_ID0",
+      "engine": "numpy",
+      "kerna": 57520.0,
+      "ref": 57520.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKMID_ID39",
+      "engine": "numpy",
+      "kerna": 28928.0,
+      "ref": 28928.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "TOKMID_AM",
+      "engine": "numpy",
+      "kerna": 57520.0,
+      "ref": 57520.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_A",
+      "engine": "numpy",
+      "kerna": 158.0,
+      "ref": 158.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_A",
+      "engine": "torch",
+      "kerna": 158.0,
+      "ref": 158.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_B",
+      "engine": "numpy",
+      "kerna": 250.0,
+      "ref": 250.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_B",
+      "engine": "torch",
+      "kerna": 250.0,
+      "ref": 250.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_HOT",
+      "engine": "numpy",
+      "kerna": 187.0,
+      "ref": 187.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_HOT",
+      "engine": "torch",
+      "kerna": 187.0,
+      "ref": 187.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_PMIN",
+      "engine": "numpy",
+      "kerna": 222.0,
+      "ref": 222.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_PMIN",
+      "engine": "torch",
+      "kerna": 222.0,
+      "ref": 222.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_K1",
+      "engine": "numpy",
+      "kerna": 222.0,
+      "ref": 222.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_K1",
+      "engine": "torch",
+      "kerna": 222.0,
+      "ref": 222.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP1_K1_VS_AM",
+      "engine": "numpy",
+      "kerna": 222.0,
+      "ref": 222.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R0",
+      "engine": "numpy",
+      "kerna": 59.0,
+      "ref": 59.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R0",
+      "engine": "torch",
+      "kerna": 59.0,
+      "ref": 59.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R1",
+      "engine": "numpy",
+      "kerna": 99.0,
+      "ref": 99.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R1",
+      "engine": "torch",
+      "kerna": 99.0,
+      "ref": 99.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R2",
+      "engine": "numpy",
+      "kerna": 103.0,
+      "ref": 103.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R2",
+      "engine": "torch",
+      "kerna": 103.0,
+      "ref": 103.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R3",
+      "engine": "numpy",
+      "kerna": 95.0,
+      "ref": 95.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_R3",
+      "engine": "torch",
+      "kerna": 95.0,
+      "ref": 95.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMP2_SUM",
+      "engine": "numpy",
+      "kerna": 356.0,
+      "ref": 356.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_7",
+      "engine": "numpy",
+      "kerna": 70.0,
+      "ref": 70.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_7",
+      "engine": "torch",
+      "kerna": 70.0,
+      "ref": 70.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_8",
+      "engine": "numpy",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_8",
+      "engine": "torch",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_9",
+      "engine": "numpy",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_9",
+      "engine": "torch",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_10",
+      "engine": "numpy",
+      "kerna": 5.0,
+      "ref": 5.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_10",
+      "engine": "torch",
+      "kerna": 5.0,
+      "ref": 5.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_11",
+      "engine": "numpy",
+      "kerna": 70.0,
+      "ref": 70.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_11",
+      "engine": "torch",
+      "kerna": 70.0,
+      "ref": 70.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_12",
+      "engine": "numpy",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPTIE_12",
+      "engine": "torch",
+      "kerna": 129.0,
+      "ref": 129.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPBIG_99",
+      "engine": "numpy",
+      "kerna": 79598.0,
+      "ref": 79598.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPBIG_99",
+      "engine": "torch",
+      "kerna": 79598.0,
+      "ref": 79598.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPBIG_100",
+      "engine": "numpy",
+      "kerna": 110783.0,
+      "ref": 110783.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "SMPBIG_100",
+      "engine": "torch",
+      "kerna": 110783.0,
+      "ref": 110783.0,
+      "abs_diff": 0.0,
+      "tol": 0.0,
+      "pass": true
+    },
+    {
+      "metric": "CH16_SUM",
+      "engine": "torch",
+      "kerna": 37.1439171,
+      "ref": 37.1439208984375,
+      "abs_diff": 3.7984374969823875e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "CH16_SCAN_SUM",
+      "engine": "torch",
+      "kerna": 37.1439171,
+      "ref": 37.1439208984375,
+      "abs_diff": 3.7984374969823875e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "CH16_LAST",
+      "engine": "torch",
+      "kerna": 1.43644011,
+      "ref": 1.4364399909973145,
+      "abs_diff": 1.190026854835935e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "CH16_MAXDIFF",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "CH8_SUM",
+      "engine": "torch",
+      "kerna": -26.0637016,
+      "ref": -26.063705444335938,
+      "abs_diff": 3.844335935809795e-06,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "CH8_LAST",
+      "engine": "torch",
+      "kerna": -0.922242224,
+      "ref": -0.9222421050071716,
+      "abs_diff": 1.1899282836846936e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "CH8_MAXDIFF",
+      "engine": "torch",
+      "kerna": 0.0,
+      "ref": 0.0,
+      "abs_diff": 0.0,
+      "tol": 1e-06,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_SUM",
+      "engine": "torch",
+      "kerna": -31.0463085,
+      "ref": -31.04632568359375,
+      "abs_diff": 1.7183593751468607e-05,
+      "tol": 0.0003,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_N0",
+      "engine": "torch",
+      "kerna": -1.19341159,
+      "ref": -1.1934118270874023,
+      "abs_diff": 2.370874023771563e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_N1",
+      "engine": "torch",
+      "kerna": -1.16765189,
+      "ref": -1.1676520109176636,
+      "abs_diff": 1.2091766365962542e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_N15",
+      "engine": "torch",
+      "kerna": -1.35190141,
+      "ref": -1.351901650428772,
+      "abs_diff": 2.404287720025877e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "TREE31_LAST",
+      "engine": "torch",
+      "kerna": -2.05543709,
+      "ref": -2.0554373264312744,
+      "abs_diff": 2.3643127455841295e-07,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "TREEST6_SUM",
+      "engine": "torch",
+      "kerna": 1.77434754,
+      "ref": 1.774348258972168,
+      "abs_diff": 7.189721680234129e-07,
+      "tol": 0.0002,
+      "pass": true
+    },
+    {
+      "metric": "TREEST6_N0",
+      "engine": "torch",
+      "kerna": -0.277038634,
+      "ref": -0.27703866362571716,
+      "abs_diff": 2.9625717157255593e-08,
+      "tol": 2e-05,
+      "pass": true
+    },
+    {
+      "metric": "TREEST6_LAST",
+      "engine": "torch",
+      "kerna": -0.877602935,
+      "ref": -0.8776029348373413,
+      "abs_diff": 1.6265866431552922e-10,
+      "tol": 2e-05,
+      "pass": true
+    }
+  ],
+  "numpy_available": true,
+  "torch_available": true,
+  "tree_memory": {
+    "TREE31": {
+      "N": 31,
+      "H": 4,
+      "dh": 16,
+      "naive_states": 31,
+      "stack_states": 5,
+      "slots": 4,
+      "saving_x": 6.2,
+      "state_bytes": 4096,
+      "naive_bytes": 126976,
+      "stack_bytes": 20480
+    }
+  },
+  "max_abs_diff": 1.7183593751468607e-05
+}

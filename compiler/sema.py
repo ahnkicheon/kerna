@@ -71,6 +71,8 @@ BUILTIN_NAMES = {
     "flash_attn_decode_i8", "top_k_idx", "argmax",
     # v1.3 primitives (mixed-precision GALA-style INT8 base + INT4 stage KV decode)
     "flash_attn_decode_gala_i84",
+    # v1.4 primitives (parallel top-k/argmax tournament, sampling chain, GDN tree verification)
+    "sample_topk_topp", "gdn_verify_tree", "gdn_tree_slots",
 }
 
 
@@ -1472,6 +1474,110 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             expr.a_type = x
+            return I32
+        if name == "sample_topk_topp":
+            if len(args) != 5:
+                self.error(
+                    "'sample_topk_topp' expects 5 arguments (x, k, top_p, temp, seed), "
+                    f"got {len(args)}", expr)
+            x = self.infer_tensor_arg(args[0], "sample_topk_topp")
+            if len(x.shape) != 2:
+                self.error(f"sample_topk_topp requires a rank-2 tensor [rows, vocab], got {x}", expr)
+            if args[1].kind != "IntLit" or args[1].value < 1:
+                self.error(
+                    "sample_topk_topp k must be a positive integer literal so the candidate "
+                    "count is statically bounded", args[1])
+            self.infer_expr(args[1], expected=I32)
+            k = args[1].value
+            if k > 128:
+                self.error(f"sample_topk_topp k={k} exceeds the runtime limit 128", args[1])
+            if k > x.shape[1]:
+                self.error(
+                    f"sample_topk_topp k={k} exceeds the row length {x.shape[1]} of {x}", args[1])
+            pt = self.infer_expr(args[2], expected=F32)
+            if not pt.is_float():
+                if not self.coerce_literal(args[2], F32):
+                    self.error(f"sample_topk_topp top_p must be f32, got {pt}", args[2])
+            tt = self.infer_expr(args[3], expected=F32)
+            if not tt.is_float():
+                if not self.coerce_literal(args[3], F32):
+                    self.error(f"sample_topk_topp temp must be f32, got {tt}", args[3])
+            st = self.infer_expr(args[4], expected=I32)
+            if st != I32:
+                if not self.coerce_literal(args[4], I32):
+                    self.error(f"sample_topk_topp seed must be i32, got {st}", args[4])
+            res = tensor_type((x.shape[0],))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = x
+            return res
+        if name == "gdn_verify_tree":
+            if len(args) != 7:
+                self.error(
+                    "'gdn_verify_tree' expects 7 arguments (q, k, v, wb, wa, parents, state0), "
+                    f"got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "gdn_verify_tree")
+            k = self.infer_tensor_arg(args[1], "gdn_verify_tree")
+            v = self.infer_tensor_arg(args[2], "gdn_verify_tree")
+            wb = self.infer_tensor_arg(args[3], "gdn_verify_tree")
+            wa = self.infer_tensor_arg(args[4], "gdn_verify_tree")
+            parents = self.infer_tensor_arg(args[5], "gdn_verify_tree")
+            state0 = self.infer_tensor_arg(args[6], "gdn_verify_tree")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"gdn_verify_tree requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in gdn_verify_tree: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            N, D = q.shape
+            for ty, nm in ((wb, "wb"), (wa, "wa")):
+                if len(ty.shape) != 2:
+                    self.error(
+                        f"gdn_verify_tree requires rank-2 gate tensors [N, H], got {nm}={ty}", expr)
+                if ty.shape[0] != N:
+                    self.error(
+                        f"shape mismatch in gdn_verify_tree: gate {nm} {shape_str(ty.shape)} must "
+                        f"have the same node count N={N} as q {shape_str(q.shape)}", expr)
+            if tuple(wb.shape) != tuple(wa.shape):
+                self.error(
+                    "shape mismatch in gdn_verify_tree: gate tensors wb "
+                    f"{shape_str(wb.shape)} and wa {shape_str(wa.shape)} must be identical", expr)
+            H = wb.shape[1]
+            if H < 1 or D % H != 0:
+                self.error(
+                    f"shape mismatch in gdn_verify_tree: q width D={D} must be divisible by head "
+                    f"count H={H} (gate shape {shape_str(wb.shape)})", expr)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"gdn_verify_tree: per-head dim dh={dh} exceeds the runtime limit 64 "
+                    f"(D={D}, H={H})", expr)
+            if len(parents.shape) != 1 or parents.shape[0] != N:
+                self.error(
+                    f"shape mismatch in gdn_verify_tree: parents must be a rank-1 tensor [N={N}], "
+                    f"got {parents}", expr)
+            if len(state0.shape) != 2 or state0.shape[0] != H or state0.shape[1] != dh * dh:
+                self.error(
+                    f"shape mismatch in gdn_verify_tree: state0 must be [H={H}, dh*dh={dh * dh}], "
+                    f"got {state0}", expr)
+            res = tensor_type((N, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type = q, parents
+            return res
+        if name == "gdn_tree_slots":
+            self.expect_args(expr, 1, name)
+            parents = self.infer_tensor_arg(args[0], "gdn_tree_slots")
+            if len(parents.shape) != 1:
+                self.error(
+                    f"gdn_tree_slots requires a rank-1 parents tensor [N], got {parents}", expr)
+            expr.type = I32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = parents
             return I32
         if name in BUILTIN_NAMES:
             self.error(f"builtin '{name}' cannot be used with this signature", expr)

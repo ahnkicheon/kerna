@@ -405,6 +405,7 @@ static void kerna_v5_cleanup_all(void);
 static void kerna_v6_cleanup_all(void);
 static void kerna_v8_cleanup_all(void);
 static void kerna_v9_cleanup_all(void);
+static void kerna_v14_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
@@ -417,6 +418,7 @@ static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_v6_cleanup_all();
     kerna_v8_cleanup_all();
     kerna_v9_cleanup_all();
+    kerna_v14_cleanup_all();
 }
 
 typedef struct {
@@ -4326,24 +4328,103 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
 }
 
 /* ========================================================================= */
-/* v1.2.0: fused top-k partial select / argmax (logits candidate stage)      */
+/* v1.2.0/v1.4.0: fused top-k / argmax + sampling chain (logits stage)      */
 /* ========================================================================= */
 /*
  * top_k_idx(x, k) -> [rows, k] f32 token indices (per row, descending logit
  * order; ties keep the smaller index first — stable). k is a literal
  * (1 <= k <= 128, k <= x.cols).
  *
- * Follows llama.cpp b13735 (#32458: take top-k candidates straight from the
- * logits): keep the sorted top-k threshold array and scan the row in 64-wide
- * blocks; a block whose vector max is <= the current k-th largest logit is
- * skipped without touching the insertion path. The scalar path
- * (KERNA_SIMD=scalar) is the plain O(V*k) insertion scan. NaN entries never
- * enter the candidate set (IEEE comparisons are false).
+ * v1.4.0 parallel block-max tournament: when the row length V is at least
+ * the measured threshold (KERNA_V14_TOPK_PAR_MIN_V) and a pool with nth > 1
+ * exists, each thread scans a contiguous chunk with the same 64-wide AVX-512
+ * block-max skip / scalar insertion scan and keeps its local top-k; the k
+ * candidates of every thread are then merged by the strict total order
+ * (logit desc, index asc). The union of per-chunk top-k lists contains the
+ * global top-k, so the result is bit-identical to the v1.2 single-thread scan
+ * for every thread count (small V keeps the single-thread path — no pool
+ * overhead). NaN entries never enter the candidate set on the scan path.
  *
  * argmax(x) -> i32: flattened row-major index of the first maximum value
- * (NaN skipped; -1 if every entry is NaN).
+ * (NaN skipped; -1 if every entry is NaN). v1.4.0 likewise splits a large
+ * flat range into per-thread block-max tournaments (two-pass AVX-512 max then
+ * first-equal index per chunk, scalar fallback) and reduces the per-thread
+ * (value, first index) pairs deterministically (higher value wins, ties pick
+ * the smaller index).
+ *
+ * sample_topk_topp(x, k, top_p, temp, seed) -> [rows] f32 token ids.
+ * Inference-only deterministic sampling chain: stable top-k selection (the
+ * same tournament path as above) -> temperature softmax over the k candidates
+ * -> nucleus (top-p) prefix -> inverse-CDF draw from a splitmix64 stream
+ * seeded by (seed, row) -> token id. See the function below for the exact
+ * rule.
  */
 #define KERNA_TOPK_MAX 128
+
+/* v1.4.0 parallel block-max tournament thresholds (measured on the 4-vCPU
+ * shared authoring host; see README v1.4.0). Below V the pthread pool
+ * dispatch + merge overhead exceeds the scan saving, so the v1.2
+ * single-thread AVX-512 block-skip path stays. Measured in two loadavg
+ * 3.8-4.0 windows (bench_v140 stage topk, best of 3 interleaved trials):
+ *   <=200K : 4T not a reliable win (200K argmax 8.1 us 1T vs 5.0-20.5 us 4T;
+ *            top_k 10.5 vs 11.4-54 us); single-thread AVX-512 is already 0.6-10 us
+ *   1M     : mixed (4T 65-397 us vs 1T 45-93 us)
+ *   4M     : 4T wins both windows (top_k 222/515 -> 58/235 us = 2-4x;
+ *            argmax 247/540 -> 72/73 us = 3-7x) -> compiled threshold 2^22
+ *   16.7M  : top_k 1560 -> 360 us (4.3x), argmax 5048 -> 389 us (13x)
+ * Host-load caveat: a loadavg 4.7 window measured the 4T pool no-op dispatch
+ * at ~390 us (3T ~59 us, 2T ~0.7 us hot), making the tournament slower below
+ * 16M there. Set KERNA_V14_TOPK_PAR_MIN_V / KERNA_V14_ARGMAX_PAR_MIN_V to
+ * override (1 forces the tournament at every V: unit test + bench). */
+#define KERNA_V14_TOPK_PAR_MIN_V 4194304
+#define KERNA_V14_ARGMAX_PAR_MIN_V 4194304
+
+/* v1.4.0 shared heap scratch (top-k tournament partials + GDN tree stack);
+ * grown once and freed in kerna_ctx_free, outside the arena. */
+static float *g_kerna_v14_fscratch = NULL;
+static size_t g_kerna_v14_fcap = 0;
+static int *g_kerna_v14_iscratch = NULL;
+static size_t g_kerna_v14_icap = 0;
+
+static void kerna_v14_cleanup_all(void) {
+    free(g_kerna_v14_fscratch); g_kerna_v14_fscratch = NULL; g_kerna_v14_fcap = 0;
+    free(g_kerna_v14_iscratch); g_kerna_v14_iscratch = NULL; g_kerna_v14_icap = 0;
+}
+
+static float *kerna_v14_scratch_f(size_t need) {
+    if (need > g_kerna_v14_fcap) {
+        size_t cap = g_kerna_v14_fcap ? g_kerna_v14_fcap : 1024;
+        while (cap < need) cap *= 2;
+        float *p = (float *)realloc(g_kerna_v14_fscratch, cap * sizeof(float));
+        if (!p) kerna_fatal("v1.4 scratch: out of memory");
+        g_kerna_v14_fscratch = p; g_kerna_v14_fcap = cap;
+    }
+    return g_kerna_v14_fscratch;
+}
+
+static int *kerna_v14_scratch_i(size_t need) {
+    if (need > g_kerna_v14_icap) {
+        size_t cap = g_kerna_v14_icap ? g_kerna_v14_icap : 1024;
+        while (cap < need) cap *= 2;
+        int *p = (int *)realloc(g_kerna_v14_iscratch, cap * sizeof(int));
+        if (!p) kerna_fatal("v1.4 scratch: out of memory");
+        g_kerna_v14_iscratch = p; g_kerna_v14_icap = cap;
+    }
+    return g_kerna_v14_iscratch;
+}
+
+static int kerna_v14_par_min_v(int which) {
+    static int cached[2] = {-1, -1};
+    if (cached[which] < 0) {
+        const char *env = getenv(which == 0 ? "KERNA_V14_TOPK_PAR_MIN_V"
+                                            : "KERNA_V14_ARGMAX_PAR_MIN_V");
+        int def = which == 0 ? KERNA_V14_TOPK_PAR_MIN_V : KERNA_V14_ARGMAX_PAR_MIN_V;
+        int n = (env && *env) ? atoi(env) : def;
+        if (n < 0) n = 0;
+        cached[which] = n;
+    }
+    return cached[which];
+}
 
 static void kerna_topk_insert(float *vals, int *ids, int n, int id, float v) {
     int j = n;
@@ -4356,47 +4437,115 @@ static void kerna_topk_insert(float *vals, int *ids, int n, int id, float v) {
     ids[j] = id;
 }
 
+/* v1.2.0 scalar/AVX-512 block-skip top-k over row[start..end). Identical to
+ * the v1.2.0 row scan when called with start=0, end=V. */
+static void kerna_topk_range(const float *row, int start, int end, int k,
+                             float *vals, int *ids, int use_fast) {
+    int len = end - start;
+    int cnt = k < len ? k : len;
+    for (int c = 0; c < cnt; ++c)
+        kerna_topk_insert(vals, ids, c, start + c, row[start + c]);
+    for (int c = cnt; c < k; ++c) { vals[c] = -INFINITY; ids[c] = 0x7fffffff; }
+    float thr = vals[k - 1];
+    int i = start + cnt;
+#if KERNA_HAS_AVX512
+    if (use_fast) {
+        for (; i + 64 <= end; i += 64) {
+            const float *p = row + i;
+            __m512 r0 = _mm512_loadu_ps(p + 0);
+            __m512 r1 = _mm512_loadu_ps(p + 16);
+            __m512 r2 = _mm512_loadu_ps(p + 32);
+            __m512 r3 = _mm512_loadu_ps(p + 48);
+            __m512 mx = _mm512_max_ps(_mm512_max_ps(r0, r1), _mm512_max_ps(r2, r3));
+            float bmax = _mm512_reduce_max_ps(mx);
+            if (bmax <= thr) continue;   /* block can hold no new candidate */
+            for (int j = i; j < i + 64; ++j) {
+                float v = row[j];
+                if (v > thr) {
+                    kerna_topk_insert(vals, ids, k - 1, j, v);
+                    thr = vals[k - 1];
+                }
+            }
+        }
+    }
+#else
+    (void)use_fast;
+#endif
+    for (; i < end; ++i) {
+        float v = row[i];
+        if (v > thr) {
+            kerna_topk_insert(vals, ids, k - 1, i, v);
+            thr = vals[k - 1];
+        }
+    }
+}
+
+typedef struct {
+    const float *row;
+    int V, k, use_fast;
+    float *tvals;   /* nth * k */
+    int *tids;      /* nth * k */
+} KernaTopkParJob;
+
+static void kerna_topk_par_worker(void *argp, int tid, int nth) {
+    KernaTopkParJob *j = (KernaTopkParJob *)argp;
+    int s, e;
+    kerna_split_range(j->V, tid, nth, &s, &e);
+    kerna_topk_range(j->row, s, e, j->k, j->tvals + (size_t)tid * j->k,
+                     j->tids + (size_t)tid * j->k, j->use_fast);
+}
+
+/* Merge per-chunk top-k lists under the strict total order
+ * (logit desc, index asc) — independent of the order candidates arrive. */
+static void kerna_topk_merge(float *vals, int *ids, int k,
+                             const float *tv, const int *ti, int count) {
+    for (int c = 0; c < k; ++c) { vals[c] = -INFINITY; ids[c] = 0x7fffffff; }
+    for (int c = 0; c < count; ++c) {
+        float v = tv[c];
+        int id = ti[c];
+        if (id == 0x7fffffff || v != v) continue;
+        if (v > vals[k - 1] || (v == vals[k - 1] && id < ids[k - 1])) {
+            int j = k - 1;
+            while (j > 0 && (vals[j - 1] < v || (vals[j - 1] == v && ids[j - 1] > id))) {
+                vals[j] = vals[j - 1];
+                ids[j] = ids[j - 1];
+                --j;
+            }
+            vals[j] = v;
+            ids[j] = id;
+        }
+    }
+}
+
+static void kerna_row_topk(KernaCtx *ctx, const float *row, int V, int k,
+                           float *vals, int *ids) {
+    int use_fast = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    int min_v = kerna_v14_par_min_v(0);
+    if (ctx && ctx->pool && min_v > 0 && V >= min_v) {
+        int nth = ctx->pool->nthreads;
+        if (nth > 1 && V >= nth * k) {
+            float *tv = kerna_v14_scratch_f((size_t)nth * k);
+            int *ti = kerna_v14_scratch_i((size_t)nth * k);
+            KernaTopkParJob job;
+            job.row = row; job.V = V; job.k = k; job.use_fast = use_fast;
+            job.tvals = tv; job.tids = ti;
+            kerna_pool_run(ctx->pool, kerna_topk_par_worker, &job);
+            kerna_topk_merge(vals, ids, k, tv, ti, nth * k);
+            return;
+        }
+    }
+    kerna_topk_range(row, 0, V, k, vals, ids, use_fast);
+}
+
 static void kerna_top_k_idx(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x, int32_t k) {
-    (void)ctx;
     int R = x->rows, V = x->cols;
     if (k < 1 || k > KERNA_TOPK_MAX || k > V) kerna_fatal("top_k_idx: k out of range");
-    int use_fast = KERNA_HAS_AVX512 && kerna_simd_enabled();
     for (int r = 0; r < R; ++r) {
         const float *row = x->d + (size_t)r * V;
         float *orow = out->d + (size_t)r * k;
         float vals[KERNA_TOPK_MAX];
         int ids[KERNA_TOPK_MAX];
-        for (int i = 0; i < k; ++i) kerna_topk_insert(vals, ids, i, i, row[i]);
-        float thr = vals[k - 1];
-        int i = k;
-#if KERNA_HAS_AVX512
-        if (use_fast) {
-            for (; i + 64 <= V; i += 64) {
-                const float *p = row + i;
-                __m512 r0 = _mm512_loadu_ps(p + 0);
-                __m512 r1 = _mm512_loadu_ps(p + 16);
-                __m512 r2 = _mm512_loadu_ps(p + 32);
-                __m512 r3 = _mm512_loadu_ps(p + 48);
-                __m512 mx = _mm512_max_ps(_mm512_max_ps(r0, r1), _mm512_max_ps(r2, r3));
-                float bmax = _mm512_reduce_max_ps(mx);
-                if (bmax <= thr) continue;   /* block can hold no new candidate */
-                for (int j = i; j < i + 64; ++j) {
-                    float v = row[j];
-                    if (v > thr) {
-                        kerna_topk_insert(vals, ids, k - 1, j, v);
-                        thr = vals[k - 1];
-                    }
-                }
-            }
-        }
-#endif
-        for (; i < V; ++i) {
-            float v = row[i];
-            if (v > thr) {
-                kerna_topk_insert(vals, ids, k - 1, i, v);
-                thr = vals[k - 1];
-            }
-        }
+        kerna_row_topk(ctx, row, V, k, vals, ids);
         for (int j = 0; j < k; ++j) orow[j] = (float)ids[j];
     }
 }
@@ -4412,38 +4561,174 @@ static int32_t kerna_argmax_scalar(const float *x, int n) {
     return bi;
 }
 
-static int32_t kerna_argmax(const KernaTensor *x) {
-    int n = x->size;
+/* First maximum (smallest index) inside p[start..end); NaN skipped. */
+static void kerna_argmax_range(const float *p, int start, int end, int use_fast,
+                               float *outv, int32_t *outi) {
+    int len = end - start;
+    if (len <= 0) { *outv = -INFINITY; *outi = -1; return; }
 #if KERNA_HAS_AVX512
-    if (n >= 16 && kerna_simd_enabled()) {
-        const float *p = x->d;
+    if (use_fast && len >= 16) {
+        const float *q = p + start;
         __m512 vmax = _mm512_set1_ps(-INFINITY);
         int i = 0;
-        for (; i + 16 <= n; i += 16) {
-            __m512 v = _mm512_loadu_ps(p + i);
+        for (; i + 16 <= len; i += 16) {
+            __m512 v = _mm512_loadu_ps(q + i);
             __mmask16 nanm = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
             if (nanm) v = _mm512_mask_blend_ps(nanm, v, _mm512_set1_ps(-INFINITY));
             vmax = _mm512_max_ps(vmax, v);
         }
         float best = _mm512_reduce_max_ps(vmax);
-        for (; i < n; ++i) {
-            float v = p[i];
-            if (v != v) continue;
-            if (v > best) best = v;
+        for (; i < len; ++i) {
+            float v = q[i];
+            if (v == v && v > best) best = v;
         }
         if (best != -INFINITY) {
             __m512 vb = _mm512_set1_ps(best);
-            for (int b = 0; b < n; b += 16) {
-                int rem = n - b < 16 ? n - b : 16;
+            for (int b = 0; b < len; b += 16) {
+                int rem = len - b < 16 ? len - b : 16;
                 __mmask16 m = rem == 16 ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
-                __m512 v = _mm512_maskz_loadu_ps(m, p + b);
+                __m512 v = _mm512_maskz_loadu_ps(m, q + b);
                 __mmask16 eq = _mm512_mask_cmp_ps_mask(m, v, vb, _CMP_EQ_OQ);
-                if (eq) return (int32_t)(b + __builtin_ctz((unsigned)eq));
+                if (eq) {
+                    *outv = best;
+                    *outi = (int32_t)(start + b + __builtin_ctz((unsigned)eq));
+                    return;
+                }
             }
         }
     }
+#else
+    (void)use_fast;
 #endif
-    return kerna_argmax_scalar(x->d, n);
+    int32_t li = kerna_argmax_scalar(p + start, len);
+    if (li < 0) { *outv = -INFINITY; *outi = -1; return; }
+    *outv = p[start + li];
+    *outi = (int32_t)(start + li);
+}
+
+typedef struct {
+    const float *x;
+    int n, use_fast;
+    float *tval;
+    int32_t *tidx;
+} KernaArgmaxParJob;
+
+static void kerna_argmax_par_worker(void *argp, int tid, int nth) {
+    KernaArgmaxParJob *j = (KernaArgmaxParJob *)argp;
+    int s, e;
+    kerna_split_range(j->n, tid, nth, &s, &e);
+    kerna_argmax_range(j->x, s, e, j->use_fast, &j->tval[tid], &j->tidx[tid]);
+}
+
+static int32_t kerna_argmax(KernaCtx *ctx, const KernaTensor *x) {
+    int n = x->size;
+    int use_fast = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    int min_v = kerna_v14_par_min_v(1);
+    if (ctx && ctx->pool && min_v > 0 && n >= min_v) {
+        int nth = ctx->pool->nthreads;
+        if (nth > 1) {
+            float *tv = kerna_v14_scratch_f((size_t)nth);
+            int *ti = kerna_v14_scratch_i((size_t)nth);
+            KernaArgmaxParJob job;
+            job.x = x->d; job.n = n; job.use_fast = use_fast;
+            job.tval = tv; job.tidx = (int32_t *)ti;
+            kerna_pool_run(ctx->pool, kerna_argmax_par_worker, &job);
+            float bv = -INFINITY;
+            int32_t bi = -1;
+            for (int t = 0; t < nth; ++t) {
+                int32_t idx = job.tidx[t];
+                if (idx < 0) continue;
+                float v = job.tval[t];
+                if (bi < 0 || v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+            }
+            return bi;
+        }
+    }
+    float bv;
+    int32_t bi;
+    kerna_argmax_range(x->d, 0, n, use_fast, &bv, &bi);
+    return bi;
+}
+
+/* ---- v1.4.0 deterministic top-k / top-p sampling chain ------------------- */
+/*
+ * sample_topk_topp(x, k, top_p, temp, seed) -> [rows] f32 token ids
+ *   x      : [rows, V] logits
+ *   k      : literal top-k cutoff (1..128, <= V)
+ *   top_p  : nucleus threshold in (0, 1]
+ *   temp   : temperature > 0
+ *   seed   : i32 RNG seed
+ *
+ * Per row: (1) stable top-k candidates (same tournament as top_k_idx:
+ * logit desc, ties smaller index first); (2) softmax over those k candidates
+ * at temperature temp, max-subtracted: w_i = expf((logit_i - logit_0)/temp);
+ * (3) nucleus prefix = smallest m with sum_{i<m} w_i >= top_p * sum_all w
+ * (at least 1, at most k); (4) inverse-CDF draw over the kept prefix using
+ * u = (splitmix64(seed ^ row*gamma) next >> 11) / 2^53: threshold = u *
+ * sum_{i<m} w_i, pick the first i with cumsum > threshold (else the last
+ * kept candidate). The result is a token id as f32 (Kerna has no int tensor).
+ * Inference-only; deterministic for a given (row logits, k, top_p, temp,
+ * seed) and independent of thread count/V.
+ */
+static inline uint64_t kerna_v14_rng_seed(int32_t seed, int row) {
+    return (uint64_t)(uint32_t)seed ^ ((uint64_t)(uint32_t)row * 0x9E3779B97F4A7C15ULL);
+}
+
+static inline uint64_t kerna_v14_rng_next(uint64_t *st) {
+    *st += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = *st;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void kerna_sample_topk_topp(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x,
+                                   int32_t k, float top_p, float temp, int32_t seed) {
+    int R = x->rows, V = x->cols;
+    if (k < 1 || k > KERNA_TOPK_MAX || k > V) kerna_fatal("sample_topk_topp: k out of range");
+    if (!(temp > 0.0f) || !isfinite(temp)) kerna_fatal("sample_topk_topp: temperature must be > 0");
+    if (!(top_p > 0.0f) || top_p > 1.0f) kerna_fatal("sample_topk_topp: top_p must be in (0, 1]");
+    for (int r = 0; r < R; ++r) {
+        const float *row = x->d + (size_t)r * V;
+        float vals[KERNA_TOPK_MAX];
+        int ids[KERNA_TOPK_MAX];
+        kerna_row_topk(ctx, row, V, k, vals, ids);
+        /* first usable candidate sets the max (logits are finite in practice) */
+        int i0 = 0;
+        while (i0 < k && (ids[i0] == 0x7fffffff || vals[i0] != vals[i0])) ++i0;
+        if (i0 >= k) { out->d[r] = 0.0f; continue; }
+        float maxlogit = vals[i0];
+        double w[KERNA_TOPK_MAX];
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            float lg = vals[i];
+            if (ids[i] == 0x7fffffff || lg != lg) { w[i] = 0.0; continue; }
+            double e = (double)expf((lg - maxlogit) / temp);
+            w[i] = e;
+            sum += e;
+        }
+        if (!(sum > 0.0)) { out->d[r] = (float)ids[i0]; continue; }
+        double target = (double)top_p * sum;
+        double acc = 0.0;
+        int m = k;
+        for (int i = 0; i < k; ++i) {
+            acc += w[i];
+            if (acc >= target) { m = i + 1; break; }
+        }
+        double kept = 0.0;
+        for (int i = 0; i < m; ++i) kept += w[i];
+        uint64_t st = kerna_v14_rng_seed(seed, r);
+        uint64_t z = kerna_v14_rng_next(&st);
+        double u = (double)(z >> 11) * (1.0 / 9007199254740992.0);
+        double thr = u * kept;
+        double c = 0.0;
+        int pick = m - 1;
+        for (int i = 0; i < m; ++i) {
+            c += w[i];
+            if (c > thr) { pick = i; break; }
+        }
+        out->d[r] = (float)ids[pick];
+    }
 }
 
 /* Engram: deterministic multi-head n-gram hash conditional memory.
@@ -5398,6 +5683,282 @@ static void kerna_gdn_scan(KernaCtx *ctx, KernaTensor *out, const KernaTensor *q
     } else {
         kerna_gdn_worker(&j, 0, 1);
     }
+}
+
+/* ========================================================================= */
+/* v1.4.0: TreeStack-style snapshot-free GDN recursive-layer tree verify     */
+/* ========================================================================= */
+/*
+ * gdn_verify_tree(q, k, v, wb, wa, parents, state0) -> [N, H*D]
+ *
+ * q, k, v : [N, H*dh]  one row per draft-tree node (per-head L2 norm and
+ *                      q scale 1/sqrt(dh) exactly as gdn_scan)
+ * wb, wa  : [N, H]     write / decay gate logits per node
+ * parents : [N]        f32 integer parent index in topological order
+ *                      (parents[i] < i; -1 = root attached to state0)
+ * state0  : [H, dh*dh] flattened initial state S per head ([i*dh+j] layout,
+ *                      zeros() = fresh prefix)
+ * out     : [N, H*dh]  per-node RMSNorm'ed GDN output (same rule as gdn_scan)
+ *
+ * TreeStack idea (arXiv:2612.44947, minimal C11 prototype): instead of cloning
+ * the [dh x dh] recurrent state for every node (N states), keep ONE working
+ * state and a minimal stack of saved snapshots. Children are visited in
+ * ascending Ershov/Sethi-Ullman demand with the largest-demand child LAST
+ * ("Ershov-Last"); a snapshot is taken only for the non-last children and its
+ * slot is reused after each restored subtree. Peak live saved slots =
+ * E(tree) - 1, so a chain needs 0 slots and a perfect binary tree of N nodes
+ * needs O(log N) (e.g. N=127 -> 6 slots). The restore is a snapshot copy (no
+ * inverse-update error) and the kernel is inference-only.
+ *
+ * gdn_tree_slots(parents) -> i32 returns that peak saved-slot count (E0 - 1)
+ * so callers can size/compare memory without running the kernel.
+ */
+typedef struct {
+    int N, nroots, slots, E0;
+    int *deg;    /* [N]      number of children (sorted ascending E)        */
+    int *off;    /* [N+1]    CSR offsets into child                          */
+    int *child;  /* [N]      children, each node's slice sorted by E asc     */
+    int *roots;  /* [N]      parent == -1 roots, sorted by E asc             */
+    int *E;      /* [N]      Ershov/Sethi-Ullman demand of each subtree      */
+} KernaTreePlan;
+
+static void kerna_tree_plan_build(const KernaTensor *parents, int *mem, KernaTreePlan *pl) {
+    int N = parents->size;
+    if (N < 1) kerna_fatal("gdn_verify_tree: empty parents tensor");
+    int *deg = mem;
+    int *off = deg + N;
+    int *child = off + (N + 1);
+    int *roots = child + N;
+    int *E = roots + N;
+    for (int i = 0; i < N; ++i) deg[i] = 0;
+    int nroots = 0;
+    for (int i = 0; i < N; ++i) {
+        float pf = parents->d[i];
+        int p = (int)pf;
+        if (!(pf == (float)p) || p < -1 || p >= i)
+            kerna_fatal("gdn_verify_tree: parents[i] must be an integer in [-1, i-1] (topological order)");
+        if (p < 0) roots[nroots++] = i;
+        else deg[p]++;
+    }
+    off[0] = 0;
+    for (int v = 0; v < N; ++v) off[v + 1] = off[v] + deg[v];
+    /* reuse E as a fill cursor before E is computed */
+    for (int v = 0; v < N; ++v) E[v] = off[v];
+    for (int i = 0; i < N; ++i) {
+        int p = (int)parents->d[i];
+        if (p >= 0) child[E[p]++] = i;
+    }
+    /* E bottom-up: every child has a larger index than its parent */
+    for (int v = N - 1; v >= 0; --v) {
+        int s = off[v], d = deg[v];
+        for (int a = s + 1; a < s + d; ++a) {   /* insertion sort by E asc */
+            int key = child[a], ek = E[key], b = a - 1;
+            while (b >= s && E[child[b]] > ek) { child[b + 1] = child[b]; --b; }
+            child[b + 1] = key;
+        }
+        int e = 1;
+        for (int r = 0; r < d; ++r) {
+            int cand = E[child[s + r]] + (d - 1 - r);
+            if (cand > e) e = cand;
+        }
+        E[v] = e;
+    }
+    for (int a = 1; a < nroots; ++a) {           /* sort roots by E asc */
+        int key = roots[a], ek = E[key], b = a - 1;
+        while (b >= 0 && E[roots[b]] > ek) { roots[b + 1] = roots[b]; --b; }
+        roots[b + 1] = key;
+    }
+    int e0 = 1;
+    for (int r = 0; r < nroots; ++r) {
+        int cand = E[roots[r]] + (nroots - 1 - r);
+        if (cand > e0) e0 = cand;
+    }
+    pl->N = N; pl->nroots = nroots; pl->E0 = e0; pl->slots = e0 - 1;
+    pl->deg = deg; pl->off = off; pl->child = child; pl->roots = roots; pl->E = E;
+}
+
+static int32_t kerna_gdn_tree_slots(const KernaTensor *parents) {
+    int N = parents->size;
+    if (N < 1) kerna_fatal("gdn_tree_slots: empty parents tensor");
+    int *mem = kerna_v14_scratch_i((size_t)5 * (size_t)N + 8);
+    KernaTreePlan pl;
+    kerna_tree_plan_build(parents, mem, &pl);
+    return (int32_t)pl.slots;
+}
+
+/* One GDN delta-rule step on the [dh x dh] state of one head, in place.
+ * Formula/order identical to kerna_gdn_head_scalar (v0.5.0). */
+static void kerna_gdn_tree_step_scalar(float *S, const float *qr, const float *kr,
+                                       const float *vr, float beta, float alpha,
+                                       float *orow, int dh) {
+    float khat[128], qhat[128], err[128], o[128];
+    int nn = dh * dh;
+    const float scale = 1.0f / sqrtf((float)dh);
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < dh; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    float qs = scale / nq, ks = 1.0f / nk;
+    for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
+    for (int i = 0; i < nn; ++i) S[i] *= alpha;
+    for (int j = 0; j < dh; ++j) {
+        float pj = 0.0f;
+        for (int i = 0; i < dh; ++i) pj += S[i * dh + j] * khat[i];
+        err[j] = vr[j] - pj;
+    }
+    for (int i = 0; i < dh; ++i) {
+        float bk = beta * khat[i];
+        float *srow = S + i * dh;
+        for (int j = 0; j < dh; ++j) srow[j] += bk * err[j];
+    }
+    float ms = 0.0f;
+    for (int j = 0; j < dh; ++j) {
+        float vj = 0.0f;
+        for (int i = 0; i < dh; ++i) vj += S[i * dh + j] * qhat[i];
+        o[j] = vj;
+        ms += vj * vj;
+    }
+    ms = ms / (float)dh + KERNA_RMS_EPS;
+    float r = 1.0f / sqrtf(ms);
+    for (int j = 0; j < dh; ++j) orow[j] = o[j] * r;
+}
+
+#if KERNA_HAS_AVX512
+/* dh=16 AVX-512 step: same op order as kerna_gdn_head16_avx512 (v0.5.0),
+ * loading/storing the 16 state rows around the step (the state buffer is
+ * shared with the snapshot stack). */
+static void kerna_gdn_tree_step16_avx512(float *S, const float *qr, const float *kr,
+                                         const float *vr, float beta, float alpha,
+                                         float *orow) {
+    __m512 ss[16];
+    for (int i = 0; i < 16; ++i) ss[i] = _mm512_loadu_ps(S + i * 16);
+    const float scale = 0.25f; /* 1/sqrt(16) */
+    float ka[16], qa[16];
+    __m512 qv = _mm512_loadu_ps(qr);
+    __m512 kv = _mm512_loadu_ps(kr);
+    __m512 vv = _mm512_loadu_ps(vr);
+    float nq = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(qv, qv)));
+    float nk = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(kv, kv)));
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    qv = _mm512_mul_ps(qv, _mm512_set1_ps(scale / nq));
+    kv = _mm512_mul_ps(kv, _mm512_set1_ps(1.0f / nk));
+    __m512 va = _mm512_set1_ps(alpha);
+    for (int i = 0; i < 16; ++i) ss[i] = _mm512_mul_ps(ss[i], va);
+    _mm512_storeu_ps(ka, kv);
+    _mm512_storeu_ps(qa, qv);
+    __m512 pred = _mm512_setzero_ps();
+    for (int i = 0; i < 16; ++i)
+        pred = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), ss[i], pred);
+    __m512 err = _mm512_sub_ps(vv, pred);
+    for (int i = 0; i < 16; ++i)
+        ss[i] = _mm512_fmadd_ps(_mm512_set1_ps(beta * ka[i]), err, ss[i]);
+    __m512 o = _mm512_setzero_ps();
+    for (int i = 0; i < 16; ++i)
+        o = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), ss[i], o);
+    float ms = _mm512_reduce_add_ps(_mm512_mul_ps(o, o)) * (1.0f / 16.0f) + KERNA_RMS_EPS;
+    __m512 y = _mm512_mul_ps(o, _mm512_set1_ps(1.0f / sqrtf(ms)));
+    _mm512_storeu_ps(orow, y);
+    for (int i = 0; i < 16; ++i) _mm512_storeu_ps(S + i * 16, ss[i]);
+}
+#endif
+
+static void kerna_gdn_tree_enter(float *W, int node, const KernaTensor *q, const KernaTensor *k,
+                                 const KernaTensor *v, const KernaTensor *wb, const KernaTensor *wa,
+                                 int H, int D, int dh, int nn, int use_avx16, float *outd) {
+    for (int h = 0; h < H; ++h) {
+        const float *qr = q->d + (size_t)node * D + (size_t)h * dh;
+        const float *kr = k->d + (size_t)node * D + (size_t)h * dh;
+        const float *vr = v->d + (size_t)node * D + (size_t)h * dh;
+        float beta = kerna_sigmoidf(wb->d[(size_t)node * H + h]);
+        float alpha = kerna_sigmoidf(wa->d[(size_t)node * H + h]);
+        float *S = W + (size_t)h * nn;
+        float *orow = outd + (size_t)node * D + (size_t)h * dh;
+#if KERNA_HAS_AVX512
+        if (use_avx16) {
+            kerna_gdn_tree_step16_avx512(S, qr, kr, vr, beta, alpha, orow);
+            continue;
+        }
+#endif
+        (void)use_avx16;
+        kerna_gdn_tree_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
+    }
+}
+
+#define KERNA_TREE_EV_ENTER 0
+#define KERNA_TREE_EV_SAVE 1
+#define KERNA_TREE_EV_RESTORE 2
+
+/* Schedule a node's children (or the virtual root's roots) onto the LIFO
+ * event stack in reverse: for i < m-1 the pop order is SAVE, ENTER child,
+ * RESTORE; the last child (largest E) is ENTERed without a snapshot. */
+static int kerna_tree_push_children(int *ev, int sp, const int *list, int m, int base_slot) {
+    for (int i = m - 1; i >= 0; --i) {
+        /* push in reverse pop order: SAVE -> ENTER child -> RESTORE */
+        if (i < m - 1) {
+            ev[2 * sp] = KERNA_TREE_EV_RESTORE; ev[2 * sp + 1] = base_slot; ++sp;
+        }
+        ev[2 * sp] = KERNA_TREE_EV_ENTER; ev[2 * sp + 1] = list[i]; ++sp;
+        if (i < m - 1) {
+            ev[2 * sp] = KERNA_TREE_EV_SAVE; ev[2 * sp + 1] = base_slot; ++sp;
+        }
+    }
+    return sp;
+}
+
+static void kerna_gdn_verify_tree(KernaCtx *ctx, KernaTensor *out,
+                                  const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                  const KernaTensor *wb, const KernaTensor *wa,
+                                  const KernaTensor *parents, const KernaTensor *state0) {
+    (void)ctx;
+    int N = parents->size;
+    int D = q->cols, H = wb->cols;
+    if (N < 1) kerna_fatal("gdn_verify_tree: empty tree");
+    if (q->rows != N) kerna_fatal("gdn_verify_tree: q rows must equal parents length");
+    if (D % H != 0) kerna_fatal("gdn_verify_tree: q width must be divisible by head count");
+    int dh = D / H;
+    int nn = dh * dh;
+    if (dh < 1 || dh > 64) kerna_fatal("gdn_verify_tree: head dim out of range (1..64)");
+    if (state0->rows != H || state0->cols != nn)
+        kerna_fatal("gdn_verify_tree: state0 must be [H, dh*dh]");
+
+    int *imem = kerna_v14_scratch_i((size_t)13 * (size_t)N + 32);
+    KernaTreePlan pl;
+    kerna_tree_plan_build(parents, imem, &pl);
+    int *ev = imem + 5 * N + 8;      /* 4N+8 events, 2 ints each */
+
+    size_t state_floats = (size_t)(1 + pl.slots) * (size_t)H * (size_t)nn;
+    float *fmem = kerna_v14_scratch_f(state_floats);
+    float *W = fmem;
+    float *slotbuf = fmem + (size_t)H * nn;
+    memcpy(W, state0->d, (size_t)H * nn * sizeof(float));
+
+    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
+    int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
+    int sp_slots = 0;
+    while (evsp > 0) {
+        --evsp;
+        int type = ev[2 * evsp], val = ev[2 * evsp + 1];
+        if (type == KERNA_TREE_EV_SAVE) {
+            if (val != sp_slots || val >= pl.slots)
+                kerna_fatal("gdn_verify_tree: internal snapshot slot overflow");
+            memcpy(slotbuf + (size_t)val * H * nn, W, (size_t)H * nn * sizeof(float));
+            ++sp_slots;
+        } else if (type == KERNA_TREE_EV_RESTORE) {
+            if (val != sp_slots - 1)
+                kerna_fatal("gdn_verify_tree: internal snapshot slot mismatch");
+            memcpy(W, slotbuf + (size_t)val * H * nn, (size_t)H * nn * sizeof(float));
+            --sp_slots;
+        } else {
+            int u = val;
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            int m = pl.deg[u];
+            if (m > 0)
+                evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
+        }
+    }
+    if (sp_slots != 0) kerna_fatal("gdn_verify_tree: internal slot leak");
 }
 
 /* ---- gdn_scan reverse-mode kernel (static-autodiff target) ---- */

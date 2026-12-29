@@ -75,7 +75,7 @@ def build_plan(fn, fn_info, sema):
                 err(f"unresolved tensor '{expr.name}' inside @grad function", expr)
             return plan.var_ssa[expr.name]
         if expr.kind != "Call" or getattr(expr, "target_kind", None) != "builtin" or expr.builtin not in TENSOR_OPS:
-            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gram_cos_loss, flash_attn_rope) in tensor expressions; int8_quant_eval, int8_gemm_raw, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx and argmax are inference-only", expr)
+            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gram_cos_loss, flash_attn_rope) in tensor expressions; int8_quant_eval, int8_gemm_raw, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx, argmax, sample_topk_topp, gdn_verify_tree and gdn_tree_slots are inference-only", expr)
         op = expr.builtin
         # All tensor operands must be simple names or nested tensor builtins.
         tensor_args = list(expr.args)

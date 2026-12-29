@@ -1,0 +1,8 @@
+@grad(x)
+fn g(x: Tensor<f32, [1, 64]>, y: Tensor<f32, [1]>) -> Tensor<f32, [1]> {
+    let s = sample_topk_topp(x, 8, 0.9, 1.0, 1);
+    return mse_loss(s, y);
+}
+fn main() -> i32 {
+    return 0;
+}

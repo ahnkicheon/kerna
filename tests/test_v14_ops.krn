@@ -1,0 +1,267 @@
+// v1.4.0 runtime test:
+//   1) parallel block-max tournament for argmax / top_k_idx on large vocab
+//      (V=131072 and V=65536 threshold; tie stability across chunk boundaries),
+//   2) deterministic sampling chain sample_topk_topp(x, k, top_p, temp, seed)
+//      -> [rows] token ids (temperature softmax + top-p nucleus + splitmix64),
+//   3) TreeStack-style snapshot-free GDN tree verification
+//      gdn_verify_tree(q, k, v, wb, wa, parents, state0) -> [N, H*D] and
+//      gdn_tree_slots(parents) -> i32.
+//
+// Fixtures (deterministic xorshift rand streams):
+//   TOKPAR    [1, 131072] k=40/k=1 + argmax (parallel tournament path at 4T)
+//   TOKMID    [1, 65536]  k=40 (exactly at the measured parallel threshold)
+//   TOKTIEBIG [1, 131072] tied logits at chunk boundaries (stable order)
+//   SMP1      [1, 257] k=40 p=0.9 temp=0.8: determinism, seed/temp/top_p/k=1
+//   SMP2      [4, 129] k=8 p=0.5 temp=1.0 seed=42 (per-row RNG mixing)
+//   SMPTIE    [1, 130] tied logits, k=6 p=1.0 temp=1.0, seeds 7..12
+//   SMPBIG    [1, 131072] k=64 p=0.95 temp=1.0 seed=99 (parallel top-k inside sampling)
+//   CH16      N=16 chain H=4 dh=16 vs sequential gdn_scan (max abs error)
+//   CH8       N=8  chain H=2 dh=8 scalar path vs gdn_scan
+//   TREE31    perfect binary tree N=31 H=4 dh=16: slots=4 vs 31 naive states
+//   STAR6     root + 5 leaves: slots=4
+//   TREEST6   N=6 chain with non-zero random state0 [4, 256]
+//
+// Runner builds once and runs KERNA_SIMD=scalar, default AVX-512,
+// KERNA_THREADS=1 and a -DKERNA_NO_PTHREAD build, comparing every printed
+// numeric value (normalized 1e-5; token ids exact). The runner sets
+// KERNA_V14_TOPK_PAR_MIN_V=1 / KERNA_V14_ARGMAX_PAR_MIN_V=1 so the 4-thread
+// arms exercise the parallel tournament at these fixtures (the compiled
+// default threshold is 2^24 = 16.7M vocab, measured on the shared host);
+// KERNA_THREADS=1 (no pool) and KERNA_NO_PTHREAD are the exact serial reference.
+// tests/test_v14_parity.py checks the same keys against NumPy/PyTorch
+// references (stable top-k, argmax, splitmix64 sampling rule, sequential GDN
+// recurrence on every node).
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- TOKPAR: [1, 131072] top_k k=40/k=1 + argmax (parallel path) ----
+    arena {
+        let x: Tensor<f32, [1, 131072]> = rand(1501, 3.0);
+        let t40 = top_k_idx(x, 40);
+        let t1 = top_k_idx(x, 1);
+        let am = argmax(x);
+        let mut k1m: f32 = 0.0;
+        if i2f(am) != tensor_at(t1, 0) { k1m = 1.0; }
+        println("TOKPAR_K1_VS_ARGMAX=", k1m);
+        println("TOKPAR_SUM=", tensor_sum(t40));
+        println("TOKPAR_ID0=", tensor_at(t40, 0));
+        println("TOKPAR_ID1=", tensor_at(t40, 1));
+        println("TOKPAR_ID39=", tensor_at(t40, 39));
+        println("TOKPAR_AM=", i2f(am));
+    }
+
+    // ---- TOKMID: [1, 65536] k=40 (exactly at the parallel threshold) ----
+    arena {
+        let x: Tensor<f32, [1, 65536]> = rand(1502, 3.0);
+        let t40 = top_k_idx(x, 40);
+        let am = argmax(x);
+        println("TOKMID_SUM=", tensor_sum(t40));
+        println("TOKMID_ID0=", tensor_at(t40, 0));
+        println("TOKMID_ID39=", tensor_at(t40, 39));
+        println("TOKMID_AM=", i2f(am));
+    }
+
+    // ---- TOKTIEBIG: [1, 131072] tied logits across thread-chunk boundaries ----
+    arena {
+        let x: Tensor<f32, [1, 131072]> = zeros();
+        tensor_set(x, 17, 5.0);
+        tensor_set(x, 32767, 5.0);
+        tensor_set(x, 32768, 5.0);
+        tensor_set(x, 65535, 5.0);
+        tensor_set(x, 65536, 5.0);
+        tensor_set(x, 90000, 5.0);
+        tensor_set(x, 98304, 5.0);
+        tensor_set(x, 131071, 5.0);
+        tensor_set(x, 40, 4.0);
+        tensor_set(x, 40000, 4.0);
+        tensor_set(x, 130000, 4.0);
+        tensor_set(x, 70000, 3.0);
+        let t8 = top_k_idx(x, 8);
+        let am = argmax(x);
+        println("TOKTIE_SUM=", tensor_sum(t8));
+        println("TOKTIE_I0=", tensor_at(t8, 0));
+        println("TOKTIE_I1=", tensor_at(t8, 1));
+        println("TOKTIE_I2=", tensor_at(t8, 2));
+        println("TOKTIE_I3=", tensor_at(t8, 3));
+        println("TOKTIE_I4=", tensor_at(t8, 4));
+        println("TOKTIE_I5=", tensor_at(t8, 5));
+        println("TOKTIE_I6=", tensor_at(t8, 6));
+        println("TOKTIE_I7=", tensor_at(t8, 7));
+        println("TOKTIE_AM=", i2f(am));
+    }
+
+    // ---- SMP1: [1, 257] k=40 p=0.9 temp=0.8 seed=1234 ----
+    arena {
+        let x: Tensor<f32, [1, 257]> = rand(1511, 3.0);
+        let s1 = sample_topk_topp(x, 40, 0.9, 0.8, 1234);
+        let s1b = sample_topk_topp(x, 40, 0.9, 0.8, 1234);
+        let s2 = sample_topk_topp(x, 40, 0.9, 0.8, 1235);
+        let sh = sample_topk_topp(x, 40, 0.9, 0.2, 1234);
+        let sg = sample_topk_topp(x, 40, 1.0e-9, 1.0, 1234);
+        let k1 = sample_topk_topp(x, 1, 0.9, 1.0, 1234);
+        let am = argmax(x);
+        println("SMP1_DET=", tensor_at(s1, 0) - tensor_at(s1b, 0));
+        println("SMP1_A=", tensor_at(s1, 0));
+        println("SMP1_B=", tensor_at(s2, 0));
+        println("SMP1_HOT=", tensor_at(sh, 0));
+        println("SMP1_PMIN=", tensor_at(sg, 0));
+        println("SMP1_K1=", tensor_at(k1, 0));
+        println("SMP1_K1_VS_AM=", tensor_at(k1, 0) - i2f(am));
+    }
+
+    // ---- SMP2: [4, 129] k=8 p=0.5 temp=1.0 seed=42 ----
+    arena {
+        let x: Tensor<f32, [4, 129]> = rand(1521, 2.0);
+        let s = sample_topk_topp(x, 8, 0.5, 1.0, 42);
+        println("SMP2_R0=", tensor_at(s, 0));
+        println("SMP2_R1=", tensor_at(s, 1));
+        println("SMP2_R2=", tensor_at(s, 2));
+        println("SMP2_R3=", tensor_at(s, 3));
+        println("SMP2_SUM=", tensor_sum(s));
+    }
+
+    // ---- SMPTIE: [1, 130] tied logits, k=6 p=1.0 temp=1.0 seeds 7..12 ----
+    arena {
+        let x: Tensor<f32, [1, 130]> = zeros();
+        tensor_set(x, 5, 2.0);
+        tensor_set(x, 70, 2.0);
+        tensor_set(x, 129, 2.0);
+        tensor_set(x, 3, 1.0);
+        tensor_set(x, 128, 1.0);
+        tensor_set(x, 64, 0.5);
+        let a7 = sample_topk_topp(x, 6, 1.0, 1.0, 7);
+        let a8 = sample_topk_topp(x, 6, 1.0, 1.0, 8);
+        let a9 = sample_topk_topp(x, 6, 1.0, 1.0, 9);
+        let a10 = sample_topk_topp(x, 6, 1.0, 1.0, 10);
+        let a11 = sample_topk_topp(x, 6, 1.0, 1.0, 11);
+        let a12 = sample_topk_topp(x, 6, 1.0, 1.0, 12);
+        println("SMPTIE_7=", tensor_at(a7, 0));
+        println("SMPTIE_8=", tensor_at(a8, 0));
+        println("SMPTIE_9=", tensor_at(a9, 0));
+        println("SMPTIE_10=", tensor_at(a10, 0));
+        println("SMPTIE_11=", tensor_at(a11, 0));
+        println("SMPTIE_12=", tensor_at(a12, 0));
+    }
+
+    // ---- SMPBIG: [1, 131072] k=64 p=0.95 temp=1.0 seed=99/100 ----
+    arena {
+        let x: Tensor<f32, [1, 131072]> = rand(1531, 3.0);
+        let s = sample_topk_topp(x, 64, 0.95, 1.0, 99);
+        let s2 = sample_topk_topp(x, 64, 0.95, 1.0, 100);
+        println("SMPBIG_99=", tensor_at(s, 0));
+        println("SMPBIG_100=", tensor_at(s2, 0));
+    }
+
+    // ---- CH16: N=16 chain H=4 dh=16 vs sequential gdn_scan ----
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(1601, 0.4);
+        let k: Tensor<f32, [16, 64]> = rand(1602, 0.4);
+        let v: Tensor<f32, [16, 64]> = rand(1603, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(1604, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(1605, 0.5);
+        let par: Tensor<f32, [16]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..16 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let out = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let scan = gdn_scan(q, k, v, wb, wa);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        for idx in 0..1024 {
+            let mut d: f32 = tensor_at(out, idx) - tensor_at(scan, idx);
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+        }
+        println("CH16_MAXDIFF=", maxd);
+        println("CH16_MAE=", sumabs / 1024.0);
+        println("CH16_SUM=", tensor_sum(out));
+        println("CH16_SCAN_SUM=", tensor_sum(scan));
+        println("CH16_LAST=", tensor_at(out, 1023));
+        println("CH16_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- CH8: N=8 chain H=2 dh=8 (scalar fallback) vs gdn_scan ----
+    arena {
+        let q: Tensor<f32, [8, 16]> = rand(1611, 0.4);
+        let k: Tensor<f32, [8, 16]> = rand(1612, 0.4);
+        let v: Tensor<f32, [8, 16]> = rand(1613, 0.4);
+        let wb: Tensor<f32, [8, 2]> = rand(1614, 0.5);
+        let wa: Tensor<f32, [8, 2]> = rand(1615, 0.5);
+        let par: Tensor<f32, [8]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..8 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [2, 64]> = zeros();
+        let out = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let scan = gdn_scan(q, k, v, wb, wa);
+        let mut maxd: f32 = 0.0;
+        for idx in 0..128 {
+            let mut d: f32 = tensor_at(out, idx) - tensor_at(scan, idx);
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+        }
+        println("CH8_MAXDIFF=", maxd);
+        println("CH8_SUM=", tensor_sum(out));
+        println("CH8_LAST=", tensor_at(out, 127));
+        println("CH8_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- TREE31: perfect binary tree N=31 H=4 dh=16 ----
+    arena {
+        let q: Tensor<f32, [31, 64]> = rand(1631, 0.4);
+        let k: Tensor<f32, [31, 64]> = rand(1632, 0.4);
+        let v: Tensor<f32, [31, 64]> = rand(1633, 0.4);
+        let wb: Tensor<f32, [31, 4]> = rand(1634, 0.5);
+        let wa: Tensor<f32, [31, 4]> = rand(1635, 0.5);
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let out = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        println("TREE31_SLOTS=", i2f(slots));
+        println("TREE31_SUM=", tensor_sum(out));
+        println("TREE31_N0=", tensor_at(out, 0));
+        println("TREE31_N1=", tensor_at(out, 64));
+        println("TREE31_N15=", tensor_at(out, 15 * 64));
+        println("TREE31_LAST=", tensor_at(out, 1983));
+        println("TREE31_PEAK_STATES=", i2f(slots + 1));
+        println("TREE31_SAVING_X=", 31.0 / i2f(slots + 1));
+        println("TREE31_STATE_BYTES=", 4096.0);
+        println("TREE31_STACK_BYTES=", i2f(slots + 1) * 4096.0);
+        println("TREE31_NAIVE_BYTES=", 31.0 * 4096.0);
+    }
+
+    // ---- STAR6: root + 5 leaves -> slots = 4 ----
+    arena {
+        let par: Tensor<f32, [6]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..6 { tensor_set(par, i, 0.0); }
+        println("STAR6_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- TREEST6: N=6 chain with non-zero random state0 [4, 256] ----
+    arena {
+        let q: Tensor<f32, [6, 64]> = rand(1651, 0.4);
+        let k: Tensor<f32, [6, 64]> = rand(1652, 0.4);
+        let v: Tensor<f32, [6, 64]> = rand(1653, 0.4);
+        let wb: Tensor<f32, [6, 4]> = rand(1654, 0.5);
+        let wa: Tensor<f32, [6, 4]> = rand(1655, 0.5);
+        let par: Tensor<f32, [6]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..6 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = rand(1660, 0.15);
+        let out = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        println("TREEST6_SUM=", tensor_sum(out));
+        println("TREEST6_N0=", tensor_at(out, 0));
+        println("TREEST6_LAST=", tensor_at(out, 383));
+        println("TREEST6_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

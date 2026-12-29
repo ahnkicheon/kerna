@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [1, 32]> = rand(1, 1.0);
+    let s = sample_topk_topp(x, 64, 0.9, 1.0, 1);
+    return 0;
+}

@@ -19,6 +19,35 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.4.0 (Phase 14)** adds two independent inference-stage pieces from the
+> 2026-12-30 T147 research, both minimal C11: (1) a **parallel block-max
+> tournament** for the v1.2 `argmax` / `top_k_idx` on large vocab (compiled
+> thresholds `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V` = 2^22 =
+> 4,194,304 measured on the shared 4-vCPU host; per-chunk 64-wide AVX-512
+> block-max skip + strict-order merge, bit-identical across 1T/2T/4T; typical
+> ≤200K vocab stays single-thread) and the deterministic
+> **`sample_topk_topp(x, k, top_p, temp, seed)`** chain (stable top-k →
+> temperature softmax → top-p nucleus → splitmix64 inverse-CDF draw;
+> inference-only, `@grad` rejected; returns one token id as f32 `[rows]`), and
+> (2) **`gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** — a TreeStack
+> (`arXiv:2612.44947`) snapshot-free GDN tree-verification prototype with one
+> working state + `E(tree)−1` saved snapshot slots (`gdn_tree_slots(parents)`):
+> **0 slots** for a chain, **4 / 6 / 7** for 31 / 127 / 255-node perfect binary
+> trees = **6.2× / 18.1× / 31.9× less state memory than naive per-node
+> cloning**; chain output == sequential `gdn_scan` (max abs diff **0.0**);
+> AVX-512 dh=16 + scalar; inference-only; speed ≈ 1.0–1.45× slower than flat
+> `gdn_scan` — the win is memory, not latency. Honest threshold finding: on
+> this shared host the pthread pool's 4T no-op dispatch measured ~390 µs (3T
+> ~59 µs, 2T ~0.7 µs hot), so the tournament only wins at multi-million vocab
+> (measured 4M: top_k **225→84 µs**, argmax **251→71 µs**; 16.7M argmax
+> **6.90→3.27 ms**); at 65K–200K 4T-forced was 1.5–1.6× slower for top_k and
+> (in a cleaner window) 2.2–3.0× faster for argmax. NumPy/PyTorch parity
+> **87/87** (max **1.72e-05**; token ids exact, all 31 tree nodes vs sequential
+> recurrence), tests **17/17** (`ALL_TESTS_PASSED`, 32/32 compile-fail,
+> 18 grad fixtures), scalar-vs-AVX **2.45e-07**, 1T-vs-4T / NO_PTHREAD **0.0**,
+> `arena_peak()` 524,544 B == plan. See
+> [v1.4.0 results](#v140--phase-14-parallel-top-kargmax-tournament-sample_topk_topp-treestack-gdn-tree-verification-cpu-s0-tiny).
+>
 > **v1.3.0 (Phase 13)** adds a mixed-precision **GALA-style KV decode** builtin,
 > **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period
 > [, scale [, hq [, pos_dims]]]])`**: every cache row stores a per-(row, kv-head)
@@ -256,7 +285,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.3.0 — cumulative evolution
+## Kerna v0.1.0 → v1.4.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -272,6 +301,7 @@ small/medium CPU training loops.
 | **v1.0.0** | **Milestone**: `GDN_3to1_flash` (3 GDN + 1 `flash_attn_rope`), T=512/1024/2048 4-arm bench, `arch_v10_hybrid_flash`, 13/13 tests, tag `v1.0.0` | T=2048 `GDN_3to1_flash` **31.51 ms/step** (min; 54.10 med) / **73.84 MB** arena / **92.7 MB** RSS / **−74.7% KV** (standard `ATTN4` skipped: predicted 488.67 MB > 256 MB; `ATTN4_flash` 53.87 ms / 73.44 MB; `GDN_3to1` 43.02 ms / 177.65 MB); T=1024 **13.05 ms** / 37.66 MB / −74.4% KV (vs `ATTN4` 27.57 ms / 144.40 MB, `ATTN4_flash` 18.61 ms / 37.45 MB, `GDN_3to1` 15.42 ms / 64.40 MB); example `arch_v10_hybrid_flash` **100.0% / 0.000658 CE**, verify-grad 2.192e-05, arena 2,040,192 B == plan |
 | **v1.1.0** | Causal + GQA `flash_attn_rope`, streaming `flash_attn_decode` KV cache, PyTorch parity (`test_v11_parity.py`), T=512/1024/2048 MHA-vs-GQA bench, 14/14 tests & tag `v1.1.0` | Kerna ref parity 5.22e-08, decode==full 4.47e-08, scalar-vs-AVX 2.38e-07, NO_PTHREAD 2.30e-10 (81 keys); PyTorch flash fwd/bwd/decode 63/63 (max 3.84e-06) + GDN_3to1_flash full model 49/49 (max 3.95e-05); KV cache **−50% / −75%** (GQA 4:2 / 8:2), arena `19,456,256 → 18,276,608 → 17,686,784 B` at T=512 / `73,437,440 → 69,112,064 → 66,949,376 B` at T=2048 == memplan; single-thread paired GQA_4to2 **0.92–0.99×** vs MHA, GQA_8to2 1.65–2.13× slower |
 | **v1.3.0** | Mixed-precision GALA-style KV decode `flash_attn_decode_gala_i84` (per-head INT8 base + INT4 residual stage; key positional dims kept at base INT8 only; V fully staged), `--print-mem-plan` mixed 8b/4b KV report, same-input f32/i8/mixed A/B bench, 16/16 tests & tag `v1.3.0` | rel L2 **0.0220%** (dh16 uniform) / **0.0193%** (dh8) / **0.0664%** (outlier 10×) vs INT8 0.351% / 0.325% / 0.813% (**16× / 17× / 12×** better); cache **124 B/tok** dh16 (2.06× smaller than f32 GQA, −75.8% vs MHA, **1.55× larger than INT8**), 80 B/tok dh8 (1.60× vs f32, 1.67× vs INT8); decode latency **+56% (dh16) / +35% (dh8)** vs f32; PyTorch parity 57/57 max 7.66e-06; scalar-vs-AVX 8.07e-07, 1T-vs-4T / NO_PTHREAD 0.0; `arena_peak()` 63,232 B == plan |
+| **v1.4.0** | Parallel block-max tournament for `argmax`/`top_k_idx` (compiled threshold 2^22), deterministic `sample_topk_topp` sampling chain, TreeStack-style snapshot-free GDN tree verification `gdn_verify_tree` / `gdn_tree_slots`, 17/17 tests & tag `v1.4.0` | 4M vocab 4T: top_k **225→84 µs (2.7×)**, argmax **251→71 µs (3.5×)**; 16.7M argmax **6.90→3.27 ms (2.1×)**; tree slots 0 (chain) / 4 / 6 / 7 at N=31/63/127/255 = **6.2×–31.9×** less state than naive node clones (20,480–32,768 B vs 126,976–1,044,480 B); chain == sequential `gdn_scan` max diff **0.0**; sampling chain deterministic, NumPy/PyTorch parity **87/87** max **1.72e-05** (token ids exact); scalar-vs-AVX **2.45e-07**, 1T-vs-4T / NO_PTHREAD **0.0**; `arena_peak()` 524,544 B == plan |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -290,6 +320,7 @@ small/medium CPU training loops.
 | v1.1.0 primitives & runtime | ✅ **`flash_attn_rope(q, k, v [, period [, scale [, causal [, hq]]]])`** causal mask + GQA (`hq` query heads, `hkv = k.cols/dh`, contiguous grouping, per-head RoPE from a 4-slot `(period, dh)` cache, Br=32/Bc=64 online softmax, AVX-512 dh=16 + masked-lane dh=8 GEMM paths, static backward with per-thread dK/dV partials); **`flash_attn_decode(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** single-token streaming KV decode (in-place `[CAP, HKV*dh]` K/V caches, causal attention over `0..pos`, `--print-mem-plan` decode KV report); `tests/test_v11_ops.krn`, `tests/test_v11_parity.py` (PyTorch parity for flash fwd+bwd, decode, GDN_3to1_flash), `tests/grad_ops_v11.krn`, `harness/arch_v11.py` + `harness/bench_v110.py` (T=512/1024/2048 MHA vs GQA) |
 | v1.2.0 primitives & runtime | ✅ **GQA-batched `flash_attn_rope`**: work item = (KV head, query block), all `G` query heads share the K-block transpose, round-robin + atomic work-stealing cursor over the pool, `dh=8` two-row full-16-lane AVX-512 P·V/dQ/dK/dV microkernels (`_mm512_broadcast_f32x8`), `dh=16` 4-row register-blocked microkernels; **`flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** INT8 quantized streaming KV decode (cache `[CAP, DKV/4 + HKV]` = packed int8 + per-head f32 scale, per-(row,head) `scale = amax/127`, in-register dequant); **`top_k_idx(x, k)`** -> `[rows, k]` f32 indices (descending, stable ties) and **`argmax(x)`** -> i32 (sorted top-k threshold + 64-wide AVX-512 block-max skip, `KERNA_SIMD=scalar` reference); `--print-mem-plan` INT8 KV report; `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`, `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin sweep) |
 | v1.3.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** mixed-precision streaming KV decode: per-(row, kv-head) symmetric INT8 base (`amax/127`) + symmetric INT4 stage residual on the content dims (`amax(r)/7`, 4-bit two's-complement nibbles 8 per f32 word); key positional (slowest-RoPE) dims `[dh-pos_dims, dh)` kept at base INT8 only, value all staged; asymmetric caches `kcache [CAP, ROW_WK]` / `vcache [CAP, ROW_WV]`; AVX-512 dh=16/dh=8 + scalar paths; inference-only (`@grad` build-time rejection); `--print-mem-plan` mixed 8b/4b report; `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`, `harness/bench_v130.py` |
+| v1.4.0 primitives & runtime | ✅ **parallel block-max tournament** for `top_k_idx` / `argmax` (V ≥ compiled threshold 2^22; env `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V`; per-chunk AVX-512 block-max skip + strict-order merge, 1T/2T/4T bit-identical, small V single-thread), **`sample_topk_topp(x, k, top_p, temp, seed)`** -> `[rows]` f32 token ids (stable top-k → temperature softmax → top-p nucleus → splitmix64 inverse-CDF; inference-only), **`gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** -> `[N, H*D]` TreeStack-style snapshot-stack GDN tree verification (Ershov-Last, `E(tree)−1` slots, AVX-512 dh=16 + scalar) and **`gdn_tree_slots(parents)`** -> i32; `tests/test_v14_ops.krn`, `tests/test_v14_parity.py`, `harness/bench_v140.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -437,6 +468,13 @@ KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v13
 KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 16/16 incl. v1.3 ops + PyTorch parity
 KERNAC_CC=/path/to/zig python3 harness/bench_v130.py --stage decode     # 1T/2T/4T decode micro, loadavg recorded
 python3 harness/bench_v130.py --stage finalize                          # benchmarks/v130_release_results.json
+
+# 6n) v1.4.0: parallel top-k/argmax tournament + sample_topk_topp + TreeStack GDN tree verification
+KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v14_parity.py --threads 4 --json-out harness/v140_parity.json
+KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 17/17 incl. v1.4 ops + NumPy/PyTorch parity
+KERNAC_CC=/path/to/zig python3 harness/bench_v140.py --stage topk       # V=8K..16.7M, 1T/2T/4T + forced-4T, loadavg recorded
+KERNAC_CC=/path/to/zig python3 harness/bench_v140.py --stage tree --merge   # bin31..bin255 + chain16, AVX-512/scalar
+python3 harness/bench_v140.py --stage finalize                          # benchmarks/v140_release_results.json
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -615,6 +653,29 @@ A/B table + pos_dims sweep in `harness/v130_parity.json`). Compile-fail
 **28/28** (2 new: `flash_attn_decode_gala_i84` kcache width, odd `pos_dims`);
 gradient verification **18 fixtures** PASS (no new differentiable op). Raw JSON:
 [`harness/tests_v130.json`](harness/tests_v130.json).
+
+**v1.4.0 suite summary (`ALL_TESTS_PASSED`):** all **17/17** sections PASS —
+everything in v1.3.0 unchanged, plus the new `[17/17]` section:
+`tests/test_v14_ops.krn` **15/15** checks (68 parity keys; scalar-vs-AVX
+**2.448e-07** normalized (TREE31_SUM), 1T-vs-4T **0.0**, `KERNA_NO_PTHREAD`
+**0.0**; the runner forces the parallel tournament with
+`KERNA_V14_TOPK_PAR_MIN_V=1` / `KERNA_V14_ARGMAX_PAR_MIN_V=1` so the 4-thread
+arms cover TOKPAR [1,131072] k=40 id0=102648 id39=97239, TOKMID [1,65536]
+id0=57520 and the cross-chunk tie fixture TOKTIEBIG (17, 32767, 32768, 65535,
+65536, 90000, 98304, 131071 stable); sample stdout SMP1_A=158 / SMP1_B=250 /
+SMP1_HOT=187 / SMP1_PMIN=222 / SMP2_SUM=356, SMPBIG_99=79598 / SMPBIG_100=110783;
+CH16/CH8 max abs diff vs sequential `gdn_scan` = **0.0**; TREE31 slots=4 peak
+5 (5 states vs 31 naive = 6.20×; 20,480 B vs 126,976 B), STAR6 slots=4, chain
+slots=0; `arena_peak()` **524,544 B** == static plan, `arena_cap()` 1,048,576 B
+== auto plan; build-time `@grad` rejection of `sample_topk_topp` and
+`gdn_verify_tree` with the `inference-only` diagnostic) and NumPy/PyTorch
+parity `tests/test_v14_parity.py` **87/87** (28 NumPy 2.5.4 rows + 59 Torch
+2.16.0+cpu rows; max abs diff **1.718e-05** on TREE31_SUM; top-k/argmax and all
+sampling token ids exact 0.0). Compile-fail **32/32** (4 new shape tests:
+`sample_topk_topp` k > row length / non-literal k, `gdn_verify_tree` parents
+length / state0 shape); gradient verification **18 fixtures** PASS (no new
+differentiable op). Raw JSON:
+[`harness/tests_v140.json`](harness/tests_v140.json).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -1448,6 +1509,201 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
   `KERNA_ENGRAM_HEADS` for build/run/verify.
 
 ---
+
+## v1.4.0 — Phase 14: parallel top-k/argmax tournament, `sample_topk_topp`, TreeStack GDN tree verification (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+shared 4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI,
+zig 0.15.2 `zig cc`, f32, no GPU; PyTorch 2.16.0+cpu and NumPy 2.5.4 for the
+reference). Raw data:
+[`harness/v140_bench_results.json`](harness/v140_bench_results.json),
+[`harness/v140_parity.json`](harness/v140_parity.json),
+[`benchmarks/v140_release_results.json`](benchmarks/v140_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_4_0_release_bench`),
+[`harness/tests_v140.json`](harness/tests_v140.json).
+
+**Host load warning (read with every table):** shared host; 1-min loadavg was
+**3.83–4.08** during the topk micro window and **4.25–4.31** during the tree
+window; every run records `/proc/loadavg` before/after (raw trials in the JSON).
+The 4-thread pthread pool's dispatch is host-load dependent: a direct no-op
+`kerna_pool_run` probe (1000 calls, loadavg 4.1–4.4) measured **2T 0.63–0.72 µs,
+3T 59.1 µs, 4T 391.6–400.2 µs** — an earlier loadavg-4.7 window put the 4T
+tournament at 200–500 µs for every vocab ≤200K. The threshold is therefore a
+measured, host-dependent constant and is env-overridable.
+
+### What changed in v1.4.0
+
+| Change (v1.4.0) | What it does | Verified |
+|---|---|---|
+| **Parallel block-max tournament** (`argmax` / `top_k_idx`) | v1.2's row-at-a-time scan gets a parallel path for large V: with `V >= KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V` (compiled default **4,194,304 = 2^22** for both, measured below) and `pool->nthreads > 1`, each thread scans a contiguous chunk with the same 64-wide AVX-512 block-max skip (or scalar insertion) scan and keeps its local top-k / (max value, first index); partials merge under the strict order (logit desc, index asc), so the output is **bit-identical for 1T/2T/4T**. Small V keeps the v1.2 single-thread path (no pool overhead). `argmax` now takes `ctx` in the emitted call. Env `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V` override the thresholds (`1` forces the tournament at every V — used by the v1.4 unit test/bench; `0` disables). | TOKPAR [1,131072] id0=102648 id39=97239, TOKMID [1,65536] id0=57520, TOKTIEBIG cross-chunk ties stable (17, 32767, 32768, 65535, 65536, 90000, 98304, 131071); 1T-vs-4T **0.0**, scalar-vs-AVX ≤2.45e-07 over 68 keys; NumPy/Torch stable-argsort exact |
+| **NEW `sample_topk_topp(x, k, top_p, temp, seed)`** | Deterministic inference-only sampling chain, result `[rows]` f32 token ids (no int tensor type). Per row: (1) stable top-k candidates (same tournament as `top_k_idx`, tie smaller index first); (2) `w_i = expf((logit_i − logit_0)/temp)` in float, double accumulation; (3) top-p nucleus = smallest `m` with `Σ_{i<m} w_i >= top_p · Σ_all w` (1..k); (4) `u = (splitmix64_next(seed ^ row·0x9E3779B97F4A7C15) >> 11)/2^53`, `thr = u · Σ_{i<m} w_i`, first cumsum `> thr` (else last kept). `k` is a literal 1..128; runtime `kerna_fatal` on `temp <= 0`/non-finite or `top_p` outside `(0,1]`. `@grad` rejects it at build time. | SMP1 [1,257] k=40 p=0.9 t=0.8 seed 1234 → **158**, seed 1235 → **250**, temp 0.2 → **187**, p=1e-9 or k=1 → **222** (= argmax); SMP2 [4,129] → [59, 99, 103, 95] sum 356; SMPTIE seeds 7..12 → [70,129,129,5,70,129]; SMPBIG [1,131072] seeds 99/100 → 79598/110783; every token id matches NumPy and Torch references exactly (0.0) |
+| **NEW `gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** | TreeStack-style (arXiv:2612.44947) snapshot-free GDN tree verification (inference-only, single-threaded). `q,k,v [N, H·dh]`, `wb,wa [N, H]`, `parents [N]` f32 integer (`parents[i] < i`, `−1` = root attached to `state0 [H, dh·dh]`), result `[N, H·dh]` = per-node GDN output (same per-head L2 norm, q scale `1/sqrt(dh)`, delta-rule step, RMSNorm as `gdn_scan`). **One working state** (`[H, dh, dh]`) + a minimal snapshot stack: children sorted ascending Ershov/Sethi-Ullman demand, largest-demand child last (Ershov-Last); a snapshot is saved only for non-last children and its slot reused after each restored subtree, so peak live saved slots = `E(tree)−1`. Restore is an exact snapshot copy (no inverse-update error). dh=16 AVX-512 step (same op order as v0.5 `gdn_scan`) + scalar fallback; heap scratch `(1+slots)·H·dh·dh·4` B grown once (`kerna_v14_cleanup_all`, outside `arena_peak()`). | CH16 (N=16 chain H=4 dh=16) and CH8 (N=8 chain H=2 dh=8) max abs diff vs sequential `gdn_scan` = **0.0**; TREE31 all 31 nodes vs Torch sequential recurrence: N0/N1/N15/LAST abs diff **≤2.4e-07**, sum diff 1.72e-05; TREEST6 nonzero random state0 LAST diff 1.63e-10; scalar-vs-AVX 2.448e-07 |
+| **NEW `gdn_tree_slots(parents)`** | i32 = peak live saved slot count `E0−1` for a rank-1 `parents` tensor (O(N·deg) plan build, validates integer parents in `[-1, i-1]` at runtime). | chain **0**, STAR6 **4**, TREE31 **4**, bin63 **5**, bin127 **6**, bin255 **7** → peak live states `1+slots` = 5/6/7/8 vs naive N=31/63/127/255 = **6.20× / 10.50× / 18.14× / 31.88×** less state memory |
+| **Compiler/sema** | `sample_topk_topp`, `gdn_verify_tree`, `gdn_tree_slots` registered in `BUILTIN_NAMES`; full shape checking (`k` literal ≤128 ≤V; q/k/v & wb/wa identical; `parents` rank-1 [N]; `state0 [H, dh·dh]`; `dh ≤ 64`); `memplan.TENSOR_RESULT_BUILTINS` += `sample_topk_topp`, `gdn_verify_tree` (`NO_ARENA` += `gdn_tree_slots`); `autodiff` inference-only message names the new builtins; `kernac` version 1.4.0 | 4 new compile-fail shape tests (`shape_fail_sample_k/lit`, `shape_fail_tree_parents/state`) → **32/32**; build-time `@grad` rejections for `sample_topk_topp` (line 3) and `gdn_verify_tree` (line 5) in section 17 |
+| **Tests 17/17** | New `[17/17]` section: `test_v14_ops.krn` **15/15** checks (scalar/AVX, 1T/4T with forced parallel, NO_PTHREAD, exact tie fixture, sampling determinism/seed/temp/top_p/k=1, chain vs `gdn_scan`, TREE31 slots/memory, auto arena == plan, `@grad` rejections) + NumPy/PyTorch parity step (`test_v14_parity.py` **87/87**; 28 NumPy + 59 Torch rows) | `ALL_TESTS_PASSED` **17/17**; sections 1–16 unchanged and passing; compile-fail 32/32, grad 18 fixtures |
+| **Benchmark `harness/bench_v140.py`** | Stage `topk`: [1,V] logits for V=8,192..16,777,216, arms 1T / 2T / 4T default / 4T forced, 3 interleaved trials, loadavg before/after. Stage `tree`: `gdn_verify_tree` vs flat `gdn_scan` for bin31/bin63/bin127/bin255/chain16 in AVX-512 and scalar modes, slots/memory/RSS. Stage `finalize`: release JSON + `v1_4_0_release_bench` in `results.json` | tables below |
+
+### Research reference comparison
+
+| Source | Verified detail | What v1.4.0 took / rejected |
+|---|---|---|
+| **llama.cpp PR #35992** (b13773 Vulkan ARGMAX→TOP_K(k=1)) | Vulkan backend maps ARGMAX to TOP_K(k=1) when rows ≤ shader cores; RTX 5090 `32000×1` **141→2.39 µs**, `200000×1` **877→2.97 µs**, RTX 4070 `200000×1` 191→4.93 µs; Inkling 2 Mini + DSpark 125→163.3 t/s | **Took**: the "one worker per row leaves big-vocab rows idle → split the row into parallel block-max tournaments" principle on CPU pthreads. **Differs**: those numbers are GPU Vulkan shaders; the v1.2 CPU single-thread **AVX-512** scan is already **8.31 µs at V=131,072 and 10.73 µs at V=200,000** (measured here), and a CPU pthread tournament pays pool dispatch (~0.7–390 µs) + merge, so the measured CPU crossover is **~4M vocab**, not 32K/200K |
+| **vLLM PR #76942** (FlashInfer multi-block softmax top-k/top-p) | Muse-Spark-Open-816B NVFP4 bs=1 on B200: `logits.softmax` ~58 µs → flashinfer multi-block softmax **~4 µs** | **Took**: multi-block row work in the sampling chain (top-k stage reuses the parallel tournament; weights are max-subtracted `expf` over only the k candidates with double accumulation). **Rejected**: cluster-cached GPU softmax is hardware-specific; the CPU sampler is a simple deterministic k≤128 chain |
+| **arXiv:2612.44947 TreeStack** (GDN / Kimi Delta Attention / Mamba-2, SGLang) | snapshot-free exact recurrent tree verifier: one working state, children in Ershov-Last order → tight log minimum of live auxiliary slots, shared stack across recurrent layers, no-snapshot short conv, layer commit fusion; 4 hybrid models: recurrent verification memory **28–70×** down, 2.44× single-turn / 2.92× multi-turn throughput, 6.30× single-request AR decode | **Took**: the core snapshot-stack algorithm in a minimal single-layer C11 form — one working `[H,dh,dh]` state + `E(tree)−1` saved slots, children sorted ascending Ershov/Sethi-Ullman demand with largest last, exact restore, `gdn_tree_slots` exposes the slot count. **Measured**: 6.2×/10.5×/18.1×/31.9× less state vs naive per-node cloning at N=31/63/127/255. **Not implemented**: multi-layer shared stack, short conv, layer commit fusion, attention-KV tree verification, Target-Only/LexTopK draft-tree selection, batched trees |
+
+### Parallel block-max tournament: `top_k_idx` / `argmax` (1T/2T default/forced)
+
+Best of 3 interleaved trials, µs per call, loadavg 3.83–4.08 (all raw trials
+in [`harness/v140_bench_results.json`](harness/v140_bench_results.json)).
+`4T` is the shipped default threshold (2^22 = 4,194,304 → single-thread below
+it); `4T f` is the 4-thread arm with `KERNA_V14_*_PAR_MIN_V=1` (tournament
+forced at every V). `2T` is single-thread below 2^22 too (no pool dispatch).
+
+| V | 1T top_k | 2T top_k | 4T top_k | 4T f top_k | 1T argmax | 2T argmax | 4T argmax | 4T f argmax | 1T sample | 4T sample | 4T f sample |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 2.91 | 2.94 | 2.98 | 55.48 | 0.60 | 0.60 | 0.60 | 5.40 | 5.81 | 6.23 | 65.15 |
+| 16,384 | 3.93 | 3.89 | 3.89 | 35.56 | 1.12 | 1.11 | 1.13 | 1.62 | 4.01 | 4.03 | 12.96 |
+| 32,768 | 5.77 | 5.80 | 5.81 | 11.65 | 1.56 | 1.57 | 1.57 | 1.27 | 5.87 | 5.93 | 13.36 |
+| 65,536 | 6.46 | 6.54 | 6.56 | 9.59 | 4.34 | 4.34 | 4.35 | 1.43 | 6.64 | 6.66 | 10.14 |
+| 131,072 | 8.31 | 8.33 | 8.29 | 12.27 | 6.13 | 6.13 | 6.17 | 2.78 | 8.48 | 8.44 | 14.45 |
+| 200,000 | 10.73 | 10.73 | 10.49 | 17.00 | 8.12 | 8.11 | 8.11 | 5.26 | 10.72 | 10.86 | 20.40 |
+| 1,048,576 | 45.69 | 45.50 | 41.69 | 58.33 | 48.40 | 47.93 | 47.93 | 18.88 | 45.10 | 43.62 | 59.79 |
+| 4,194,304 | 225.34 | **101.13** | **83.92** | 94.39 | 250.92 | **158.59** | **71.19** | 72.10 | 211.79 | **83.99** | 87.21 |
+| 8,388,608 | 761.65 | **254.19** | **428.05** | 601.72 | 718.05 | **253.12** | **422.77** | 441.94 | 718.09 | **380.46** | 406.51 |
+| 16,777,216 | 2051.41 | 2088.06 | 1946.93 | 1978.52 | 6897.24 | **4151.70** | **3271.66** | 3166.73 | 1915.87 | 1939.51 | 1975.34 |
+
+Reading the table honestly:
+
+- **Typical LLM vocab (≤200K) stays single-thread and that is the measured
+  decision.** The v1.2 AVX-512 scan is already **0.60–10.73 µs** at 8K–200K
+  (vs the Vulkan GPU numbers that motivated #35992). Forcing the 4T tournament
+  there costs **9.59–55.48 µs for top_k** (1.5–19× slower; sample follows) and
+  **1.27–5.40 µs for argmax** (in this cleaner window argmax is 2.2–3.0×
+  *faster* at 65K/131K and 1.5× at 200K, but a loadavg-4.7 window measured
+  250–314 µs for the same 4T argmax at 65K–131K — the pool's 4T wake dispatch
+  was ~390 µs there). The compiled threshold is therefore conservative
+  (**4,194,304 for both**).
+- **From 4M up the tournament wins**: 4M default 4T **top_k 225→83.9 µs (2.7×)**
+  and **argmax 251→71.2 µs (3.5×)**; 8M **762→428 µs (1.8×)** / **718→423 µs
+  (1.7×)**; 16.7M top_k ties (2051→1947 µs), **argmax 6.90→3.27 ms (2.1×)**.
+  2T is the clean winner at 4M/8M too (top_k **101 / 254 µs = 2.2× / 3.0×**,
+  argmax **159 / 253 µs = 1.6× / 2.8×**). The 16.7M argmax win comes from the
+  two-pass scan hitting L3 on each thread's chunk; the top_k 64-wide block-skip
+  is single-pass bandwidth-bound, so its parallel gain is smaller.
+- **Correctness does not depend on the threshold**: the unit test forces the
+  tournament at 65K/131K with `KERNA_V14_*_PAR_MIN_V=1` and compares against
+  the serial (`KERNA_THREADS=1`, no pool) and `KERNA_NO_PTHREAD` builds: 68 keys
+  identical (1T-vs-4T max diff **0.0**; scalar-vs-AVX 2.448e-07 from the GDN
+  AVX step only).
+
+### `sample_topk_topp` deterministic sampling chain
+
+`sample_topk_topp(x, k, top_p, temp, seed)` returns `[rows]` token ids (f32).
+The fixture stdout (identical across scalar/AVX/1T/4T/NO_PTHREAD):
+
+| fixture | args | Kerna output | NumPy / Torch ref |
+|---|---|---|---|
+| SMP1 [1,257] | k=40 p=0.9 t=0.8 seed=1234 | **158** (repeat same seed → 158) | 158 / 158 |
+| SMP1 seed=1235 | same, different seed | **250** | 250 / 250 |
+| SMP1 temp=0.2 | k=40 p=0.9 t=0.2 seed=1234 | **187** | 187 / 187 |
+| SMP1 p=1e-9 / k=1 | nucleus collapses / greedy | **222** (= argmax) | 222 / 222 |
+| SMP2 [4,129] | k=8 p=0.5 t=1.0 seed=42 | [59, 99, 103, 95] sum **356** | exact |
+| SMPTIE [1,130] ties | k=6 p=1.0 t=1.0 seeds 7..12 | [70,129,129,5,70,129] | exact |
+| SMPBIG [1,131072] | k=64 p=0.95 t=1.0 seeds 99/100 | **79598 / 110783** | exact |
+
+The NumPy and Torch references implement the identical rule: stable argsort
+top-k, `exp` applied in **float32** to `(logit − max_logit)/temp`, float64
+sums/pre-fix, splitmix64 with `state = seed ^ (row·γ)` then `state += γ` before
+the first mix, `u = (z >> 11)/2^53`. All 28 NumPy and 59 Torch parity rows pass
+(top-k/argmax/sampling token diffs **0.0**). Sampling latency tracks top_k +
+a few µs of expf/RNG over k candidates (1T: 5.81 vs 2.91 µs at 8K, 10.72 vs
+10.73 at 200K, 45.10 vs 45.69 at 1M; 4T forced follows the top-k stage).
+
+### TreeStack GDN tree verification (`gdn_verify_tree` / `gdn_tree_slots`)
+
+**Memory (exact, H=4, dh=16, state = 4×16×16×4 = 4,096 B):**
+
+| shape | N | slots `E0−1` | live states `1+slots` | naive states | state B | stack B | naive B | saving |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bin31 (perfect binary) | 31 | 4 | 5 | 31 | 4,096 | 20,480 | 126,976 | **6.20×** |
+| bin63 | 63 | 5 | 6 | 63 | 4,096 | 24,576 | 258,048 | **10.50×** |
+| bin127 | 127 | 6 | 7 | 127 | 4,096 | 28,672 | 520,192 | **18.14×** |
+| bin255 | 255 | 7 | 8 | 255 | 4,096 | 32,768 | 1,044,480 | **31.88×** |
+| chain16 | 16 | 0 | 1 | 16 | 4,096 | 4,096 | 65,536 | **16.00×** |
+
+`naive B = N · H·dh·dh · 4` (one cloned state per node — what a snapshot
+per-node verifier stores); `stack B = (1 + slots) · H·dh·dh · 4` (working
+state + saved slots). The comparison is **analytic** live-state bytes; the
+kernel's heap scratch (same stack bytes, grown once, freed in `ctx_free`) is
+outside `arena_peak()`, and the Kerna test asserts slots 0/4/4 for
+chain/STAR6/TREE31 and stack/naive bytes 20,480/126,976 exactly. Actual process
+RSS is dominated by the ~12 MB baseline (not separable at these sizes).
+
+**Speed (same binary, µs per call, min of 3 interleaved trials, loadavg
+4.25–4.31, `KERNA_THREADS=1`; `scan` = one flat `gdn_scan` over the same N
+rows/updates):**
+
+| shape | N | AVX-512 tree | AVX-512 scan | scalar tree | scalar scan | tree/scan (AVX) |
+|---|---:|---:|---:|---:|---:|---:|
+| bin31 | 31 | 6.54 | 8.14 | 43.29 | 45.37 | 1.24× (noise) |
+| bin63 | 63 | 19.75 | 15.42 | 93.21 | 85.69 | 1.28× slower |
+| bin127 | 127 | 25.23 | 17.61 | 93.71 | 91.39 | 1.43× slower |
+| bin255 | 255 | 51.01 | 35.30 | 194.48 | 192.46 | 1.45× slower |
+| chain16 | 16 | 2.55 | 2.21 | 11.42 | 11.62 | 1.15× slower |
+
+Reading the speed honestly: the tree kernel does the **same N GDN updates** as
+the flat scan plus DFS event dispatch and load/store of the 16 state rows per
+node, so it is **1.0–1.45× slower in AVX-512** (scalar ~0.98–1.09×, i.e. near
+equal). It does **not** claim a latency win; the win is state memory
+(6.2–31.9× vs naive clones), and a real TreeStack system stacks many recurrent
+layers where the 28–70× savings in the paper comes from sharing one stack
+across layers and much larger draft trees.
+
+**Numerical parity:** CH16 (H=4 dh=16) and CH8 (H=2 dh=8) chains vs sequential
+`gdn_scan` max abs diff **0.0** (bit-identical: both use the same per-head
+step op order; scalar vs AVX within the tree kernel differs by ≤2.45e-07);
+TREE31 all 31 nodes vs the Torch sequential recurrence (naive parent-state
+clone reference in `test_v14_parity.py`): per-element checked nodes ≤2.40e-07,
+sum diff 1.72e-05; TREEST6 with a non-zero random `state0` matches to 1.63e-10
+on the last element. NumPy+Torch parity **87/87** (28 NumPy rows for
+top-k/argmax/sampling, 59 Torch rows for top-k/argmax/sampling/GDN tree),
+max abs diff **1.718e-05**.
+
+### Honest notes and limits on v1.4.0
+
+- **Threshold/host-load caveat.** The 4T pool wake dispatch measured by a
+  no-op probe is ~0.7 µs at 2T hot, ~59 µs at 3T and ~392–400 µs at 4T in a
+  loadavg 4.1–4.4 window; different load windows shift the crossover from
+  ~65K (argmax only, one cleaner window) to >16M (loaded window). The compiled
+  thresholds (2^22 for both) are a conservative point measured in this
+  container; both are env-overridable. All raw trials and loadavg windows are
+  in `harness/v140_bench_results.json`.
+- **Top-k parallel gain is bandwidth-bound.** The 64-wide block-skip scan is
+  single-pass; parallel top_k only beats 1T from ~4M vocab here (2.7× at 4M),
+  and it is a tie at 16.7M, whereas 2-pass `argmax` scales better (2.1× at
+  16.7M). At 200K vocab the 4T tournament was 1.5–1.6× slower for top_k and
+  (cleaner window) 1.5–3.0× faster for argmax; the single shared threshold
+  keeps both single-thread below 4M.
+- **`sample_topk_topp` is a small deterministic chain**: top-k candidates only
+  (k ≤ 128 literal), no min-p / typical / repetition penalty, no multi-token
+  loop, no KV/batch coupling; `temp`/`top_p` are runtime-validated with
+  `kerna_fatal`; the softmax uses libm `expf` in float32 (references must
+  apply exp in float32; all 17 sampling token outputs agree exactly, but boundary
+  sensitivity at ~1e-7 is not separately probed). Inference-only (`@grad`
+  rejected at build time).
+- **`gdn_verify_tree` is a single-layer prototype**: one GDN layer's state
+  (`[H, dh, dh]`), no attention-KV tree mask/verification (v1.4 only verifies
+  the recurrent layer; attention branches would use the existing KV kernels
+  with a per-node mask), no short convolution, no multi-layer shared stack, no
+  layer commit fusion, no Target-Only/LexTopK draft selection, single-threaded,
+  `parents` must be topological (`parent[i] < i`) and passed as f32 integers.
+  Restore is exact snapshot copy (no inverse-update error) at the cost of
+  `1+slots` states; the stack scratch is heap (not in `arena_peak()`), and the
+  kernel is 1.0–1.45× slower than flat `gdn_scan` for the same N updates. Memory
+  savings are analytic (live-state bytes), not measured RSS deltas.
+- **Not tested:** real trained hybrid models / long contexts / multi-layer
+  stacks, target-model draft-tree sampling, GPU/CUDA, `dh` other than 16 in the
+  AVX path (scalar handles dh 1..64), batch > 1 tree per call.
 
 ## v1.3.0 — Phase 13: mixed 8b/4b GALA-style KV decode (`flash_attn_decode_gala_i84`) (CPU S0-tiny)
 
@@ -3009,10 +3265,19 @@ kerna/
     test_v13_ops.krn         v1.3 mixed 8b/4b KV decode accuracy vs f32/INT8 (uniform + outlier 10x, dh16/dh8, pos_dims=16, default args)
     test_v13_parity.py       v1.3 PyTorch parity: base INT8 + stage INT4 residual rule, f32/i8/mixed A/B table, pos_dims sweep
     compile_fail/grad_fail_decode_gala.krn  v1.3 inference-only builtin must be rejected inside @grad (build-time diagnostic)
+    test_v14_ops.krn         v1.4 parallel top-k/argmax tournament (chunk-boundary ties), sample_topk_topp deterministic chain,
+                             TreeStack GDN tree verify/slots vs sequential gdn_scan (CH16/CH8/TREE31/STAR6/TREEST6)
+    test_v14_parity.py       v1.4 NumPy/PyTorch parity: stable top-k/argmax, splitmix64 sampling rule, sequential GDN tree reference (87 rows)
+    compile_fail/grad_fail_sample_topk.krn  v1.4 sample_topk_topp rejected inside @grad (build-time diagnostic)
+    compile_fail/grad_fail_tree.krn         v1.4 gdn_verify_tree rejected inside @grad (build-time diagnostic)
+    compile_fail/shape_fail_sample_k.krn    v1.4 sample_topk_topp k > row length
+    compile_fail/shape_fail_sample_lit.krn  v1.4 sample_topk_topp non-literal k
+    compile_fail/shape_fail_tree_parents.krn v1.4 gdn_verify_tree parents shape/length
+    compile_fail/shape_fail_tree_state.krn  v1.4 gdn_verify_tree state0 shape
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
-    compile_fail/            28 compile-time diagnostics tests (v0.1-v0.3 + v0.5 + v0.9-v1.3 shape/type/grad diagnostics; list in tests/run_tests.py)
+    compile_fail/            32 compile-time diagnostics tests (v0.1-v0.3 + v0.5 + v0.9-v1.4 shape/type/grad diagnostics; list in tests/run_tests.py)
   harness/
     closed_loop.py           Tesla-style closed loop: generate .krn -> build -> run -> ledger
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
@@ -3037,6 +3302,12 @@ kerna/
     v130_parity.json         v1.3 PyTorch parity JSON: 57 rows, accuracy A/B (f32/i8/mixed) + pos_dims sweep + symmetric protection
     v130_bench_results.json  v1.3 decode microbench raw trials (f32/i8/gala, 1T/2T/4T, loadavg before/after)
     bench_v130.py            v1.3 f32-vs-i8-vs-mixed decode bench (decode/finalize) -> v130_bench_results.json
+    tests_v140.json          v1.4 full test-suite JSON (17/17 sections, 32/32 compile-fail, 18 grad fixtures, v14 + parity)
+    v140_parity.json         v1.4 NumPy/PyTorch parity JSON: 87 rows (28 NumPy + 59 Torch), max abs diff 1.718e-05
+    v140_bench_results.json  v1.4 topk/sample micro trials (V=8K..16.7M, 1T/2T/4T/forced-4T) + tree verify/slots/speed trials, loadavg
+    bench_v140.py            v1.4 parallel top-k/argmax + sample_topk_topp + TreeStack tree bench (topk/tree/finalize)
+    runs/V140MICRO_topk_V*/  generated topk/sample micro sources + binaries
+    runs/V140MICRO_tree_*/   generated tree verification micro sources + binaries
     arch_v11.py              v1.1 causal/GQA flash model generator (MHA_4to4 / GQA_4to2 / GQA_8to2)
     bench_v110.py            v1.1 T=512/1024/2048 MHA-vs-GQA bench + paired_v110_results.json
     bench_v120.py            v1.2 paired v1.1.0-vs-v1.2.0 bench (paired/scaling/micro/spin/finalize) -> paired_v120_results.json
@@ -3056,7 +3327,7 @@ kerna/
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
-    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0_release_bench)
+    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0..v1_4_0 release benches)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
     gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
     gemm_results_v050.json   v0.5.0 GEMM microbench raw (v0.4.0 vs v0.5.0 vs PyTorch, 9 interleaved trials)
@@ -3077,6 +3348,8 @@ kerna/
                              (same data embedded in results.json as v0_9_0_flash_bench)
     v110_release_results.json v1.1.0 release bundle: causal MHA-vs-GQA T=512/1024/2048 + test summary (v1_1_0_release_bench)
     v120_release_results.json v1.2.0 release bundle: paired v1.1.0-vs-v1.2.0, 1T/2T/4T scaling, INT8 KV decode, top-k/argmax, spin sweep (v1_2_0_release_bench)
+    v130_release_results.json v1.3.0 release bundle: f32/i8/gala decode micro + parity summary (v1_3_0_release_bench)
+    v140_release_results.json v1.4.0 release bundle: parallel top-k/argmax + sample_topk_topp micro, TreeStack tree verify/slots, parity + test summary (v1_4_0_release_bench)
     v100_release_results.json v1.0.0 release bundle: T=512/1024/2048 four-arm raw + test summary (results.json has it as v1_0_0_release_bench)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)
@@ -3492,3 +3765,11 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **속도:** 토큰당 순 디코드 지연(1T, copy 제외) dh16 f32 0.640 / i8 0.673 / gala **0.999 µs/tok** (**f32 대비 +56%**), dh8 f32 0.656 / i8 0.615 / gala **0.887 µs/tok** (+35%); 디코드 커널은 단일 스레드라 1T/2T/4T 차이는 ≤2% 노이즈(loadavg 4.21 기록).
   - `--print-mem-plan` 혼합 8b/4b KV 리포트(K/V 행 워드·content dim·B/tok·f32/MHA/INT8 비교), `pos_dims` 스윕은 0/2/4/8/16에서 rel L2 0.0208–0.0253%로 거의 무비용(K·V 둘 다 보호 시 0.104–0.201%로 악화).
   - 테스트 **16/16** (`ALL_TESTS_PASSED`, compile-fail 28/28, grad 18 픽스처, PyTorch 패리티 57/57 max 7.66e-06), scalar-vs-AVX 8.07e-07, 1T-vs-4T·NO_PTHREAD 0.0, `arena_peak()` 63,232 B == plan. 한계: INT8보다 큰 캐시, dh≤16에서 fp16과 동일 크기, 랜덤 픽스처(T≤64)·실모델/장문맥 미검증, QAT·공유 base 없음, 단일 스레드·추론 전용.
+
+- **v1.4.0 (Phase 14) 추가:**
+  - **병렬 블록-맥스 토너먼트 (`argmax` / `top_k_idx`)**: 컴파일 임계값 `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V` = **4,194,304 (2^22)** (측정치). V ≥ 임계값이고 풀 스레드 >1이면 청크별로 같은 64-wide AVX-512 블록-스킵(또는 스칼라 삽입) 스캔으로 로컬 top-k / (최댓값, 첫 인덱스)를 구한 뒤 (로짓 내림차순, 인덱스 오름차순) 엄격 순서로 병합 — **1T/2T/4T 결과 비트 동일**. 작은 V는 v1.2 단일 스레드 경로 유지. 환경변수로 임계값 재정의(`1`=항상 강제, `0`=비활성).
+  - **`sample_topk_topp(x, k, top_p, temp, seed)`** → `[rows]` f32 토큰 ID: 안정적 top-k 후보 → 후보 k개에 대한 온도 softmax(`expf((logit_i−logit_0)/temp)`) → top-p 뉴클리어스 접두(누적 ≥ top_p·전체 최소 m) → splitmix64(시드 `seed ^ row·0x9E3779B97F4A7C15`) 역-CDF 추출. 추론 전용(`@grad` 빌드 시 거부), 결정론적. 샘플링 토큰 출력 17개 전부 NumPy/Torch 참조와 **토큰 ID 정확 일치**(0.0).
+  - **`gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** → `[N, H·dh]` (TreeStack arXiv:2612.44947 최소 C11 구현체): 단일 작업 GDN 상태 + 최소 스냅샷 스택, 자식은 Ershov/Sethi-Ullman 수요 오름차순·최대 수요 자식 마지막(Ershov-Last), 비마지막 자식만 스냅샷 후 슬롯 재사용. 저장 슬롯 수 = `E(tree)−1` (**체인 0, N=31 4, N=127 6, N=255 7** → 라이브 상태 1+slots = 5/7/8개 vs 노드별 복제 N개 = **6.20× / 18.14× / 31.88× 메모리 절감**). `gdn_tree_slots(parents)`로 슬롯 수 조회. 복원은 정확한 스냅샷 복사(역연산 오차 없음), dh=16 AVX-512 + 스칼라, 추론 전용·단일 스레드.
+  - **정직한 측정:** 체인(CH16/CH8)은 순차 `gdn_scan`과 **최대 오차 0.0 (비트 동일)**; TREE31 전 노드 Torch 순차 재귀 대비 원소별 ≤2.40e-07(합계 1.72e-05). 속도는 같은 N 업데이트의 평탄 `gdn_scan` 대비 AVX-512에서 **1.0–1.45× 느림**(DFS 이벤트 디스패치+노드별 상태 load/store) — 이득은 속도가 아니라 상태 메모리.
+  - **임계값 실측:** 공유 4-vCPU 호스트의 4T 풀 no-op 디스패치 자체가 loadavg 창에 따라 ~0.7 µs(2T) / ~59 µs(3T) / **~390–400 µs(4T)**로 크게 변동. loadavg 3.83–4.08 창에서 4M 이상은 토너먼트가 확실히 빠름(4M: top_k **225→83.9 µs (2.7×)**, argmax **251→71.2 µs (3.5×)**; 8M: 762→428 / 718→423 µs; 16.7M: argmax **6.90→3.27 ms (2.1×)**, top_k은 무승부), 반면 200K 이하는 4T 강제 시 top_k가 1.5–1.6× 느렸음(더 깨끗한 한 창에서는 argmax만 65K–200K에서 1.5–3.0× 빠름). 그래서 둘 다 보수적으로 **2^22** 임계값 ship, 환경변수로 조정 가능. 모든 raw trial·loadavg는 JSON에 기록.
+  - 테스트 **17/17** (`ALL_TESTS_PASSED`, compile-fail 32/32, grad 18 픽스처, NumPy/PyTorch 패리티 **87/87** max 1.718e-05), scalar-vs-AVX **2.448e-07**, 1T-vs-4T·NO_PTHREAD **0.0**, `arena_peak()` **524,544 B == plan**. 한계: 표본 픽스처(랜덤 로짓/무작위 GDN)만 검증, `sample_topk_topp`은 k≤128 단일 단계 체인(min-p·반복 페널티 등 없음), `gdn_verify_tree`는 단일 GDN 층 프로토타입(어텐션 KV 트리 검증·멀티층 공유 스택·short conv·드래프트 선택 없음), 메모리 절감은 해석적 바이트(실 RSS 델타 아님), 4T 임계값은 호스트 부하 의존.

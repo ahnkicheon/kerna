@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.3.0)
+# Kerna Language Specification (v1.4.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -205,6 +205,41 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > FMA). New tests `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`;
 > bench `harness/bench_v130.py`; test suite **16/16**.
 
+> v1.4.0 adds Phase 14 (no syntax change). **(1) Parallel block-max tournament**
+> for `argmax` / `top_k_idx` on large vocab: when V >= the compiled threshold
+> (`KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V`, both 2^22 =
+> 4,194,304 measured on the shared 4-vCPU host) and the pthread pool has
+> nth > 1 threads, each thread scans a contiguous chunk with the same 64-wide
+> AVX-512 block-max skip (or scalar insertion) scan and keeps its local top-k /
+> (max value, first index); partials merge under the strict order (logit desc,
+> index asc) so the result is identical for every thread count. Small V keeps
+> the v1.2 single-thread path (no pool overhead). Env overrides
+> `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V` set the threshold
+> (`1` forces the tournament; used by the unit test/bench). **(2)
+> `sample_topk_topp(x, k, top_p, temp, seed)`** → `[rows]` f32 token ids:
+> stable top-k candidates → temperature softmax over the k candidates
+> (`expf((logit_i − logit_0)/temp)`) → top-p nucleus prefix (smallest m with
+> cumulative >= top_p · total) → inverse-CDF draw from a splitmix64 stream
+> seeded by `seed ^ row·0x9E3779B97F4A7C15` (`u = (next >> 11)/2^53`, first
+> cumsum > u · kept prefix sum, else last kept). Inference-only (`@grad`
+> rejects it); deterministic for a given row logits/k/top_p/temp/seed. **(3)
+> `gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** (TreeStack-style,
+> arXiv:2612.44947 minimal C11 prototype) → `[N, H·D]` output for every node of
+> a draft tree given as `parents [N]` (f32 integers, parent[i] < i, −1 = root
+> attached to the flattened initial state `state0 [H, dh·dh]`): one working GDN
+> state + a minimal snapshot stack ordered by Ershov/Sethi-Ullman demand with
+> the largest-demand child visited last (Ershov-Last). Peak live saved slots =
+> E(tree) − 1 (`gdn_tree_slots(parents)` returns it): 0 for a chain, 4 for a
+> 31-node perfect binary tree, 6 for 127 nodes, 7 for 255 nodes — 6.2× / 18.1×
+> / 31.9× less state memory than naive per-node cloning. Restore is an exact
+> snapshot copy (no inverse-update error); dh=16 AVX-512 step (same op order as
+> v0.5.0 `gdn_scan`) + scalar fallback; inference-only; single-threaded; a
+> chain's output is bit-identical to sequential `gdn_scan` (max abs diff 0.0 in
+> tests). Test suite **17/17** (`ALL_TESTS_PASSED`, 32/32 compile-fail, 18 grad
+> fixtures), NumPy/PyTorch parity 87/87 (max 1.72e-05; top-k/argmax/sampling
+> token ids exact, GDN tree all nodes vs sequential recurrence), scalar-vs-AVX
+> 2.45e-07, 1T-vs-4T / NO_PTHREAD 0.0, `arena_peak()` 524,544 B == plan.
+
 ---
 
 ## 1. Source model
@@ -392,6 +427,14 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 |---|---|---|
 | `flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])` | `[1, DQ]` (same shape as `q_t`) | v1.3.0 mixed-precision streaming KV decode (inference-only, rejected inside `@grad`). Same argument contract as `flash_attn_decode_i8` except the two caches have **different row widths** and an optional `pos_dims` literal: `kcache : [CAP, ROW_WK]`, `vcache : [CAP, ROW_WV]` f32 with `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + HKV + (HKV if HKV*(dh−pos_dims) > 0 else 0)` and `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV`; `DKV % 4 == 0`, `dh` even, `0 <= pos_dims <= dh` even literal (default `(dh/4) & ~1` → dh=16: 4, dh=8: 2). Row layout (f32 words): `[0, DKV/4)` base INT8 codes (4 per word, byte `b` = component `b`, head-major `h*DH + d`); `[DKV/4, DKV/4+SW)` stage INT4 residual nibbles (8 per word, nibble `n` → byte `n/2`, low nibble if `n` even else high nibble, 4-bit two's complement in `[-7, 7]`); then `HKV` base scales (f32); then `HKV` stage scales (f32, present when content dims > 0). Per (row, kv head): `s8 = amax(x)/127`, `c = clamp(round_half_away(x/s8), -127, 127)`, `base = c*s8`; on the per-head content dims `r = x − base`, `s4 = amax(r)/7`, `w = clamp(round_half_away(r/s4), -7, 7)`, `stage = w*s4`; `recon[d] = base[d] + stage[d]` (content) / `base[d]` (positional). **Key** content dims are `[0, dh − pos_dims)` per head (the last `pos_dims` dims are the slowest-rotating RoPE pair(s) and stay at base INT8 only — the positional key component never drops below 8 bits); **value** content dims are all `dh` dims (no RoPE positional part). One call rotates `q_t`/`k_t`, appends the quantized key (post-RoPE) at `kcache[pos]` and value at `vcache[pos]`, then attends over rows `0..pos` with on-the-fly reconstruction in registers (dh=16: 16-wide base + masked 16-wide stage from an SSE nibble unpack; dh=8: 256-bit; scalar fallback). Measured error vs f32 flash (T≤64 random fixtures, PyTorch reference of the same rule agrees to 7.66e-06 over 57 metrics): uniform dh=16 max abs 1.01e-04 / MAE 9.96e-06 / rel L2 0.0220% (INT8: 1.39e-03 / 1.65e-04 / 0.3514%); uniform dh=8 max abs 9.27e-05 / rel L2 0.0193% (INT8: 1.52e-03 / 0.3254%); outlier-10× dh=16 max abs 1.84e-03 / rel L2 0.0664% (INT8: 1.25e-02 / 0.8126%). Cache bytes: dh=16 GQA 4:2 7,936 B (124 B/tok) = 2.06× smaller than f32 GQA 16,384 B, −75.8% vs MHA 32,768 B, 1.55× **larger** than the v1.2 INT8 cache 5,120 B (the 4-bit stage + its per-head f32 scale cost 0.55 B/elem at dh=16); dh=8 GQA 8:2 2,560 B (80 B/tok) = 1.60× vs f32, 1.67× larger than INT8 1,536 B. Per-token decode latency (same binary, 1T, net of token copy): 0.999 vs 0.640 µs/tok f32 vs 0.673 INT8 (dh=16), 0.887 vs 0.656 f32 vs 0.615 INT8 (dh=8) — +56% / +35% vs f32 for the nibble unpack + second FMA. `--print-mem-plan` report line: `mixed 8b/4b KV cache N B (K row a + V row b words) vs f32 GQA ... (x smaller) vs MHA-equivalent ... -> -p%; vs INT8 (v1.2) ... -> yx larger (4-bit residual stage on n key / m value content dims); B/tok ...` |
 
+#### v1.4.0 builtins (parallel top-k/argmax tournament, deterministic sampling chain, TreeStack GDN tree verification)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `sample_topk_topp(x, k, top_p, temp, seed)` | `[rows]` f32 | v1.4.0 deterministic inference-only sampling chain (rejected inside `@grad`). `x:[rows, vocab]` logits; `k` positive integer literal `<= 128` and `<= vocab`; `top_p` f32 in `(0, 1]`; `temp` f32 `> 0`; `seed` i32 (runtime `kerna_fatal` on invalid temp/top_p). Per row: (1) stable top-k candidates (`logit desc`, tie smaller index first) via the same single-thread/parallel tournament as `top_k_idx`; (2) `w_i = expf((logit_i − logit_0)/temp)` in float, accumulated in double; (3) nucleus prefix = smallest `m` with `sum_{i<m} w_i >= top_p * sum_all w` (1..k); (4) `u = (splitmix64_next(seed ^ row*0x9E3779B97F4A7C15) >> 11) / 2^53`, `thr = u * sum_{i<m} w_i`, pick first `i` with `cumsum > thr` (else last kept). Output is the token id as f32 (no int tensor type) |
+| `gdn_verify_tree(q, k, v, wb, wa, parents, state0)` | `[N, H*D]` | v1.4.0 TreeStack-style snapshot-free GDN tree verification (inference-only). `q,k,v:[N, H*dh]` (identical), `wb,wa:[N, H]` (identical), `parents:[N]` f32 integers (`parents[i] < i`, −1 = root attached to `state0`), `state0:[H, dh*dh]` flattened per-head state `S[i*dh+j]` (zeros = fresh prefix). Per node/head the GDN delta-rule step, L2 norms, q scale `1/sqrt(dh)` and per-head RMSNorm output are identical to `gdn_scan` (dh=16 AVX-512 op order + scalar fallback). Traversal keeps ONE working state and a minimal snapshot stack: children sorted ascending Ershov/Sethi-Ullman demand, largest-demand child last (Ershov-Last); a snapshot is saved only for non-last children and its slot reused after each restored subtree, so peak live saved slots = `E(tree) − 1` (0 for a chain, 4 / 5 / 6 / 7 for perfect binary trees N=31/63/127/255). Restores are exact snapshot copies (no inverse-update error), single-threaded, heap scratch `(1+slots)*H*dh*dh*4` B grown once (not in `arena_peak()`) |
+| `gdn_tree_slots(parents)` | `i32` | v1.4.0 peak live snapshot slot count `E0 − 1` for a `parents` rank-1 tensor (histogram/sort-free O(N·deg) plan build; validates integer parents in `[-1, i-1]` at runtime). A 31-node perfect binary tree returns 4 (5 live states incl. the working state vs 31 naive per-node clones = 6.2×), 127 nodes returns 6 (7 states vs 127 = 18.1×), 255 nodes returns 7 (8 vs 255 = 31.9×) |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
   SIMD binary (used for in-process A/B parity and benchmark comparison).
@@ -406,6 +449,11 @@ Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_ARENA_MB=N` (v0.9.0) overrides the compiler-computed auto arena
   capacity (raises or lowers it; fractional values allowed).
 - `KERNA_ARENA_BYTES=N` overrides the arena capacity (raises only).
+- `KERNA_V14_TOPK_PAR_MIN_V=N` / `KERNA_V14_ARGMAX_PAR_MIN_V=N` (v1.4.0) set the
+  vocab-size threshold of the parallel block-max tournament for `top_k_idx`
+  (and the top-k stage of `sample_topk_topp`) / `argmax` (compiled default
+  4,194,304 = 2^22 measured on the shared host; `1` forces the tournament at
+  every V — used by the v1.4 unit test and bench; `0` disables it).
 
 User functions cannot overload builtin names.
 
@@ -449,6 +497,13 @@ Other rules:
 - `top_k_idx` (v1.2.0): `x` rank-2 `[rows, vocab]`; `k` must be a positive
   integer literal with `k <= 128` and `k <= vocab`; result `[rows, k]`.
 - `argmax` (v1.2.0): `x` rank-1 or rank-2 tensor; result `i32`.
+- `sample_topk_topp` (v1.4.0): `x` rank-2 `[rows, vocab]`; `k` positive integer
+  literal `<= 128` and `<= vocab`; `top_p`, `temp` f32 (literals coerce), `seed`
+  i32; result `[rows]`.
+- `gdn_verify_tree` (v1.4.0): `q/k/v` rank-2 identical `[N, D]`, `wb/wa` rank-2
+  identical `[N, H]`, `parents` rank-1 `[N]`, `state0` rank-2 `[H, dh*dh]`
+  (`H >= 1`, `D % H == 0`, `dh = D/H <= 64`); result `[N, D]`.
+- `gdn_tree_slots` (v1.4.0): `parents` rank-1 `[N]`; result `i32`.
 - `cross_entropy`: shapes must be identical rank-2 `[batch, classes]`; result `[1]`.
 - `sgd`/`adamw`: parameter and gradient shapes must be identical.
 - Function calls: argument count and exact types (including tensor shapes) must match
@@ -538,6 +593,8 @@ the analytic cache footprints of `flash_attn_decode` (v1.1.0),
 `flash_attn_decode_i8` (v1.2.0: INT8 cache vs f32 GQA vs MHA-equivalent) and
 `flash_attn_decode_gala_i84` (v1.3.0: mixed 8b/4b cache with K/V row words,
 content dims per K/V, vs f32 GQA / MHA / v1.2 INT8 and B per token),
+the v1.4.0 `sample_topk_topp` / `gdn_verify_tree` result allocations (added to
+`TENSOR_RESULT_BUILTINS`; `gdn_tree_slots` is scalar; no new report lines),
 the peak arena usage from an abstract simulation of every allocation (loop bodies and
 `arena { }` blocks reset their bump mark), and an estimated total peak RSS
 (baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
@@ -693,6 +750,13 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.558×** (ATTN4 4.50/8.32/18.32/47.77 MB vs GDN_3to1 3.93/6.59/12.49/
   26.64 MB), analytic KV/state savings **65.6% / 70.3% / 72.7% / 73.8%**, and
   train MACs ratio **0.930× / 0.834× / 0.705× / 0.566×** (vs 1.026× at T=16).
+  **v1.4.0:** parallel block-max tournaments for `argmax` / `top_k_idx`
+  (per-chunk AVX-512 block-max skip or scalar insertion scan + strict-order
+  merge, bit-identical across 1T/2T/4T), the deterministic `sample_topk_topp`
+  chain (splitmix64 RNG), and the TreeStack-style `gdn_verify_tree` /
+  `gdn_tree_slots` snapshot-stack kernel (Ershov-Last child ordering, one
+  working GDN state + `E−1` saved slots; AVX-512 dh=16 step + scalar fallback).
+  Heap scratch is shared and freed in `kerna_ctx_free` (`kerna_v14_cleanup_all`).
 - No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
   intrinsics in `runtime/kerna.h`.
 
@@ -706,7 +770,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.3.0
+## 8. Limits of v1.4.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -780,6 +844,29 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   0.63→2.31); the 5-seed T=16 accuracy ablation was not re-run with the
   flash op (examples: `kerna_arch_v9_flash.krn` 100.0% / 0.000464 CE vs
   `kerna_arch_v8_attn4.krn` 100.0% / 0.000402).
+- **v1.4.0 caveats:** the parallel tournament only pays off at multi-million
+  vocab on the shared 4-vCPU authoring host: the pthread pool's 4-thread no-op
+  dispatch measured ~390 µs (3T ~59 µs, 2T ~0.7 µs hot) in a loadavg 4.7 window,
+  so at typical vocab (≤200K, where the single-thread AVX-512 scan is already
+  0.6–10 µs) the 4T tournament was slower (up to ~50×); in loadavg 3.8–4.1
+  windows the measured crossover was ~4M vocab (4M: top_k 225→84 µs, argmax
+  251→71 µs; 8M: 762→428 / 718→423 µs; 16.7M: top_k tie, argmax 6.9→3.3 ms)
+  and the compiled threshold is 2^22 for both. The threshold is host-load
+  dependent and env-overridable; in one cleaner window 4T-forced at 65K–200K
+  was 2.2–3.0× faster for argmax but 1.5–1.6× slower for top_k, so the shared
+  threshold is conservative. `sample_topk_topp` is a single-step deterministic
+  sampler over top-k candidates only (k ≤ 128): no min-p / repetition penalty /
+  typical sampling, no multi-token loop, and the softmax uses libm `expf` in
+  float32 (the NumPy/PyTorch reference applies exp in float32; token ids agree
+  exactly on all 17 sampling token outputs). `gdn_verify_tree` is a single-layer GDN
+  prototype over one `[H, dh, dh]` state: no attention KV-cache tree
+  verification, no short convolution, no batched/ragged trees (one rank-2
+  `parents` array), single-threaded, and AVX-512 vs scalar differs by ~1–2e-7.
+  The memory saving is analytic (peak live states 1+slots vs N naive node
+  clones; stack scratch is heap, outside `arena_peak()`); the kernel is
+  1.0–1.45× slower than a flat sequential `gdn_scan` of the same N node updates
+  in the AVX-512 bench (DFS event dispatch + per-node state load/store) — the
+  win is state memory (6.2–31.9× here), not speed.
 - **v1.3.0 caveats:** `flash_attn_decode_gala_i84` packs int8 base codes and
   4-bit stage nibbles inside f32 tensors (no int8/int4 tensor type; `tensor_sum`
   on a packed cache is meaningless), requires `DKV % 4 == 0`, is single-threaded
