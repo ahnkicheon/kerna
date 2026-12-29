@@ -4010,7 +4010,7 @@ static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
 /* ========================================================================= */
 /*
  * flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos
- *                            [, period [, scale [, hq [, pos_dims]]]])
+ *                            [, period [, scale [, hq [, pos_dims [, scale_f16]]]]])
  *
  * Same argument contract as flash_attn_decode_i8, but every quantized cache
  * row stores a per-(row, kv-head) symmetric INT8 "base" plus a symmetric
@@ -4018,9 +4018,18 @@ static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
  * stage 4-bit, Track B KV-compression result).
  *
  *   kcache : [CAP, ROW_WK] f32, vcache : [CAP, ROW_WV] f32 (in/out).
+ *   scale_f16 = 0 (default, v1.3.0 f32-scale layout):
  *     ROW_WK = DKV/4 + ceil(HKV*(dh - pos_dims)/8) + HKV + (HKV if HKV*(dh-pos_dims) > 0)
  *     ROW_WV = DKV/4 + ceil(HKV*dh/8)             + HKV + HKV
- *     Row layout (f32 words):
+ *     scales: base scale per (row, kv head) f32, then stage scale per head f32.
+ *   scale_f16 = 1 (v1.5.0 packed IEEE binary16 scales):
+ *     ROW_WK = DKV/4 + ceil(HKV*(dh - pos_dims)/8) + HKV
+ *     ROW_WV = DKV/4 + ceil(HKV*dh/8)             + HKV
+ *     scales: ONE f32 word per (row, kv head): low 16 bits = base scale
+ *     (IEEE fp16), high 16 bits = stage scale (IEEE fp16, 0 if no stage).
+ *     The scale is round-tripped through binary16 before quantizing, so the
+ *     stored f16 scale is the exact scale both encoder and decoder use.
+ *   Row layout (f32 words):
  *       [0, DKV/4)                    base INT8 codes, 4 per f32 word
  *                                     (little-endian: byte b = component b,
  *                                     head-major: head h, dim d -> h*DH + d)
@@ -4030,6 +4039,7 @@ static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
  *                                     two's complement value in [-7, 7]
  *       [DKV/4 + SW, + HKV)           base scale per (row, kv head), f32
  *       [DKV/4 + SW + HKV, + HKV)     stage scale per (row, kv head), f32
+ *                                     (f32-scale layout only)
  *
  *   Positional (RoPE) channels exist in the KEY only: per head, K dims
  *   [0, NC) with NC = DH - POS_D are the "content" dims (base + stage); the
@@ -4038,6 +4048,10 @@ static void kerna_flash_attn_decode_i8(KernaCtx *ctx, KernaTensor *out,
  *   is never below 8 bits (Track B TALA finding: low-precision positional
  *   keys collapse long-range lookup).  V has no positional component, so all
  *   DH dims of V are stage-refined (NCV = DH).
+ *
+ *   Head dims (v1.5.0 measured): dh=8 (256-bit), dh=16/32/48/64..256
+ *   multiples of 16 (AVX-512 16-dim chunk kernels - dh=16 is one chunk,
+ *   dh=32 two, dh=64 four), everything else scalar fallback.
  *
  * Quantization per (row, kv head), round half away from zero (kerna_q8_round
  * rule for the base, the same rule clamped to +-7 for the stage):
@@ -4061,6 +4075,75 @@ static inline int kerna_i4_get(const uint8_t *stage, int slot) {
     return (v & 8) ? v - 16 : v;
 }
 
+/* v1.5.0: software IEEE 754 binary32 <-> binary16 conversion (round to
+ * nearest, ties to even; subnormals, Inf and NaN handled).  Plain integer bit
+ * operations (no F16C intrinsic) so the scalar and AVX-512 paths and every
+ * compiler produce bit-identical scale values, and the conversion can be
+ * verified against torch.float16 bit-for-bit. */
+static inline uint16_t kerna_f32_to_f16_bits(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
+    uint32_t ax = x & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) return (uint16_t)(sign | 0x7E00u);   /* NaN -> quiet NaN */
+    if (ax >= 0x7F800000u) return (uint16_t)(sign | 0x7C00u);  /* Inf */
+    if (ax >= 0x477FF000u) return (uint16_t)(sign | 0x7C00u);  /* >= 65520 rounds to Inf */
+    int e = (int)(ax >> 23) - 127;
+    uint32_t m = ax & 0x007FFFFFu;
+    uint32_t h;
+    if (e > -15) {
+        /* normal binary16: 10-bit mantissa, round the 13 dropped bits to even */
+        int he = e + 15;
+        uint32_t hm = m >> 13;
+        uint32_t rem = m & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
+            hm++;
+            if (hm == 0x400u) { hm = 0; he++; }
+        }
+        if (he >= 31) return (uint16_t)(sign | 0x7C00u);
+        h = ((uint32_t)he << 10) | hm;
+    } else {
+        /* subnormal (or rounds to zero): m2 is the 24-bit significand */
+        uint32_t m2 = m | 0x00800000u;
+        int sh = (-14 - e) + 13;
+        if (sh > 24) {
+            h = 0;
+        } else {
+            uint32_t hm = m2 >> sh;
+            uint32_t remmask = (1u << sh) - 1u;
+            uint32_t rem = m2 & remmask;
+            uint32_t half = 1u << (sh - 1);
+            if (rem > half || (rem == half && (hm & 1u))) hm++;
+            h = hm;   /* a carry out of 1023 becomes the smallest normal */
+        }
+    }
+    return (uint16_t)(sign | (uint16_t)h);
+}
+
+static inline float kerna_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t e = ((uint32_t)h >> 10) & 0x1Fu;
+    uint32_t m = (uint32_t)h & 0x3FFu;
+    uint32_t x;
+    if (e >= 1u && e <= 30u) {
+        x = sign | ((e + 112u) << 23) | (m << 13);   /* normal: fast path */
+    } else if (e == 0) {
+        if (m == 0) {
+            x = sign;
+        } else {
+            int sh = 0;
+            while (!(m & 0x400u)) { m <<= 1; sh++; }
+            m &= 0x3FFu;
+            x = sign | ((uint32_t)(113 - sh) << 23) | (m << 13);
+        }
+    } else {
+        x = sign | 0x7F800000u | (m << 13);
+    }
+    float f;
+    memcpy(&f, &x, sizeof(f));
+    return f;
+}
+
 #if KERNA_HAS_AVX512
 /* 8 bytes (16 nibbles) -> 16 sign-extended int8 lanes (lane n = nibble n). */
 static inline __m128i kerna_i4_unpack16(const uint8_t *p) {
@@ -4075,9 +4158,9 @@ static inline __m128i kerna_i4_unpack16(const uint8_t *p) {
 }
 #endif
 
-/* Quantize one DKV-wide row (HKV heads) of `src` into the GALA i8+4 layout.
- * `NC` is the per-head content width (dims [0, NC) get the stage residual);
- * NC must be even; NC == 0 stores the base INT8 field only. */
+/* Quantize one DKV-wide row (HKV heads) of `src` into the GALA i8+4 layout
+ * (f32 scales). `NC` is the per-head content width (dims [0, NC) get the stage
+ * residual); NC must be even; NC == 0 stores the base INT8 field only. */
 static void kerna_gala_quant_row(const float *src, int DH, int HKV, int NC,
                                  uint8_t *base_codes, uint8_t *stage_bytes,
                                  float *base_scale, float *stage_scale) {
@@ -4118,12 +4201,90 @@ static void kerna_gala_quant_row(const float *src, int DH, int HKV, int NC,
     }
 }
 
+/* v1.5.0: quantize one DKV-wide row into the GALA i8+4 layout with packed
+ * f16 scales: per (row, kv head) ONE f32 word holds two IEEE binary16 values
+ * (low 16 bits = base scale s8, high 16 bits = stage scale s4, 0 if no stage).
+ * The scale is round-tripped through binary16 BEFORE quantizing, so the codes
+ * and the residual are computed against the exact scale the decoder reads. */
+static void kerna_gala_quant_row_f16(const float *src, int DH, int HKV, int NC,
+                                     uint8_t *base_codes, uint8_t *stage_bytes,
+                                     float *scale_words) {
+    int has_stage = NC > 0;
+    for (int h = 0; h < HKV; ++h) {
+        const float *x = src + (size_t)h * DH;
+        float amax = 0.0f;
+        for (int d = 0; d < DH; ++d) {
+            float a = x[d] < 0.0f ? -x[d] : x[d];
+            if (a > amax) amax = a;
+        }
+        float s8 = kerna_f16_bits_to_f32(kerna_f32_to_f16_bits(amax / 127.0f));
+        if (!(s8 < 6.6e4f)) s8 = 65504.0f;   /* binary16 overflow -> saturate to max finite */
+        float inv8 = (s8 > 0.0f) ? (1.0f / s8) : 0.0f;
+        uint8_t *codes = base_codes + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d) {
+            int c = (int)kerna_q8_round(x[d] * inv8);
+            if (c > 127) c = 127;
+            if (c < -127) c = -127;
+            codes[d] = (uint8_t)(int8_t)c;
+        }
+        float s4 = 0.0f;
+        if (has_stage) {
+            float amax_r = 0.0f;
+            for (int d = 0; d < NC; ++d) {
+                float r = x[d] - (float)(int8_t)codes[d] * s8;
+                float a = r < 0.0f ? -r : r;
+                if (a > amax_r) amax_r = a;
+            }
+            s4 = kerna_f16_bits_to_f32(kerna_f32_to_f16_bits(amax_r / 7.0f));
+            if (!(s4 < 6.6e4f)) s4 = 65504.0f;
+            float inv4 = (s4 > 0.0f) ? (1.0f / s4) : 0.0f;
+            uint8_t *st = stage_bytes + (size_t)h * (NC / 2);
+            for (int d = 0; d < NC; d += 2) {
+                int w0 = 0, w1 = 0;
+                if (s4 > 0.0f) {
+                    w0 = kerna_i4_round((x[d] - (float)(int8_t)codes[d] * s8) * inv4);
+                    w1 = kerna_i4_round((x[d + 1] - (float)(int8_t)codes[d + 1] * s8) * inv4);
+                }
+                st[d >> 1] = (uint8_t)((w0 & 0x0F) | ((w1 & 0x0F) << 4));
+            }
+        }
+        uint16_t h8 = kerna_f32_to_f16_bits(s8);
+        uint16_t h4 = has_stage ? kerna_f32_to_f16_bits(s4) : (uint16_t)0u;
+        uint32_t w = (uint32_t)h8 | ((uint32_t)h4 << 16);
+        memcpy(&scale_words[h], &w, sizeof(w));
+    }
+}
+
+/* Read base (s8) / stage (s4) scale of (row, kv head hk).
+ * f32 layout: base at row[DKVW+SW+hk], stage at row[DKVW+SW+HKV+hk] (absent
+ * when !has_stage).  f16 layout: one word at row[DKVW+SW+hk] = base | stage<<16. */
+static inline float kerna_gala_scale_s8(const float *row, int dkv_w, int sw, int hk,
+                                        int scale_f16) {
+    if (scale_f16) {
+        uint32_t w;
+        memcpy(&w, &row[dkv_w + sw + hk], sizeof(w));
+        return kerna_f16_bits_to_f32((uint16_t)(w & 0xFFFFu));
+    }
+    return row[dkv_w + sw + hk];
+}
+
+static inline float kerna_gala_scale_s4(const float *row, int dkv_w, int sw, int hkv, int hk,
+                                        int scale_f16, int has_stage) {
+    if (!has_stage) return 0.0f;
+    if (scale_f16) {
+        uint32_t w;
+        memcpy(&w, &row[dkv_w + sw + hk], sizeof(w));
+        return kerna_f16_bits_to_f32((uint16_t)(w >> 16));
+    }
+    return row[dkv_w + sw + hkv + hk];
+}
+
 static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
                                              const KernaTensor *q, const KernaTensor *k,
                                              const KernaTensor *v,
                                              KernaTensor *kcache, KernaTensor *vcache,
                                              int32_t pos, int32_t period, float scale,
-                                             int32_t hq, int32_t pos_dims) {
+                                             int32_t hq, int32_t pos_dims, int32_t scale_f16) {
     (void)ctx;
     int DQ = q->cols;
     int HQ = hq > 0 ? (int)hq : 1;
@@ -4141,15 +4302,21 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
     int PD = (int)pos_dims;
     if (PD < 0 || PD > DH || (PD & 1) != 0)
         kerna_fatal("flash_attn_decode_gala_i84: pos_dims must be an even integer in [0, dh]");
+    int F16 = scale_f16 ? 1 : 0;
     int NC = DH - PD;                 /* key content dims per head (stage-quantized) */
     int NCV = DH;                     /* value: all dims (no RoPE positional part) */
     int ncontK = HKV * NC, ncontV = HKV * NCV;
     int SWK = (ncontK + 7) / 8, SWV = (ncontV + 7) / 8;
-    int SSK = ncontK > 0 ? HKV : 0, SSV = HKV;
-    int rowWordsK = DKV / 4 + SWK + HKV + SSK;
-    int rowWordsV = DKV / 4 + SWV + HKV + SSV;
+    int SSK = ncontK > 0 ? HKV : 0;
+    int DKVW = DKV / 4;
+    int nscaleK = F16 ? HKV : (HKV + SSK);   /* scale words per key row */
+    int nscaleV = F16 ? HKV : (2 * HKV);     /* scale words per value row */
+    int rowWordsK = DKVW + SWK + nscaleK;
+    int rowWordsV = DKVW + SWV + nscaleV;
     if ((DKV & 3) != 0 || kcache->cols != rowWordsK || vcache->cols != rowWordsV)
-        kerna_fatal("flash_attn_decode_gala_i84: cache width must be ROW_WK=Dkv/4+ceil(HKV*(dh-pos_dims)/8)+HKV(+HKV) and ROW_WV=Dkv/4+ceil(HKV*dh/8)+2*HKV");
+        kerna_fatal("flash_attn_decode_gala_i84: cache width must match the row layout "
+                    "(f32 scales: ROW_WK=Dkv/4+ceil(HKV*(dh-pos_dims)/8)+HKV(+HKV), ROW_WV=Dkv/4+ceil(HKV*dh/8)+2*HKV; "
+                    "scale_f16=1: one packed base+stage f16 scale word per head, ROW_WK=...+HKV, ROW_WV=...+HKV)");
     int G = HQ / HKV;
     if (pos < 0 || pos >= CAP) kerna_fatal("flash_attn_decode_gala_i84: pos out of cache range");
     if (period <= 0) period = CAP;
@@ -4183,20 +4350,31 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
             yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
         }
     }
-    int sbaseK = DKV / 4 + SWK, sstageK = sbaseK + HKV;
-    int sbaseV = DKV / 4 + SWV, sstageV = sbaseV + HKV;
+    int sscaleK = DKVW + SWK, sscaleV = DKVW + SWV;
     /* append mixed-precision K (post-RoPE, last pos_dims dims base-only) and V (all dims) */
     {
         float *krow = kcache->d + (size_t)pos * rowWordsK;
         float *vrow = vcache->d + (size_t)pos * rowWordsV;
-        kerna_gala_quant_row(krot, DH, HKV, NC,
-                             (uint8_t *)krow, (uint8_t *)krow + DKV,
-                             krow + sbaseK, SSK ? krow + sstageK : NULL);
-        kerna_gala_quant_row(v->d, DH, HKV, NCV,
-                             (uint8_t *)vrow, (uint8_t *)vrow + DKV,
-                             vrow + sbaseV, vrow + sstageV);
+        if (F16) {
+            kerna_gala_quant_row_f16(krot, DH, HKV, NC,
+                                     (uint8_t *)krow, (uint8_t *)krow + DKV, krow + sscaleK);
+            kerna_gala_quant_row_f16(v->d, DH, HKV, NCV,
+                                     (uint8_t *)vrow, (uint8_t *)vrow + DKV, vrow + sscaleV);
+        } else {
+            kerna_gala_quant_row(krot, DH, HKV, NC,
+                                 (uint8_t *)krow, (uint8_t *)krow + DKV,
+                                 krow + sscaleK, SSK ? krow + sscaleK + HKV : NULL);
+            kerna_gala_quant_row(v->d, DH, HKV, NCV,
+                                 (uint8_t *)vrow, (uint8_t *)vrow + DKV,
+                                 vrow + sscaleV, vrow + sscaleV + HKV);
+        }
     }
     int use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    /* AVX-512 chunked path for dh = 16, 32, 48, 64, ... (multiples of 16 up to
+     * 256): each head is processed in 16-dim AVX-512 chunks, so dh=32/64 are
+     * real vector paths, not the scalar fallback.  dh=8 keeps its 256-bit path;
+     * every other head dim (e.g. 2, 4, 6, 10, 12, 24) uses the scalar loops. */
+    int avx_chunks = (DH >= 16 && (DH % 16) == 0 && DH <= 256);
     for (int h = 0; h < HQ; ++h) {
         int hk = h / G;
         const float *qh = qrot + (size_t)h * DH;
@@ -4204,23 +4382,43 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
         int slotV = hk * NCV;
         float m = -1.0e30f;
 #if KERNA_HAS_AVX512
-        if (use_avx && DH == 16) {
-            /* dh=16 fast path: one 16-wide base + one masked 16-wide stage */
-            __m512 qv = _mm512_loadu_ps(qh);
-            __mmask16 cm = (NC >= 16) ? (__mmask16)0xFFFFu
-                                      : (__mmask16)(NC ? ((1u << NC) - 1u) : 0u);
+        if (use_avx && avx_chunks) {
+            int nch = DH / 16;
+            __mmask16 cmask[16];
+            size_t stoff[16];
+            for (int c = 0; c < nch; ++c) {
+                int d = c * 16;
+                if (d < NC) {
+                    int cnt = NC - d;
+                    if (cnt > 16) cnt = 16;
+                    cmask[c] = (cnt >= 16) ? (__mmask16)0xFFFFu
+                                           : (__mmask16)((1u << cnt) - 1u);
+                    stoff[c] = (size_t)(slotK + d) >> 1;
+                } else {
+                    cmask[c] = 0;
+                    stoff[c] = 0;
+                }
+            }
             for (int j = 0; j < L; ++j) {
                 const float *row = kcache->d + (size_t)j * rowWordsK;
+                float s8 = kerna_gala_scale_s8(row, DKVW, SWK, hk, F16);
+                float s4 = kerna_gala_scale_s4(row, DKVW, SWK, HKV, hk, F16, NC > 0);
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
-                __m128i b = _mm_loadu_si128((const __m128i *)(const void *)codes);
-                __m512 kvv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
-                                           _mm512_set1_ps(row[sbaseK + hk]));
-                if (NC > 0) {
-                    __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotK >> 1));
-                    __m512 sv = _mm512_maskz_mov_ps(cm, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn)));
-                    kvv = _mm512_fmadd_ps(sv, _mm512_set1_ps(row[sstageK + hk]), kvv);
+                const uint8_t *stage = (const uint8_t *)row + DKV;
+                __m512 accv = _mm512_setzero_ps();
+                for (int c = 0; c < nch; ++c) {
+                    __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(codes + c * 16));
+                    __m512 kvv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                                               _mm512_set1_ps(s8));
+                    if (cmask[c]) {
+                        __m128i sn = kerna_i4_unpack16(stage + stoff[c]);
+                        __m512 sv = _mm512_maskz_mov_ps(cmask[c],
+                                       _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn)));
+                        kvv = _mm512_fmadd_ps(sv, _mm512_set1_ps(s4), kvv);
+                    }
+                    accv = _mm512_fmadd_ps(kvv, _mm512_loadu_ps(qh + c * 16), accv);
                 }
-                float s = _mm512_reduce_add_ps(_mm512_mul_ps(kvv, qv)) * scale;
+                float s = _mm512_reduce_add_ps(accv) * scale;
                 scores[j] = s;
                 if (s > m) m = s;
             }
@@ -4230,20 +4428,22 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
             __mmask8 cm = (NC >= 8) ? (__mmask8)0xFFu : (__mmask8)(NC ? ((1u << NC) - 1u) : 0u);
             for (int j = 0; j < L; ++j) {
                 const float *row = kcache->d + (size_t)j * rowWordsK;
+                float s8 = kerna_gala_scale_s8(row, DKVW, SWK, hk, F16);
+                float s4 = kerna_gala_scale_s4(row, DKVW, SWK, HKV, hk, F16, NC > 0);
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
                 __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)codes);
                 __m256 kvv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)),
-                                           _mm256_set1_ps(row[sbaseK + hk]));
+                                           _mm256_set1_ps(s8));
                 if (NC > 0) {
                     __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotK >> 1));
                     __m256 sv = _mm256_maskz_mov_ps(cm, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sn)));
-                    kvv = _mm256_fmadd_ps(sv, _mm256_set1_ps(row[sstageK + hk]), kvv);
+                    kvv = _mm256_fmadd_ps(sv, _mm256_set1_ps(s4), kvv);
                 }
                 __m256 p = _mm256_mul_ps(kvv, qv);
-                __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
-                s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-                s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
-                float s = _mm_cvtss_f32(s4) * scale;
+                __m128 s4v = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+                s4v = _mm_add_ps(s4v, _mm_movehl_ps(s4v, s4v));
+                s4v = _mm_add_ss(s4v, _mm_shuffle_ps(s4v, s4v, 1));
+                float s = _mm_cvtss_f32(s4v) * scale;
                 scores[j] = s;
                 if (s > m) m = s;
             }
@@ -4253,15 +4453,16 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
             for (int j = 0; j < L; ++j) {
                 const float *row = kcache->d + (size_t)j * rowWordsK;
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
-                float s8 = row[sbaseK + hk];
+                float s8 = kerna_gala_scale_s8(row, DKVW, SWK, hk, F16);
                 float dot = 0.0f;
                 for (int d = 0; d < DH; ++d) dot += qh[d] * (float)(int8_t)codes[d];
                 float ak = dot * s8;
                 if (NC > 0) {
+                    float s4 = kerna_gala_scale_s4(row, DKVW, SWK, HKV, hk, F16, 1);
                     const uint8_t *st = (const uint8_t *)row + DKV + (size_t)(slotK >> 1);
                     float dot4 = 0.0f;
                     for (int d = 0; d < NC; ++d) dot4 += qh[d] * (float)kerna_i4_get(st, d);
-                    ak += dot4 * row[sstageK + hk];
+                    ak += dot4 * s4;
                 }
                 float s = ak * scale;
                 scores[j] = s;
@@ -4272,23 +4473,30 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
         float *orow = out->d + (size_t)h * DH;
         for (int d = 0; d < DH; ++d) orow[d] = 0.0f;
 #if KERNA_HAS_AVX512
-        if (use_avx && DH == 16) {
-            __m512 acc = _mm512_setzero_ps();
+        if (use_avx && avx_chunks) {
+            int nch = DH / 16;
+            __m512 acc[16];
+            for (int c = 0; c < nch; ++c) acc[c] = _mm512_setzero_ps();
             for (int j = 0; j < L; ++j) {
                 float x = scores[j] - m;
                 float e = (x < -88.0f) ? 0.0f : expf(x);
                 sum += (double)e;
                 const float *row = vcache->d + (size_t)j * rowWordsV;
+                float s8 = kerna_gala_scale_s8(row, DKVW, SWV, hk, F16);
+                float s4 = kerna_gala_scale_s4(row, DKVW, SWV, HKV, hk, F16, 1);
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
-                __m128i b = _mm_loadu_si128((const __m128i *)(const void *)codes);
-                __m512 vf = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
-                                          _mm512_set1_ps(row[sbaseV + hk]));
-                __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotV >> 1));
-                __m512 sv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn));
-                vf = _mm512_fmadd_ps(sv, _mm512_set1_ps(row[sstageV + hk]), vf);
-                acc = _mm512_fmadd_ps(_mm512_set1_ps(e), vf, acc);
+                const uint8_t *stage = (const uint8_t *)row + DKV + (size_t)((hk * DH) >> 1);
+                for (int c = 0; c < nch; ++c) {
+                    __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(codes + c * 16));
+                    __m512 vf = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b)),
+                                              _mm512_set1_ps(s8));
+                    __m128i sn = kerna_i4_unpack16(stage + (size_t)c * 8);
+                    __m512 sv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sn));
+                    vf = _mm512_fmadd_ps(sv, _mm512_set1_ps(s4), vf);
+                    acc[c] = _mm512_fmadd_ps(_mm512_set1_ps(e), vf, acc[c]);
+                }
             }
-            _mm512_storeu_ps(orow, acc);
+            for (int c = 0; c < nch; ++c) _mm512_storeu_ps(orow + c * 16, acc[c]);
         } else if (use_avx && DH == 8) {
             __m256 acc = _mm256_setzero_ps();
             for (int j = 0; j < L; ++j) {
@@ -4299,10 +4507,11 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
                 __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)codes);
                 __m256 vf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)),
-                                          _mm256_set1_ps(row[sbaseV + hk]));
+                                          _mm256_set1_ps(kerna_gala_scale_s8(row, DKVW, SWV, hk, F16)));
                 __m128i sn = kerna_i4_unpack16((const uint8_t *)row + DKV + (size_t)(slotV >> 1));
                 __m256 sv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sn));
-                vf = _mm256_fmadd_ps(sv, _mm256_set1_ps(row[sstageV + hk]), vf);
+                vf = _mm256_fmadd_ps(sv, _mm256_set1_ps(
+                                         kerna_gala_scale_s4(row, DKVW, SWV, HKV, hk, F16, 1)), vf);
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(e), vf, acc);
             }
             _mm256_storeu_ps(orow, acc);
@@ -4315,10 +4524,10 @@ static void kerna_flash_attn_decode_gala_i84(KernaCtx *ctx, KernaTensor *out,
                 sum += (double)e;
                 const float *row = vcache->d + (size_t)j * rowWordsV;
                 const uint8_t *codes = (const uint8_t *)row + (size_t)hk * DH;
-                float w8 = e * row[sbaseV + hk];
+                float w8 = e * kerna_gala_scale_s8(row, DKVW, SWV, hk, F16);
                 for (int d = 0; d < DH; ++d) orow[d] += w8 * (float)(int8_t)codes[d];
                 const uint8_t *st = (const uint8_t *)row + DKV + (size_t)(slotV >> 1);
-                float w4 = e * row[sstageV + hk];
+                float w4 = e * kerna_gala_scale_s4(row, DKVW, SWV, HKV, hk, F16, 1);
                 for (int d = 0; d < NCV; ++d) orow[d] += w4 * (float)kerna_i4_get(st, d);
             }
         }

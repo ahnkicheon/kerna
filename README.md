@@ -19,6 +19,42 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.5.0 (Phase 15)** answers the v1.3.0 honest limit (the two per-head f32
+> GALA scales eating bytes at small heads) head-on: `flash_attn_decode_gala_i84`
+> gains an optional 11th integer literal **`scale_f16`** — `scale_f16=1` packs
+> both per-(row, kv-head) scales into **one f32 word = IEEE binary16 base |
+> stage<<16** (software round-to-nearest-even conversion; the scale is
+> round-tripped through f16 before quantizing) — shrinking the cache to
+> **K row 13 + V row 14 words = 6,912 B (108 B/tok) at dh=16** vs 7,936 B (124)
+> f32-scale, **2,048 B (64 B/tok)** at dh=8 vs 2,560 B, **12,800 B (200)** at
+> dh=32 vs 13,824 B, **24,576 B (384)** at dh=64 vs 25,600 B. The decode kernel
+> also gains real **AVX-512 16-dim chunk kernels for dh=32/64** (2/4 chunks per
+> head; dh=8 keeps its 256-bit path, everything else scalar). Honest same-input
+> A/B (PyTorch reference of the exact rules; f32 flash / v1.2 INT8 / gala
+> f32-scale / gala f16-scale): dh=16 rel L2 **2.63e-4** (f32-scale 2.20e-4,
+> INT8 3.51e-3 — **13× better than INT8**); dh=32 **2.47e-4** (2.44e-4 /
+> 3.36e-3); dh=64 **2.71e-4** (2.74e-4 / 3.63e-3); dh=8 **2.10e-4** (1.93e-4 /
+> 3.25e-3). f16 scales cost **0–19% rel L2** vs f32 scales (0.99× dh=64, 1.01×
+> dh=32, 1.09× dh=8, 1.14× dh=16 pd=16, 1.19× dh=16), save **16 B/tok** at
+> hkv=2 (8 B/tok when the key has no stage; −20% cache at dh=8, −12.9% dh=16,
+> −7.4% dh=32, −4.0% dh=64) and **still leave GALA 1.33–1.41× larger than
+> INT8** (an accuracy upgrade with a smaller scale tax, not a byte win over
+> INT8). Decode latency is the honest cost: f16 mode is **1.10–1.23× slower
+> than f32-scale GALA** (1.10× dh=64, 1.20× dh=32, 1.23× dh=8/16; 1.9–2.5×
+> vs f32) because the software f16→f32 conversions sit in the per-row scale
+> path. Honest limit from a dedicated fixture: when input amplitude falls to
+> ~1e-6 (`s8 = amax/127 < 2^-25`) the f16 scale **underflows to 0** and
+> accuracy collapses (rel L2 **7.7%** vs 0.021% f32-scale); at 1e-3 amplitude
+> (s8 ≈ 8e-6, binary16 subnormal) degradation is mild (2.65e-4 vs 2.20e-4).
+> PyTorch parity **143/143** (max **1.91e-05**), scalar-vs-AVX **7.98e-08**
+> over 145 keys, 1T-vs-4T / **NO_PTHREAD 0.0**; tests **18/18**
+> (`ALL_TESTS_PASSED`, 34/34 compile-fail, 18 grad fixtures) + the new
+> integration example **`examples/kerna_infer_v15_pipeline.krn`**
+> (GDN_3to1_flash prefill + `flash_attn_decode_gala_i84` f16 cache +
+> `gdn_verify_tree` chain + `sample_topk_topp`; `arena_peak()` **904,384 B ==
+> plan**, cap 1,048,576 B == auto plan). See
+> [v1.5.0 results](#v150--phase-15-packed-f16-gala-scales-scale_f16-option-head-dims-32-and-64-inference-pipeline-example-cpu-s0-tiny).
+>
 > **v1.4.0 (Phase 14)** adds two independent inference-stage pieces from the
 > 2026-12-30 T147 research, both minimal C11: (1) a **parallel block-max
 > tournament** for the v1.2 `argmax` / `top_k_idx` on large vocab (compiled
@@ -285,7 +321,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.4.0 — cumulative evolution
+## Kerna v0.1.0 → v1.5.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -302,6 +338,7 @@ small/medium CPU training loops.
 | **v1.1.0** | Causal + GQA `flash_attn_rope`, streaming `flash_attn_decode` KV cache, PyTorch parity (`test_v11_parity.py`), T=512/1024/2048 MHA-vs-GQA bench, 14/14 tests & tag `v1.1.0` | Kerna ref parity 5.22e-08, decode==full 4.47e-08, scalar-vs-AVX 2.38e-07, NO_PTHREAD 2.30e-10 (81 keys); PyTorch flash fwd/bwd/decode 63/63 (max 3.84e-06) + GDN_3to1_flash full model 49/49 (max 3.95e-05); KV cache **−50% / −75%** (GQA 4:2 / 8:2), arena `19,456,256 → 18,276,608 → 17,686,784 B` at T=512 / `73,437,440 → 69,112,064 → 66,949,376 B` at T=2048 == memplan; single-thread paired GQA_4to2 **0.92–0.99×** vs MHA, GQA_8to2 1.65–2.13× slower |
 | **v1.3.0** | Mixed-precision GALA-style KV decode `flash_attn_decode_gala_i84` (per-head INT8 base + INT4 residual stage; key positional dims kept at base INT8 only; V fully staged), `--print-mem-plan` mixed 8b/4b KV report, same-input f32/i8/mixed A/B bench, 16/16 tests & tag `v1.3.0` | rel L2 **0.0220%** (dh16 uniform) / **0.0193%** (dh8) / **0.0664%** (outlier 10×) vs INT8 0.351% / 0.325% / 0.813% (**16× / 17× / 12×** better); cache **124 B/tok** dh16 (2.06× smaller than f32 GQA, −75.8% vs MHA, **1.55× larger than INT8**), 80 B/tok dh8 (1.60× vs f32, 1.67× vs INT8); decode latency **+56% (dh16) / +35% (dh8)** vs f32; PyTorch parity 57/57 max 7.66e-06; scalar-vs-AVX 8.07e-07, 1T-vs-4T / NO_PTHREAD 0.0; `arena_peak()` 63,232 B == plan |
 | **v1.4.0** | Parallel block-max tournament for `argmax`/`top_k_idx` (compiled threshold 2^22), deterministic `sample_topk_topp` sampling chain, TreeStack-style snapshot-free GDN tree verification `gdn_verify_tree` / `gdn_tree_slots`, 17/17 tests & tag `v1.4.0` | 4M vocab 4T: top_k **225→84 µs (2.7×)**, argmax **251→71 µs (3.5×)**; 16.7M argmax **6.90→3.27 ms (2.1×)**; tree slots 0 (chain) / 4 / 6 / 7 at N=31/63/127/255 = **6.2×–31.9×** less state than naive node clones (20,480–32,768 B vs 126,976–1,044,480 B); chain == sequential `gdn_scan` max diff **0.0**; sampling chain deterministic, NumPy/PyTorch parity **87/87** max **1.72e-05** (token ids exact); scalar-vs-AVX **2.45e-07**, 1T-vs-4T / NO_PTHREAD **0.0**; `arena_peak()` 524,544 B == plan |
+| **v1.5.0** | Packed IEEE binary16 GALA scales (`scale_f16=1` on `flash_attn_decode_gala_i84`: one f32 word = base f16 | stage f16<<16 per head), AVX-512 16-dim chunk kernels for dh=32/64, inference pipeline example `examples/kerna_infer_v15_pipeline.krn`, 18/18 tests & tag `v1.5.0` | dh=16 f16-scale cache **108 B/tok** (6,912 B) vs 124 f32-scale / 80 INT8 / 256 f32; rel L2 **2.63e-4** (f32-scale 2.20e-4, INT8 3.51e-3); dh=32 **200 B/tok** rel L2 2.47e-4; dh=64 **384 B/tok** rel L2 2.71e-4; f16 saves 16 B/tok at hkv=2 and costs **1.10–1.23×** decode latency vs f32-scale; underflow at s8 < 2^-25 (rel L2 7.7% at 1e-6 amplitude); parity 143/143 max 1.91e-05; scalar-vs-AVX 7.98e-08, 1T-vs-4T / NO_PTHREAD 0.0; pipeline `arena_peak()` 904,384 B == plan |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -321,6 +358,7 @@ small/medium CPU training loops.
 | v1.2.0 primitives & runtime | ✅ **GQA-batched `flash_attn_rope`**: work item = (KV head, query block), all `G` query heads share the K-block transpose, round-robin + atomic work-stealing cursor over the pool, `dh=8` two-row full-16-lane AVX-512 P·V/dQ/dK/dV microkernels (`_mm512_broadcast_f32x8`), `dh=16` 4-row register-blocked microkernels; **`flash_attn_decode_i8(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq]]])`** INT8 quantized streaming KV decode (cache `[CAP, DKV/4 + HKV]` = packed int8 + per-head f32 scale, per-(row,head) `scale = amax/127`, in-register dequant); **`top_k_idx(x, k)`** -> `[rows, k]` f32 indices (descending, stable ties) and **`argmax(x)`** -> i32 (sorted top-k threshold + 64-wide AVX-512 block-max skip, `KERNA_SIMD=scalar` reference); `--print-mem-plan` INT8 KV report; `tests/test_v12_ops.krn`, `tests/test_v12_parity.py`, `harness/bench_v120.py` (paired v1.1.0 vs v1.2.0, scaling, micro, spin sweep) |
 | v1.3.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(q_t, k_t, v_t, kcache, vcache, pos [, period [, scale [, hq [, pos_dims]]]])`** mixed-precision streaming KV decode: per-(row, kv-head) symmetric INT8 base (`amax/127`) + symmetric INT4 stage residual on the content dims (`amax(r)/7`, 4-bit two's-complement nibbles 8 per f32 word); key positional (slowest-RoPE) dims `[dh-pos_dims, dh)` kept at base INT8 only, value all staged; asymmetric caches `kcache [CAP, ROW_WK]` / `vcache [CAP, ROW_WV]`; AVX-512 dh=16/dh=8 + scalar paths; inference-only (`@grad` build-time rejection); `--print-mem-plan` mixed 8b/4b report; `tests/test_v13_ops.krn`, `tests/test_v13_parity.py`, `harness/bench_v130.py` |
 | v1.4.0 primitives & runtime | ✅ **parallel block-max tournament** for `top_k_idx` / `argmax` (V ≥ compiled threshold 2^22; env `KERNA_V14_TOPK_PAR_MIN_V` / `KERNA_V14_ARGMAX_PAR_MIN_V`; per-chunk AVX-512 block-max skip + strict-order merge, 1T/2T/4T bit-identical, small V single-thread), **`sample_topk_topp(x, k, top_p, temp, seed)`** -> `[rows]` f32 token ids (stable top-k → temperature softmax → top-p nucleus → splitmix64 inverse-CDF; inference-only), **`gdn_verify_tree(q, k, v, wb, wa, parents, state0)`** -> `[N, H*D]` TreeStack-style snapshot-stack GDN tree verification (Ershov-Last, `E(tree)−1` slots, AVX-512 dh=16 + scalar) and **`gdn_tree_slots(parents)`** -> i32; `tests/test_v14_ops.krn`, `tests/test_v14_parity.py`, `harness/bench_v140.py` |
+| v1.5.0 primitives & runtime | ✅ **`flash_attn_decode_gala_i84(..., pos_dims [, scale_f16])`** packed IEEE binary16 scale option (one f32 word per (row, kv head) = base f16 | stage f16<<16; software RNE conversion; scale round-tripped through f16 before quantizing; `ROW_WK/ROW_WV = DKV/4 + SW + HKV`), **AVX-512 16-dim chunk kernels for dh=32/64** (dh=16/32/48..256 multiples of 16, dh=8 256-bit, scalar fallback), `--print-mem-plan` f16 report line, **`examples/kerna_infer_v15_pipeline.krn`** (GDN_3to1_flash prefill + GALA f16 decode + `gdn_verify_tree` chain + `sample_topk_topp`, arena_peak == plan), `tests/test_v15_ops.krn`, `tests/test_v15_parity.py`, `harness/bench_v150.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -475,6 +513,14 @@ KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 17/17 i
 KERNAC_CC=/path/to/zig python3 harness/bench_v140.py --stage topk       # V=8K..16.7M, 1T/2T/4T + forced-4T, loadavg recorded
 KERNAC_CC=/path/to/zig python3 harness/bench_v140.py --stage tree --merge   # bin31..bin255 + chain16, AVX-512/scalar
 python3 harness/bench_v140.py --stage finalize                          # benchmarks/v140_release_results.json
+
+# 6o) v1.5.0: packed f16 GALA scales (scale_f16=1) + dh=32/64 AVX-512 chunk kernels + infer pipeline example
+KERNAC_CC=/path/to/zig TORCH_PYTHON=/path/to/torch-python python3 tests/test_v15_parity.py --json-out harness/v150_parity.json
+KERNAC_CC=/path/to/zig python3 tests/run_tests.py --threads 4          # 18/18 incl. v1.5 ops + pipeline + PyTorch parity
+KERNAC_CC=/path/to/zig python3 harness/bench_v150.py --stage decode     # f32/i8/gala/gala16 x dh=8/16/32/64, 1T/2T/4T
+python3 harness/bench_v150.py --stage finalize                          # benchmarks/v150_release_results.json
+./kernac check examples/kerna_infer_v15_pipeline.krn --print-mem-plan
+./kernac build examples/kerna_infer_v15_pipeline.krn -o build/kerna_infer_v15_pipeline && ./build/kerna_infer_v15_pipeline
 
 # 7) Experimental CUDA source emission (surface-validated locally; run on GPU)
 ./kernac build examples/transformer_block.krn --backend cuda -o build/kerna_block.cu
@@ -676,6 +722,33 @@ sampling token ids exact 0.0). Compile-fail **32/32** (4 new shape tests:
 length / state0 shape); gradient verification **18 fixtures** PASS (no new
 differentiable op). Raw JSON:
 [`harness/tests_v140.json`](harness/tests_v140.json).
+
+**v1.5.0 suite summary (`ALL_TESTS_PASSED`):** all **18/18** sections PASS —
+everything in v1.4.0 unchanged (sections 1–17 still pass), plus the new
+`[18/18]` section: `tests/test_v15_ops.krn` **18/18** checks (145 parity keys;
+scalar-vs-AVX **7.984e-08** normalized (D64_F16_SUM), 1T-vs-4T **0.0**,
+`KERNA_NO_PTHREAD` **0.0**; f16 rel L2 **2.626e-04 / 2.883e-04 / 2.100e-04 /
+2.471e-04 / 2.713e-04** at dh=16 / dh=16 pd=16 / dh=8 / dh=32 / dh=64 vs
+f32-scale **2.204e-04 / 2.525e-04 / 1.932e-04 / 2.443e-04 / 2.740e-04** and
+INT8 **3.514e-03 / — / 3.254e-03 / 3.357e-03 / 3.627e-03**; f16-vs-f32-scale
+output diff ≤ **2.07e-04**; cache bytes **6,912 / 6,144 / 2,048 / 12,800 /
+24,576 B** (f16) and **7,936 / 6,656 / 2,560 / 13,824 / 25,600 B** (f32-scale)
+exact, 16 B/tok saved at hkv=2; TINY16 (amp 1e-3) f16 rel L2 2.652e-04,
+UNDER16 (amp 1e-6) f16 rel L2 **7.725e-02** documents the `s8 < 2^-25`
+underflow; `arena_peak()` **269,312 B** == static plan, `arena_cap()`
+1,048,576 B == auto plan; build-time `@grad` rejection of the 11-arg
+`flash_attn_decode_gala_i84` with `inference-only`) and PyTorch parity
+`tests/test_v15_parity.py` **143/143** (max abs diff **1.908e-05**;
+f32/i8/gala-f32scale/gala-f16scale A/B + f16 impact + subnormal/underflow in
+`harness/v150_parity.json`), plus the `examples/kerna_infer_v15_pipeline.krn`
+check (structure: 4 `gdn_scan` + 1 `flash_attn_rope` + 3 `gdn_verify_tree` +
+2 `flash_attn_decode_gala_i84` + 3 `sample_topk_topp` sites; S0=32,
+GEN=[17,1,1,19,2,3], tree-vs-scan **0.0**, prefill gala-vs-flash max
+**0.00594** / rel L2² **3.38e-06**, KV cache 1,728 B, `arena_peak()` **904,384
+B == plan**, cap 1,048,576 B == auto plan, scalar-vs-default 5.07e-07).
+Compile-fail **34/34** (2 new: `scale_f16` literal and f16 kcache width);
+gradient verification **18 fixtures** PASS (no new differentiable op). Raw
+JSON: [`harness/tests_v150.json`](harness/tests_v150.json).
 
 (v0.3.0 suite at the time: 15/15 compile-fail, 7 fixtures / 18 `@grad` functions,
 23/23 `test_ops_v2.krn`, 8/8 `test_v3_ops.krn`. v0.2.0: 13/13 compile-fail,
@@ -1507,6 +1580,193 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 - `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
   record's config carries `engram_heads: 2` and the runner exported
   `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
+## v1.5.0 — Phase 15: packed f16 GALA scales (scale_f16 option), head dims 32 and 64, inference pipeline example (CPU S0-tiny)
+
+All numbers below come from `kernac`-compiled native binaries on the same
+shared 4-vCPU authoring container (AMD EPYC 9R45, AVX-512 F/BW/VL/DQ + VNNI,
+zig 0.15.2 `zig cc`, f32, no GPU; PyTorch 2.16.0+cpu for the reference).
+Raw data:
+[`harness/v150_parity.json`](harness/v150_parity.json),
+[`harness/v150_bench_results.json`](harness/v150_bench_results.json),
+[`benchmarks/v150_release_results.json`](benchmarks/v150_release_results.json),
+[`benchmarks/results.json`](benchmarks/results.json) (`v1_5_0_release_bench`),
+[`harness/tests_v150.json`](harness/tests_v150.json).
+
+**Host load warning (read with every table):** shared host; the 1-min loadavg
+recorded before/after every decode-micro trial was **4.74** (dh8/dh16 window),
+**5.08** (dh32) and **5.07** (dh64). Trial-to-trial medians vary by ~1–3%;
+treat same-window ratios as the signal and do not compare absolute µs across
+windows. All raw trials are in the JSON.
+
+### What changed in v1.5.0
+
+| Change (v1.5.0) | What it does | Verified |
+|---|---|---|
+| **`flash_attn_decode_gala_i84(..., [, scale_f16])` — packed IEEE binary16 scales** | Optional 11th argument, integer literal `0` (default = v1.3.0 f32-scale layout, unchanged) or `1`: per (row, kv head) **one f32 word** holds two IEEE binary16 values — low 16 bits = base scale `s8`, high 16 bits = stage scale `s4` (0 when there is no key stage, e.g. `pos_dims = dh`) — instead of two f32 words. Software **round-to-nearest-even** f32↔f16 conversion (normal fast path + subnormal/Inf/NaN slow path; no F16C intrinsic so scalar and AVX-512 paths and every compiler are bit-identical; f16 overflow saturates the scale to 65,504). The scale is **round-tripped through binary16 BEFORE quantizing**, so codes and residual are computed against the exact scale the decoder reads. Row widths: `ROW_WK = DKV/4 + ceil(HKV*(dh−pos_dims)/8) + HKV`, `ROW_WV = DKV/4 + ceil(HKV*dh/8) + HKV`. | `test_v15_ops.krn` 18/18, PyTorch reference (torch.float16 cast = IEEE RNE) agrees 143/143 (max **1.91e-05**); f16 saves **16 B/tok** at hkv=2 (dh=8: 80→64, dh=16: 124→108, dh=32: 216→200, dh=64: 400→384; dh=16 pos_dims=16: 104→96) |
+| **dh=32 / dh=64 AVX-512 chunk kernels** | The GALA decode key/value loops are now general **16-dim AVX-512 chunk kernels** for any `dh` that is a multiple of 16 up to 256 (dh=16 = 1 chunk, dh=32 = 2, dh=64 = 4): per chunk, 16-int8 base codes × `s8` + masked 16-nibble stage × `s4` (key) / full stage (value); `dh=8` keeps its 256-bit path; any other head dim stays on the scalar fallback. Works for both `scale_f16=0` and `1`. | `D32` / `D64` / `D16P` / `D8` fixtures all PASS in scalar, AVX-512, 1T, 4T, NO_PTHREAD runs (145 parity keys, scalar-vs-AVX **7.984e-08** normalized, 1T-vs-4T **0.0**, NO_PTHREAD **0.0**) |
+| **`--print-mem-plan` f16 report** | `_scan_flash_decode_gala` now reads the `scale_f16` literal, tries the matching row-width layout, keys shapes by `(CAP, DQ, DKV, hq, pos_dims, scale_f16)` and prints a separate line for `scale_f16=1`: `... scale_f16=1]: mixed 8b/4b KV cache (packed f16 scales) N B (K row a + V row b words; 1 base+stage f16 scale word per head) vs f32 GQA ... vs MHA-equivalent ...; vs INT8 (v1.2) ...; B/tok ...; vs f32-scale gala M B -> x smaller (Y B/tok saved)`. f32-scale lines are byte-for-byte unchanged. | f16 line asserted verbatim for D16 (6,912 B, 108 B/tok, 1.15× smaller than 7,936 B f32-scale), D16P (6,144 B, 96 B/tok, 8 B/tok saved), D8 (2,048 B, 64 B/tok), D32 (12,800 B, 200 B/tok), D64 (24,576 B, 384 B/tok) and the pipeline example (1,728 B = 108 B/tok) |
+| **Compiler/sema/codegen** | 6..11 arguments; `scale_f16` must be the integer literal `0` or `1`; kcache/vcache row widths checked against the chosen layout with a `for scale_f16=1` diagnostic prefix; codegen passes the flag as a 12th C argument; autodiff still rejects the builtin (`inference-only`) | 2 new compile-fail fixtures (`shape_fail_gala_f16_lit.krn`, `shape_fail_gala_f16_kw.krn`) → **34/34**; build-time `@grad` rejection of the 11-arg call (`grad_fail_decode_gala_f16.krn`) in section 18 |
+| **NEW example `examples/kerna_infer_v15_pipeline.krn`** | One executable mini inference pipeline in a single arena: (1) **GDN_3to1_flash prefill** (3×`gdn_scan` GDN blocks + 1×`flash_attn_rope` GQA 4:2 dh=16 attention block, D=64, T0=8) → logits; (2) `sample_topk_topp` → first token **S0=32** and a 6-token draft chain from prefill logits rows 2..7; (3) warm the **GALA f16 KV cache** (`scale_f16=1`, `kcache [16,13]`, `vcache [16,14]` = **1,728 B**) by replaying the prompt K/V at pos 0..7 through `flash_attn_decode_gala_i84`, cross-checked against the f32 `flash_attn_rope` output; (4) **`gdn_verify_tree`** over the 6-node draft chain (parents −1,0,1,2,3,4, state0 zeros, 0 snapshot slots) for the 3 GDN layers, layer-0 output compared with sequential `gdn_scan`; (5) decode the chain through the warmed GALA f16 cache at pos 8..13; (6) `sample_topk_topp` per chain node (seed 99) | runs default + scalar + 1T: S0 **32**, DRAFT_SUM **172**, GEN **[17, 1, 1, 19, 2, 3]** (GEN_SUM 43); `TREE_VS_SCAN_MAXDIFF` **0.0**, `TREE_SLOTS` **0**; prefill gala-vs-flash max abs **0.00594** / rel L2² **3.38e-06** at random-weight amplitude |c3|max 1.65 (see honest note below); `arena_peak()` **904,384 B == static plan**, `arena_cap()` **1,048,576 B == auto plan**; scalar-vs-default max diff **5.07e-07** |
+| **Tests 18/18** | New `[18/18]` section: `test_v15_ops.krn` **18/18** checks (scalar/AVX, 1T/4T, NO_PTHREAD, accuracy bounds at dh=8/16/32/64, f16 vs f32-scale, exact cache bytes, memplan report, subnormal/underflow fixtures, auto arena == plan, `@grad` rejection) + PyTorch parity (`test_v15_parity.py` **143/143**, max **1.908e-05**) + pipeline example check | `ALL_TESTS_PASSED` **18/18**; sections 1–17 unchanged and passing; compile-fail **34/34**, grad fixtures 18 |
+| **Benchmark `harness/bench_v150.py`** | Same-binary streaming decode microbenchmark, four arms (`f32`, `i8`, `gala` scale_f16=0, `gala16` scale_f16=1) × four shapes (GQA 8:2 dh=8 T=32; GQA 4:2 dh=16/32/64 T=64) at `KERNA_THREADS` 1/2/4, 3 interleaved trials, net of the token-copy baseline, loadavg before/after; `finalize` → `benchmarks/v150_release_results.json` + `v1_5_0_release_bench` in `results.json` | tables below |
+
+### Accuracy + bytes: `f32` vs `i8` vs `gala (f32 scale)` vs `gala (f16 scale)`
+
+PyTorch reference of the exact quantization rules on the same deterministic
+inputs (`tests/test_v15_ops.krn` fixtures, input amplitude 0.4, T=64/T=32;
+`max_abs` / `MAE` / `rel L2` vs the f32 `flash_attn_rope` causal reference):
+
+| shape (hq:hkv dh, pos_dims) | arm | max_abs | MAE | rel L2 | cache B | B/tok |
+|---|---|---:|---:|---:|---:|---:|
+| **dh=16** GQA 4:2, pd=4, T=64 | f32 (ref) | 0 | 0 | 0 | 16,384 | 256 |
+| | i8 (v1.2) | 1.392e-03 | 1.652e-04 | 3.514e-03 | 5,120 | 80 |
+| | gala f32-scale | 1.012e-04 | 9.959e-06 | 2.204e-04 | 7,936 | 124 |
+| | **gala f16-scale** | **9.507e-05** | 1.247e-05 | **2.626e-04** | **6,912** | **108** |
+| **dh=16** pd=16 (no key stage) | gala f32-scale | 1.129e-04 | 1.173e-05 | 2.525e-04 | 6,656 | 104 |
+| | **gala f16-scale** | 9.778e-05 | 1.380e-05 | 2.883e-04 | **6,144** | **96** |
+| **dh=8** GQA 8:2, pd=2, T=32 | f32 (ref) | 0 | 0 | 0 | 4,096 | 128 |
+| | i8 (v1.2) | 1.516e-03 | 1.876e-04 | 3.254e-03 | 1,536 | 48 |
+| | gala f32-scale | 9.272e-05 | 1.104e-05 | 1.932e-04 | 2,560 | 80 |
+| | **gala f16-scale** | 9.057e-05 | 1.294e-05 | 2.100e-04 | **2,048** | **64** |
+| **dh=32** GQA 4:2, pd=8, T=64 | f32 (ref) | 0 | 0 | 0 | 32,768 | 512 |
+| | i8 (v1.2) | 1.472e-03 | 1.581e-04 | 3.357e-03 | 9,216 | 144 |
+| | gala f32-scale | 1.101e-04 | 1.192e-05 | 2.443e-04 | 13,824 | 216 |
+| | **gala f16-scale** | 1.010e-04 | 1.230e-05 | 2.471e-04 | **12,800** | **200** |
+| **dh=64** GQA 4:2, pd=16, T=64 | f32 (ref) | 0 | 0 | 0 | 65,536 | 1,024 |
+| | i8 (v1.2) | 1.537e-03 | 1.607e-04 | 3.627e-03 | 17,408 | 272 |
+| | gala f32-scale | 1.239e-04 | 1.254e-05 | 2.740e-04 | 25,600 | 400 |
+| | **gala f16-scale** | 1.367e-04 | 1.196e-05 | 2.713e-04 | **24,576** | **384** |
+
+Reading the accuracy/bytes honestly:
+
+- **f16 scales cost almost nothing in accuracy**: max |gala f16 − gala f32-scale|
+  output diff is **1.40e-04 / 1.31e-04 / 1.11e-04 / 2.07e-04** at dh=16 / 8 / 32
+  / 64; rel L2 ratio f16/f32-scale is **0.990× (dh=64), 1.012× (dh=32),
+  1.087× (dh=8), 1.141× (dh=16 pos_dims=16), 1.191× (dh=16)**. The
+  round-trip-before-quantize rule keeps the decode-visible scale consistent
+  with the codes, so the ~10-bit f16 mantissa (≤0.05% scale error) is mostly
+  absorbed; at large dh the f16 result is even marginally better (different
+  residual rounding). All four shapes stay **13–16× lower rel L2 than INT8**
+  (dh=16: 2.63e-04 vs 3.51e-03 = **13.4×**; dh=8: 15.5×; dh=32: 13.6×;
+  dh=64: 13.4×).
+- **Byte saving is real but small, and GALA is still not smaller than INT8**:
+  f16 packing removes **HKV f32 words per cache row** — with hkv=2 that is
+  **16 B/tok** (K 8 B + V 8 B; 8 B/tok when the key has no stage, D16P):
+  −20% at dh=8 (80→64 B/tok), −12.9% at dh=16 (124→108), −7.4% at dh=32
+  (216→200), −4.0% at dh=64 (400→384). Even in f16 mode GALA remains
+  **1.33× (dh=8) / 1.35× (dh=16) / 1.39× (dh=32) / 1.41× (dh=64) larger than
+  the v1.2 INT8 cache** (the 4-bit residual stage is the bulk of the cost at
+  real head sizes: 48 B K stage + 64 B V stage at dh=64 vs 16 B of scales).
+  This is an **accuracy upgrade with a smaller scale tax**, not a byte win
+  over INT8; the v1.3.0 honest limit still stands in f16 mode.
+
+### Decode latency: f16 scale packing is slower, not faster
+
+Same binary, streaming single-token decode, net of the token-copy baseline,
+1T min of 3 interleaved trials (µs/tok; medians in the JSON; 2T/4T within ±2%
+— the decode kernels are single-threaded, the thread knob only measures host
+noise):
+
+| shape | f32 | i8 | gala f32-scale | gala f16-scale | f16/f32-scale | f16 vs f32 | cache f32 / i8 / f32scale / f16scale (B/tok) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| GQA 8:2 dh=8, T=32 | 0.664 | 0.619 | 1.016 | **1.253** | **1.23×** | 1.89× | 128 / 48 / 80 / 64 |
+| GQA 4:2 dh=16, T=64 | 0.632 | 0.675 | 1.003 | **1.235** | **1.23×** | 1.95× | 256 / 80 / 124 / 108 |
+| GQA 4:2 dh=32, T=64 | 0.792 | 0.821 | 1.269 | **1.525** | **1.20×** | 1.93× | 512 / 144 / 216 / 200 |
+| GQA 4:2 dh=64, T=64 | 0.862 | 1.017 | 1.968 | **2.168** | **1.10×** | 2.52× | 1,024 / 272 / 400 / 384 |
+
+- **dh=32/64 are real AVX-512 paths**: they run 2 and 4 16-dim chunks per head
+  and sit between the dh=16 and v1.3 dh=16 ratios (`gala f32-scale` is
+  1.59× / 1.60× / 2.28× the f32 decode at dh=16 / 32 / 64; INT8 is 1.07× /
+  1.04× / 1.18×). A hypothetical scalar dh=64 would be ~10× slower than the
+  AVX-512 chunk kernel (scalar runs of `D64` only exist for the parity check,
+  not timed).
+- **The f16 mode adds 10–23% latency over f32-scale GALA** (1.10× at dh=64,
+  1.20× at dh=32, 1.23× at dh=8/16): the software IEEE f16→f32 conversion
+  (normal fast path, ~8 integer ops) sits in the per-row scale read of the
+  hot loops (2 scales × 2 passes per row per query head), plus the software
+  f32→f16 encode on the append path. An earlier experiment pre-computing
+  float scale tables per call was reverted: it added an extra L×HKV pass to
+  the f32-scale (default) path and the net split across host-noise windows was
+  not conclusive, so v1.5.0 keeps the f32-scale path bit-identical in
+  instructions to v1.3.0 and pays the conversion only in f16 mode. Net: **f16
+  scales buy 4–20% cache for 10–23% decode latency** — a memory-first trade,
+  not a speed trade.
+
+### Subnormal / underflow limit (honest)
+
+`test_v15_ops.krn` adds two magnitude fixtures at the same shape as D16
+(dh=16, GQA 4:2, T=32/T=16):
+
+| fixture | input amp | s8 = amax/127 | gala f32-scale rel L2 | gala f16-scale rel L2 | f16 max_abs |
+|---|---:|---:|---:|---:|---:|
+| TINY16 | 1e-3 | ≈ 8e-6 (binary16 **subnormal**) | 2.196e-04 | 2.652e-04 | 2.66e-07 |
+| UNDER16 | 1e-6 | ≈ 8e-9 (< 2^-25 → **rounds to 0**) | 2.127e-04 | **7.725e-02** | 9.01e-08 |
+
+Binary16's smallest subnormal is 2^-24 (5.96e-8); a scale below 2^-25
+(≈2.98e-8) rounds to zero, so when `amax(x) ≲ 3.8e-6` the f16 base scale
+becomes 0 and all base codes quantize to zero — the positional (base-only)
+key dims vanish and accuracy collapses (rel L2 7.7% vs 0.021% for f32
+scales). At 1e-3 amplitude the scale is still subnormal with ~130 levels and
+degradation is mild (1.21× rel L2 vs f32-scale). Typical unit-variance
+activations (amax 0.1–3 → s8 8e-4–2.4e-2) are in the binary16 normal range,
+where f16 scales are essentially free in accuracy. **Do not use scale_f16=1
+for sub-1e-4-scale KV activations without a per-tensor exponent offset
+(not implemented).**
+
+### Inference pipeline example (`examples/kerna_infer_v15_pipeline.krn`)
+
+Single arena, single binary; stage outputs (default AVX-512, identical token
+ids in scalar and 1T runs):
+
+| stage | builtins | output |
+|---|---|---|
+| 1 prefill (GDN_3to1_flash, D=64, T0=8) | 3×`gdn_scan` + 1×`flash_attn_rope` (GQA 4:2 dh=16, period 16, scale 0.25, causal) | `PREFILL_LOGITS_SUM` **−15.1844**, `PREFILL_LOGITS_LAST` 0.432047 |
+| 2 sample S0 + draft chain | `sample_topk_topp` (k=8, p=0.9, t=0.8, seeds 2026 / 77) | **S0 = 32**, `DRAFT_SUM` **172** (6 tokens) |
+| 3 warm GALA f16 cache, pos 0..7 | `flash_attn_decode_gala_i84(..., pos_dims=4, scale_f16=1)` ×8 | `KV_CACHE_BYTES` **1,728**; vs f32 flash: `MAXDIFF` **0.00594**, `REL_L2_SQ` **3.38e-06** (|c3|max 1.65) |
+| 4 verify chain | 3×`gdn_verify_tree` (parents −1,0,1,2,3,4; state0 zeros) + 1×`gdn_scan` cross-check | `TREE_VS_SCAN_MAXDIFF` **0.0**, `TREE_SLOTS` **0**, `CHAIN_H3_SUM` 1.44444 |
+| 5 decode chain, pos 8..13 | `flash_attn_decode_gala_i84(..., scale_f16=1)` ×6 | `CHAIN_LOGITS_SUM` 19.5525, `DEC_LAST` 0.119890 |
+| 6 sample per node | `sample_topk_topp` (seed 99) | **GEN = [17, 1, 1, 19, 2, 3]** (GEN_SUM 43) |
+| static memory | — | `arena_peak()` **904,384 B == --print-mem-plan peak**, `arena_cap()` **1,048,576 B == auto plan**, memplan f16 GALA line (CAP=16: 1,728 B, 108 B/tok) |
+
+Honest note on the stage-3 difference: the random weights give KV magnitudes
+up to ~2.4 (5–6× the unit-test fixtures), and GALA i84 keeps 4 of 16 key dims
+per head at base INT8 only, so the score error grows with KV amplitude —
+max abs **0.00594** / rel L2 **0.18%** here, versus max 9.5e-05 / rel L2
+2.6e-04 at amplitude 0.4 (the same kernel matches the PyTorch rule to
+7.7e-06 on the unit fixtures). A dedicated amplitude sweep confirmed the same
+scaling (amplitude 2.4 fixture: max 0.0166, rel L2 0.235% at |out|max 2.3).
+The chain GDN path starts from zero `state0` (the language has no GDN state
+carry-out API), so stages 4–5 are an integration demo, not a trained model.
+
+### Honest notes and limits on v1.5.0
+
+- **f16 scale mode is slower.** 1.10–1.23× the f32-scale GALA latency and
+  1.9–2.5× the f32 decode, for 4–20% less cache. The conversion is pure
+  software bit-ops (chosen for bit-identical parity across scalar/AVX and
+  compilers); an F16C intrinsic path was not used, and the precompute-table
+  variant was reverted (no clear win in the noisy host windows, and it slowed
+  the default f32-scale path).
+- **GALA (f16 scale) is still 1.33–1.41× larger than INT8**; the honest v1.3.0
+  limit is reduced, not removed. A byte win over INT8 would need a coarser
+  stage (e.g. per-row shared stage scales) — not implemented.
+- **f16 scale range**: subnormal/underflow behaviour as in the table above;
+  no per-tensor exponent offset; f16 overflow saturates `s8` at 65,504
+  (correct only up to amax ≈ 8.3e6; not tested with real outliers).
+- **AVX-512 chunk kernel covers dh = 16, 32, 48, …, 256 (multiples of 16)**;
+  dh=16/32/64 are measured and parity-checked, dh=8 keeps its 256-bit path,
+  and other head dims (e.g. 12, 24) fall back to scalar. There is no masked
+  tail chunk — the vector path requires `dh % 16 == 0`.
+- **Scalar-vs-AVX parity is 7.98e-08** (not 0) because the AVX-512 path
+  accumulates 16-wide products in a different order than the scalar loop;
+  1T-vs-4T and the `KERNA_NO_PTHREAD` build are bit-identical (0.0).
+- **Pipeline example is an integration/memplan demo with random weights**, not
+  a trained model: the GDN chain uses `state0 = zeros` (no persistent GDN
+  state API), the draft chain is sampled from prefill logits rather than a
+  draft model, and the attention KV cache is warm-started by replaying the
+  prompt through the decode op.
 
 ---
 
@@ -3237,6 +3497,9 @@ kerna/
                              (no [T,T] matrix), 100% acc / 0.000464 CE, arena 2,024,832 B = plan
     kern_arch_v10_hybrid_flash.krn  v1.0 GDN_3to1_flash: 3x gdn_scan + 1x flash_attn_rope (block 3) + Engram
                              + LayerScale(0.1) + SwiGLU, 100% acc / 0.000658 CE, arena 2,040,192 B = plan
+    kerna_infer_v15_pipeline.krn  v1.5 integration example: GDN_3to1_flash prefill (3x gdn_scan + 1x flash_attn_rope)
+                             + sample_topk_topp -> GALA f16 KV cache (scale_f16=1) warm + gdn_verify_tree chain
+                             + chain decode + sample; arena_peak() 904,384 B == plan, cap 1,048,576 B == auto plan
   tests/
     run_tests.py             runs all checks below
     test_general.krn         general-purpose runtime output test
@@ -3274,10 +3537,16 @@ kerna/
     compile_fail/shape_fail_sample_lit.krn  v1.4 sample_topk_topp non-literal k
     compile_fail/shape_fail_tree_parents.krn v1.4 gdn_verify_tree parents shape/length
     compile_fail/shape_fail_tree_state.krn  v1.4 gdn_verify_tree state0 shape
+    test_v15_ops.krn         v1.5 f16-scale GALA + dh=32/64 (D16/D16P/D8/D32/D64, TINY16 subnormal, UNDER16 underflow)
+                             vs i8/f32-scale accuracy + exact cache bytes
+    test_v15_parity.py       v1.5 PyTorch parity: f16-scale quantization rule (torch.float16 RNE), 4-arm A/B, f16 impact (143 rows)
+    compile_fail/grad_fail_decode_gala_f16.krn  v1.5 11-arg flash_attn_decode_gala_i84 rejected inside @grad
+    compile_fail/shape_fail_gala_f16_lit.krn    v1.5 scale_f16 literal must be 0 or 1
+    compile_fail/shape_fail_gala_f16_kw.krn     v1.5 f16 layout kcache width
     parity_mlp.krn           v0.1 PyTorch parity fixture
     test_parity.py           v0.1 torch parity runner
     test_v2_parity.py        v0.2 primitives parity runner (swiglu/rope/engram/int8)
-    compile_fail/            32 compile-time diagnostics tests (v0.1-v0.3 + v0.5 + v0.9-v1.4 shape/type/grad diagnostics; list in tests/run_tests.py)
+    compile_fail/            37 compile-time diagnostic fixtures (34 entries checked by tests/run_tests.py; v0.1-v0.3 + v0.5 + v0.9-v1.5 shape/type/grad diagnostics)
   harness/
     closed_loop.py           Tesla-style closed loop: generate .krn -> build -> run -> ledger
     rsi_experiments.py       v0.3 RSI #1/#2 + LR/LayerScale sweep (early-exit, Net2Net, A2 rescue)
@@ -3308,6 +3577,11 @@ kerna/
     bench_v140.py            v1.4 parallel top-k/argmax + sample_topk_topp + TreeStack tree bench (topk/tree/finalize)
     runs/V140MICRO_topk_V*/  generated topk/sample micro sources + binaries
     runs/V140MICRO_tree_*/   generated tree verification micro sources + binaries
+    tests_v150.json          v1.5 full test-suite JSON (18/18 sections, 34/34 compile-fail, 18 grad fixtures, v15 + pipeline + parity)
+    v150_parity.json         v1.5 PyTorch parity JSON: 143 rows, f32/i8/gala-f32scale/gala-f16scale A/B (dh=8/16/32/64) + f16 impact + subnormal/underflow
+    v150_bench_results.json  v1.5 decode micro trials (f32/i8/gala/gala16 x dh=8/16/32/64, 1T/2T/4T, loadavg before/after)
+    bench_v150.py            v1.5 f32-vs-i8-vs-gala-vs-gala16 decode bench (decode/finalize) -> v150_bench_results.json
+    runs/V150MICRO_dec_*/    generated decode micro sources + binaries
     arch_v11.py              v1.1 causal/GQA flash model generator (MHA_4to4 / GQA_4to2 / GQA_8to2)
     bench_v110.py            v1.1 T=512/1024/2048 MHA-vs-GQA bench + paired_v110_results.json
     bench_v120.py            v1.2 paired v1.1.0-vs-v1.2.0 bench (paired/scaling/micro/spin/finalize) -> paired_v120_results.json
@@ -3327,7 +3601,7 @@ kerna/
     rsi_loop_v4_summary.json v0.4 RSI gens 4-6 screen/confirmation logs
     runs/<run_id>/           generated model.krn + meta.json + metrics.json + stdout/stderr
   benchmarks/
-    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0..v1_4_0 release benches)
+    results.json             raw measured benchmark data (v0.1.0 cases + v0_3_0..v0_9_0 microbenches + v1_0_0..v1_5_0 release benches)
     gemm_results_v030.json   v0.3.0 GEMM microbench raw (all trials, loadavg, parity)
     gemm_results_v040.json   v0.4.0 GEMM microbench raw (v0.3.0 vs v0.4.0 vs PyTorch, raw INT8, cold pack)
     gemm_results_v050.json   v0.5.0 GEMM microbench raw (v0.4.0 vs v0.5.0 vs PyTorch, 9 interleaved trials)
@@ -3350,6 +3624,7 @@ kerna/
     v120_release_results.json v1.2.0 release bundle: paired v1.1.0-vs-v1.2.0, 1T/2T/4T scaling, INT8 KV decode, top-k/argmax, spin sweep (v1_2_0_release_bench)
     v130_release_results.json v1.3.0 release bundle: f32/i8/gala decode micro + parity summary (v1_3_0_release_bench)
     v140_release_results.json v1.4.0 release bundle: parallel top-k/argmax + sample_topk_topp micro, TreeStack tree verify/slots, parity + test summary (v1_4_0_release_bench)
+    v150_release_results.json v1.5.0 release bundle: f16-scale GALA + dh=32/64 decode micro (f32/i8/gala/gala16), accuracy A/B, f16 impact, parity + test summary (v1_5_0_release_bench)
     v100_release_results.json v1.0.0 release bundle: T=512/1024/2048 four-arm raw + test summary (results.json has it as v1_0_0_release_bench)
     bench_gdn_pytorch.py     PyTorch naive-loop GDN scan + RoPE attention reference
     bench_gemm_v040.py       v0.4.0 GEMM bench driver (v0.3.0 runtime from git vs v0.4.0 vs PyTorch)

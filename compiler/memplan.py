@@ -556,6 +556,9 @@ class MemPlan:
                             pos_dims = (dh // 4) & ~1
                         if pos_dims < 0 or pos_dims > dh or (pos_dims & 1) != 0:
                             return
+                        scale_f16 = 0
+                        if len(n.args) >= 11 and getattr(n.args[10], "kind", None) == "IntLit":
+                            scale_f16 = 1 if int(n.args[10].value) else 0
                         nc = dh - pos_dims
                         DKV = 0
                         HKV = 0
@@ -567,10 +570,15 @@ class MemPlan:
                                 continue
                             ncont = hkv_c * nc
                             sw = (ncont + 7) // 8
-                            rw = cand // 4 + sw + hkv_c + (hkv_c if ncont > 0 else 0)
                             ncont_v = hkv_c * dh
                             sw_v = (ncont_v + 7) // 8
-                            rw_v = cand // 4 + sw_v + 2 * hkv_c
+                            if scale_f16:
+                                # v1.5.0: one packed f16 base+stage scale word per head
+                                rw = cand // 4 + sw + hkv_c
+                                rw_v = cand // 4 + sw_v + hkv_c
+                            else:
+                                rw = cand // 4 + sw + hkv_c + (hkv_c if ncont > 0 else 0)
+                                rw_v = cand // 4 + sw_v + 2 * hkv_c
                             if rw == row_words and (row_words_v <= 0 or rw_v == row_words_v):
                                 DKV = cand
                                 HKV = hkv_c
@@ -578,7 +586,7 @@ class MemPlan:
                         if DKV == 0:
                             return
                         sites += 1
-                        key = (CAP, DQ, DKV, hq, pos_dims)
+                        key = (CAP, DQ, DKV, hq, pos_dims, scale_f16)
                         if key not in unique:
                             ncont = HKV * nc
                             sw = (ncont + 7) // 8
@@ -586,18 +594,28 @@ class MemPlan:
                             ncont_v = HKV * dh
                             sw_v = (ncont_v + 7) // 8
                             row_words_k = row_words
-                            row_words_vv = row_words_v if row_words_v else (DKV // 4 + sw_v + 2 * HKV)
+                            row_words_vv = row_words_v if row_words_v else (
+                                (DKV // 4 + sw_v + HKV) if scale_f16 else (DKV // 4 + sw_v + 2 * HKV))
                             cache = CAP * (row_words_k + row_words_vv) * 4
                             f32_gqa = 2 * CAP * DKV * 4
                             mha = 2 * CAP * DQ * 4
                             i8_cache = 2 * CAP * (DKV // 4 + HKV) * 4
+                            # f32-scale GALA layout (v1.3.0) for the same shape
+                            rw_k32 = DKV // 4 + sw + HKV + (HKV if ncont > 0 else 0)
+                            rw_v32 = DKV // 4 + sw_v + 2 * HKV
+                            gala_f32_cache = CAP * (rw_k32 + rw_v32) * 4
                             unique[key] = {
                                 "CAP": CAP, "DQ": DQ, "DKV": DKV, "Hq": hq, "Hkv": HKV, "dh": dh,
                                 "pos_dims": pos_dims, "content_dims": ncont, "content_dims_v": ncont_v,
+                                "scale_f16": scale_f16, "scale_fmt": "f16" if scale_f16 else "f32",
                                 "row_words_k": row_words_k, "row_words_v": row_words_vv,
+                                "row_words_k_f32scale": rw_k32, "row_words_v_f32scale": rw_v32,
                                 "stage_words_k": stage_words_k, "stage_words_v": sw_v + HKV,
                                 "cache_bytes": cache, "f32_gqa_bytes": f32_gqa, "mha_kv_bytes": mha,
                                 "i8_cache_bytes": i8_cache,
+                                "gala_f32_scale_cache_bytes": gala_f32_cache,
+                                "vs_gala_f32_scale_x": (gala_f32_cache / cache) if cache else 0.0,
+                                "saved_vs_f32scale_bpt": (gala_f32_cache - cache) / CAP if CAP else 0.0,
                                 "vs_f32_gqa_x": (f32_gqa / cache) if cache else 0.0,
                                 "vs_i8_x": (cache / i8_cache) if i8_cache else 0.0,
                                 "i8_delta_bytes": cache - i8_cache,
@@ -748,6 +766,16 @@ def format_mem_plan(plan, filename, grad_info_all=None):
                 f"{len(plan.get('flash_decode_i8_shapes', []))} unique cache shape(s)"
             )
         for s in plan.get("flash_decode_gala_shapes", []):
+            if s.get("scale_f16"):
+                lines.append(
+                    f"    - flash_attn_decode_gala_i84 [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, Hkv={s['Hkv']}, dh={s['dh']}, pos_dims={s['pos_dims']}, scale_f16=1]: "
+                    f"mixed 8b/4b KV cache (packed f16 scales) {s['cache_bytes']:,} B (K row {s['row_words_k']} + V row {s['row_words_v']} words; 1 base+stage f16 scale word per head) vs f32 GQA {s['f32_gqa_bytes']:,} B "
+                    f"({s['vs_f32_gqa_x']:.2f}x smaller) vs MHA-equivalent {s['mha_kv_bytes']:,} B -> -{s['savings_pct']:.1f}%; "
+                    f"vs INT8 (v1.2) {s['i8_cache_bytes']:,} B -> {s['vs_i8_x']:.2f}x larger (4-bit residual stage on {s['content_dims']} key / {s['content_dims_v']} value content dims); "
+                    f"{s['bytes_per_tok']:.0f} B/tok vs f32 {s['f32_bytes_per_tok']:.0f} B/tok, INT8 {s['i8_bytes_per_tok']:.0f} B/tok; "
+                    f"vs f32-scale gala {s['gala_f32_scale_cache_bytes']:,} B -> {s['vs_gala_f32_scale_x']:.2f}x smaller ({s['saved_vs_f32scale_bpt']:.0f} B/tok saved)"
+                )
+                continue
             lines.append(
                 f"    - flash_attn_decode_gala_i84 [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, Hkv={s['Hkv']}, dh={s['dh']}, pos_dims={s['pos_dims']}]: "
                 f"mixed 8b/4b KV cache {s['cache_bytes']:,} B (K row {s['row_words_k']} + V row {s['row_words_v']} words) vs f32 GQA {s['f32_gqa_bytes']:,} B "
