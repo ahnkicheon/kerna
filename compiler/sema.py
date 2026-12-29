@@ -75,6 +75,8 @@ BUILTIN_NAMES = {
     "sample_topk_topp", "gdn_verify_tree", "gdn_tree_slots",
     # v1.7 primitives (INT8 snapshot-stack GDN tree verification)
     "gdn_verify_tree_i8",
+    # v1.8 primitives (per-channel INT8 snapshot-stack GDN tree verification)
+    "gdn_verify_tree_i8c",
 }
 
 
@@ -1557,7 +1559,7 @@ class Sema:
             expr.builtin = name
             expr.a_type = x
             return res
-        if name == "gdn_verify_tree" or name == "gdn_verify_tree_i8":
+        if name == "gdn_verify_tree" or name == "gdn_verify_tree_i8" or name == "gdn_verify_tree_i8c":
             bn = name
             if len(args) != 7:
                 self.error(

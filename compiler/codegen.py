@@ -842,6 +842,22 @@ class Codegen:
                 f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(parents)}, "
                 f"{self.addr(state0)});")
             return tmp
+        if name == "gdn_verify_tree_i8c":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            parents = self.emit_expr(args[5])
+            state0 = self.emit_expr(args[6])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_verify_tree_i8c(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
+                f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(parents)}, "
+                f"{self.addr(state0)});")
+            return tmp
         if name == "gdn_tree_slots":
             parents = self.emit_expr(args[0])
             return f"kerna_gdn_tree_slots({self.addr(parents)})"

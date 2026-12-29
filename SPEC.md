@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.7.0)
+# Kerna Language Specification (v1.8.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -356,6 +356,45 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > boundary in BIN127), scalar-vs-AVX **3.10e-06** over 133 keys, 1T-vs-4T /
 > `KERNA_NO_PTHREAD` **0.0**, `arena_peak()` 339,712 B == plan.
 
+> v1.8.0 adds Phase 18 (no syntax change): **`gdn_verify_tree_i8c(q, k, v, wb,
+> wa, parents, state0) -> [N, H*D]`**, the same TreeStack GDN tree verifier
+> with **per-channel (per-column) symmetric INT8 snapshot slots** — one f32
+> scale per (head, column `j`) of the `[dh*dh]` state (`scale_j = max_i
+> |S[i,j]| / 127`, round half away from zero, clamp ±127). The choice came
+> from a NumPy/PyTorch variant A/B on the same uniform + outlier-10× fixtures:
+> per-head (v1.7.0) outlier rel L2 0.90–1.71% → per-row 0.43–0.47% → **per-
+> column 0.16–0.24% (4.6–7.2× better; shipped)** → WHT-2D rotated per-head
+> 0.21–0.28% outlier but 0.59–0.66% uniform (1.4× worse than per-head; rejected)
+> → row×col geometric 0.18–0.20% (1,536 B slot; not shipped) → fp16 slots
+> 0.008–0.010% (2,048 B slot; accuracy ceiling simulated in torch only).
+> Per-column also improves uniform (0.24–0.30% vs 0.41–0.48%). A snapshot slot
+> is `H*dh*dh + 4*H*dh` B = **1,280 B at dh=16** (3.20× smaller than the
+> 4,096 B f32 slot; 192 vs 512 B = 2.67× at dh=8), so total `(1+slots)` tree
+> state shrinks **2.22× / 2.34× / 2.43× / 2.51×** at bin31/63/127/255
+> (20,480→9,216 / 24,576→10,496 / 28,672→11,776 / 32,768→13,056 B; 80.0× less
+> than naive clones at N=255); the v1.7.0 per-head kernel stays unchanged
+> (its 1,040 B slot gave 2.48–2.88×). The working state stays f32: chains are
+> **bit-identical** (0.0) to `gdn_verify_tree` / `gdn_scan`. Bench A/B
+> (seeds 9411–9415, AVX-512 1T, loadavg 0.23–0.40 window, 3 interleaved
+> trials): outlier-10× rel L2 **0.145–0.261%** (max abs 0.040–0.177, MAE
+> 0.00041–0.00054) vs per-head 0.644–1.255% — **3.3–4.8×** — uniform
+> **0.264–0.278%** (1.68–1.83× better), outlier error no longer worse than
+> uniform; latency **1.15–1.16×** the f32 tree on AVX-512 (same ~15% tax as
+> v1.7.0; i8c/i8 0.99–1.00×, 1.25–1.28× scalar), 1.64–1.67× flat `gdn_scan`.
+> The dh=16 AVX-512 pack/unpack uses one zmm per state row (a column-strided
+> scalar loop was 3× slower and was replaced). New one-stop integrated
+> example **`examples/kerna_infer_v18_full.krn`**: GDN_3to1_flash prefill →
+> GALA E8M0 KV cache (1,600 B; no-underflow check amp 1e-6: E8M0 rel L2²
+> 3.247e-07 vs packed-f16 5.967e-03) → 8-node branching draft tree verified
+> with `gdn_verify_tree_i8c` (slots 1; block-0 rel L2² 5.420e-06 vs per-head
+> 2.727e-05) → main-chain E8M0 decode → `sample_topk_topp` (`GEN =
+> 19,62,15,50,47,25`) with `arena_peak()` 948,288 B == plan and `arena_cap()`
+> 1,048,576 B == auto plan. Tests **21/21** (`ALL_TESTS_PASSED`, 37/37
+> compile-fail, 18 grad fixtures); v1.8 PyTorch/NumPy parity **312/312**
+> (torch max 3.391e-03 boundary flip; numpy 0.0247 one flip); scalar-vs-AVX
+> **1.018e-05** (one 1-LSB flip, BIN63_I8C_SUM, 188 keys); 1T-vs-4T /
+> `KERNA_NO_PTHREAD` **0.0**.
+
 ---
 
 ## 1. Source model
@@ -571,6 +610,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 |---|---|---|
 | `gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0)` | `[N, H*D]` | v1.7.0 TreeStack GDN tree verification with **per-head symmetric INT8 snapshot slots** (inference-only, rejected inside `@grad`). Same arguments, shape rules, tree plan (`gdn_tree_slots`), traversal (Ershov-Last, non-last children saved/restored) and per-node math as `gdn_verify_tree`; the active working state `W` stays f32 and `state0` is loaded exactly. On SAVE each head's `[dh*dh]` state is quantized: `scale = amax(S_head)/127`, `code = clamp(round_half_away(S/scale), -127, 127)` (`kerna_q8_round`), stored as `H*dh*dh` int8 bytes + `H` f32 scales; on RESTORE `S = code*scale` writes the dequantized state back into `W`. A chain (slots == 0) never snapshots → bit-identical to `gdn_verify_tree` / `gdn_scan` (max abs diff 0.0); a branch restore pays one single int8 round trip (no per-step requantization error accumulation). Heap scratch (grown once, freed in `kerna_ctx_free` via `kerna_v17_cleanup_all`, not in `arena_peak()`): `H*dh*dh*4` B f32 working state + `slots * (H*dh*dh + 4*H)` B. Per-slot ratio `4*dh*dh/(dh*dh+4)` = **3.94× at dh=16** (1,040 vs 4,096 B), 3.76× at dh=8; total `(1+slots)` state **2.48× / 2.64× / 2.77× / 2.88×** smaller at bin31/63/127/255 (chain16 unchanged 4,096 B). Single-threaded; AVX-512 dh=16 step + scalar fallback. Honest A/B vs the f32 tree (H=4, dh=16, D=64; PyTorch/NumPy reference agrees): uniform bin31/63/127/255 rel L2 **0.0041–0.0048** (max abs 0.037–0.088, MAE 0.0023–0.0027); outlier-10× (q,k channel 0 of every head ×10, v channel 3 ×10) rel L2 **0.0090–0.0171** (max abs 0.13–0.63, MAE 0.0037–0.0043); chains 0.0. Latency: **1.14–1.16×** the f32 tree per call on AVX-512 (pack/unpack cost: 7.2 vs 6.2 µs bin31 … 59.3 vs 52.1 µs bin255; 1.06× scalar), still 1.65–1.71× slower than flat `gdn_scan`. |
 
+#### v1.8.0 additions (per-channel INT8 snapshot-stack GDN tree verification)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn_verify_tree_i8c(q, k, v, wb, wa, parents, state0)` | `[N, H*D]` | v1.8.0 TreeStack GDN tree verification with **per-channel (per-column) symmetric INT8 snapshot slots** (inference-only, rejected inside `@grad`). Same arguments, shape rules, tree plan (`gdn_tree_slots`), traversal (Ershov-Last) and per-node math as `gdn_verify_tree`; the active working state `W` stays f32 and `state0` loads exactly. On SAVE each head's `[dh*dh]` state is quantized **per column `j`**: `scale_j = max_i |S[i*dh+j]| / 127`, `code[i*dh+j] = clamp(round_half_away(S[i*dh+j] / scale_j), -127, 127)`, stored as `H*dh*dh` int8 bytes + `H*dh` f32 scales; on RESTORE `S[i*dh+j] = code[i*dh+j] * scale_j` writes the dequantized state back into `W`. Chains (slots == 0) never snapshot → bit-identical to `gdn_verify_tree` / `gdn_scan` (max abs diff 0.0); each branch restore pays one single int8 round trip. Heap scratch (not in `arena_peak()`): `H*dh*dh*4` B f32 working state + `slots * (H*dh*dh + 4*H*dh)` B (int8 codes grown via the v1.7 scratch, column scales inside the v14 float scratch). Per-slot ratio `4*dh/(dh+4)` = **3.20× at dh=16** (1,280 vs 4,096 B), 2.67× at dh=8 (192 vs 512 B); total `(1+slots)` state **2.22× / 2.34× / 2.43× / 2.51×** smaller at bin31/63/127/255 (chain16 unchanged 4,096 B; 80.0× vs naive clones at N=255). Single-threaded; AVX-512 dh=16 pack/unpack is one zmm per state row (row-major scalar fallback for other dh and `KERNA_SIMD=scalar`). Honest A/B vs the f32 tree (H=4, dh=16, D=64; PyTorch/NumPy reference agrees): uniform bin31/63/127/255 rel L2 **0.00239–0.00299** (max abs 0.016–0.044, MAE 0.0013–0.0016); outlier-10× rel L2 **0.00162–0.00241** (max abs 0.023–0.128, MAE 0.00046–0.00057) — **4.61–7.20×** better than the v1.7.0 per-head slots (0.00895–0.01713) and no longer worse than uniform; chains 0.0. Latency: **1.15–1.16×** the f32 tree on AVX-512 (1.25–1.28× scalar), i8c/i8 0.99–1.00×, 1.64–1.67× flat `gdn_scan`. Chosen over per-row (0.43–0.47% outlier), WHT-2D (0.21–0.28% outlier, 0.59–0.66% uniform — worse), row×col (0.18–0.20%, 1,536 B slot) and fp16 (0.008–0.010%, 2,048 B slot, simulated only); single-sided outlier probe: k10x per-head 1.089 / per-row 0.223 / per-col 0.574 / row×col 0.307 / fp16 0.011%, v10x 1.508 / 0.736 / 0.363 / 0.356 / 0.014% (per-column is one axis — the value-channel axis of the outlier-10× rule). |
+| `examples/kerna_infer_v18_full.krn` (v1.8.0) | program | One-stop integrated example: GDN_3to1_flash prefill T=8 → `sample_topk_topp` S0 + 7 draft tokens → 8-node branching draft tree (`parents = -1,0,1,2,3,4,1,3`, slots 1) → GALA E8M0 cache warm (1,600 B) + amp-1e-6 no-underflow check → 3×`gdn_verify_tree_i8c` (+ block-0 f32 / per-head cross-checks) → main-chain E8M0 decode → `sample_topk_topp` (`GEN = 19,62,15,50,47,25`). `arena_peak()` 948,288 B == plan, `arena_cap()` 1,048,576 B == auto plan. The attention decode covers the main chain only (no tree-attention mask builtin); weights are deterministic `rand()` tensors, zero state0. |
+
 Runtime environment knobs (v0.3.0/v0.4.0):
 - `KERNA_SIMD=0|scalar|off` forces the v0.2.0 scalar reference kernels inside a
   SIMD binary (used for in-process A/B parity and benchmark comparison).
@@ -659,6 +705,8 @@ Other rules:
   (`H >= 1`, `D % H == 0`, `dh = D/H <= 64`); result `[N, D]`.
 - `gdn_verify_tree_i8` (v1.7.0): identical shape rules to `gdn_verify_tree`
   (diagnostics name `gdn_verify_tree_i8`); result `[N, D]`.
+- `gdn_verify_tree_i8c` (v1.8.0): identical shape rules to `gdn_verify_tree`
+  (diagnostics name `gdn_verify_tree_i8c`); result `[N, D]`.
 - `gdn_tree_slots` (v1.4.0): `parents` rank-1 `[N]`; result `i32`.
 - `cross_entropy`: shapes must be identical rank-2 `[batch, classes]`; result `[1]`.
 - `sgd`/`adamw`: parameter and gradient shapes must be identical.
@@ -759,6 +807,11 @@ the v1.7.0 **GDN tree-verify INT8 snapshot stack** report per unique
 INT8 snapshot slot bytes = `H*dh*dh` code bytes + `H` f32 scales, vs the f32
 slot, per-slot ratio, and total `(1+slots)` state for chain `s=0` and binary
 trees `s=4/6/7`; heap scratch, outside the arena),
+the v1.8.0 **GDN tree-verify per-channel INT8 snapshot stack** report per unique
+`gdn_verify_tree_i8c` shape `[N, D, H]` (f32 working state bytes, per-channel
+slot bytes = `H*dh*dh` code bytes + `H*dh` f32 column scales, vs the f32 slot,
+per-slot ratio, vs the v1.7.0 per-head slot, and total `(1+slots)` state for
+`slots=0/4/6/7`; a `tree_i8c sites:` line; heap scratch, outside the arena),
 the peak arena usage from an abstract simulation of every allocation (loop bodies and
 `arena { }` blocks reset their bump mark), and an estimated total peak RSS
 (baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
@@ -938,6 +991,13 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   one round trip per restored branch); heap scratch = `H*dh*dh*4` B working
   state + `slots*(H*dh*dh + 4*H)` B INT8 slots (freed in
   `kerna_v17_cleanup_all`).
+  **v1.8.0:** `gdn_verify_tree_i8c` — the same verifier with **per-channel
+  (per-column)** symmetric INT8 snapshot slots (`scale_j = max_i |S[i,j]|/127`,
+  round half away from zero, `dh` f32 scales per head); heap scratch =
+  `H*dh*dh*4` B working state + `slots*(H*dh*dh + 4*H*dh)` B slots; the dh=16
+  AVX-512 pack/unpack is one zmm per state row (`_mm512_cvtepi32_epi8` /
+  `_mm512_cvtepi8_epi32`, row-major scalar fallback), 1.15–1.16× the f32 tree
+  (i8c/i8 0.99–1.00×).
 - No CBLAS/OpenBLAS/MKL linkage is used; the SIMD microkernels are hand-written
   intrinsics in `runtime/kerna.h`.
 
@@ -951,7 +1011,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.7.0
+## 8. Limits of v1.8.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -1043,6 +1103,29 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   a trained model, and its random-weight activations (|V| ≈ 2.4) show the
   GALA positional-dim score error growing with KV amplitude (max abs 0.0059,
   rel L2 0.18% vs the unit-fixture 9.5e-5 / 2.6e-4 at amplitude 0.4).
+- **v1.8.0 caveats:** `gdn_verify_tree_i8c` fixes the outlier-10× limit of
+  v1.7.0 with per-channel (per-column) INT8 snapshot slots: outlier-10× rel L2
+  **0.145–0.261%** (bench seeds; test seeds 0.162–0.241%) vs per-head
+  0.64–1.26% (test 0.90–1.71%), uniform **0.264–0.278%** vs 0.454–0.485%,
+  chains still exact (0.0) — on random fixtures (state-output parity, not a
+  trained-model loss). Costs: the slot is 1,280 B instead of 1,040 B (per-slot
+  saving 3.20× vs 3.94×; bin255 stack 13,056 B = 2.51× vs 2.88×, still 2.51×
+  on `(1+slots)` and 80.0× vs naive clones), latency 1.15–1.16× the f32 tree
+  (1.25–1.28× scalar; i8c/i8 0.99–1.00×) and 1.64–1.67× flat `gdn_scan`.
+  **Per-column is one axis:** it fixes the value-channel (state column) axis
+  of the outlier-10× rule; a key-channel-only outlier (k10x probe) leaves
+  0.574% (per-head 1.089%, per-row 0.223%, row×col 0.307%) — the two-axis
+  row×col geometric scale (1,536 B slot) was simulated only; fp16 slots
+  (0.008–0.014%, 2,048 B, 1.78× bin255 stack) simulated only; WHT-2D rejected
+  (1.4× worse uniform). Quantization is discontinuous at 0.5 rounding
+  boundaries: scalar-vs-AVX-512 differs by 1.018e-05 on BIN63_I8C_SUM (one
+  1-LSB flip; tolerance 5e-5), torch max 3.391e-03 / numpy 0.0247 (one flip
+  each); 1T-vs-4T and NO_PTHREAD are 0.0. Single-threaded, inference-only,
+  heap scratch outside `arena_peak()`, benchmark window loadavg 0.23–0.40.
+  The integrated example `kerna_infer_v18_full.krn` decodes attention only on
+  the main chain (no tree-attention mask builtin; branches verified in the GDN
+  trunk only), uses random weights and zero state0, and is an
+  integration/memplan demo (arena 948,288 B == plan).
 - **v1.7.0 caveats:** `gdn_verify_tree_i8` trades accuracy and ~15%
   latency for tree-stack memory: the snapshot-slot savings are exact
   (**3.94× per slot at dh=16**, 3.76× at dh=8) but the total `(1+slots)` state

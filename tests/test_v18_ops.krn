@@ -1,0 +1,792 @@
+// v1.8.0 runtime test: gdn_verify_tree_i8c — TreeStack GDN tree verification
+// with PER-CHANNEL (per-column) symmetric INT8 snapshot slots: one int8 code
+// per state element + one f32 scale per (head, column j), scale_j =
+// max_i |S[i,j]| / 127 (round half away from zero). The active working state
+// stays f32; chains (slots == 0) never snapshot and must be bit-identical to
+// gdn_verify_tree / gdn_scan. The same fixtures are also run through the
+// v1.7.0 per-head gdn_verify_tree_i8 so run_tests.py section [21/21] can
+// assert the outlier-10x error improvement (>= 2x) directly.
+//
+// Fixtures (H=4 dh=16 D=64 unless noted; deterministic xorshift rand streams):
+//   CHAIN16  N=16 chain, uniform
+//   BIN31/63/127/255  perfect binary draft trees (slots 4/5/6/7)
+//   OCHAIN16 / OBIN31/63/127/255  same shapes, outlier 10x: q,k channel 0 of
+//           every head *= 10, v channel 3 of every head *= 10 (per node)
+//   FOREST8  two 4-node chains as separate roots (slots = 1, root-level
+//           SAVE/RESTORE path)
+//   CH8I8    N=8 chain H=2 dh=8 (scalar fallback path, slots = 0)
+//   ST6I8    N=6 chain H=4 dh=16 with a non-zero random state0 [4, 256]
+//
+// Reported per fixture: slots, i8c-vs-f32 tree error stats (MAXDIFF / MAE /
+// REL_L2_SQ), per-head i8-vs-f32 REL_L2_SQ (HEAD_REL_L2_SQ), sums / node
+// values, f32 vs per-channel i8c vs per-head i8 stack bytes, and for chains
+// i8c-vs-scan max abs diff.
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- CHAIN16: N=16 H=4 dh=16 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(1701, 0.4);
+        let k: Tensor<f32, [16, 64]> = rand(1702, 0.4);
+        let v: Tensor<f32, [16, 64]> = rand(1703, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(1704, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(1705, 0.5);
+        let par: Tensor<f32, [16]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..16 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let sc = gdn_scan(q, k, v, wb, wa);
+        let mut scand: f32 = 0.0;
+        for idx in 0..1024 {
+            let mut d: f32 = tensor_at(o8c, idx) - tensor_at(sc, idx);
+            if d < 0.0 { d = -d; }
+            if d > scand { scand = d; }
+        }
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..1024 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("CHAIN16_SLOTS=", i2f(slots));
+        println("CHAIN16_MAXDIFF=", maxd);
+        println("CHAIN16_MAE=", sumabs / 1024.0);
+        println("CHAIN16_REL_L2_SQ=", sumsq / refsq);
+        println("CHAIN16_F32_SUM=", tensor_sum(o32));
+        println("CHAIN16_I8C_SUM=", tensor_sum(o8c));
+        println("CHAIN16_I8C_N0=", tensor_at(o8c, 0));
+        println("CHAIN16_I8C_LAST=", tensor_at(o8c, 1023));
+        println("CHAIN16_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("CHAIN16_HEAD_MAXDIFF=", hmaxd);
+        println("CHAIN16_HEAD_SUM=", tensor_sum(o8));
+        println("CHAIN16_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("CHAIN16_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("CHAIN16_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+        println("CHAIN16_I8C_VS_SCAN_MAXDIFF=", scand);
+    }
+    // ---- BIN31: N=31 H=4 dh=16 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [31, 64]> = rand(1711, 0.4);
+        let k: Tensor<f32, [31, 64]> = rand(1712, 0.4);
+        let v: Tensor<f32, [31, 64]> = rand(1713, 0.4);
+        let wb: Tensor<f32, [31, 4]> = rand(1714, 0.5);
+        let wa: Tensor<f32, [31, 4]> = rand(1715, 0.5);
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..1984 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("BIN31_SLOTS=", i2f(slots));
+        println("BIN31_MAXDIFF=", maxd);
+        println("BIN31_MAE=", sumabs / 1984.0);
+        println("BIN31_REL_L2_SQ=", sumsq / refsq);
+        println("BIN31_F32_SUM=", tensor_sum(o32));
+        println("BIN31_I8C_SUM=", tensor_sum(o8c));
+        println("BIN31_I8C_N0=", tensor_at(o8c, 0));
+        println("BIN31_I8C_LAST=", tensor_at(o8c, 1983));
+        println("BIN31_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("BIN31_HEAD_MAXDIFF=", hmaxd);
+        println("BIN31_HEAD_SUM=", tensor_sum(o8));
+        println("BIN31_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("BIN31_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("BIN31_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- BIN63: N=63 H=4 dh=16 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [63, 64]> = rand(1721, 0.4);
+        let k: Tensor<f32, [63, 64]> = rand(1722, 0.4);
+        let v: Tensor<f32, [63, 64]> = rand(1723, 0.4);
+        let wb: Tensor<f32, [63, 4]> = rand(1724, 0.5);
+        let wa: Tensor<f32, [63, 4]> = rand(1725, 0.5);
+        let par: Tensor<f32, [63]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..63 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..4032 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("BIN63_SLOTS=", i2f(slots));
+        println("BIN63_MAXDIFF=", maxd);
+        println("BIN63_MAE=", sumabs / 4032.0);
+        println("BIN63_REL_L2_SQ=", sumsq / refsq);
+        println("BIN63_F32_SUM=", tensor_sum(o32));
+        println("BIN63_I8C_SUM=", tensor_sum(o8c));
+        println("BIN63_I8C_N0=", tensor_at(o8c, 0));
+        println("BIN63_I8C_LAST=", tensor_at(o8c, 4031));
+        println("BIN63_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("BIN63_HEAD_MAXDIFF=", hmaxd);
+        println("BIN63_HEAD_SUM=", tensor_sum(o8));
+        println("BIN63_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("BIN63_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("BIN63_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- BIN127: N=127 H=4 dh=16 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [127, 64]> = rand(1731, 0.4);
+        let k: Tensor<f32, [127, 64]> = rand(1732, 0.4);
+        let v: Tensor<f32, [127, 64]> = rand(1733, 0.4);
+        let wb: Tensor<f32, [127, 4]> = rand(1734, 0.5);
+        let wa: Tensor<f32, [127, 4]> = rand(1735, 0.5);
+        let par: Tensor<f32, [127]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..127 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..8128 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("BIN127_SLOTS=", i2f(slots));
+        println("BIN127_MAXDIFF=", maxd);
+        println("BIN127_MAE=", sumabs / 8128.0);
+        println("BIN127_REL_L2_SQ=", sumsq / refsq);
+        println("BIN127_F32_SUM=", tensor_sum(o32));
+        println("BIN127_I8C_SUM=", tensor_sum(o8c));
+        println("BIN127_I8C_N0=", tensor_at(o8c, 0));
+        println("BIN127_I8C_LAST=", tensor_at(o8c, 8127));
+        println("BIN127_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("BIN127_HEAD_MAXDIFF=", hmaxd);
+        println("BIN127_HEAD_SUM=", tensor_sum(o8));
+        println("BIN127_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("BIN127_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("BIN127_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- BIN255: N=255 H=4 dh=16 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [255, 64]> = rand(1741, 0.4);
+        let k: Tensor<f32, [255, 64]> = rand(1742, 0.4);
+        let v: Tensor<f32, [255, 64]> = rand(1743, 0.4);
+        let wb: Tensor<f32, [255, 4]> = rand(1744, 0.5);
+        let wa: Tensor<f32, [255, 4]> = rand(1745, 0.5);
+        let par: Tensor<f32, [255]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..255 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..16320 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("BIN255_SLOTS=", i2f(slots));
+        println("BIN255_MAXDIFF=", maxd);
+        println("BIN255_MAE=", sumabs / 16320.0);
+        println("BIN255_REL_L2_SQ=", sumsq / refsq);
+        println("BIN255_F32_SUM=", tensor_sum(o32));
+        println("BIN255_I8C_SUM=", tensor_sum(o8c));
+        println("BIN255_I8C_N0=", tensor_at(o8c, 0));
+        println("BIN255_I8C_LAST=", tensor_at(o8c, 16319));
+        println("BIN255_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("BIN255_HEAD_MAXDIFF=", hmaxd);
+        println("BIN255_HEAD_SUM=", tensor_sum(o8));
+        println("BIN255_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("BIN255_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("BIN255_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- OCHAIN16: N=16 H=4 dh=16 outlier=True state0=zeros ----
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(1751, 0.4);
+        let k: Tensor<f32, [16, 64]> = rand(1752, 0.4);
+        let v: Tensor<f32, [16, 64]> = rand(1753, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(1754, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(1755, 0.5);
+        for t in 0..16 {
+            for h in 0..4 {
+                tensor_set(q, t * 64 + h * 16, tensor_at(q, t * 64 + h * 16) * 10.0);
+                tensor_set(k, t * 64 + h * 16, tensor_at(k, t * 64 + h * 16) * 10.0);
+                tensor_set(v, t * 64 + h * 16 + 3, tensor_at(v, t * 64 + h * 16 + 3) * 10.0);
+            }
+        }
+        let par: Tensor<f32, [16]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..16 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let sc = gdn_scan(q, k, v, wb, wa);
+        let mut scand: f32 = 0.0;
+        for idx in 0..1024 {
+            let mut d: f32 = tensor_at(o8c, idx) - tensor_at(sc, idx);
+            if d < 0.0 { d = -d; }
+            if d > scand { scand = d; }
+        }
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..1024 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("OCHAIN16_SLOTS=", i2f(slots));
+        println("OCHAIN16_MAXDIFF=", maxd);
+        println("OCHAIN16_MAE=", sumabs / 1024.0);
+        println("OCHAIN16_REL_L2_SQ=", sumsq / refsq);
+        println("OCHAIN16_F32_SUM=", tensor_sum(o32));
+        println("OCHAIN16_I8C_SUM=", tensor_sum(o8c));
+        println("OCHAIN16_I8C_N0=", tensor_at(o8c, 0));
+        println("OCHAIN16_I8C_LAST=", tensor_at(o8c, 1023));
+        println("OCHAIN16_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("OCHAIN16_HEAD_MAXDIFF=", hmaxd);
+        println("OCHAIN16_HEAD_SUM=", tensor_sum(o8));
+        println("OCHAIN16_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("OCHAIN16_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("OCHAIN16_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+        println("OCHAIN16_I8C_VS_SCAN_MAXDIFF=", scand);
+    }
+    // ---- OBIN31: N=31 H=4 dh=16 outlier=True state0=zeros ----
+    arena {
+        let q: Tensor<f32, [31, 64]> = rand(1761, 0.4);
+        let k: Tensor<f32, [31, 64]> = rand(1762, 0.4);
+        let v: Tensor<f32, [31, 64]> = rand(1763, 0.4);
+        let wb: Tensor<f32, [31, 4]> = rand(1764, 0.5);
+        let wa: Tensor<f32, [31, 4]> = rand(1765, 0.5);
+        for t in 0..31 {
+            for h in 0..4 {
+                tensor_set(q, t * 64 + h * 16, tensor_at(q, t * 64 + h * 16) * 10.0);
+                tensor_set(k, t * 64 + h * 16, tensor_at(k, t * 64 + h * 16) * 10.0);
+                tensor_set(v, t * 64 + h * 16 + 3, tensor_at(v, t * 64 + h * 16 + 3) * 10.0);
+            }
+        }
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..1984 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("OBIN31_SLOTS=", i2f(slots));
+        println("OBIN31_MAXDIFF=", maxd);
+        println("OBIN31_MAE=", sumabs / 1984.0);
+        println("OBIN31_REL_L2_SQ=", sumsq / refsq);
+        println("OBIN31_F32_SUM=", tensor_sum(o32));
+        println("OBIN31_I8C_SUM=", tensor_sum(o8c));
+        println("OBIN31_I8C_N0=", tensor_at(o8c, 0));
+        println("OBIN31_I8C_LAST=", tensor_at(o8c, 1983));
+        println("OBIN31_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("OBIN31_HEAD_MAXDIFF=", hmaxd);
+        println("OBIN31_HEAD_SUM=", tensor_sum(o8));
+        println("OBIN31_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("OBIN31_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("OBIN31_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- OBIN63: N=63 H=4 dh=16 outlier=True state0=zeros ----
+    arena {
+        let q: Tensor<f32, [63, 64]> = rand(1771, 0.4);
+        let k: Tensor<f32, [63, 64]> = rand(1772, 0.4);
+        let v: Tensor<f32, [63, 64]> = rand(1773, 0.4);
+        let wb: Tensor<f32, [63, 4]> = rand(1774, 0.5);
+        let wa: Tensor<f32, [63, 4]> = rand(1775, 0.5);
+        for t in 0..63 {
+            for h in 0..4 {
+                tensor_set(q, t * 64 + h * 16, tensor_at(q, t * 64 + h * 16) * 10.0);
+                tensor_set(k, t * 64 + h * 16, tensor_at(k, t * 64 + h * 16) * 10.0);
+                tensor_set(v, t * 64 + h * 16 + 3, tensor_at(v, t * 64 + h * 16 + 3) * 10.0);
+            }
+        }
+        let par: Tensor<f32, [63]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..63 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..4032 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("OBIN63_SLOTS=", i2f(slots));
+        println("OBIN63_MAXDIFF=", maxd);
+        println("OBIN63_MAE=", sumabs / 4032.0);
+        println("OBIN63_REL_L2_SQ=", sumsq / refsq);
+        println("OBIN63_F32_SUM=", tensor_sum(o32));
+        println("OBIN63_I8C_SUM=", tensor_sum(o8c));
+        println("OBIN63_I8C_N0=", tensor_at(o8c, 0));
+        println("OBIN63_I8C_LAST=", tensor_at(o8c, 4031));
+        println("OBIN63_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("OBIN63_HEAD_MAXDIFF=", hmaxd);
+        println("OBIN63_HEAD_SUM=", tensor_sum(o8));
+        println("OBIN63_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("OBIN63_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("OBIN63_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- OBIN127: N=127 H=4 dh=16 outlier=True state0=zeros ----
+    arena {
+        let q: Tensor<f32, [127, 64]> = rand(1781, 0.4);
+        let k: Tensor<f32, [127, 64]> = rand(1782, 0.4);
+        let v: Tensor<f32, [127, 64]> = rand(1783, 0.4);
+        let wb: Tensor<f32, [127, 4]> = rand(1784, 0.5);
+        let wa: Tensor<f32, [127, 4]> = rand(1785, 0.5);
+        for t in 0..127 {
+            for h in 0..4 {
+                tensor_set(q, t * 64 + h * 16, tensor_at(q, t * 64 + h * 16) * 10.0);
+                tensor_set(k, t * 64 + h * 16, tensor_at(k, t * 64 + h * 16) * 10.0);
+                tensor_set(v, t * 64 + h * 16 + 3, tensor_at(v, t * 64 + h * 16 + 3) * 10.0);
+            }
+        }
+        let par: Tensor<f32, [127]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..127 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..8128 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("OBIN127_SLOTS=", i2f(slots));
+        println("OBIN127_MAXDIFF=", maxd);
+        println("OBIN127_MAE=", sumabs / 8128.0);
+        println("OBIN127_REL_L2_SQ=", sumsq / refsq);
+        println("OBIN127_F32_SUM=", tensor_sum(o32));
+        println("OBIN127_I8C_SUM=", tensor_sum(o8c));
+        println("OBIN127_I8C_N0=", tensor_at(o8c, 0));
+        println("OBIN127_I8C_LAST=", tensor_at(o8c, 8127));
+        println("OBIN127_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("OBIN127_HEAD_MAXDIFF=", hmaxd);
+        println("OBIN127_HEAD_SUM=", tensor_sum(o8));
+        println("OBIN127_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("OBIN127_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("OBIN127_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- OBIN255: N=255 H=4 dh=16 outlier=True state0=zeros ----
+    arena {
+        let q: Tensor<f32, [255, 64]> = rand(1791, 0.4);
+        let k: Tensor<f32, [255, 64]> = rand(1792, 0.4);
+        let v: Tensor<f32, [255, 64]> = rand(1793, 0.4);
+        let wb: Tensor<f32, [255, 4]> = rand(1794, 0.5);
+        let wa: Tensor<f32, [255, 4]> = rand(1795, 0.5);
+        for t in 0..255 {
+            for h in 0..4 {
+                tensor_set(q, t * 64 + h * 16, tensor_at(q, t * 64 + h * 16) * 10.0);
+                tensor_set(k, t * 64 + h * 16, tensor_at(k, t * 64 + h * 16) * 10.0);
+                tensor_set(v, t * 64 + h * 16 + 3, tensor_at(v, t * 64 + h * 16 + 3) * 10.0);
+            }
+        }
+        let par: Tensor<f32, [255]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..255 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..16320 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("OBIN255_SLOTS=", i2f(slots));
+        println("OBIN255_MAXDIFF=", maxd);
+        println("OBIN255_MAE=", sumabs / 16320.0);
+        println("OBIN255_REL_L2_SQ=", sumsq / refsq);
+        println("OBIN255_F32_SUM=", tensor_sum(o32));
+        println("OBIN255_I8C_SUM=", tensor_sum(o8c));
+        println("OBIN255_I8C_N0=", tensor_at(o8c, 0));
+        println("OBIN255_I8C_LAST=", tensor_at(o8c, 16319));
+        println("OBIN255_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("OBIN255_HEAD_MAXDIFF=", hmaxd);
+        println("OBIN255_HEAD_SUM=", tensor_sum(o8));
+        println("OBIN255_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("OBIN255_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("OBIN255_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- FOREST8: N=8 H=4 dh=16 outlier=False state0=rand ----
+    arena {
+        let q: Tensor<f32, [8, 64]> = rand(1801, 0.4);
+        let k: Tensor<f32, [8, 64]> = rand(1802, 0.4);
+        let v: Tensor<f32, [8, 64]> = rand(1803, 0.4);
+        let wb: Tensor<f32, [8, 4]> = rand(1804, 0.5);
+        let wa: Tensor<f32, [8, 4]> = rand(1805, 0.5);
+        let par: Tensor<f32, [8]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..4 { tensor_set(par, i, i2f(i - 1)); }
+        tensor_set(par, 4, -1.0);
+        for i in 5..8 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = rand(1810, 0.15);
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..512 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("FOREST8_SLOTS=", i2f(slots));
+        println("FOREST8_MAXDIFF=", maxd);
+        println("FOREST8_MAE=", sumabs / 512.0);
+        println("FOREST8_REL_L2_SQ=", sumsq / refsq);
+        println("FOREST8_F32_SUM=", tensor_sum(o32));
+        println("FOREST8_I8C_SUM=", tensor_sum(o8c));
+        println("FOREST8_I8C_N0=", tensor_at(o8c, 0));
+        println("FOREST8_I8C_LAST=", tensor_at(o8c, 511));
+        println("FOREST8_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("FOREST8_HEAD_MAXDIFF=", hmaxd);
+        println("FOREST8_HEAD_SUM=", tensor_sum(o8));
+        println("FOREST8_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("FOREST8_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("FOREST8_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+    }
+    // ---- CH8I8: N=8 H=2 dh=8 outlier=False state0=zeros ----
+    arena {
+        let q: Tensor<f32, [8, 16]> = rand(1811, 0.4);
+        let k: Tensor<f32, [8, 16]> = rand(1812, 0.4);
+        let v: Tensor<f32, [8, 16]> = rand(1813, 0.4);
+        let wb: Tensor<f32, [8, 2]> = rand(1814, 0.5);
+        let wa: Tensor<f32, [8, 2]> = rand(1815, 0.5);
+        let par: Tensor<f32, [8]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..8 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [2, 64]> = zeros();
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let sc = gdn_scan(q, k, v, wb, wa);
+        let mut scand: f32 = 0.0;
+        for idx in 0..128 {
+            let mut d: f32 = tensor_at(o8c, idx) - tensor_at(sc, idx);
+            if d < 0.0 { d = -d; }
+            if d > scand { scand = d; }
+        }
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..128 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("CH8I8_SLOTS=", i2f(slots));
+        println("CH8I8_MAXDIFF=", maxd);
+        println("CH8I8_MAE=", sumabs / 128.0);
+        println("CH8I8_REL_L2_SQ=", sumsq / refsq);
+        println("CH8I8_F32_SUM=", tensor_sum(o32));
+        println("CH8I8_I8C_SUM=", tensor_sum(o8c));
+        println("CH8I8_I8C_N0=", tensor_at(o8c, 0));
+        println("CH8I8_I8C_LAST=", tensor_at(o8c, 127));
+        println("CH8I8_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("CH8I8_HEAD_MAXDIFF=", hmaxd);
+        println("CH8I8_HEAD_SUM=", tensor_sum(o8));
+        println("CH8I8_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 512.0);
+        println("CH8I8_I8C_STACK_BYTES=", 512.0 + i2f(slots) * 192.0);
+        println("CH8I8_HEAD_STACK_BYTES=", 512.0 + i2f(slots) * 136.0);
+        println("CH8I8_I8C_VS_SCAN_MAXDIFF=", scand);
+    }
+    // ---- ST6I8: N=6 H=4 dh=16 outlier=False state0=rand ----
+    arena {
+        let q: Tensor<f32, [6, 64]> = rand(1821, 0.4);
+        let k: Tensor<f32, [6, 64]> = rand(1822, 0.4);
+        let v: Tensor<f32, [6, 64]> = rand(1823, 0.4);
+        let wb: Tensor<f32, [6, 4]> = rand(1824, 0.5);
+        let wa: Tensor<f32, [6, 4]> = rand(1825, 0.5);
+        let par: Tensor<f32, [6]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..6 { tensor_set(par, i, i2f(i - 1)); }
+        let st0: Tensor<f32, [4, 256]> = rand(1830, 0.15);
+        let o32 = gdn_verify_tree(q, k, v, wb, wa, par, st0);
+        let o8 = gdn_verify_tree_i8(q, k, v, wb, wa, par, st0);
+        let o8c = gdn_verify_tree_i8c(q, k, v, wb, wa, par, st0);
+        let sc = gdn_scan(q, k, v, wb, wa);
+        let mut scand: f32 = 0.0;
+        for idx in 0..384 {
+            let mut d: f32 = tensor_at(o8c, idx) - tensor_at(sc, idx);
+            if d < 0.0 { d = -d; }
+            if d > scand { scand = d; }
+        }
+        let slots = gdn_tree_slots(par);
+        let mut maxd: f32 = 0.0;
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut hmaxd: f32 = 0.0;
+        let mut hsumabs: f32 = 0.0;
+        let mut hsumsq: f32 = 0.0;
+        for idx in 0..384 {
+            let a = tensor_at(o8c, idx);
+            let hh = tensor_at(o8, idx);
+            let b = tensor_at(o32, idx);
+            let mut d: f32 = a - b;
+            if d < 0.0 { d = -d; }
+            if d > maxd { maxd = d; }
+            sumabs = sumabs + d;
+            sumsq = sumsq + d * d;
+            refsq = refsq + b * b;
+            let mut hd: f32 = hh - b;
+            if hd < 0.0 { hd = -hd; }
+            if hd > hmaxd { hmaxd = hd; }
+            hsumabs = hsumabs + hd;
+            hsumsq = hsumsq + hd * hd;
+        }
+        println("ST6I8_SLOTS=", i2f(slots));
+        println("ST6I8_MAXDIFF=", maxd);
+        println("ST6I8_MAE=", sumabs / 384.0);
+        println("ST6I8_REL_L2_SQ=", sumsq / refsq);
+        println("ST6I8_F32_SUM=", tensor_sum(o32));
+        println("ST6I8_I8C_SUM=", tensor_sum(o8c));
+        println("ST6I8_I8C_N0=", tensor_at(o8c, 0));
+        println("ST6I8_I8C_LAST=", tensor_at(o8c, 383));
+        println("ST6I8_HEAD_REL_L2_SQ=", hsumsq / refsq);
+        println("ST6I8_HEAD_MAXDIFF=", hmaxd);
+        println("ST6I8_HEAD_SUM=", tensor_sum(o8));
+        println("ST6I8_F32_STACK_BYTES=", (1.0 + i2f(slots)) * 4096.0);
+        println("ST6I8_I8C_STACK_BYTES=", 4096.0 + i2f(slots) * 1280.0);
+        println("ST6I8_HEAD_STACK_BYTES=", 4096.0 + i2f(slots) * 1040.0);
+        println("ST6I8_I8C_VS_SCAN_MAXDIFF=", scand);
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

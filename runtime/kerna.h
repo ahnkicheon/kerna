@@ -6625,6 +6625,175 @@ static void kerna_gdn_verify_tree_i8(KernaCtx *ctx, KernaTensor *out,
     if (sp_slots != 0) kerna_fatal("gdn_verify_tree_i8: internal slot leak");
 }
 
+/* ========================================================================= */
+/* v1.8.0: per-channel INT8 snapshot-stack GDN tree verification            */
+/* ========================================================================= */
+/*
+ * gdn_verify_tree_i8c(q, k, v, wb, wa, parents, state0) -> [N, H*D]
+ *
+ * Same arguments, tree plan (Ershov-Last, gdn_tree_slots) and per-node math
+ * as gdn_verify_tree / gdn_verify_tree_i8, but every saved snapshot slot is
+ * stored as PER-CHANNEL (per-column) symmetric INT8: each column j of the
+ * [dh x dh] per-head state gets its own f32 scale.
+ *
+ *     amax_j = max_i |S[i*dh + j]| ;  scale_j = amax_j / 127
+ *     code[i*dh + j] = clamp(round_half_away(S[i*dh+j] / scale_j), -127, 127)
+ *     S_restored[i*dh + j] = code[i*dh + j] * scale_j
+ *
+ * The active working state W stays f32 (a chain with slots == 0 never
+ * snapshots and is bit-identical to gdn_verify_tree / gdn_scan).
+ *
+ * Why per-column: the v1.7.0 outlier-10x fixture (q,k channel 0 x10, v
+ * channel 3 x10) puts a ~10x outlier in the value-channel axis of the state
+ * (its columns), so the v1.7.0 single per-head amax spends ~3 bits of every
+ * other column on range (rel L2 0.90-1.71% at outlier 10x). Per-column
+ * scaling gives each column its own range: 0.16-0.24% rel L2 at outlier 10x
+ * (4.8-7.2x smaller error than per-head) and 0.24-0.30% uniform (1.6x better
+ * than per-head 0.41-0.48%), measured in tests/test_v18_parity.py.
+ *
+ * Memory per call (heap scratch, outside arena_peak()):
+ *     working state  H * dh * dh * 4 B                       (f32, unchanged)
+ *     cell codes     H * dh * dh * 1 B per slot              (int8)
+ *     cell scales    H * dh * 4 B per slot                   (f32 per column)
+ * per-slot ratio 4*dh*dh/(dh*dh+4*dh) = 4*dh/(dh+4): 3.20x at dh=16
+ * (1,280 B vs 4,096 B), 2.67x at dh=8 (192 B vs 512 B).
+ * Inference-only: @grad rejects the builtin at build time.
+ */
+static void kerna_gdn_tree_pack_head_i8c(const float *S, int dh, int8_t *codes, float *scales) {
+    /* Row-major loops (inner index j is contiguous in S and codes): the
+     * column amax is accumulated over rows with unit-stride vector loads, then
+     * each row is quantized with its column's inv scale.  Column-strided inner
+     * loops cost ~3x extra latency on AVX-512 (measured in bench_v180). */
+#if KERNA_HAS_AVX512
+    if (dh == 16 && kerna_simd_enabled()) {
+        const __m512 sgn = _mm512_set1_ps(-0.0f);
+        __m512 amax = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i) {
+            __m512 r = _mm512_loadu_ps(S + i * 16);
+            amax = _mm512_max_ps(amax, _mm512_andnot_ps(sgn, r));
+        }
+        __m512 sc = _mm512_div_ps(amax, _mm512_set1_ps(127.0f));
+        _mm512_storeu_ps(scales, sc);
+        __mmask16 nz = _mm512_cmp_ps_mask(sc, _mm512_setzero_ps(), _CMP_GT_OQ);
+        __m512 inv = _mm512_maskz_div_ps(nz, _mm512_set1_ps(1.0f), sc);
+        const __m512 h127 = _mm512_set1_ps(127.0f);
+        for (int i = 0; i < 16; ++i) {
+            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(S + i * 16), inv);
+            __m512 a = _mm512_add_ps(_mm512_andnot_ps(sgn, v), _mm512_set1_ps(0.5f));
+            a = _mm512_min_ps(_mm512_floor_ps(a), h127);
+            __m512i iv = _mm512_cvtps_epi32(a);   /* trunc of non-negative = round half away */
+            __mmask16 neg = _mm512_cmp_ps_mask(v, _mm512_setzero_ps(), _CMP_LT_OQ);
+            iv = _mm512_mask_sub_epi32(iv, neg, _mm512_setzero_si512(), iv);
+            _mm_storeu_si128((__m128i *)(void *)(codes + i * 16), _mm512_cvtepi32_epi8(iv));
+        }
+        return;
+    }
+#endif
+    float amax[64], inv[64];
+    for (int j = 0; j < dh; ++j) amax[j] = 0.0f;
+    for (int i = 0; i < dh; ++i) {
+        const float *srow = S + i * dh;
+        for (int j = 0; j < dh; ++j) {
+            float a = srow[j] < 0.0f ? -srow[j] : srow[j];
+            if (a > amax[j]) amax[j] = a;
+        }
+    }
+    for (int j = 0; j < dh; ++j) {
+        float sc = amax[j] / 127.0f;
+        scales[j] = sc;
+        inv[j] = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    }
+    for (int i = 0; i < dh; ++i) {
+        const float *srow = S + i * dh;
+        int8_t *crow = codes + i * dh;
+        for (int j = 0; j < dh; ++j) crow[j] = kerna_q8_round(srow[j] * inv[j]);
+    }
+}
+
+static void kerna_gdn_tree_unpack_head_i8c(const int8_t *codes, int dh, const float *scales, float *S) {
+#if KERNA_HAS_AVX512
+    if (dh == 16 && kerna_simd_enabled()) {
+        __m512 sc = _mm512_loadu_ps(scales);
+        for (int i = 0; i < 16; ++i) {
+            __m128i c = _mm_loadu_si128((const __m128i *)(const void *)(codes + i * 16));
+            __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c));
+            _mm512_storeu_ps(S + i * 16, _mm512_mul_ps(f, sc));
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < dh; ++i) {
+        const int8_t *crow = codes + i * dh;
+        float *srow = S + i * dh;
+        for (int j = 0; j < dh; ++j) srow[j] = (float)crow[j] * scales[j];
+    }
+}
+
+static void kerna_gdn_verify_tree_i8c(KernaCtx *ctx, KernaTensor *out,
+                                      const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                      const KernaTensor *wb, const KernaTensor *wa,
+                                      const KernaTensor *parents, const KernaTensor *state0) {
+    (void)ctx;
+    int N = parents->size;
+    int D = q->cols, H = wb->cols;
+    if (N < 1) kerna_fatal("gdn_verify_tree_i8c: empty tree");
+    if (q->rows != N) kerna_fatal("gdn_verify_tree_i8c: q rows must equal parents length");
+    if (D % H != 0) kerna_fatal("gdn_verify_tree_i8c: q width must be divisible by head count");
+    int dh = D / H;
+    int nn = dh * dh;
+    if (dh < 1 || dh > 64) kerna_fatal("gdn_verify_tree_i8c: head dim out of range (1..64)");
+    if (state0->rows != H || state0->cols != nn)
+        kerna_fatal("gdn_verify_tree_i8c: state0 must be [H, dh*dh]");
+
+    int *imem = kerna_v14_scratch_i((size_t)13 * (size_t)N + 32);
+    KernaTreePlan pl;
+    kerna_tree_plan_build(parents, imem, &pl);
+    int *ev = imem + 5 * N + 8;      /* 4N+8 events, 2 ints each */
+
+    /* one v14 float block: working state W [H*nn] + per-slot column scales [slots*H*dh] */
+    float *fmem = kerna_v14_scratch_f((size_t)H * (size_t)nn + (size_t)pl.slots * (size_t)H * (size_t)dh);
+    float *W = fmem;
+    float *scales = fmem + (size_t)H * (size_t)nn;
+    int8_t *codes = NULL;
+    if (pl.slots > 0)
+        codes = kerna_v17_scratch_b((size_t)pl.slots * (size_t)H * (size_t)nn);
+    memcpy(W, state0->d, (size_t)H * (size_t)nn * sizeof(float));
+
+    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
+    int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
+    int sp_slots = 0;
+    while (evsp > 0) {
+        --evsp;
+        int type = ev[2 * evsp], val = ev[2 * evsp + 1];
+        if (type == KERNA_TREE_EV_SAVE) {
+            if (val != sp_slots || val >= pl.slots)
+                kerna_fatal("gdn_verify_tree_i8c: internal snapshot slot overflow");
+            for (int h = 0; h < H; ++h) {
+                int8_t *cq = codes + ((size_t)val * H + (size_t)h) * (size_t)nn;
+                float *sq = scales + ((size_t)val * H + (size_t)h) * (size_t)dh;
+                kerna_gdn_tree_pack_head_i8c(W + (size_t)h * nn, dh, cq, sq);
+            }
+            ++sp_slots;
+        } else if (type == KERNA_TREE_EV_RESTORE) {
+            if (val != sp_slots - 1)
+                kerna_fatal("gdn_verify_tree_i8c: internal snapshot slot mismatch");
+            for (int h = 0; h < H; ++h) {
+                const int8_t *cq = codes + ((size_t)val * H + (size_t)h) * (size_t)nn;
+                const float *sq = scales + ((size_t)val * H + (size_t)h) * (size_t)dh;
+                kerna_gdn_tree_unpack_head_i8c(cq, dh, sq, W + (size_t)h * nn);
+            }
+            --sp_slots;
+        } else {
+            int u = val;
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            int m = pl.deg[u];
+            if (m > 0)
+                evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
+        }
+    }
+    if (sp_slots != 0) kerna_fatal("gdn_verify_tree_i8c: internal slot leak");
+}
+
 /* ---- gdn_scan reverse-mode kernel (static-autodiff target) ---- */
 
 typedef struct {
