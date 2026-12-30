@@ -40,6 +40,7 @@ TENSOR_RESULT_BUILTINS = {
     # v1.11 ReBasis low-rank GDN state
     "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
     "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
+    "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -938,6 +939,81 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_hybrid(self):
+        """v1.12.0: analytic per-head hybrid GDN state footprint at
+        gdn_step_hybrid_i8 call sites (2-bit mode per head: 0 = dense_i8
+        dh*dh+4 B, 1 = rebasis rank r int8 factors, 2 = rebasis rank r/2)."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                bn = getattr(n, "builtin", None) if n.kind == "Call" else None
+                if bn == "gdn_step_hybrid_i8" and len(n.args) >= 9:
+                    qty = getattr(n.args[0], "type", None)
+                    wty = getattr(n.args[3], "type", None)
+                    mnode, rnode = n.args[6], n.args[7]
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(wty, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(wty.shape) == 2
+                            and getattr(mnode, "kind", None) == "IntLit"
+                            and getattr(rnode, "kind", None) == "IntLit"):
+                        D = qty.shape[1]
+                        H = wty.shape[1]
+                        modes = int(mnode.value)
+                        r = int(rnode.value)
+                        if H > 0 and D % H == 0 and 1 <= H <= 16:
+                            dh = D // H
+                            sites += 1
+                            key = (D, H, modes, r)
+                            if key not in unique:
+                                n_dense = n_r = n_r2 = 0
+                                dense_bytes = reb_bytes = 0
+                                Wt = 0
+                                ok = True
+                                for h in range(H):
+                                    md = (modes >> (2 * h)) & 3
+                                    if md == 0:
+                                        n_dense += 1
+                                        dense_bytes += dh * dh + 4
+                                        Wt += (dh * dh + 3) // 4 + 1
+                                    elif md == 1 and 1 <= r <= dh:
+                                        n_r += 1
+                                        reb_bytes += dh * r + r * dh + 4
+                                        Wt += (dh * r + 3) // 4 + (r * dh + 3) // 4 + 1
+                                    elif md == 2 and r >= 2 and r % 2 == 0 and (r // 2) <= dh:
+                                        rr = r // 2
+                                        n_r2 += 1
+                                        reb_bytes += dh * rr + rr * dh + 4
+                                        Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
+                                    else:
+                                        ok = False
+                                if ok:
+                                    total = 4 * Wt
+                                    dense_all = H * (dh * dh + 4)
+                                    dense_f32 = H * dh * dh * 4
+                                    unif_r = H * (dh * r + r * dh) + 4 * H if r <= dh else None
+                                    unique[key] = {
+                                        "D": D, "H": H, "dh": dh, "modes": modes, "r": r,
+                                        "n_dense": n_dense, "n_r": n_r, "n_r2": n_r2,
+                                        "dense_bytes": dense_bytes, "rebasis_bytes": reb_bytes,
+                                        "state_bytes": total, "bytes_per_head": total / H,
+                                        "dense_i8_all_bytes": dense_all,
+                                        "dense_f32_bytes": dense_f32,
+                                        "uniform_r_bytes": unif_r,
+                                        "vs_dense_i8_all_x": dense_all / total if total else 0.0,
+                                        "vs_dense_f32_x": dense_f32 / total if total else 0.0,
+                                        "vs_uniform_r_x": (unif_r / total) if unif_r else 0.0,
+                                    }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def _scan_gdn_scan_i8(self):
         """v1.11.0: analytic state footprint of the dense-int8 GDN baseline
         gdn_scan_i8 (per head: int8 codes + one f32 scale word)."""
@@ -1134,6 +1210,7 @@ class MemPlan:
         tree_i8c_sites, tree_i8c_shapes = self._scan_gdn_tree_i8c()
         rebasis_sites, rebasis_shapes = self._scan_rebasis()
         gdn_i8_sites, gdn_i8_shapes = self._scan_gdn_scan_i8()
+        hybrid_sites, hybrid_shapes = self._scan_hybrid()
         bf16_sites, bf16_shapes = self._scan_bf16()
         kaxis_sites, kaxis_shapes = self._scan_kaxis_decode()
         pc4_sites, pc4_shapes = self._scan_pc4_decode()
@@ -1180,6 +1257,8 @@ class MemPlan:
             "rebasis_shapes": rebasis_shapes,
             "gdn_i8_sites": gdn_i8_sites,
             "gdn_i8_shapes": gdn_i8_shapes,
+            "hybrid_sites": hybrid_sites,
+            "hybrid_shapes": hybrid_shapes,
             "bf16_sites": bf16_sites,
             "bf16_shapes": bf16_shapes,
             "kaxis_sites": kaxis_sites,
@@ -1422,6 +1501,40 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         lines.append(
             f"    - gdn_scan_i8 sites: {plan['gdn_i8_sites']} call site(s), "
             f"{len(plan['gdn_i8_shapes'])} unique shape(s)"
+        )
+    if plan.get("hybrid_shapes"):
+        lines.append("  GDN per-head hybrid int8 state (v1.12.0, analytic, per sequence):")
+        for s in plan["hybrid_shapes"]:
+            dh = s["dh"]
+            parts = []
+            if s["n_dense"]:
+                parts.append(f"{s['n_dense']}x dense_i8 {dh * dh + 4:,} B")
+            if s["n_r"]:
+                parts.append(f"{s['n_r']}x rebasis r{s['r']} {2 * dh * s['r'] + 4:,} B")
+            if s["n_r2"]:
+                rr = s["r"] // 2
+                parts.append(f"{s['n_r2']}x rebasis r{rr} {2 * dh * rr + 4:,} B")
+            head_desc = " + ".join(parts)
+            tail = ""
+            if s["uniform_r_bytes"]:
+                ratio = s["vs_uniform_r_x"]  # uniform / hybrid
+                if ratio > 1.005:
+                    tail = f", vs uniform rebasis r{s['r']} {s['uniform_r_bytes']:,} B -> {ratio:.2f}x smaller"
+                elif ratio < 0.995:
+                    tail = f", vs uniform rebasis r{s['r']} {s['uniform_r_bytes']:,} B -> {1.0 / ratio:.2f}x larger"
+                else:
+                    tail = f", vs uniform rebasis r{s['r']} {s['uniform_r_bytes']:,} B -> 1.00x equal"
+            lines.append(
+                f"    - gdn_step_hybrid_i8 [D={s['D']}, H={s['H']}, dh={dh}, modes={s['modes']}, "
+                f"r={s['r']}]: state {s['state_bytes']:,} B/seq ({s['bytes_per_head']:.1f} B/head) = "
+                f"{head_desc}; vs dense int8 all-heads {s['dense_i8_all_bytes']:,} B -> "
+                f"{s['vs_dense_i8_all_x']:.2f}x smaller, vs dense f32 {s['dense_f32_bytes']:,} B -> "
+                f"{s['vs_dense_f32_x']:.2f}x smaller" + tail
+            )
+        lines.append(
+            f"    - gdn_step_hybrid_i8 sites: {plan['hybrid_sites']} call site(s), "
+            f"{len(plan['hybrid_shapes'])} unique shape(s); per-head 2-bit mode (0=dense_i8, "
+            f"1=rebasis rank r, 2=rebasis rank r/2), heads packed without padding"
         )
     if plan["grad_largest"] is not None:
         gname, ginfo = plan["grad_largest"]

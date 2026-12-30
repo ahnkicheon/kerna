@@ -1016,6 +1016,37 @@ class Codegen:
                 f"kerna_gdn_dense_i8_unpack(ctx, &{tmp}, {self.addr(Sw)}, {self.addr(sc)}, "
                 f"(int32_t)({dh}));")
             return tmp
+        if name == "gdn_step_hybrid_i8":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            Hst = self.emit_expr(args[5])
+            modes = self.emit_expr(args[6])
+            r = self.emit_expr(args[7])
+            pos = self.emit_expr(args[8])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_step_hybrid_i8(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
+                f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(Hst)}, "
+                f"(int32_t)({modes}), (int32_t)({r}), (int32_t)({pos}));")
+            return tmp
+        if name == "gdn_hybrid_i8_dense":
+            Hst = self.emit_expr(args[0])
+            modes = self.emit_expr(args[1])
+            r = self.emit_expr(args[2])
+            dh = self.emit_expr(args[3])
+            Hh = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_hybrid_i8_dense(ctx, &{tmp}, {self.addr(Hst)}, (int32_t)({modes}), "
+                f"(int32_t)({r}), (int32_t)({dh}), (int32_t)({Hh}));")
+            return tmp
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])
             table = self.emit_expr(args[1])

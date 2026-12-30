@@ -31726,5 +31726,60 @@
         }
       }
     }
+  },
+  "v1_12_0_release_bench": {
+    "date_utc": "2026-12-30T16:35:23Z",
+    "source": "harness/bench_v112_hybrid.py",
+    "raw_file": "benchmarks/v112_release_results.json",
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "configs": {
+      "DH16": {
+        "R4I8": {
+          "state_bytes_per_seq": 528,
+          "readout_rel_l2_sq": 0.101846933,
+          "scalar_us_per_step_net": 12.37903125,
+          "default_us_per_step_net": 3.73844140625,
+          "simd_speedup_net": 3.3112813348644417
+        },
+        "HYB": {
+          "state_bytes_per_seq": 656,
+          "readout_rel_l2_sq": 0.00134234643,
+          "scalar_us_per_step_net": 9.8519609375,
+          "default_us_per_step_net": 3.807109375,
+          "simd_speedup_net": 2.587779852660524
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 1040,
+          "readout_rel_l2_sq": 0.000117723619,
+          "scalar_us_per_step_net": 1.90359765625,
+          "default_us_per_step_net": 0.39109375,
+          "simd_speedup_net": 4.867369157011586
+        }
+      },
+      "DH32": {
+        "R4I8": {
+          "state_bytes_per_seq": 520,
+          "readout_rel_l2_sq": 0.284124851,
+          "scalar_us_per_step_net": 9.51403125,
+          "default_us_per_step_net": 5.319765625,
+          "simd_speedup_net": 1.7884305288355633
+        },
+        "HYB": {
+          "state_bytes_per_seq": 1288,
+          "readout_rel_l2_sq": 0.00113023119,
+          "scalar_us_per_step_net": 6.53711328125,
+          "default_us_per_step_net": 5.55441796875,
+          "simd_speedup_net": 1.1769213836677026
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 2056,
+          "readout_rel_l2_sq": 0.000266576157,
+          "scalar_us_per_step_net": 3.40324609375,
+          "default_us_per_step_net": 0.8778125,
+          "simd_speedup_net": 3.8769624421502313
+        }
+      }
+    }
   }
 }

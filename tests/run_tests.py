@@ -273,6 +273,10 @@ def main():
             ("shape_fail_rebasis_rank.krn", "shape mismatch in gdn_step_rebasis: rank r=32 exceeds per-head dim dh=16", 9),
             ("shape_fail_rebasis_state.krn", "shape mismatch in gdn_step_rebasis: U must be [H=4, dh*r=64] (dh=16, r=4), got [4, 32]", 9),
             ("shape_fail_rebasis_i8_uw.krn", "shape mismatch in gdn_step_rebasis_i8: Uw must be [H=4, ceil(dh*r/4)=16] (dh=16, r=4), got [4, 8]", 10),
+            ("shape_fail_hybrid_state.krn", "shape mismatch in gdn_step_hybrid_i8: Hst must be [1, Wt=164] (H=4, dh=16, modes=21, r=4: 1 dense_i8 + 3 rebasis heads), got [1, 160]", 8),
+            ("shape_fail_hybrid_mode.krn", "gdn_step_hybrid_i8: head 3 mode 3 is invalid", 8),
+            ("shape_fail_hybrid_rank.krn", "shape mismatch in gdn_step_hybrid_i8: rank r=32 exceeds per-head dim dh=16 (head 0 is rebasis mode 1)", 8),
+            ("shape_fail_hybrid_dense.krn", "shape mismatch in gdn_hybrid_i8_dense: Hst must be [1, Wt=164] (H=4, dh=16, modes=21, r=4), got [1, 160]", 3),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -4067,6 +4071,217 @@ def main():
         if not v111_parity_ran:
             print("SKIP: torch not available for v1.11 parity")
             results["v1110_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
+
+        # 25) v1.12.0: Per-Head Hybrid GDN int8 (gdn_step_hybrid_i8) + AVX-512 SIMD parity
+        print("\n== [25/25] v1.12.0 gdn_step_hybrid_i8 (Per-Head Hybrid GDN int8 state: dense_i8 + "
+              "ReBasis i8 routing) + gdn_hybrid_i8_dense + AVX-512 SIMD parity (gdn_scan_i8 / "
+              "gdn_step_rebasis_i8) + memplan ==")
+        v112_src = ROOT / "tests" / "test_v112_ops.krn"
+        v112_bin = td / "test_v112_ops"
+        p = run([KERNAC, "build", str(v112_src), "-o", str(v112_bin)], env=base_env)
+        v112_ok = False
+        if p.returncode != 0:
+            failures.append("v1.12 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v112(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v112(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s112, _ = run_bin_v112(v112_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d112, _ = run_bin_v112(v112_bin, {})
+            rc_1, kv_1121, _ = run_bin_v112(v112_bin, {"KERNA_THREADS": "1"})
+            mp112 = run([KERNAC, "check", str(v112_src), "--print-mem-plan"], env=base_env)
+
+            def g112(k, d="nan"):
+                try:
+                    return float(kv_d112.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            def gs112(k, d="nan"):
+                try:
+                    return float(kv_s112.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            diff_s112, worst_s112, keys_s112, nonfin_s112 = compare_v112(kv_s112, kv_d112)
+            diff_1121, worst_1121, _, _ = compare_v112(kv_1121, kv_d112)
+            sum_keys = ("MIX_UNIR4_SUM", "MIX_HYB_SUM", "MIX_LADDER_SUM",
+                        "MIX_ALLR4_SUM", "MIX_HYB_SUMABS", "D32_UNIR4_SUM", "D32_HYB_SUM")
+            sums_bit_same = all(gs112(k) == g112(k) for k in sum_keys)
+            memplan_hyb = (
+                "GDN per-head hybrid int8 state (v1.12.0, analytic, per sequence):" in mp112.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=4, dh=16, modes=21, r=4]: state 656 B/seq "
+                    "(164.0 B/head) = 1x dense_i8 260 B + 3x rebasis r4 132 B; vs dense int8 all-heads "
+                    "1,040 B -> 1.59x smaller, vs dense f32 4,096 B -> 6.24x smaller, "
+                    "vs uniform rebasis r4 528 B -> 1.24x larger" in mp112.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=4, dh=16, modes=22, r=4]: state 592 B/seq "
+                    "(148.0 B/head) = 1x dense_i8 260 B + 2x rebasis r4 132 B + 1x rebasis r2 68 B; "
+                    "vs dense int8 all-heads 1,040 B -> 1.76x smaller, vs dense f32 4,096 B -> 6.92x smaller, "
+                    "vs uniform rebasis r4 528 B -> 1.12x larger" in mp112.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=4, dh=16, modes=85, r=4]: state 528 B/seq "
+                    "(132.0 B/head) = 4x rebasis r4 132 B;" in mp112.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=2, dh=32, modes=1, r=4]: state 1,288 B/seq "
+                    "(644.0 B/head) = 1x dense_i8 1,028 B + 1x rebasis r4 260 B; vs dense int8 all-heads "
+                    "2,056 B -> 1.60x smaller, vs dense f32 8,192 B -> 6.36x smaller, "
+                    "vs uniform rebasis r4 520 B -> 2.48x larger" in mp112.stdout
+                and "gdn_step_hybrid_i8 sites: 4 call site(s), 4 unique shape(s)" in mp112.stdout)
+            checks112 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s112.get("SIMD_LEVEL") == "0"
+                                and int(kv_d112.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_6": diff_s112 <= 1.0e-6,
+                "hybrid_sums_bit_identical_scalar_vs_simd": sums_bit_same,
+                "threads1_vs_4t_le_1e_9": diff_1121 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s112 or []),
+                "hybrid_equals_constituents": (g112("MIX_HYB_EQ_R4_MAXDIFF") == 0.0
+                                               and g112("MIX_HYB_EQ_D8_MAXDIFF") == 0.0
+                                               and g112("MIX_ALLR4_EQ_R4_MAXDIFF") == 0.0),
+                "uniform_r4_long_collapse": (g112("MIX_UNIR4_LONG_REL") > 0.2
+                                             and g112("MIX_UNIR4_REL") > 0.05),
+                "hybrid_fixes_long_head": (0.0 < g112("MIX_HYB_LONG_REL") < 1.0e-3
+                                           and g112("MIX_HYB_REL") < 5.0e-3),
+                "hybrid_short_matches_r4": abs(g112("MIX_HYB_SHORT_REL") - g112("MIX_UNIR4_SHORT_REL")) < 1e-9,
+                "dense_i8_long_head": 0.0 < g112("MIX_DENSEI8_LONG_REL") < 1.0e-3,
+                "ladder_bounded": (g112("MIX_LADDER_REL") < 2.0e-2
+                                   and g112("MIX_LADDER_LONG_REL") < 1.0e-3),
+                "hybrid_state_bounded": (0.0 < g112("MIX_HYB_STATE_REL") < 5.0e-3
+                                         and g112("MIX_HYB_STATE_LONG_REL") < 1.0e-3
+                                         and g112("MIX_LADDER_STATE_REL") < 2.0e-2),
+                "d32_hybrid": (g112("D32_UNIR4_LONG_REL") > 0.2 and g112("D32_UNIR4_REL") > 0.1
+                               and g112("D32_HYB_REL") < 2.0e-3
+                               and g112("D32_HYB_LONG_REL") < 1.0e-3),
+                "d32_state": (g112("D32_HYB_STATE_SHORT_REL") < 5.0e-3
+                              and g112("D32_HYB_STATE_LONG_REL") < 1.0e-3),
+                "memplan_hybrid_report": memplan_hyb,
+            }
+            g112m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_hybrid.krn"),
+                         "--emit-c", str(td / "grad_fail_hybrid.c"), "--emit-only"], env=base_env)
+            gm112 = (g112m.stderr or "") + (g112m.stdout or "")
+            checks112["grad_rejects_hybrid"] = (
+                g112m.returncode != 0 and "inference-only" in gm112
+                and "gdn_step_hybrid_i8 and gdn_hybrid_i8_dense are inference-only" in gm112
+                and ":4:" in gm112)
+            npt112_ok = False
+            npt112_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath112 = td / "test_v112_ops.c"
+                npt112_bin = td / "test_v112_ops_nopthread"
+                pe112 = run([KERNAC, "build", str(v112_src), "--emit-c", str(cpath112), "--emit-only"], env=base_env)
+                if pe112.returncode == 0 and Path(cpath112).exists():
+                    cc112 = compiler_cmd(cc)
+                    ce112 = run(cc112 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath112), "-o", str(npt112_bin), "-lm"], env=base_env)
+                    if ce112.returncode == 0:
+                        rc_n112, kv_n112, _ = run_bin_v112(npt112_bin, {})
+                        d_n112, wk_n112, cnt_n112, nonfin_n112 = compare_v112(kv_d112, kv_n112)
+                        npt112_ok = (rc_n112 == 0 and d_n112 <= 1.0e-9 and not nonfin_n112)
+                        npt112_info = {"max_abs_diff": d_n112, "worst_key": wk_n112, "keys": cnt_n112}
+            checks112["nopthread_parity"] = npt112_ok
+            v112_ok = all(checks112.values())
+            results["v1120"] = {
+                "passed": v112_ok, "simd_level_scalar": kv_s112.get("SIMD_LEVEL"),
+                "simd_level_default": kv_d112.get("SIMD_LEVEL"),
+                "keys_checked": keys_s112, "max_abs_diff_scalar_vs_simd": diff_s112,
+                "worst_key": worst_s112, "threads1_max_abs_diff": diff_1121,
+                "checks": checks112,
+                "mix_unir4_rel": g112("MIX_UNIR4_REL"), "mix_unir4_long_rel": g112("MIX_UNIR4_LONG_REL"),
+                "mix_hyb_rel": g112("MIX_HYB_REL"), "mix_hyb_short_rel": g112("MIX_HYB_SHORT_REL"),
+                "mix_hyb_long_rel": g112("MIX_HYB_LONG_REL"), "mix_ladder_rel": g112("MIX_LADDER_REL"),
+                "mix_densei8_rel": g112("MIX_DENSEI8_REL"),
+                "mix_hyb_state_rel": g112("MIX_HYB_STATE_REL"),
+                "mix_ladder_state_rel": g112("MIX_LADDER_STATE_REL"),
+                "mix_hyb_eq_r4_maxdiff": g112("MIX_HYB_EQ_R4_MAXDIFF"),
+                "mix_hyb_eq_d8_maxdiff": g112("MIX_HYB_EQ_D8_MAXDIFF"),
+                "mix_allr4_eq_r4_maxdiff": g112("MIX_ALLR4_EQ_R4_MAXDIFF"),
+                "d32_unir4_rel": g112("D32_UNIR4_REL"), "d32_unir4_long_rel": g112("D32_UNIR4_LONG_REL"),
+                "d32_hyb_rel": g112("D32_HYB_REL"), "d32_hyb_long_rel": g112("D32_HYB_LONG_REL"),
+                "d32_hyb_state_short_rel": g112("D32_HYB_STATE_SHORT_REL"),
+                "d32_hyb_state_long_rel": g112("D32_HYB_STATE_LONG_REL"),
+            }
+            results["v1120_nopthread"] = {"passed": npt112_ok, **npt112_info}
+            results["v1120_memplan"] = {"passed": memplan_hyb}
+            bad112 = [k for k, v in checks112.items() if not v]
+            print(f"{'PASS' if v112_ok else 'FAIL'}  test_v112_ops.krn: {sum(checks112.values())}/{len(checks112)} checks "
+                  f"({keys_s112} keys; scalar/1T diffs {diff_s112:.2e}/{diff_1121:.2e}; "
+                  f"MIX unir4 {g112('MIX_UNIR4_REL'):.3e} (long {g112('MIX_UNIR4_LONG_REL'):.3e}) -> "
+                  f"hybrid {g112('MIX_HYB_REL'):.3e} (long {g112('MIX_HYB_LONG_REL'):.3e}, "
+                  f"short {g112('MIX_HYB_SHORT_REL'):.3e}); ladder {g112('MIX_LADDER_REL'):.3e}; "
+                  f"dense i8 {g112('MIX_DENSEI8_REL'):.3e}; D32 unir4 {g112('D32_UNIR4_REL'):.3e} -> "
+                  f"hybrid {g112('D32_HYB_REL'):.3e})"
+                  + (f" failed={bad112}" if bad112 else ""))
+            print(f"{'PASS' if npt112_ok else 'FAIL'}  KERNA_NO_PTHREAD v112 build parity: {npt112_info}")
+            if not v112_ok:
+                failures.append("v1.12 ops checks")
+            if not npt112_ok:
+                failures.append("v1.12 NO_PTHREAD parity")
+
+        # 25b) v1.12 NumPy/PyTorch parity (Per-Head Hybrid GDN int8)
+        v112_parity_ran = False
+        v112_parity_ok = False
+        v112_parity_info = {}
+        torch_py112 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import torch, numpy"]).returncode == 0:
+                torch_py112 = cand
+                break
+        if torch_py112:
+            pj112 = td / "v112_parity.json"
+            cmd = [torch_py112, str(ROOT / "tests" / "test_v112_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj112)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v112_parity_ran = True
+            v112_parity_ok = (r.returncode == 0 and "V112_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v112_parity_ok else 'FAIL'}  v1.12 NumPy/PyTorch parity (Per-Head Hybrid GDN int8): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v112_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.12 parity")
+            if pj112.exists():
+                try:
+                    pjd = json.loads(pj112.read_text())
+                    v112_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v112_parity_info = {}
+            results["v1120_parity"] = {"ran": True, "passed": v112_parity_ok, "python": torch_py112,
+                                       **v112_parity_info}
+        if not v112_parity_ran:
+            print("SKIP: torch not available for v1.12 parity")
+            results["v1120_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

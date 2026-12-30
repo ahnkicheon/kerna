@@ -1,0 +1,329 @@
+// v1.12.0 runtime test: Per-Head Hybrid GDN int8 state (gdn_step_hybrid_i8)
+// + AVX-512 SIMD paths of gdn_scan_i8 / gdn_step_rebasis_i8.
+//
+//   gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)  -> [1, D]
+//       2-bit mode per head: 0 = dense_i8 [dh x dh] int8 state (gdn_scan_i8
+//       math), 1 = ReBasis int8 factors rank r, 2 = ReBasis int8 rank r/2.
+//       All heads share one flat f32 word tensor Hst [1, Wt] with exact
+//       per-head word counts (no padding): 4 * Wt bytes.
+//   gdn_hybrid_i8_dense(Hst, modes, r, dh, H) -> [H, dh*dh]  materialiser
+//
+// Fixture MIX: T=64, D=64, H=4 (dh=16).  Decay gates: heads 0..2 alpha=0.5
+//   (wa logit 0), head 3 alpha=0.95 (wa logit logit(0.95)=2.944439), wb
+//   random; seeds 3101..3104.  Arms: dense int8 scan (gdn_scan_i8), uniform
+//   ReBasis r4 i8 (gdn_step_rebasis_i8, all four heads), hybrid
+//   modes=21 (3x rebasis r4 + 1x dense_i8, 656 B), hybrid ladder
+//   modes=22 (1x r2 + 2x r4 + 1x dense_i8, 592 B), hybrid all-r4
+//   modes=85 (equivalence with gdn_step_rebasis_i8).
+// Fixture D32: T=32, D=64, H=2 (dh=32), head 0 alpha=0.5, head 1 alpha=0.95,
+//   hybrid modes=1 (1x r4 + 1x dense_i8, 1,288 B) vs uniform r4 (520 B).
+//
+// run_tests.py section [25/25] asserts the bounds below and the memplan
+// report; the same binary under KERNA_SIMD=scalar vs default checks the
+// AVX-512 paths against the scalar fallback.
+
+// ---- [64, 64] output helpers (T=64, D=64, H=4, dh=16) ----
+fn rel64_heads(a: Tensor<f32, [64, 64]>, b: Tensor<f32, [64, 64]>, hlo: i32, hhi: i32) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for t in 0..64 {
+        for h in hlo..hhi {
+            for i in 0..16 {
+                let idx = t * 64 + h * 16 + i;
+                let dd = tensor_at(a, idx) - tensor_at(b, idx);
+                ss = ss + dd * dd;
+                rr = rr + tensor_at(b, idx) * tensor_at(b, idx);
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn rel64(a: Tensor<f32, [64, 64]>, b: Tensor<f32, [64, 64]>) -> f32 {
+    return rel64_heads(a, b, 0, 4);
+}
+
+fn maxdiff64_heads(a: Tensor<f32, [64, 64]>, b: Tensor<f32, [64, 64]>, hlo: i32, hhi: i32) -> f32 {
+    let mut mx: f32 = 0.0;
+    for t in 0..64 {
+        for h in hlo..hhi {
+            for i in 0..16 {
+                let idx = t * 64 + h * 16 + i;
+                let mut d = tensor_at(a, idx) - tensor_at(b, idx);
+                if d < 0.0 { d = d - d - d; }
+                if d > mx { mx = d; }
+            }
+        }
+    }
+    return mx;
+}
+
+// ---- [32, 64] output helpers (T=32, D=64, H=2, dh=32) ----
+fn rel32_heads(a: Tensor<f32, [32, 64]>, b: Tensor<f32, [32, 64]>, hlo: i32, hhi: i32) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for t in 0..32 {
+        for h in hlo..hhi {
+            for i in 0..32 {
+                let idx = t * 64 + h * 32 + i;
+                let dd = tensor_at(a, idx) - tensor_at(b, idx);
+                ss = ss + dd * dd;
+                rr = rr + tensor_at(b, idx) * tensor_at(b, idx);
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn rel32(a: Tensor<f32, [32, 64]>, b: Tensor<f32, [32, 64]>) -> f32 {
+    return rel32_heads(a, b, 0, 2);
+}
+
+// ---- dense state [4, 256] helpers (H=4, dh=16) ----
+fn relstate4_heads(a: Tensor<f32, [4, 256]>, b: Tensor<f32, [4, 256]>, hlo: i32, hhi: i32) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in hlo..hhi {
+        for i in 0..256 {
+            let idx = h * 256 + i;
+            let dd = tensor_at(a, idx) - tensor_at(b, idx);
+            ss = ss + dd * dd;
+            rr = rr + tensor_at(b, idx) * tensor_at(b, idx);
+        }
+    }
+    return ss / rr;
+}
+
+fn relstate4(a: Tensor<f32, [4, 256]>, b: Tensor<f32, [4, 256]>) -> f32 {
+    return relstate4_heads(a, b, 0, 4);
+}
+
+fn relstate2(a: Tensor<f32, [2, 1024]>, b: Tensor<f32, [2, 1024]>, h: i32) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let idx = h * 1024 + i;
+        let dd = tensor_at(a, idx) - tensor_at(b, idx);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, idx) * tensor_at(b, idx);
+    }
+    return ss / rr;
+}
+
+fn sumabs64(a: Tensor<f32, [64, 64]>) -> f32 {
+    let mut s: f32 = 0.0;
+    for i in 0..4096 {
+        let mut x = tensor_at(a, i);
+        if x < 0.0 { x = x - x - x; }
+        s = s + x;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= Fixture MIX: T=64, D=64, H=4, dh=16 =================
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(3101, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(3102, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(3103, 0.4);
+        let wb: Tensor<f32, [64, 4]> = rand(3104, 0.5);
+        let wa: Tensor<f32, [64, 4]> = zeros();
+        for t in 0..64 {
+            tensor_set(wa, t * 4 + 0, 0.0);
+            tensor_set(wa, t * 4 + 1, 0.0);
+            tensor_set(wa, t * 4 + 2, 0.0);
+            tensor_set(wa, t * 4 + 3, 2.944439);
+        }
+        let sd = gdn_scan(qa, ka, va, wb, wa);
+        let sdfin = gdn_final_state(qa, ka, va, wb, wa);
+        println("MIX_SCAN_SUM=", tensor_sum(sd));
+
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+
+        // ---- arm: dense int8 scan ----
+        let o_d8: Tensor<f32, [64, 64]> = zeros();
+        arena {
+            let Sw: Tensor<f32, [4, 64]> = zeros();
+            let ssc: Tensor<f32, [4, 1]> = zeros();
+            let oo = gdn_scan_i8(qa, ka, va, wb, wa, Sw, ssc);
+            for i in 0..4096 { tensor_set(o_d8, i, tensor_at(oo, i)); }
+        }
+        println("MIX_DENSEI8_REL=", rel64(o_d8, sd));
+        println("MIX_DENSEI8_SHORT_REL=", rel64_heads(o_d8, sd, 0, 3));
+        println("MIX_DENSEI8_LONG_REL=", rel64_heads(o_d8, sd, 3, 4));
+
+        // ---- arm: uniform ReBasis r4 i8 (all heads) ----
+        let o_r4: Tensor<f32, [64, 64]> = zeros();
+        arena {
+            let Uw: Tensor<f32, [4, 16]> = zeros();
+            let Mw: Tensor<f32, [4, 16]> = zeros();
+            let ssw: Tensor<f32, [4, 1]> = zeros();
+            for t in 0..64 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo2 = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o_r4, t * 64 + d, tensor_at(oo2, d)); }
+            }
+        }
+        println("MIX_UNIR4_REL=", rel64(o_r4, sd));
+        println("MIX_UNIR4_SHORT_REL=", rel64_heads(o_r4, sd, 0, 3));
+        println("MIX_UNIR4_LONG_REL=", rel64_heads(o_r4, sd, 3, 4));
+        println("MIX_UNIR4_SUM=", tensor_sum(o_r4));
+
+        // ---- arm: hybrid modes=21 (3x rebasis r4 + 1x dense_i8, 164 words = 656 B) ----
+        let o_hyb: Tensor<f32, [64, 64]> = zeros();
+        let st_hyb: Tensor<f32, [1, 164]> = zeros();
+        for t in 0..64 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let oh: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_hyb, 21, 4, t);
+            for d in 0..64 { tensor_set(o_hyb, t * 64 + d, tensor_at(oh, d)); }
+        }
+        println("MIX_HYB_REL=", rel64(o_hyb, sd));
+        println("MIX_HYB_SHORT_REL=", rel64_heads(o_hyb, sd, 0, 3));
+        println("MIX_HYB_LONG_REL=", rel64_heads(o_hyb, sd, 3, 4));
+        println("MIX_HYB_SUM=", tensor_sum(o_hyb));
+        println("MIX_HYB_EQ_R4_MAXDIFF=", maxdiff64_heads(o_hyb, o_r4, 0, 3));
+        println("MIX_HYB_EQ_D8_MAXDIFF=", maxdiff64_heads(o_hyb, o_d8, 3, 4));
+        let hyb_dense = gdn_hybrid_i8_dense(st_hyb, 21, 4, 16, 4);
+        println("MIX_HYB_STATE_REL=", relstate4(hyb_dense, sdfin));
+        println("MIX_HYB_STATE_SHORT_REL=", relstate4_heads(hyb_dense, sdfin, 0, 3));
+        println("MIX_HYB_STATE_LONG_REL=", relstate4_heads(hyb_dense, sdfin, 3, 4));
+
+        // ---- arm: hybrid ladder modes=22 (1x r2 + 2x r4 + 1x dense_i8, 148 words = 592 B) ----
+        let o_lad: Tensor<f32, [64, 64]> = zeros();
+        let st_lad: Tensor<f32, [1, 148]> = zeros();
+        for t in 0..64 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let ol: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_lad, 22, 4, t);
+            for d in 0..64 { tensor_set(o_lad, t * 64 + d, tensor_at(ol, d)); }
+        }
+        println("MIX_LADDER_REL=", rel64(o_lad, sd));
+        println("MIX_LADDER_SHORT_REL=", rel64_heads(o_lad, sd, 0, 3));
+        println("MIX_LADDER_LONG_REL=", rel64_heads(o_lad, sd, 3, 4));
+        println("MIX_LADDER_SUM=", tensor_sum(o_lad));
+        let lad_dense = gdn_hybrid_i8_dense(st_lad, 22, 4, 16, 4);
+        println("MIX_LADDER_STATE_REL=", relstate4(lad_dense, sdfin));
+
+        // ---- arm: hybrid all-r4 modes=85 (4x r4, 132 words = 528 B) must equal gdn_step_rebasis_i8 ----
+        let o_all: Tensor<f32, [64, 64]> = zeros();
+        let st_all: Tensor<f32, [1, 132]> = zeros();
+        for t in 0..64 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let oa2: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_all, 85, 4, t);
+            for d in 0..64 { tensor_set(o_all, t * 64 + d, tensor_at(oa2, d)); }
+        }
+        println("MIX_ALLR4_REL=", rel64(o_all, sd));
+        println("MIX_ALLR4_EQ_R4_MAXDIFF=", maxdiff64_heads(o_all, o_r4, 0, 4));
+        println("MIX_ALLR4_SUM=", tensor_sum(o_all));
+        println("MIX_HYB_SUMABS=", sumabs64(o_hyb));
+    }
+
+    // ================= Fixture D32: T=32, D=64, H=2, dh=32 =================
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(3201, 0.4);
+        let ka: Tensor<f32, [32, 64]> = rand(3202, 0.4);
+        let va: Tensor<f32, [32, 64]> = rand(3203, 0.4);
+        let wb: Tensor<f32, [32, 2]> = rand(3204, 0.5);
+        let wa: Tensor<f32, [32, 2]> = zeros();
+        for t in 0..32 {
+            tensor_set(wa, t * 2 + 0, 0.0);
+            tensor_set(wa, t * 2 + 1, 2.944439);
+        }
+        let sd = gdn_scan(qa, ka, va, wb, wa);
+        let sdfin = gdn_final_state(qa, ka, va, wb, wa);
+        println("D32_SCAN_SUM=", tensor_sum(sd));
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 2]> = zeros();
+        let a1: Tensor<f32, [1, 2]> = zeros();
+
+        // uniform r4 i8 (both heads)
+        let o_r4: Tensor<f32, [32, 64]> = zeros();
+        arena {
+            let Uw: Tensor<f32, [2, 32]> = zeros();
+            let Mw: Tensor<f32, [2, 32]> = zeros();
+            let ssw: Tensor<f32, [2, 1]> = zeros();
+            for t in 0..32 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o_r4, t * 64 + d, tensor_at(oo, d)); }
+            }
+        }
+        println("D32_UNIR4_REL=", rel32(o_r4, sd));
+        println("D32_UNIR4_SHORT_REL=", rel32_heads(o_r4, sd, 0, 1));
+        println("D32_UNIR4_LONG_REL=", rel32_heads(o_r4, sd, 1, 2));
+        println("D32_UNIR4_SUM=", tensor_sum(o_r4));
+
+        // hybrid modes=1 (head0 r4, head1 dense_i8): 65 + 257 = 322 words = 1,288 B
+        let o_hyb: Tensor<f32, [32, 64]> = zeros();
+        let st_hyb: Tensor<f32, [1, 322]> = zeros();
+        for t in 0..32 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..2 {
+                tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+            }
+            let oh: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_hyb, 1, 4, t);
+            for d in 0..64 { tensor_set(o_hyb, t * 64 + d, tensor_at(oh, d)); }
+        }
+        println("D32_HYB_REL=", rel32(o_hyb, sd));
+        println("D32_HYB_SHORT_REL=", rel32_heads(o_hyb, sd, 0, 1));
+        println("D32_HYB_LONG_REL=", rel32_heads(o_hyb, sd, 1, 2));
+        println("D32_HYB_SUM=", tensor_sum(o_hyb));
+        let hd2 = gdn_hybrid_i8_dense(st_hyb, 1, 4, 32, 2);
+        println("D32_HYB_STATE_SHORT_REL=", relstate2(hd2, sdfin, 0));
+        println("D32_HYB_STATE_LONG_REL=", relstate2(hd2, sdfin, 1));
+    }
+
+    return 0;
+}

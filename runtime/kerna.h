@@ -1180,6 +1180,15 @@ static inline float kerna_sigmoidf(float x) {
     return 1.0f / (1.0f + expf(t));
 }
 
+/* Exact IEEE single division: with -ffast-math clang may lower `a / b` to a
+ * reciprocal estimate (context dependent), so both the scalar fallback and
+ * the vector path use one divss helper where the two must agree bit for bit. */
+static inline float kerna_rb_fdiv(float a, float b) {
+    __asm__("divss %1, %0" : "+x"(a) : "x"(b));
+    return a;
+}
+
+
 typedef struct {
     KernaTensor *out;
     const KernaTensor *a;
@@ -8843,6 +8852,8 @@ static KernaRbWs *kerna_rb_ws(void) {
  * via cyclic Jacobi rotations.  m <= 65; w receives the unit eigenvector. */
 static void kerna_rb_jacobi_min_eigvec(const double *Gin, int m, double *w,
                                        double *a, double *v) {
+#pragma clang fp reassociate(off)
+
     memcpy(a, Gin, sizeof(double) * (size_t)m * (size_t)m);
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < m; ++j) v[i * m + j] = (i == j) ? 1.0 : 0.0;
@@ -8899,6 +8910,8 @@ static void kerna_rb_jacobi_min_eigvec(const double *Gin, int m, double *w,
 /* Householder complement: unit w (m) -> Q [m x (m-1)] row-major f32 whose
  * columns span w^perp (H = I - 2 vv vv^T, Q = H[:, 1:]). */
 static void kerna_rb_householder_q(const double *w, int m, float *Q, double *vv) {
+#pragma clang fp reassociate(off)
+
     double sign = (w[0] >= 0.0) ? 1.0 : -1.0;
     double nv2 = 0.0;
     for (int i = 0; i < m; ++i) {
@@ -8926,6 +8939,8 @@ static void kerna_rb_householder_q(const double *w, int m, float *Q, double *vv)
  * triangular, U = Q R.  Columns that are zero (or collapse) leave Q zero and
  * R[j,j] = 0, so the product Q (R M) == U M is preserved. */
 static void kerna_rb_mgs_qr(const float *U, int dh, int r, float *Q, float *R) {
+#pragma clang fp reassociate(off)
+
     for (int i = 0; i < dh * r; ++i) Q[i] = 0.0f;
     for (int i = 0; i < r * r; ++i) R[i] = 0.0f;
     for (int j = 0; j < r; ++j) {
@@ -8938,16 +8953,16 @@ static void kerna_rb_mgs_qr(const float *U, int dh, int r, float *Q, float *R) {
         if (!nz) continue;
         for (int i = 0; i < j; ++i) {
             float rij = 0.0f;
-            for (int d = 0; d < dh; ++d) rij += Q[d * r + i] * v[d];
+            for (int d = 0; d < dh; ++d) rij = __builtin_fmaf(Q[d * r + i], v[d], rij);
             R[i * r + j] = rij;
-            for (int d = 0; d < dh; ++d) v[d] -= rij * Q[d * r + i];
+            for (int d = 0; d < dh; ++d) v[d] = __builtin_fmaf(-rij, Q[d * r + i], v[d]);
         }
         float n2 = 0.0f;
-        for (int d = 0; d < dh; ++d) n2 += v[d] * v[d];
+        for (int d = 0; d < dh; ++d) n2 = __builtin_fmaf(v[d], v[d], n2);
         float n = sqrtf(n2);
         R[j * r + j] = n;
         if (n > 1e-12f) {
-            float inv = 1.0f / n;
+            float inv = kerna_rb_fdiv(1.0f, n);
             for (int d = 0; d < dh; ++d) Q[d * r + j] = v[d] * inv;
         } else {
             R[j * r + j] = 0.0f;
@@ -8967,7 +8982,7 @@ static uint16_t kerna_rb_pack_head_i8(const float *x, int n, uint8_t *codes, flo
     if (amax < 1e-8f) amax = 1e-8f;
     uint16_t h = kerna_f32_to_f16_bits(amax / 127.0f);
     float s = kerna_f16_bits_to_f32_hw(h, kerna_f16c_enabled());
-    float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    float inv = (s > 0.0f) ? kerna_rb_fdiv(1.0f, s) : 0.0f;
     for (int i = 0; i < n; ++i) {
         int c = (int)kerna_q8_round(x[i] * inv);
         if (c > 127) c = 127;
@@ -8991,6 +9006,8 @@ static void kerna_rb_step_common(const float *Uin, const float *Min,
                                  const float *qr, const float *kr, const float *vr,
                                  float wb_logit, float wa_logit,
                                  float *orow, float *Uout, float *Mout) {
+#pragma clang fp reassociate(off)
+
     KernaRbWs *ws = kerna_rb_ws();
     float *qhat = ws->qhat, *khat = ws->khat, *delta = ws->delta, *o = ws->o;
     float *resid = ws->resid, *u = ws->u, *a = ws->a, *pred = ws->pred, *c = ws->c;
@@ -9002,8 +9019,8 @@ static void kerna_rb_step_common(const float *Uin, const float *Min,
     nq = sqrtf(nq); nk = sqrtf(nk);
     if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
     if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
-    float qs = (1.0f / sqrtf((float)dh)) / nq;
-    float ks = 1.0f / nk;
+    float qs = kerna_rb_fdiv(kerna_rb_fdiv(1.0f, sqrtf((float)dh)), nq);
+    float ks = kerna_rb_fdiv(1.0f, nk);
     for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
     float beta = kerna_sigmoidf(wb_logit);
     float alpha = kerna_sigmoidf(wa_logit);
@@ -9031,7 +9048,7 @@ static void kerna_rb_step_common(const float *Uin, const float *Min,
     float rho2 = 0.0f;
     for (int i = 0; i < dh; ++i) rho2 += resid[i] * resid[i];
     float rho = sqrtf(rho2);
-    float invrho = 1.0f / (rho > 1e-12f ? rho : 1e-12f);
+    float invrho = kerna_rb_fdiv(1.0f, rho > 1e-12f ? rho : 1e-12f);
     for (int i = 0; i < dh; ++i) u[i] = resid[i] * invrho;
     /* expand: U' [dh x m], M' [m x dh] */
     for (int i = 0; i < dh; ++i) {
@@ -9056,7 +9073,7 @@ static void kerna_rb_step_common(const float *Uin, const float *Min,
     float ms = 0.0f;
     for (int l = 0; l < dh; ++l) ms += o[l] * o[l];
     ms = ms / (float)dh + KERNA_RMS_EPS;
-    float invrms = 1.0f / sqrtf(ms);
+    float invrms = kerna_rb_fdiv(1.0f, sqrtf(ms));
     for (int l = 0; l < dh; ++l) orow[l] = o[l] * invrms;
 
     if (m > r) {
@@ -9097,6 +9114,554 @@ static void kerna_rb_step_common(const float *Uin, const float *Min,
     }
 }
 
+/* ========================================================================= */
+/* v1.12.0: AVX-512 SIMD for the GDN int8 kernels                            */
+/*                                                                           */
+/*  (a) elementwise per-head int8 pack / unpack (16 floats per zmm):         */
+/*      used by gdn_scan_i8, gdn_step_rebasis_i8 and gdn_step_hybrid_i8.     */
+/*      Elementwise -> bit-identical to the scalar helpers.                  */
+/*  (b) dense-int8 single-token step (gdn_scan_i8): dh % 16 == 0 uses the    */
+/*      v1.5.0 dh=16 register-resident step (kerna_gdn_tree_step16_avx512)   */
+/*      when dh == 16 and a streaming zmm-row step for dh = 32/48/64.        */
+/*      Accumulation order per column j is identical to the scalar step      */
+/*      (i ascending, fma); only the RMS horizontal sum and the L2 norm     */
+/*      use a tree reduction (observed max |out diff| ~ 1.2e-7).             */
+/*  (c) ReBasis int8 step (gdn_step_rebasis_i8): 8 heads at a time are       */
+/*      packed into the 8 lanes of a __m256 (float) / __m512d (double)       */
+/*      SoA layout; every lane performs the same operation sequence as the   */
+/*      scalar per-head code (same i/j/k loop order, same fma contraction),  */
+/*      so the result is numerically identical to the scalar fallback.       */
+/*      The (r+1)x(r+1) f64 cyclic Jacobi is run for 8 heads in parallel     */
+/*      (lane = head), active-lane masking reproduces the scalar sweep       */
+/*      exit per head exactly.  Active for r <= 8 (m <= 9); larger ranks     */
+/*      and KERNA_SIMD=scalar keep the v1.11.0 scalar path.                  */
+/* ========================================================================= */
+#if KERNA_HAS_AVX512
+
+static void kerna_rb_unpack_head_i8_avx512(const uint8_t *codes, int n, float s, float *out) {
+#pragma clang fp reassociate(off)
+
+    __m512 sv = _mm512_set1_ps(s);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(codes + i));
+        __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b));
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(f, sv));
+    }
+    if (i < n) {
+        __mmask16 k = (__mmask16)((1u << (n - i)) - 1u);
+        __m128i b = _mm_maskz_loadu_epi8(k, codes + i);
+        __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b));
+        _mm512_mask_storeu_ps(out + i, k, _mm512_mul_ps(f, sv));
+    }
+}
+
+static uint16_t kerna_rb_pack_head_i8_avx512(const float *x, int n, uint8_t *codes, float *deq) {
+#pragma clang fp reassociate(off)
+
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 vmax = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        __m512 a = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), absmask));
+        vmax = _mm512_max_ps(vmax, a);
+    }
+    if (i < n) {
+        __mmask16 k = (__mmask16)((1u << (n - i)) - 1u);
+        __m512 v = _mm512_maskz_loadu_ps(k, x + i);
+        __m512 a = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), absmask));
+        vmax = _mm512_max_ps(vmax, a);
+    }
+    float amax = _mm512_reduce_max_ps(vmax);
+    if (amax < 1e-8f) amax = 1e-8f;
+    uint16_t h = kerna_f32_to_f16_bits(amax / 127.0f);
+    float s = kerna_f16_bits_to_f32_hw(h, kerna_f16c_enabled());
+    float inv = (s > 0.0f) ? kerna_rb_fdiv(1.0f, s) : 0.0f;
+    __m512 vinv = _mm512_set1_ps(inv);
+    __m512 vlo = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
+    __m512 vsign = _mm512_set1_ps(-0.0f), vhalf = _mm512_set1_ps(0.5f), vs = _mm512_set1_ps(s);
+    __m512i ilo = _mm512_set1_epi32(-127), ihi = _mm512_set1_epi32(127);
+    i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 q = _mm512_mul_ps(_mm512_loadu_ps(x + i), vinv);
+        q = _mm512_min_ps(_mm512_max_ps(q, vlo), vhi);
+        __m512 r = _mm512_add_ps(q, _mm512_or_ps(_mm512_and_ps(q, vsign), vhalf));
+        __m512i ci = _mm512_cvttps_epi32(r);
+        ci = _mm512_min_epi32(_mm512_max_epi32(ci, ilo), ihi);
+        _mm_storeu_si128((__m128i *)(void *)(codes + i), _mm512_cvtepi32_epi8(ci));
+        if (deq) _mm512_storeu_ps(deq + i, _mm512_mul_ps(_mm512_cvtepi32_ps(ci), vs));
+    }
+    if (i < n) {
+        __mmask16 k = (__mmask16)((1u << (n - i)) - 1u);
+        __m512 q = _mm512_mul_ps(_mm512_maskz_loadu_ps(k, x + i), vinv);
+        q = _mm512_min_ps(_mm512_max_ps(q, vlo), vhi);
+        __m512 r = _mm512_add_ps(q, _mm512_or_ps(_mm512_and_ps(q, vsign), vhalf));
+        __m512i ci = _mm512_cvttps_epi32(r);
+        ci = _mm512_min_epi32(_mm512_max_epi32(ci, ilo), ihi);
+        _mm_mask_storeu_epi8((__m128i *)(void *)(codes + i), k, _mm512_cvtepi32_epi8(ci));
+        if (deq) _mm512_mask_storeu_ps(deq + i, k, _mm512_mul_ps(_mm512_cvtepi32_ps(ci), vs));
+    }
+    return h;
+}
+
+
+/* ---- head-lane SoA ReBasis int8 batch (up to 8 heads, r <= 8) ---- */
+#define KERNA_RB8_LANES 8
+#define KERNA_RB8_MAXR 8
+#define KERNA_RB8_MAXM 9
+
+typedef struct {
+    float qw[64 * 8], kw[64 * 8], vw[64 * 8];
+    float qh[64 * 8], kh[64 * 8];
+    float ue[64 * 8 * 8], me[64 * 8 * 8];     /* U [dh*r] / M [r*dh] loaded   */
+    float qo[64 * 8 * 8], mc[64 * 8 * 8];     /* MGS QR Q, and R * M_dq       */
+    float rr[8 * 8 * 8];                      /* R [r x r]                     */
+    float vt[64 * 8];                         /* QR column scratch             */
+    float cc[8 * 8], aa[9 * 8];
+    float pr[64 * 8], de[64 * 8], rs[64 * 8], uu[64 * 8], oo[64 * 8];
+    float up[64 * 9 * 8], mp[64 * 9 * 8];     /* U' [dh x m], M' [m x dh]      */
+    float uo[64 * 8 * 8], mo[64 * 8 * 8];     /* updated factors (row-major)   */
+    float qf[9 * 8 * 8];                      /* Householder complement [m x r] */
+    float beta[8], alpha[8];
+    double g[9 * 9 * 8];
+    double w[9 * 8], ja[9 * 9 * 8], jv[9 * 9 * 8], vv[9 * 8];
+} KernaRb8Ws;
+
+static KernaRb8Ws *kerna_rb8_ws(void) {
+    static KernaRb8Ws ws;
+    return &ws;
+}
+
+static inline __m256 kerna_rb8_ld(const float *p, int e) { return _mm256_loadu_ps(p + (size_t)e * 8); }
+static inline void kerna_rb8_st(float *p, int e, __m256 v) { _mm256_storeu_ps(p + (size_t)e * 8, v); }
+/* Exact IEEE division: clang's -ffast-math reciprocal-math would lower
+ * _mm256_div_ps to a vrcp14 approximation (observed 1/1.0 -> 0x3f7fffff);
+ * the scalar fallback divides exactly, so the vector path uses vdivps/vdivpd
+ * directly through inline asm. */
+static inline __m256 kerna_rb8_div(__m256 a, __m256 b) {
+    __m256 r;
+    __asm__("vdivps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+    return r;
+}
+static inline __m512d kerna_rb8_div_pd(__m512d a, __m512d b) {
+    __m512d r;
+    __asm__("vdivpd %2, %1, %0" : "=v"(r) : "v"(a), "v"(b));
+    return r;
+}
+static inline __m256 kerna_rb8_sqrt(__m256 a) {
+    __m256 r;
+    __asm__("vsqrtps %1, %0" : "=x"(r) : "x"(a));
+    return r;
+}
+static inline __m512d kerna_rb8_sqrt_pd(__m512d a) {
+    __m512d r;
+    __asm__("vsqrtpd %1, %0" : "=v"(r) : "v"(a));
+    return r;
+}
+
+/* Rounding-pinned vector op wrappers: the scalar fallback is compiled with
+ * #pragma clang fp reassociate(off) (source-order accumulation); clang's
+ * -ffast-math attributes would still let the optimiser reassociate the
+ * intrinsic-based chains, so every lane op passes through an empty asm
+ * barrier that pins one IEEE op per step (same op order as the scalar code). */
+static inline __m256 kerna_rb8_fma(__m256 a, __m256 b, __m256 c) { __m256 r = _mm256_fmadd_ps(a, b, c); __asm__("" : "+x"(r)); return r; }
+static inline __m256 kerna_rb8_fnma(__m256 a, __m256 b, __m256 c) { __m256 r = _mm256_fnmadd_ps(a, b, c); __asm__("" : "+x"(r)); return r; }
+static inline __m256 kerna_rb8_add(__m256 a, __m256 b) { __m256 r = _mm256_add_ps(a, b); __asm__("" : "+x"(r)); return r; }
+static inline __m256 kerna_rb8_sub(__m256 a, __m256 b) { __m256 r = _mm256_sub_ps(a, b); __asm__("" : "+x"(r)); return r; }
+static inline __m256 kerna_rb8_mul(__m256 a, __m256 b) { __m256 r = _mm256_mul_ps(a, b); __asm__("" : "+x"(r)); return r; }
+static inline __m512d kerna_rb8_fma_pd(__m512d a, __m512d b, __m512d c) { __m512d r = _mm512_fmadd_pd(a, b, c); __asm__("" : "+v"(r)); return r; }
+static inline __m512d kerna_rb8_fmsub_pd(__m512d a, __m512d b, __m512d c) { __m512d r = _mm512_fmsub_pd(a, b, c); __asm__("" : "+v"(r)); return r; }
+static inline __m512d kerna_rb8_fnma_pd(__m512d a, __m512d b, __m512d c) { __m512d r = _mm512_fnmadd_pd(a, b, c); __asm__("" : "+v"(r)); return r; }
+static inline __m512d kerna_rb8_add_pd(__m512d a, __m512d b) { __m512d r = _mm512_add_pd(a, b); __asm__("" : "+v"(r)); return r; }
+static inline __m512d kerna_rb8_sub_pd(__m512d a, __m512d b) { __m512d r = _mm512_sub_pd(a, b); __asm__("" : "+v"(r)); return r; }
+static inline __m512d kerna_rb8_mul_pd(__m512d a, __m512d b) { __m512d r = _mm512_mul_pd(a, b); __asm__("" : "+v"(r)); return r; }
+
+
+/* q8_round half away from zero, vectorised (matches kerna_q8_round): the
+ * input is clamped to [-127, 127], 0.5 with the sign of the clamped value is
+ * added and the sum is truncated toward zero. */
+static inline __m128i kerna_rb8_quant(__m256 x, __m256 vinv, __m256 vlo, __m256 vhi,
+                                      __m256 vsign, __m256 vhalf, __m512i ilo, __m512i ihi) {
+    (void)ilo; (void)ihi;
+    __m256 q = _mm256_mul_ps(x, vinv);
+    q = _mm256_min_ps(_mm256_max_ps(q, vlo), vhi);
+    __m256 r = _mm256_add_ps(q, _mm256_or_ps(_mm256_and_ps(q, vsign), vhalf));
+    __m256i ci = _mm256_cvttps_epi32(r);
+    ci = _mm256_min_epi32(_mm256_max_epi32(ci, _mm256_set1_epi32(-127)), _mm256_set1_epi32(127));
+    return _mm256_cvtepi32_epi8(ci);
+}
+
+/* 8-head batched f64 cyclic Jacobi (same ops as kerna_rb_jacobi_min_eigvec).
+ * Gin [m*m][8] lane layout (double); wout [m][8].  a, v are scratch [m*m][8]. */
+static void kerna_rb8_jacobi_avx512(const double *Gin, int m, double *wout,
+                                    double *a, double *v) {
+#pragma clang fp reassociate(off)
+
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d one = _mm512_set1_pd(1.0);
+    const __m512d negone = _mm512_set1_pd(-1.0);
+    for (int i = 0; i < m * m; ++i) _mm512_storeu_pd(a + (size_t)i * 8, _mm512_loadu_pd(Gin + (size_t)i * 8));
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < m; ++j)
+            _mm512_storeu_pd(v + (size_t)(i * m + j) * 8, (i == j) ? one : zero);
+    __m512d norm2 = zero;
+    for (int i = 0; i < m * m; ++i) {
+        __m512d x = _mm512_loadu_pd(a + (size_t)i * 8);
+        norm2 = kerna_rb8_fma_pd(x, x, norm2);
+    }
+    __mmask8 alive = _mm512_cmp_pd_mask(norm2, zero, _CMP_GT_OQ);
+    __m512d thr = kerna_rb8_mul_pd(norm2, _mm512_set1_pd(1e-30));
+    for (int sweep = 0; sweep < 60; ++sweep) {
+        __m512d off = zero;
+        for (int p = 0; p < m - 1; ++p)
+            for (int q = p + 1; q < m; ++q) {
+                __m512d x = _mm512_loadu_pd(a + (size_t)(p * m + q) * 8);
+                off = kerna_rb8_fma_pd(x, x, off);
+            }
+        __mmask8 act = _mm512_cmp_pd_mask(off, thr, _CMP_GT_OQ) & alive;
+        if (!act) break;
+        for (int p = 0; p < m - 1; ++p) {
+            for (int q = p + 1; q < m; ++q) {
+                __m512d apq = _mm512_loadu_pd(a + (size_t)(p * m + q) * 8);
+                __mmask8 rot = act & _mm512_cmp_pd_mask(apq, zero, _CMP_NEQ_OQ);
+                __m512d app = _mm512_loadu_pd(a + (size_t)(p * m + p) * 8);
+                __m512d aqq = _mm512_loadu_pd(a + (size_t)(q * m + q) * 8);
+                __m512d tau = kerna_rb8_div_pd(kerna_rb8_sub_pd(aqq, app), kerna_rb8_mul_pd(_mm512_set1_pd(2.0), apq));
+                __m512d atau = _mm512_max_pd(tau, kerna_rb8_sub_pd(zero, tau));
+                __m512d sq = kerna_rb8_sqrt_pd(kerna_rb8_fma_pd(tau, tau, one));
+                __m512d den = kerna_rb8_add_pd(atau, sq);
+                __mmask8 tge = _mm512_cmp_pd_mask(tau, zero, _CMP_GE_OQ);
+                __m512d sgn = _mm512_mask_blend_pd(tge, negone, one);
+                __m512d t = kerna_rb8_div_pd(sgn, den);
+                __m512d c = kerna_rb8_div_pd(one, kerna_rb8_sqrt_pd(kerna_rb8_fma_pd(t, t, one)));
+                __m512d s = kerna_rb8_mul_pd(t, c);
+                __m512d c1 = _mm512_mask_blend_pd(rot, one, c);
+                __m512d s1 = _mm512_mask_blend_pd(rot, zero, s);
+                for (int k = 0; k < m; ++k) {
+                    __m512d akp = _mm512_loadu_pd(a + (size_t)(k * m + p) * 8);
+                    __m512d akq = _mm512_loadu_pd(a + (size_t)(k * m + q) * 8);
+                    _mm512_storeu_pd(a + (size_t)(k * m + p) * 8, kerna_rb8_fmsub_pd(c1, akp, kerna_rb8_mul_pd(s1, akq)));
+                    _mm512_storeu_pd(a + (size_t)(k * m + q) * 8, kerna_rb8_fma_pd(s1, akp, kerna_rb8_mul_pd(c1, akq)));
+                }
+                for (int k = 0; k < m; ++k) {
+                    __m512d apk = _mm512_loadu_pd(a + (size_t)(p * m + k) * 8);
+                    __m512d aqk = _mm512_loadu_pd(a + (size_t)(q * m + k) * 8);
+                    _mm512_storeu_pd(a + (size_t)(p * m + k) * 8, kerna_rb8_fmsub_pd(c1, apk, kerna_rb8_mul_pd(s1, aqk)));
+                    _mm512_storeu_pd(a + (size_t)(q * m + k) * 8, kerna_rb8_fma_pd(s1, apk, kerna_rb8_mul_pd(c1, aqk)));
+                }
+                for (int k = 0; k < m; ++k) {
+                    __m512d vkp = _mm512_loadu_pd(v + (size_t)(k * m + p) * 8);
+                    __m512d vkq = _mm512_loadu_pd(v + (size_t)(k * m + q) * 8);
+                    _mm512_storeu_pd(v + (size_t)(k * m + p) * 8, kerna_rb8_fmsub_pd(c1, vkp, kerna_rb8_mul_pd(s1, vkq)));
+                    _mm512_storeu_pd(v + (size_t)(k * m + q) * 8, kerna_rb8_fma_pd(s1, vkp, kerna_rb8_mul_pd(c1, vkq)));
+                }
+            }
+        }
+    }
+    double diag[KERNA_RB8_MAXM][8];
+    for (int i = 0; i < m; ++i) _mm512_storeu_pd(&diag[i][0], _mm512_loadu_pd(a + (size_t)(i * m + i) * 8));
+    for (int l = 0; l < 8; ++l) {
+        if (!(((unsigned)alive >> l) & 1u)) {
+            for (int i = 0; i < m; ++i) wout[i * 8 + l] = (i == m - 1) ? 1.0 : 0.0;
+            continue;
+        }
+        int best = 0;
+        double bd = diag[0][l];
+        for (int i = 1; i < m; ++i) {
+            double dii = diag[i][l];
+            if (dii < bd) { bd = dii; best = i; }
+        }
+        for (int i = 0; i < m; ++i) wout[i * 8 + l] = v[((size_t)(i * m + best)) * 8 + l];
+    }
+}
+
+/* Householder complement for 8 lanes: w [m][8] double -> Qf [m*r][8] float
+ * (r = m - 1), columns of Q span w^perp (Q = H[:,1:], H = I - 2 vv vv^T). */
+static void kerna_rb8_householder_avx512(const double *w, int m, float *Qf, double *vv, double *tmpv)
+{
+#pragma clang fp reassociate(off)
+
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d one = _mm512_set1_pd(1.0);
+    const __m512d negone = _mm512_set1_pd(-1.0);
+    int r = m - 1;
+    __m512d w0 = _mm512_loadu_pd(w);
+    __mmask8 neg = _mm512_cmp_pd_mask(w0, zero, _CMP_LT_OQ);
+    __m512d sgn = _mm512_mask_blend_pd(neg, one, negone);   /* w[0] >= 0 ? 1 : -1 */
+    for (int i = 0; i < m; ++i) {
+        __m512d wi = _mm512_loadu_pd(w + (size_t)i * 8);
+        _mm512_storeu_pd(vv + (size_t)i * 8, (i == 0) ? kerna_rb8_add_pd(wi, sgn) : wi);
+    }
+    __m512d nv2 = zero;
+    for (int i = 0; i < m; ++i) {
+        __m512d x = _mm512_loadu_pd(vv + (size_t)i * 8);
+        nv2 = kerna_rb8_fma_pd(x, x, nv2);
+    }
+    __m512d nv = kerna_rb8_sqrt_pd(nv2);
+    __mmask8 small = _mm512_cmp_pd_mask(nv, _mm512_set1_pd(1e-12), _CMP_LT_OQ);
+    nv = _mm512_mask_blend_pd(small, nv, one);
+    for (int i = 0; i < m; ++i) {
+        __m512d x = _mm512_loadu_pd(vv + (size_t)i * 8);
+        __m512d fix = (i == 0) ? one : zero;
+        x = _mm512_mask_blend_pd(small, x, fix);
+        _mm512_storeu_pd(vv + (size_t)i * 8, kerna_rb8_div_pd(x, nv));
+    }
+    for (int j = 1; j < m; ++j) {
+        __m512d vj = _mm512_loadu_pd(vv + (size_t)j * 8);
+        for (int i = 0; i < m; ++i) {
+            __m512d vi = _mm512_loadu_pd(vv + (size_t)i * 8);
+            __m512d base = (i == j) ? one : zero;
+            __m512d hij = kerna_rb8_fnma_pd(kerna_rb8_mul_pd(_mm512_set1_pd(2.0), vi), vj, base);
+            _mm256_storeu_ps(Qf + (size_t)(i * r + (j - 1)) * 8, _mm512_cvtpd_ps(hij));
+        }
+    }
+    (void)tmpv;
+}
+
+static void kerna_rb8_batch_avx512(
+    int nb, const float *const *qr, const float *const *kr, const float *const *vr,
+    const float *wblog, const float *walog,
+    uint8_t *const *cu, uint8_t *const *cm, const float *su, const float *sm,
+    int dh, int r, int rc, float *const *orowp, uint16_t *hu_out, uint16_t *hm_out)
+{
+#pragma clang fp reassociate(off)
+
+    KernaRb8Ws *ws = kerna_rb8_ws();
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int nu = dh * r, nm = r * dh, m = rc + 1;
+    float t8[8];
+    /* 1. transpose q, k, v into element-major 8-lane layout */
+    for (int i = 0; i < dh; ++i) {
+        for (int l = 0; l < 8; ++l) t8[l] = (l < nb) ? qr[l][i] : 0.0f;
+        _mm256_storeu_ps(&ws->qw[i * 8], _mm256_loadu_ps(t8));
+        for (int l = 0; l < 8; ++l) t8[l] = (l < nb) ? kr[l][i] : 0.0f;
+        _mm256_storeu_ps(&ws->kw[i * 8], _mm256_loadu_ps(t8));
+        for (int l = 0; l < 8; ++l) t8[l] = (l < nb) ? vr[l][i] : 0.0f;
+        _mm256_storeu_ps(&ws->vw[i * 8], _mm256_loadu_ps(t8));
+    }
+    for (int l = 0; l < 8; ++l) {
+        ws->beta[l] = (l < nb) ? kerna_sigmoidf(wblog[l]) : 0.0f;
+        ws->alpha[l] = (l < nb) ? kerna_sigmoidf(walog[l]) : 0.0f;
+    }
+    const __m256 BETA = _mm256_loadu_ps(ws->beta);
+    const __m256 ALPHA = _mm256_loadu_ps(ws->alpha);
+    /* 2. L2 norms, q scale, qhat / khat */
+    __m256 nqv = zero, nkv = zero;
+    for (int i = 0; i < dh; ++i) {
+        __m256 qv = _mm256_loadu_ps(&ws->qw[i * 8]);
+        __m256 kv = _mm256_loadu_ps(&ws->kw[i * 8]);
+        nqv = kerna_rb8_fma(qv, qv, nqv);
+        nkv = kerna_rb8_fma(kv, kv, nkv);
+    }
+    __m256 eps = _mm256_set1_ps(KERNA_GDN_L2_EPS);
+    nqv = _mm256_max_ps(kerna_rb8_sqrt(nqv), eps);
+    nkv = _mm256_max_ps(kerna_rb8_sqrt(nkv), eps);
+    __m256 qs = kerna_rb8_div(_mm256_set1_ps(1.0f / sqrtf((float)dh)), nqv);
+    __m256 ks = kerna_rb8_div(one, nkv);
+    for (int i = 0; i < dh; ++i) {
+        _mm256_storeu_ps(&ws->qh[i * 8], kerna_rb8_mul(_mm256_loadu_ps(&ws->qw[i * 8]), qs));
+        _mm256_storeu_ps(&ws->kh[i * 8], kerna_rb8_mul(_mm256_loadu_ps(&ws->kw[i * 8]), ks));
+    }
+    /* 3. unpack U, M (per-head int8 codes -> dequantised float lanes) */
+    for (int e = 0; e < nu; ++e) {
+        for (int l = 0; l < 8; ++l) t8[l] = (l < nb) ? (float)(int8_t)cu[l][e] * su[l] : 0.0f;
+        _mm256_storeu_ps(&ws->ue[e * 8], _mm256_loadu_ps(t8));
+    }
+    for (int e = 0; e < nm; ++e) {
+        for (int l = 0; l < 8; ++l) t8[l] = (l < nb) ? (float)(int8_t)cm[l][e] * sm[l] : 0.0f;
+        _mm256_storeu_ps(&ws->me[e * 8], _mm256_loadu_ps(t8));
+    }
+    /* 4. load-time MGS QR of U (rc > 0) and M <- R * M_dq */
+    if (rc > 0) {
+        for (int j = 0; j < r; ++j) {
+            for (int i = 0; i < dh; ++i) _mm256_storeu_ps(&ws->vt[i * 8], kerna_rb8_ld(ws->ue, i * r + j));
+            for (int i = 0; i < j; ++i) {
+                __m256 s = zero;
+                for (int d = 0; d < dh; ++d)
+                    s = kerna_rb8_fma(kerna_rb8_ld(ws->qo, d * r + i), _mm256_loadu_ps(&ws->vt[d * 8]), s);
+                kerna_rb8_st(ws->rr, i * r + j, s);
+                for (int d = 0; d < dh; ++d)
+                    _mm256_storeu_ps(&ws->vt[d * 8], kerna_rb8_fnma(s, kerna_rb8_ld(ws->qo, d * r + i),
+                                                                     _mm256_loadu_ps(&ws->vt[d * 8])));
+            }
+            __m256 n2 = zero;
+            for (int d = 0; d < dh; ++d) {
+                __m256 v = _mm256_loadu_ps(&ws->vt[d * 8]);
+                n2 = kerna_rb8_fma(v, v, n2);
+            }
+            __m256 n = kerna_rb8_sqrt(n2);
+            __mmask8 mk = _mm256_cmp_ps_mask(n, _mm256_set1_ps(1e-12f), _CMP_GT_OQ);
+            __m256 nn = _mm256_mask_mov_ps(zero, mk, n);
+            __m256 npos = _mm256_mask_mov_ps(one, mk, nn);
+            __m256 inv = _mm256_mask_mov_ps(zero, mk, kerna_rb8_div(one, npos));
+            kerna_rb8_st(ws->rr, j * r + j, nn);
+            for (int d = 0; d < dh; ++d)
+                kerna_rb8_st(ws->qo, d * r + j, kerna_rb8_mul(_mm256_loadu_ps(&ws->vt[d * 8]), inv));
+        }
+        for (int l = 0; l < dh; ++l) {
+            for (int j = 0; j < r; ++j) {
+                __m256 s = zero;
+                for (int i = j; i < r; ++i)
+                    s = kerna_rb8_fma(kerna_rb8_ld(ws->rr, j * r + i), kerna_rb8_ld(ws->me, i * dh + l), s);
+                kerna_rb8_st(ws->mc, j * dh + l, s);
+            }
+        }
+    }
+    const float *Uin = (rc > 0) ? ws->qo : ws->ue;
+    const float *Min = (rc > 0) ? ws->mc : ws->me;
+    /* 5. ReBasis step */
+    if (rc > 0) {
+        for (int j = 0; j < rc; ++j) {
+            __m256 s = zero;
+            for (int i = 0; i < dh; ++i)
+                s = kerna_rb8_fma(kerna_rb8_ld(Uin, i * r + j), _mm256_loadu_ps(&ws->kh[i * 8]), s);
+            kerna_rb8_st(ws->cc, j, s);
+        }
+        for (int l = 0; l < dh; ++l) {
+            __m256 s = zero;
+            for (int j = 0; j < rc; ++j)
+                s = kerna_rb8_fma(kerna_rb8_ld(Min, j * dh + l), kerna_rb8_ld(ws->cc, j), s);
+            _mm256_storeu_ps(&ws->pr[l * 8], s);
+            __m256 vv = _mm256_loadu_ps(&ws->vw[l * 8]);
+            __m256 dl = kerna_rb8_mul(BETA, kerna_rb8_fnma(ALPHA, s, vv));
+            _mm256_storeu_ps(&ws->de[l * 8], dl);
+        }
+        for (int i = 0; i < dh; ++i) {
+            __m256 s = zero;
+            for (int j = 0; j < rc; ++j)
+                s = kerna_rb8_fma(kerna_rb8_ld(Uin, i * r + j), kerna_rb8_ld(ws->cc, j), s);
+            _mm256_storeu_ps(&ws->rs[i * 8], kerna_rb8_sub(_mm256_loadu_ps(&ws->kh[i * 8]), s));
+        }
+    } else {
+        for (int l = 0; l < dh; ++l) {
+            _mm256_storeu_ps(&ws->de[l * 8], kerna_rb8_mul(BETA, _mm256_loadu_ps(&ws->vw[l * 8])));
+            _mm256_storeu_ps(&ws->rs[l * 8], _mm256_loadu_ps(&ws->kh[l * 8]));
+        }
+    }
+    __m256 rho2 = zero;
+    for (int i = 0; i < dh; ++i) {
+        __m256 x = _mm256_loadu_ps(&ws->rs[i * 8]);
+        rho2 = kerna_rb8_fma(x, x, rho2);
+    }
+    __m256 rho = kerna_rb8_sqrt(rho2);
+    __m256 invrho = kerna_rb8_div(one, _mm256_max_ps(rho, _mm256_set1_ps(1e-12f)));
+    for (int i = 0; i < dh; ++i)
+        _mm256_storeu_ps(&ws->uu[i * 8], kerna_rb8_mul(_mm256_loadu_ps(&ws->rs[i * 8]), invrho));
+    /* expand: U' [dh x m], M' [m x dh] */
+    for (int i = 0; i < dh; ++i) {
+        for (int j = 0; j < rc; ++j) kerna_rb8_st(ws->up, i * m + j, kerna_rb8_ld(Uin, i * r + j));
+        kerna_rb8_st(ws->up, i * m + rc, _mm256_loadu_ps(&ws->uu[i * 8]));
+    }
+    for (int j = 0; j < rc; ++j)
+        for (int l = 0; l < dh; ++l) {
+            __m256 cd = kerna_rb8_mul(kerna_rb8_ld(ws->cc, j), _mm256_loadu_ps(&ws->de[l * 8]));
+            kerna_rb8_st(ws->mp, j * dh + l, kerna_rb8_fma(ALPHA, kerna_rb8_ld(Min, j * dh + l), cd));
+        }
+    for (int l = 0; l < dh; ++l)
+        kerna_rb8_st(ws->mp, rc * dh + l, kerna_rb8_mul(rho, _mm256_loadu_ps(&ws->de[l * 8])));
+    /* readout from the expanded state */
+    for (int j = 0; j < m; ++j) {
+        __m256 s = zero;
+        for (int i = 0; i < dh; ++i)
+            s = kerna_rb8_fma(kerna_rb8_ld(ws->up, i * m + j), _mm256_loadu_ps(&ws->qh[i * 8]), s);
+        kerna_rb8_st(ws->aa, j, s);
+    }
+    for (int l = 0; l < dh; ++l) {
+        __m256 s = zero;
+        for (int j = 0; j < m; ++j)
+            s = kerna_rb8_fma(kerna_rb8_ld(ws->mp, j * dh + l), kerna_rb8_ld(ws->aa, j), s);
+        _mm256_storeu_ps(&ws->oo[l * 8], s);
+    }
+    __m256 msv = zero;
+    for (int l = 0; l < dh; ++l) {
+        __m256 x = _mm256_loadu_ps(&ws->oo[l * 8]);
+        msv = kerna_rb8_fma(x, x, msv);
+    }
+    msv = kerna_rb8_add(kerna_rb8_div(msv, _mm256_set1_ps((float)dh)), _mm256_set1_ps(KERNA_RMS_EPS));
+    __m256 invrms = kerna_rb8_div(one, kerna_rb8_sqrt(msv));
+    for (int l = 0; l < dh; ++l)
+        _mm256_storeu_ps(&ws->oo[l * 8], kerna_rb8_mul(_mm256_loadu_ps(&ws->oo[l * 8]), invrms));
+    for (int l = 0; l < dh; ++l) _mm256_storeu_ps(&ws->pr[l * 8], _mm256_loadu_ps(&ws->oo[l * 8]));
+    for (int l = 0; l < nb; ++l)
+        for (int i = 0; i < dh; ++i) orowp[l][i] = ws->pr[i * 8 + l];
+    /* 6. truncation: G = M' M'^T (f64), batched Jacobi, Householder */
+    if (m > r) {
+        for (int x = 0; x < m; ++x) {
+            for (int y = x; y < m; ++y) {
+                __m512d s = _mm512_setzero_pd();
+                for (int l = 0; l < dh; ++l) {
+                    __m512d mx = _mm512_cvtps_pd(kerna_rb8_ld(ws->mp, x * dh + l));
+                    __m512d my = _mm512_cvtps_pd(kerna_rb8_ld(ws->mp, y * dh + l));
+                    s = kerna_rb8_add_pd(s, kerna_rb8_mul_pd(mx, my));
+                }
+                _mm512_storeu_pd(ws->g + (size_t)(x * m + y) * 8, s);
+                _mm512_storeu_pd(ws->g + (size_t)(y * m + x) * 8, s);
+            }
+        }
+        kerna_rb8_jacobi_avx512(ws->g, m, ws->w, ws->ja, ws->jv);
+        kerna_rb8_householder_avx512(ws->w, m, ws->qf, ws->vv, ws->vt);
+        for (int j = 0; j < r; ++j)
+            for (int i = 0; i < dh; ++i) {
+                __m256 s = zero;
+                for (int k = 0; k < m; ++k)
+                    s = kerna_rb8_fma(kerna_rb8_ld(ws->up, i * m + k), kerna_rb8_ld(ws->qf, k * r + j), s);
+                kerna_rb8_st(ws->uo, i * r + j, s);
+            }
+        for (int j = 0; j < r; ++j)
+            for (int l = 0; l < dh; ++l) {
+                __m256 s = zero;
+                for (int k = 0; k < m; ++k)
+                    s = kerna_rb8_fma(kerna_rb8_ld(ws->qf, k * r + j), kerna_rb8_ld(ws->mp, k * dh + l), s);
+                kerna_rb8_st(ws->mo, j * dh + l, s);
+            }
+    } else {
+        for (int e = 0; e < nu; ++e) kerna_rb8_st(ws->uo, e, zero);
+        for (int e = 0; e < nm; ++e) kerna_rb8_st(ws->mo, e, zero);
+        for (int i = 0; i < dh; ++i)
+            for (int j = 0; j < m; ++j) kerna_rb8_st(ws->uo, i * r + j, kerna_rb8_ld(ws->up, i * m + j));
+        for (int j = 0; j < m; ++j)
+            for (int l = 0; l < dh; ++l) kerna_rb8_st(ws->mo, j * dh + l, kerna_rb8_ld(ws->mp, j * dh + l));
+    }
+    /* 7. quantise Uout and Mout back to per-head int8 codes */
+    const __m256 vlo = _mm256_set1_ps(-127.0f), vhi = _mm256_set1_ps(127.0f);
+    const __m256 vsign = _mm256_set1_ps(-0.0f), vhalf = _mm256_set1_ps(0.5f);
+    const __m512i iz = _mm512_setzero_si512();
+    for (int mat = 0; mat < 2; ++mat) {
+        const float *src = (mat == 0) ? ws->uo : ws->mo;
+        int n = (mat == 0) ? nu : nm;
+        uint8_t *const *dst = (mat == 0) ? cu : cm;
+        uint16_t *hout = (mat == 0) ? hu_out : hm_out;
+        __m256 amaxv = zero;
+        for (int e = 0; e < n; ++e) {
+            __m256 x = kerna_rb8_ld(src, e);
+            __m256 ax = _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF)));
+            amaxv = _mm256_max_ps(amaxv, ax);
+        }
+        _mm256_storeu_ps(t8, amaxv);
+        float invf[8];
+        int hw = kerna_f16c_enabled();
+        for (int l = 0; l < 8; ++l) {
+            float am = t8[l];
+            if (am < 1e-8f) am = 1e-8f;
+            uint16_t h = kerna_f32_to_f16_bits(am / 127.0f);
+            float s = kerna_f16_bits_to_f32_hw(h, hw);
+            invf[l] = (s > 0.0f) ? kerna_rb_fdiv(1.0f, s) : 0.0f;
+            if (l < nb) hout[l] = h;
+        }
+        __m256 vinv = _mm256_loadu_ps(invf);
+        for (int e = 0; e < n; ++e) {
+            __m128i b = kerna_rb8_quant(kerna_rb8_ld(src, e), vinv, vlo, vhi, vsign, vhalf, iz, iz);
+            uint8_t tb[8];
+            _mm_storel_epi64((__m128i *)(void *)tb, b);
+            for (int l = 0; l < nb; ++l) dst[l][e] = tb[l];
+        }
+    }
+}
+
+#endif /* KERNA_HAS_AVX512 */
+
 static void kerna_gdn_step_rebasis(KernaCtx *ctx, KernaTensor *out,
                                    const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
                                    const KernaTensor *wb, const KernaTensor *wa,
@@ -9127,6 +9692,50 @@ static void kerna_gdn_step_rebasis(KernaCtx *ctx, KernaTensor *out,
     }
 }
 
+/* One ReBasis int8 head step, scalar (v1.11.0 math; KERNA_SIMD=scalar path).
+ * cu: ceil(dh*r/4) words of U codes (row-major dh x r), cm: ceil(r*dh/4)
+ * words of M codes (r x dh), scword: one f32 word (low16 f16 U scale, high16
+ * f16 M scale) updated in place, orow: RMSNorm'ed head output [dh]. */
+static void kerna_rb_head_i8_scalar(const float *qr, const float *kr, const float *vr,
+                                    float wblog, float walog, uint8_t *cu, uint8_t *cm,
+                                    float *scword, int dh, int r, int rc, float *orow) {
+#pragma clang fp reassociate(off)
+
+    KernaRbWs *ws = kerna_rb_ws();
+    int nu = dh * r, nm = r * dh;
+    uint32_t w;
+    memcpy(&w, scword, sizeof(w));
+    int hw = kerna_f16c_enabled();
+    float su = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+    float sm = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+    kerna_rb_unpack_head_i8(cu, nu, su, ws->Udq);
+    kerna_rb_unpack_head_i8(cm, nm, sm, ws->Mdq);
+    const float *Uin;
+    const float *Min;
+    if (rc > 0) {
+        /* load-time re-orthonormalization: U <- Q, M <- R M_dq */
+        kerna_rb_mgs_qr(ws->Udq, dh, r, ws->Qm, ws->Rm);
+        for (int j = 0; j < r; ++j) {
+            for (int l = 0; l < dh; ++l) {
+                float s = 0.0f;
+                for (int i = j; i < r; ++i) s += ws->Rm[j * r + i] * ws->Mdq[i * dh + l];
+                ws->Mcur[j * dh + l] = s;
+            }
+        }
+        Uin = ws->Qm;
+        Min = ws->Mcur;
+    } else {
+        Uin = ws->Udq;
+        Min = ws->Mdq;
+    }
+    kerna_rb_step_common(Uin, Min, dh, r, rc, qr, kr, vr, wblog, walog, orow,
+                         ws->Unew, ws->Mnew);
+    uint16_t hu = kerna_rb_pack_head_i8(ws->Unew, nu, cu, NULL);
+    uint16_t hm = kerna_rb_pack_head_i8(ws->Mnew, nm, cm, NULL);
+    w = (uint32_t)hu | ((uint32_t)hm << 16);
+    memcpy(scword, &w, sizeof(w));
+}
+
 static void kerna_gdn_step_rebasis_i8(KernaCtx *ctx, KernaTensor *out,
                                       const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
                                       const KernaTensor *wb, const KernaTensor *wa,
@@ -9146,45 +9755,444 @@ static void kerna_gdn_step_rebasis_i8(KernaCtx *ctx, KernaTensor *out,
         sc->rows != H || sc->cols != 1)
         kerna_fatal("gdn_step_rebasis_i8: state shapes must be Uw [H, ceil(dh*r/4)], Mw [H, ceil(r*dh/4)], sc [H, 1]");
     int rc = pos < 0 ? 0 : (pos < r ? (int)pos : (int)r);
-    KernaRbWs *ws = kerna_rb_ws();
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled() && r <= KERNA_RB8_MAXR) {
+        for (int hb = 0; hb < H; hb += KERNA_RB8_LANES) {
+            int nb = H - hb < KERNA_RB8_LANES ? H - hb : KERNA_RB8_LANES;
+            const float *qr[8], *kr[8], *vr[8];
+            float *orp[8], wbl[8], wal[8], su[8], sm[8];
+            uint8_t *cu[8], *cm[8];
+            uint16_t hu[8], hm[8];
+            int hw = kerna_f16c_enabled();
+            for (int l = 0; l < nb; ++l) {
+                int h = hb + l;
+                qr[l] = q->d + (size_t)h * dh;
+                kr[l] = k->d + (size_t)h * dh;
+                vr[l] = v->d + (size_t)h * dh;
+                orp[l] = out->d + (size_t)h * dh;
+                wbl[l] = wb->d[h];
+                wal[l] = wa->d[h];
+                uint32_t ww;
+                memcpy(&ww, &sc->d[h], sizeof(ww));
+                su[l] = kerna_f16_bits_to_f32_hw((uint16_t)(ww & 0xFFFFu), hw);
+                sm[l] = kerna_f16_bits_to_f32_hw((uint16_t)(ww >> 16), hw);
+                cu[l] = (uint8_t *)(Uw->d + (size_t)h * WU);
+                cm[l] = (uint8_t *)(Mw->d + (size_t)h * WM);
+            }
+            kerna_rb8_batch_avx512(nb, qr, kr, vr, wbl, wal, cu, cm, su, sm, dh, (int)r, rc, orp, hu, hm);
+            for (int l = 0; l < nb; ++l) {
+                uint32_t ww = (uint32_t)hu[l] | ((uint32_t)hm[l] << 16);
+                memcpy(&sc->d[hb + l], &ww, sizeof(ww));
+            }
+        }
+        return;
+    }
+#endif
     for (int h = 0; h < H; ++h) {
+        kerna_rb_head_i8_scalar(q->d + (size_t)h * dh, k->d + (size_t)h * dh,
+                                v->d + (size_t)h * dh, wb->d[h], wa->d[h],
+                                (uint8_t *)(Uw->d + (size_t)h * WU),
+                                (uint8_t *)(Mw->d + (size_t)h * WM),
+                                &sc->d[h], dh, (int)r, rc, out->d + (size_t)h * dh);
+    }
+}
+
+/* Single-token dense int8 head step (gdn_scan_i8 token body; also the mode-0
+ * head of gdn_step_hybrid_i8): unpack [dh x dh] int8 state, dense GDN step,
+ * re-quantise.  `codes` holds ceil(dh*dh/4) words of codes, `scword` the
+ * low16-f16-scale word; both updated in place. */
+/* v1.12.0: dense int8 token step used by gdn_scan_i8 / the dense mode-0
+ * heads of gdn_step_hybrid_i8.  Same math as kerna_gdn_tree_step_scalar /
+ * kerna_gdn_tree_step16_avx512 (v1.5.0) but with every reduction pinned to
+ * an explicit sequential fma and exact divss/sqrtss, so that the scalar
+ * fallback and the AVX-512 step round bit for bit (the v1.4-v1.8 tree
+ * verification kernels keep their original functions untouched). */
+static void kerna_gdn_dense_i8_step_scalar(float *S, const float *qr, const float *kr,
+                                           const float *vr, float beta, float alpha,
+                                           float *orow, int dh) {
+    float khat[128], qhat[128], err[128], o[128];
+    int nn = dh * dh;
+    const float scale = kerna_rb_fdiv(1.0f, sqrtf((float)dh));
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < dh; ++i) {
+        nq = __builtin_fmaf(qr[i], qr[i], nq);
+        nk = __builtin_fmaf(kr[i], kr[i], nk);
+    }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    float qs = kerna_rb_fdiv(scale, nq), ks = kerna_rb_fdiv(1.0f, nk);
+    for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
+    for (int i = 0; i < nn; ++i) S[i] *= alpha;
+    for (int j = 0; j < dh; ++j) {
+        float pj = 0.0f;
+        for (int i = 0; i < dh; ++i) pj = __builtin_fmaf(S[i * dh + j], khat[i], pj);
+        err[j] = vr[j] - pj;
+    }
+    for (int i = 0; i < dh; ++i) {
+        float bk = beta * khat[i];
+        float *srow = S + i * dh;
+        for (int j = 0; j < dh; ++j) srow[j] = __builtin_fmaf(bk, err[j], srow[j]);
+    }
+    float ms = 0.0f;
+    for (int j = 0; j < dh; ++j) {
+        float vj = 0.0f;
+        for (int i = 0; i < dh; ++i) vj = __builtin_fmaf(S[i * dh + j], qhat[i], vj);
+        o[j] = vj;
+        ms = __builtin_fmaf(vj, vj, ms);
+    }
+    ms = ms / (float)dh + KERNA_RMS_EPS;
+    float r = kerna_rb_fdiv(1.0f, sqrtf(ms));
+    for (int j = 0; j < dh; ++j) orow[j] = o[j] * r;
+}
+
+#if KERNA_HAS_AVX512
+static void kerna_gdn_dense_i8_step16_avx512(float *S, const float *qr, const float *kr,
+                                             const float *vr, float beta, float alpha,
+                                             float *orow) {
+    __m512 ss[16];
+    for (int i = 0; i < 16; ++i) ss[i] = _mm512_loadu_ps(S + i * 16);
+    const float scale = 0.25f; /* 1/sqrt(16) */
+    float ka[16], qa[16];
+    __m512 qv = _mm512_loadu_ps(qr);
+    __m512 kv = _mm512_loadu_ps(kr);
+    __m512 vv = _mm512_loadu_ps(vr);
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        nq = __builtin_fmaf(qr[i], qr[i], nq);
+        nk = __builtin_fmaf(kr[i], kr[i], nk);
+    }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    qv = _mm512_mul_ps(qv, _mm512_set1_ps(kerna_rb_fdiv(scale, nq)));
+    kv = _mm512_mul_ps(kv, _mm512_set1_ps(kerna_rb_fdiv(1.0f, nk)));
+    __m512 va = _mm512_set1_ps(alpha);
+    for (int i = 0; i < 16; ++i) ss[i] = _mm512_mul_ps(ss[i], va);
+    _mm512_storeu_ps(ka, kv);
+    _mm512_storeu_ps(qa, qv);
+    __m512 pred = _mm512_setzero_ps();
+    for (int i = 0; i < 16; ++i)
+        pred = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), ss[i], pred);
+    __m512 err = _mm512_sub_ps(vv, pred);
+    for (int i = 0; i < 16; ++i)
+        ss[i] = _mm512_fmadd_ps(_mm512_set1_ps(beta * ka[i]), err, ss[i]);
+    __m512 o = _mm512_setzero_ps();
+    for (int i = 0; i < 16; ++i)
+        o = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), ss[i], o);
+    float ov[16];
+    _mm512_storeu_ps(ov, o);
+    float ms = 0.0f;
+    for (int j = 0; j < 16; ++j) ms = __builtin_fmaf(ov[j], ov[j], ms);
+    ms = ms * (1.0f / 16.0f) + KERNA_RMS_EPS;
+    __m512 y = _mm512_mul_ps(o, _mm512_set1_ps(kerna_rb_fdiv(1.0f, sqrtf(ms))));
+    _mm512_storeu_ps(orow, y);
+    for (int i = 0; i < 16; ++i) _mm512_storeu_ps(S + i * 16, ss[i]);
+}
+
+/* Streaming zmm-row dense step for dh = 32 / 48 / 64 (dh % 16 == 0), same
+ * pinned accumulation order as kerna_gdn_dense_i8_step_scalar. */
+static void kerna_gdn_dense_i8_step_avx512(float *S, const float *qr, const float *kr,
+                                           const float *vr, float beta, float alpha,
+                                           float *orow, int dh) {
+    float khat[64], qhat[64];
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < dh; ++i) {
+        nq = __builtin_fmaf(qr[i], qr[i], nq);
+        nk = __builtin_fmaf(kr[i], kr[i], nk);
+    }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    const float scale = kerna_rb_fdiv(1.0f, sqrtf((float)dh));
+    float qs = kerna_rb_fdiv(scale, nq), ks = kerna_rb_fdiv(1.0f, nk);
+    for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
+    int nc = dh / 16;
+    __m512 va = _mm512_set1_ps(alpha);
+    __m512 pred[4], o[4], err[4];
+    for (int c = 0; c < nc; ++c) pred[c] = _mm512_setzero_ps();
+    for (int i = 0; i < dh; ++i) {
+        float *row = S + (size_t)i * dh;
+        __m512 kv = _mm512_set1_ps(khat[i]);
+        for (int c = 0; c < nc; ++c) {
+            __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(row + 16 * c), va);
+            _mm512_storeu_ps(row + 16 * c, sv);
+            pred[c] = _mm512_fmadd_ps(kv, sv, pred[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c)
+        err[c] = _mm512_sub_ps(_mm512_loadu_ps(vr + 16 * c), pred[c]);
+    for (int i = 0; i < dh; ++i) {
+        float *row = S + (size_t)i * dh;
+        __m512 bk = _mm512_set1_ps(beta * khat[i]);
+        for (int c = 0; c < nc; ++c)
+            _mm512_storeu_ps(row + 16 * c, _mm512_fmadd_ps(bk, err[c], _mm512_loadu_ps(row + 16 * c)));
+    }
+    for (int c = 0; c < nc; ++c) o[c] = _mm512_setzero_ps();
+    for (int i = 0; i < dh; ++i) {
+        const float *row = S + (size_t)i * dh;
+        __m512 qv = _mm512_set1_ps(qhat[i]);
+        for (int c = 0; c < nc; ++c)
+            o[c] = _mm512_fmadd_ps(qv, _mm512_loadu_ps(row + 16 * c), o[c]);
+    }
+    float ov[64];
+    for (int c = 0; c < nc; ++c) _mm512_storeu_ps(ov + 16 * c, o[c]);
+    float ms = 0.0f;
+    for (int j = 0; j < dh; ++j) ms = __builtin_fmaf(ov[j], ov[j], ms);
+    ms = ms / (float)dh + KERNA_RMS_EPS;
+    __m512 inv = _mm512_set1_ps(kerna_rb_fdiv(1.0f, sqrtf(ms)));
+    for (int c = 0; c < nc; ++c) _mm512_storeu_ps(orow + 16 * c, _mm512_mul_ps(o[c], inv));
+}
+#endif
+
+static void kerna_gdn_dense_head_i8_step(const float *qr, const float *kr, const float *vr,
+                                         float wblog, float walog, uint8_t *codes,
+                                         float *scword, int dh, float *orow) {
+    KernaRbWs *ws = kerna_rb_ws();
+    int nn = dh * dh;
+    int hw = kerna_f16c_enabled();
+    uint32_t w;
+    memcpy(&w, scword, sizeof(w));
+    float s = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+    float *S = ws->Udq;
+    float beta = kerna_sigmoidf(wblog);
+    float alpha = kerna_sigmoidf(walog);
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled() && (dh & 15) == 0) {
+        kerna_rb_unpack_head_i8_avx512(codes, nn, s, S);
+        if (dh == 16) kerna_gdn_dense_i8_step16_avx512(S, qr, kr, vr, beta, alpha, orow);
+        else kerna_gdn_dense_i8_step_avx512(S, qr, kr, vr, beta, alpha, orow, dh);
+        uint16_t hbits = kerna_rb_pack_head_i8_avx512(S, nn, codes, S);
+        w = (uint32_t)hbits;
+        memcpy(scword, &w, sizeof(w));
+        return;
+    }
+#endif
+    kerna_rb_unpack_head_i8(codes, nn, s, S);
+    kerna_gdn_dense_i8_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
+    uint16_t hbits = kerna_rb_pack_head_i8(S, nn, codes, S);
+    w = (uint32_t)hbits;
+    memcpy(scword, &w, sizeof(w));
+}
+
+/* v1.12.0: Per-Head Hybrid GDN (int8).  Each head is routed by a static
+ * 2-bit field in `modes` (head h: (modes >> 2h) & 3):
+ *   0 = dense_i8     [dh x dh] symmetric int8 state (gdn_scan_i8 math)
+ *   1 = rebasis r    ReBasis int8 factors of rank r (gdn_step_rebasis_i8 math)
+ *   2 = rebasis r/2  ReBasis int8 factors of rank r/2 (r even, r >= 2)
+ * All heads share one flat f32 word tensor Hst [1, Wt]; heads are packed in
+ * order, each head occupying its own exact word count (no padding):
+ *   dense  : ceil(dh*dh/4) code words + 1 scale word (low16 f16)
+ *   rebasis: ceil(dh*rr/4) U words + ceil(rr*dh/4) M words + 1 word
+ *            (low16 f16 U scale, high16 f16 M scale), rr = r or r/2
+ * so Wt = sum_h words(mode_h) and the state bytes are 4 * Wt. */
+static int kerna_hybrid_head_words(int dh, int mode, int r) {
+    if (mode == 0) return (dh * dh + 3) / 4 + 1;
+    if (mode == 1) return (dh * r + 3) / 4 + (r * dh + 3) / 4 + 1;
+    if (mode == 2) {
+        int rr = r / 2;
+        return (dh * rr + 3) / 4 + (rr * dh + 3) / 4 + 1;
+    }
+    return -1;
+}
+
+static int kerna_hybrid_total_words(int H, int dh, int mode_mask, int r) {
+    int tot = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)mode_mask >> (2 * h)) & 3u;
+        int wd = kerna_hybrid_head_words(dh, md, r);
+        if (wd < 0) return -1;
+        tot += wd;
+    }
+    return tot;
+}
+
+static void kerna_gdn_step_hybrid_i8(KernaCtx *ctx, KernaTensor *out,
+                                     const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                     const KernaTensor *wb, const KernaTensor *wa,
+                                     KernaTensor *Hst, int32_t modes, int32_t r, int32_t pos) {
+    (void)ctx;
+    int D = q->cols, H = wb->cols;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || wb->rows != 1 || wa->rows != 1)
+        kerna_fatal("gdn_step_hybrid_i8: q/k/v/wb/wa must be single-token [1, *] tensors");
+    if (H < 1 || D % H != 0) kerna_fatal("gdn_step_hybrid_i8: q width must be divisible by head count");
+    if (H > 16) kerna_fatal("gdn_step_hybrid_i8: at most 16 heads (2-bit mode field per head)");
+    int dh = D / H;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_step_hybrid_i8: head dim out of range (1..64)");
+    if (r < 1 || r > KERNA_RB_MAX_R) kerna_fatal("gdn_step_hybrid_i8: rank r out of range (1..64)");
+    int Wt = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        if (md == 3) kerna_fatal("gdn_step_hybrid_i8: invalid head mode 3");
+        if (md == 1 && r > dh) kerna_fatal("gdn_step_hybrid_i8: rank r out of range (1..dh)");
+        if (md == 2 && ((r & 1) || r < 2 || (r / 2) > dh))
+            kerna_fatal("gdn_step_hybrid_i8: mode 2 needs even r >= 2 with r/2 <= dh");
+        Wt += kerna_hybrid_head_words(dh, md, r);
+    }
+    if (Hst->rows != 1 || Hst->cols != Wt)
+        kerna_fatal("gdn_step_hybrid_i8: state tensor must be [1, Wt] = sum of per-head words");
+    int offs[16], mds[16];
+    {
+        int off = 0;
+        for (int h = 0; h < H; ++h) {
+            mds[h] = (int)(((uint32_t)modes >> (2 * h)) & 3u);
+            offs[h] = off;
+            off += kerna_hybrid_head_words(dh, mds[h], r);
+        }
+    }
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled()) {
+        /* dense_i8 heads: one token step each */
+        for (int h = 0; h < H; ++h) {
+            if (mds[h] != 0) continue;
+            float *cell = Hst->d + offs[h];
+            int Wd = (dh * dh + 3) / 4;
+            kerna_gdn_dense_head_i8_step(q->d + (size_t)h * dh, k->d + (size_t)h * dh,
+                                         v->d + (size_t)h * dh, wb->d[h], wa->d[h],
+                                         (uint8_t *)cell, cell + Wd, dh,
+                                         out->d + (size_t)h * dh);
+        }
+        /* ReBasis heads: grouped by rank class (1: rank r, 2: rank r/2), batched 8 lanes */
+        int hw = kerna_f16c_enabled();
+        for (int cls = 1; cls <= 2; ++cls) {
+            int rr = (cls == 1) ? r : r / 2;
+            if (cls == 2 && (r < 2 || (r & 1))) continue;
+            if (rr > KERNA_RB8_MAXR) continue;      /* large ranks: scalar below */
+            int rc = pos < 0 ? 0 : (pos < rr ? (int)pos : (int)rr);
+            int nu = dh * rr, nm = rr * dh;
+            int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+            int idx[16], nb_tot = 0;
+            for (int h = 0; h < H; ++h) if (mds[h] == cls) idx[nb_tot++] = h;
+            for (int b = 0; b < nb_tot; b += KERNA_RB8_LANES) {
+                int nb = nb_tot - b < KERNA_RB8_LANES ? nb_tot - b : KERNA_RB8_LANES;
+                const float *qr[8], *kr[8], *vr[8];
+                float *orp[8], wbl[8], wal[8], sup[8], smp[8];
+                uint8_t *cup[8], *cmp_[8];
+                uint16_t huo[8], hmo[8];
+                for (int l = 0; l < nb; ++l) {
+                    int h = idx[b + l];
+                    const float *cell = Hst->d + offs[h];
+                    uint32_t ww;
+                    memcpy(&ww, cell + WU + WM, 4);
+                    qr[l] = q->d + (size_t)h * dh;
+                    kr[l] = k->d + (size_t)h * dh;
+                    vr[l] = v->d + (size_t)h * dh;
+                    orp[l] = out->d + (size_t)h * dh;
+                    wbl[l] = wb->d[h];
+                    wal[l] = wa->d[h];
+                    sup[l] = kerna_f16_bits_to_f32_hw((uint16_t)(ww & 0xFFFFu), hw);
+                    smp[l] = kerna_f16_bits_to_f32_hw((uint16_t)(ww >> 16), hw);
+                    cup[l] = (uint8_t *)cell;
+                    cmp_[l] = (uint8_t *)(cell + WU);
+                }
+                kerna_rb8_batch_avx512(nb, qr, kr, vr, wbl, wal, cup, cmp_, sup, smp,
+                                       dh, rr, rc, orp, huo, hmo);
+                for (int l = 0; l < nb; ++l) {
+                    int h = idx[b + l];
+                    float *scw = Hst->d + offs[h] + WU + WM;
+                    uint32_t nw = (uint32_t)huo[l] | ((uint32_t)hmo[l] << 16);
+                    memcpy(scw, &nw, 4);
+                }
+            }
+        }
+        /* any ReBasis head with rank above the SIMD lane limit is done scalar */
+        for (int h = 0; h < H; ++h) {
+            if (mds[h] == 0) continue;
+            int rr = (mds[h] == 1) ? r : r / 2;
+            if (rr <= KERNA_RB8_MAXR) continue;
+            float *cell = Hst->d + offs[h];
+            int nu = dh * rr, nm = rr * dh;
+            int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+            int rc = pos < 0 ? 0 : (pos < rr ? (int)pos : (int)rr);
+            kerna_rb_head_i8_scalar(q->d + (size_t)h * dh, k->d + (size_t)h * dh,
+                                    v->d + (size_t)h * dh, wb->d[h], wa->d[h],
+                                    (uint8_t *)cell, (uint8_t *)(cell + WU), cell + WU + WM,
+                                    dh, rr, rc, out->d + (size_t)h * dh);
+        }
+        return;
+    }
+#endif
+    for (int h = 0; h < H; ++h) {
+        float *cell = Hst->d + offs[h];
         const float *qr = q->d + (size_t)h * dh;
         const float *kr = k->d + (size_t)h * dh;
         const float *vr = v->d + (size_t)h * dh;
         float *orow = out->d + (size_t)h * dh;
-        uint32_t w;
-        memcpy(&w, &sc->d[h], sizeof(w));
-        int hw = kerna_f16c_enabled();
-        float su = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
-        float sm = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
-        uint8_t *cu = (uint8_t *)(Uw->d + (size_t)h * WU);
-        uint8_t *cm = (uint8_t *)(Mw->d + (size_t)h * WM);
-        kerna_rb_unpack_head_i8(cu, nu, su, ws->Udq);
-        kerna_rb_unpack_head_i8(cm, nm, sm, ws->Mdq);
-        const float *Uin;
-        const float *Min;
-        if (rc > 0) {
-            /* load-time re-orthonormalization: U <- Q, M <- R M_dq */
-            kerna_rb_mgs_qr(ws->Udq, dh, (int)r, ws->Qm, ws->Rm);
-            for (int j = 0; j < r; ++j) {
+        if (mds[h] == 0) {
+            int Wd = (dh * dh + 3) / 4;
+            kerna_gdn_dense_head_i8_step(qr, kr, vr, wb->d[h], wa->d[h],
+                                         (uint8_t *)cell, cell + Wd, dh, orow);
+        } else {
+            int rr = (mds[h] == 1) ? r : r / 2;
+            int WU = (dh * rr + 3) / 4, WM = (rr * dh + 3) / 4;
+            int rc = pos < 0 ? 0 : (pos < rr ? (int)pos : (int)rr);
+            kerna_rb_head_i8_scalar(qr, kr, vr, wb->d[h], wa->d[h], (uint8_t *)cell,
+                                    (uint8_t *)(cell + WU), cell + WU + WM, dh, rr, rc, orow);
+        }
+    }
+}
+
+/* Materialise the hybrid state as dense f32 [H, dh*dh]: dense heads are
+ * dequantised; ReBasis heads are dequantised, MGS-QR re-orthonormalised
+ * (R absorbed into M) and reconstructed as Q * M. */
+static void kerna_gdn_hybrid_i8_dense(KernaCtx *ctx, KernaTensor *out,
+                                      const KernaTensor *Hst, int32_t modes,
+                                      int32_t r, int32_t dh, int32_t H) {
+    (void)ctx;
+    if (H < 1 || H > 16) kerna_fatal("gdn_hybrid_i8_dense: H out of range (1..16)");
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_hybrid_i8_dense: dh out of range (1..64)");
+    if (r < 1 || r > KERNA_RB_MAX_R) kerna_fatal("gdn_hybrid_i8_dense: rank r out of range (1..64)");
+    int Wt = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        if (md == 3) kerna_fatal("gdn_hybrid_i8_dense: invalid head mode 3");
+        if (md == 1 && r > dh) kerna_fatal("gdn_hybrid_i8_dense: rank r out of range (1..dh)");
+        if (md == 2 && ((r & 1) || r < 2 || (r / 2) > dh))
+            kerna_fatal("gdn_hybrid_i8_dense: mode 2 needs even r >= 2 with r/2 <= dh");
+        Wt += kerna_hybrid_head_words(dh, md, r);
+    }
+    if (Hst->rows != 1 || Hst->cols != Wt)
+        kerna_fatal("gdn_hybrid_i8_dense: state shape must be [1, Wt]");
+    int nn = (int)dh * (int)dh;
+    if (out->rows != H || out->cols != nn) kerna_fatal("gdn_hybrid_i8_dense: out must be [H, dh*dh]");
+    KernaRbWs *ws = kerna_rb_ws();
+    int hw = kerna_f16c_enabled();
+    int off = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        float *orow = out->d + (size_t)h * nn;
+        const float *cell = Hst->d + off;
+        if (md == 0) {
+            int Wd = (nn + 3) / 4;
+            uint32_t ww;
+            memcpy(&ww, cell + Wd, 4);
+            float s = kerna_f16_bits_to_f32_hw((uint16_t)(ww & 0xFFFFu), hw);
+            kerna_rb_unpack_head_i8((const uint8_t *)cell, nn, s, orow);
+        } else {
+            int rr = (md == 1) ? r : r / 2;
+            int nu = (int)dh * rr, nm = rr * (int)dh;
+            int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+            uint32_t ww;
+            memcpy(&ww, cell + WU + WM, 4);
+            float su = kerna_f16_bits_to_f32_hw((uint16_t)(ww & 0xFFFFu), hw);
+            float sm = kerna_f16_bits_to_f32_hw((uint16_t)(ww >> 16), hw);
+            kerna_rb_unpack_head_i8((const uint8_t *)cell, nu, su, ws->Udq);
+            kerna_rb_unpack_head_i8((const uint8_t *)(cell + WU), nm, sm, ws->Mdq);
+            kerna_rb_mgs_qr(ws->Udq, (int)dh, rr, ws->Qm, ws->Rm);
+            for (int j = 0; j < rr; ++j)
                 for (int l = 0; l < dh; ++l) {
                     float s = 0.0f;
-                    for (int i = j; i < r; ++i) s += ws->Rm[j * r + i] * ws->Mdq[i * dh + l];
+                    for (int i = j; i < rr; ++i) s += ws->Rm[j * rr + i] * ws->Mdq[i * dh + l];
                     ws->Mcur[j * dh + l] = s;
                 }
-            }
-            Uin = ws->Qm;
-            Min = ws->Mcur;
-        } else {
-            Uin = ws->Udq;
-            Min = ws->Mdq;
+            for (int i = 0; i < dh; ++i)
+                for (int l = 0; l < dh; ++l) {
+                    float s = 0.0f;
+                    for (int j = 0; j < rr; ++j) s += ws->Qm[i * rr + j] * ws->Mcur[j * dh + l];
+                    orow[i * dh + l] = s;
+                }
         }
-        kerna_rb_step_common(Uin, Min, dh, (int)r, rc, qr, kr, vr, wb->d[h], wa->d[h],
-                             orow, ws->Unew, ws->Mnew);
-        uint16_t hu = kerna_rb_pack_head_i8(ws->Unew, nu, cu, NULL);
-        uint16_t hm = kerna_rb_pack_head_i8(ws->Mnew, nm, cm, NULL);
-        w = (uint32_t)hu | ((uint32_t)hm << 16);
-        memcpy(&sc->d[h], &w, sizeof(w));
+        off += kerna_hybrid_head_words(dh, md, r);
     }
 }
 
@@ -9206,27 +10214,16 @@ static void kerna_gdn_scan_i8(KernaCtx *ctx, KernaTensor *out,
     int W = (nn + 3) / 4;
     if (Sw->rows != H || Sw->cols != W || sc->rows != H || sc->cols != 1)
         kerna_fatal("gdn_scan_i8: state shapes must be Sw [H, ceil(dh*dh/4)], sc [H, 1]");
-    KernaRbWs *ws = kerna_rb_ws();
-    float *S = ws->Udq;       /* nn <= 4096 floats */
-    float *orow = ws->o;
-    int hw = kerna_f16c_enabled();
     for (int h = 0; h < H; ++h) {
-        uint32_t w;
-        memcpy(&w, &sc->d[h], sizeof(w));
-        float s = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
         uint8_t *cw = (uint8_t *)(Sw->d + (size_t)h * W);
-        kerna_rb_unpack_head_i8(cw, nn, s, S);
+        float *scw = &sc->d[h];
         for (int t = 0; t < T; ++t) {
             const float *qr = q->d + (size_t)t * D + (size_t)h * dh;
             const float *kr = k->d + (size_t)t * D + (size_t)h * dh;
             const float *vr = v->d + (size_t)t * D + (size_t)h * dh;
-            float beta = kerna_sigmoidf(wb->d[(size_t)t * H + h]);
-            float alpha = kerna_sigmoidf(wa->d[(size_t)t * H + h]);
-            kerna_gdn_tree_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
-            memcpy(out->d + (size_t)t * D + (size_t)h * dh, orow, sizeof(float) * (size_t)dh);
-            uint16_t hbits = kerna_rb_pack_head_i8(S, nn, cw, S);
-            w = (uint32_t)hbits;
-            memcpy(&sc->d[h], &w, sizeof(w));
+            float *orow = out->d + (size_t)t * D + (size_t)h * dh;
+            kerna_gdn_dense_head_i8_step(qr, kr, vr, wb->d[(size_t)t * H + h],
+                                         wa->d[(size_t)t * H + h], cw, scw, dh, orow);
         }
     }
 }

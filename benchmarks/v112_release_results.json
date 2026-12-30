@@ -1,0 +1,534 @@
+{
+  "date_utc": "2026-12-30T16:35:23Z",
+  "kerna_version": "1.12.0",
+  "threads": 4,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "T": 256,
+  "state_bytes": {
+    "DH16": {
+      "R4I8": 528,
+      "HYB": 656,
+      "DENSE_I8": 1040,
+      "DENSE_F32": 4096,
+      "note": "H=4 dh=16: r4 = 4*(16*4+4*16+4)=528 B; hybrid modes=21 = 3*132 + 260; dense_i8 = 4*260; dense f32 = 4*256*4"
+    },
+    "DH32": {
+      "R4I8": 520,
+      "HYB": 1288,
+      "DENSE_I8": 2056,
+      "DENSE_F32": 8192,
+      "note": "H=2 dh=32: r4 = 2*(32*4+4*32+4)=520 B; hybrid modes=1 = 260 + 1028; dense_i8 = 2*1028; dense f32 = 2*1024*4"
+    }
+  },
+  "configs": {
+    "DH16": {
+      "R4I8": {
+        "state_bytes_per_seq": 528,
+        "scalar_ms_min": 3.173372,
+        "scalar_us_per_step_loop": 12.395984375000001,
+        "scalar_us_per_step_net": 12.37903125,
+        "default_ms_min": 0.964461,
+        "default_us_per_step_loop": 3.76742578125,
+        "default_us_per_step_net": 3.73844140625,
+        "readout_rel_l2_sq": 0.101846933,
+        "sum": 50.7449989,
+        "simd_speedup_net": 3.3112813348644417
+      },
+      "HYB": {
+        "state_bytes_per_seq": 656,
+        "scalar_ms_min": 2.526442,
+        "scalar_us_per_step_loop": 9.8689140625,
+        "scalar_us_per_step_net": 9.8519609375,
+        "default_ms_min": 0.98204,
+        "default_us_per_step_loop": 3.8360937500000003,
+        "default_us_per_step_net": 3.807109375,
+        "readout_rel_l2_sq": 0.00134234643,
+        "sum": 60.671196,
+        "simd_speedup_net": 2.587779852660524
+      },
+      "DENSE_I8": {
+        "state_bytes_per_seq": 1040,
+        "scalar_ms_min": 0.487321,
+        "scalar_us_per_step_loop": 1.90359765625,
+        "scalar_us_per_step_net": 1.90359765625,
+        "default_ms_min": 0.10012,
+        "default_us_per_step_loop": 0.39109375,
+        "default_us_per_step_net": 0.39109375,
+        "readout_rel_l2_sq": 0.000117723619,
+        "sum": 61.5495567,
+        "simd_speedup_net": 4.867369157011586
+      },
+      "_meta": {
+        "arms": {
+          "R4I8": {
+            "state_bytes_per_seq": 528,
+            "scalar_ms_min": 3.173372,
+            "scalar_us_per_step_loop": 12.395984375000001,
+            "scalar_us_per_step_net": 12.37903125,
+            "default_ms_min": 0.964461,
+            "default_us_per_step_loop": 3.76742578125,
+            "default_us_per_step_net": 3.73844140625,
+            "readout_rel_l2_sq": 0.101846933,
+            "sum": 50.7449989,
+            "simd_speedup_net": 3.3112813348644417
+          },
+          "HYB": {
+            "state_bytes_per_seq": 656,
+            "scalar_ms_min": 2.526442,
+            "scalar_us_per_step_loop": 9.8689140625,
+            "scalar_us_per_step_net": 9.8519609375,
+            "default_ms_min": 0.98204,
+            "default_us_per_step_loop": 3.8360937500000003,
+            "default_us_per_step_net": 3.807109375,
+            "readout_rel_l2_sq": 0.00134234643,
+            "sum": 60.671196,
+            "simd_speedup_net": 2.587779852660524
+          },
+          "DENSE_I8": {
+            "state_bytes_per_seq": 1040,
+            "scalar_ms_min": 0.487321,
+            "scalar_us_per_step_loop": 1.90359765625,
+            "scalar_us_per_step_net": 1.90359765625,
+            "default_ms_min": 0.10012,
+            "default_us_per_step_loop": 0.39109375,
+            "default_us_per_step_net": 0.39109375,
+            "readout_rel_l2_sq": 0.000117723619,
+            "sum": 61.5495567,
+            "simd_speedup_net": 4.867369157011586
+          }
+        },
+        "copy_ms": {
+          "scalar": 0.00434,
+          "default": 0.00742
+        }
+      }
+    },
+    "DH32": {
+      "R4I8": {
+        "state_bytes_per_seq": 520,
+        "scalar_ms_min": 2.439522,
+        "scalar_us_per_step_loop": 9.529382812500002,
+        "scalar_us_per_step_net": 9.51403125,
+        "default_ms_min": 1.36685,
+        "default_us_per_step_loop": 5.3392578125,
+        "default_us_per_step_net": 5.319765625,
+        "readout_rel_l2_sq": 0.284124851,
+        "sum": 216.84053,
+        "simd_speedup_net": 1.7884305288355633
+      },
+      "HYB": {
+        "state_bytes_per_seq": 1288,
+        "scalar_ms_min": 1.677431,
+        "scalar_us_per_step_loop": 6.552464843749999,
+        "scalar_us_per_step_net": 6.53711328125,
+        "default_ms_min": 1.426921,
+        "default_us_per_step_loop": 5.57391015625,
+        "default_us_per_step_net": 5.55441796875,
+        "readout_rel_l2_sq": 0.00113023119,
+        "sum": 226.936356,
+        "simd_speedup_net": 1.1769213836677026
+      },
+      "DENSE_I8": {
+        "state_bytes_per_seq": 2056,
+        "scalar_ms_min": 0.871231,
+        "scalar_us_per_step_loop": 3.40324609375,
+        "scalar_us_per_step_net": 3.40324609375,
+        "default_ms_min": 0.22472,
+        "default_us_per_step_loop": 0.8778125,
+        "default_us_per_step_net": 0.8778125,
+        "readout_rel_l2_sq": 0.000266576157,
+        "sum": 232.250412,
+        "simd_speedup_net": 3.8769624421502313
+      },
+      "_meta": {
+        "arms": {
+          "R4I8": {
+            "state_bytes_per_seq": 520,
+            "scalar_ms_min": 2.439522,
+            "scalar_us_per_step_loop": 9.529382812500002,
+            "scalar_us_per_step_net": 9.51403125,
+            "default_ms_min": 1.36685,
+            "default_us_per_step_loop": 5.3392578125,
+            "default_us_per_step_net": 5.319765625,
+            "readout_rel_l2_sq": 0.284124851,
+            "sum": 216.84053,
+            "simd_speedup_net": 1.7884305288355633
+          },
+          "HYB": {
+            "state_bytes_per_seq": 1288,
+            "scalar_ms_min": 1.677431,
+            "scalar_us_per_step_loop": 6.552464843749999,
+            "scalar_us_per_step_net": 6.53711328125,
+            "default_ms_min": 1.426921,
+            "default_us_per_step_loop": 5.57391015625,
+            "default_us_per_step_net": 5.55441796875,
+            "readout_rel_l2_sq": 0.00113023119,
+            "sum": 226.936356,
+            "simd_speedup_net": 1.1769213836677026
+          },
+          "DENSE_I8": {
+            "state_bytes_per_seq": 2056,
+            "scalar_ms_min": 0.871231,
+            "scalar_us_per_step_loop": 3.40324609375,
+            "scalar_us_per_step_net": 3.40324609375,
+            "default_ms_min": 0.22472,
+            "default_us_per_step_loop": 0.8778125,
+            "default_us_per_step_net": 0.8778125,
+            "readout_rel_l2_sq": 0.000266576157,
+            "sum": 232.250412,
+            "simd_speedup_net": 3.8769624421502313
+          }
+        },
+        "copy_ms": {
+          "scalar": 0.00393,
+          "default": 0.00499
+        }
+      }
+    }
+  },
+  "load_windows": [
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 0,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 1,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 2,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 3,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 4,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 5,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 6,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 7,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 8,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 9,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "scalar",
+      "trial": 10,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 0,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 1,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 2,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 3,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 4,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 5,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 6,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 7,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 8,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 9,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    },
+    {
+      "bench": "v112_hybrid",
+      "mode": "default",
+      "trial": 10,
+      "before": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ],
+      "after": [
+        "4.99",
+        "5.10",
+        "4.54"
+      ]
+    }
+  ],
+  "notes": [
+    "both modes run the SAME binary: KERNA_SIMD=scalar forces the v1.11.0 scalar fallback, default uses the v1.12.0 AVX-512 paths",
+    "us/step net subtracts the COPY-only per-token loop baseline of the same mode",
+    "vector path is numerically identical to the scalar fallback on these fixtures (per-token int8 state codes identical; see tests/test_v112_ops.krn)",
+    "hybrid modes: DH16 modes=21 = 3x rebasis r4 + 1x dense_i8 (alpha 0.5/0.5/0.5/0.95); DH32 modes=1 = 1x rebasis r4 + 1x dense_i8 (alpha 0.5/0.95)",
+    "absolute times are load-window specific (shared 4-vCPU host); the in-run scalar vs SIMD ratio of the same arm is the signal"
+  ],
+  "simd_level_scalar": "0",
+  "simd_level_default": "512"
+}

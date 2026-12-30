@@ -85,6 +85,8 @@ BUILTIN_NAMES = {
     # v1.11 primitives (ReBasis online low-rank GDN state, int8 factor storage, dense int8 baseline)
     "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
     "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
+    # v1.12 primitives (per-head hybrid GDN int8 step + state materializer)
+    "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
 }
 
 
@@ -1295,6 +1297,155 @@ class Sema:
                 self.error(
                     f"shape mismatch in {name}: sc must be [H={H}, 1], got "
                     f"{shape_str(sc.shape) if len(sc.shape) == 2 else sc}", expr)
+            res = tensor_type((H, dh * dh))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        # ---- v1.12 primitives: per-head hybrid GDN (dense_i8 + ReBasis i8) ----
+        if name == "gdn_step_hybrid_i8":
+            if len(args) != 9:
+                self.error(
+                    "'gdn_step_hybrid_i8' expects 9 arguments (q, k, v, wb, wa, Hst, modes, r, pos), "
+                    f"got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], name)
+            k = self.infer_tensor_arg(args[1], name)
+            v = self.infer_tensor_arg(args[2], name)
+            wb = self.infer_tensor_arg(args[3], name)
+            wa = self.infer_tensor_arg(args[4], name)
+            Hst = self.infer_tensor_arg(args[5], name)
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"{name} requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    f"shape mismatch in {name}: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            if q.shape[0] != 1:
+                self.error(
+                    f"{name} expects single-token q/k/v of shape [1, D], got {shape_str(q.shape)}", expr)
+            D = q.shape[1]
+            for ty, nm in ((wb, "wb"), (wa, "wa")):
+                if len(ty.shape) != 2 or ty.shape[0] != 1:
+                    self.error(
+                        f"{name} requires single-token gate tensors [1, H], got {nm}={ty}", expr)
+            if tuple(wb.shape) != tuple(wa.shape):
+                self.error(
+                    f"shape mismatch in {name}: gate tensors wb {shape_str(wb.shape)} and "
+                    f"wa {shape_str(wa.shape)} must be identical", expr)
+            H = wb.shape[1]
+            if H < 1 or D % H != 0:
+                self.error(
+                    f"shape mismatch in {name}: q width D={D} must be divisible by head count H={H}", expr)
+            if H > 16:
+                self.error(
+                    f"{name}: H={H} exceeds 16 heads (2-bit mode field per head in one i32 literal)", expr)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"{name}: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            mnode = args[6]
+            if mnode.kind != "IntLit" or mnode.value < 0:
+                self.error(
+                    f"{name} modes must be a non-negative integer literal (2 bits per head: "
+                    "0=dense_i8, 1=rebasis rank r, 2=rebasis rank r/2)", mnode)
+            self.infer_expr(mnode, expected=I32)
+            modes = int(mnode.value)
+            if modes >= (1 << (2 * H)):
+                self.error(
+                    f"{name}: modes={modes} has bits above head H={H} (2 bits per head)", mnode)
+            rnode = args[7]
+            if rnode.kind != "IntLit" or rnode.value < 1:
+                self.error(
+                    f"{name} rank r must be a positive integer literal (1..dh)", rnode)
+            self.infer_expr(rnode, expected=I32)
+            r = int(rnode.value)
+            if r > 64:
+                self.error(f"{name}: rank r={r} exceeds the runtime limit 64", rnode)
+            Wt = 0
+            n_dense = n_reb = 0
+            for h in range(H):
+                md = (modes >> (2 * h)) & 3
+                if md == 3:
+                    self.error(
+                        f"{name}: head {h} mode 3 is invalid (2 bits per head: 0=dense_i8, "
+                        "1=rebasis rank r, 2=rebasis rank r/2)", mnode)
+                if md == 0:
+                    Wt += (dh * dh + 3) // 4 + 1
+                    n_dense += 1
+                elif md == 1:
+                    if r > dh:
+                        self.error(
+                            f"shape mismatch in {name}: rank r={r} exceeds per-head dim dh={dh} "
+                            f"(head {h} is rebasis mode 1)", rnode)
+                    Wt += (dh * r + 3) // 4 + (r * dh + 3) // 4 + 1
+                    n_reb += 1
+                else:
+                    if r < 2 or (r & 1) or (r // 2) > dh:
+                        self.error(
+                            f"shape mismatch in {name}: head {h} mode 2 needs even r >= 2 with "
+                            f"r/2 <= dh={dh}, got r={r}", rnode)
+                    rr = r // 2
+                    Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
+                    n_reb += 1
+            if len(Hst.shape) != 2 or tuple(Hst.shape) != (1, Wt):
+                self.error(
+                    f"shape mismatch in {name}: Hst must be [1, Wt={Wt}] (H={H}, dh={dh}, "
+                    f"modes={modes}, r={r}: {n_dense} dense_i8 + {n_reb} rebasis heads), "
+                    f"got {shape_str(Hst.shape) if len(Hst.shape) == 2 else Hst}", expr)
+            pt = self.infer_expr(args[8], expected=I32)
+            if pt != I32:
+                if not self.coerce_literal(args[8], I32):
+                    self.error(f"{name} pos must be i32, got {pt}", args[8])
+            res = tensor_type((1, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gdn_hybrid_i8_dense":
+            if len(args) != 5:
+                self.error(
+                    "'gdn_hybrid_i8_dense' expects 5 arguments (Hst, modes, r, dh, H), got "
+                    f"{len(args)}", expr)
+            Hst = self.infer_tensor_arg(args[0], name)
+            mnode, rnode, dnode, hnode = args[1], args[2], args[3], args[4]
+            for node, nm in ((mnode, "modes"), (rnode, "r"), (dnode, "dh"), (hnode, "H")):
+                if node.kind != "IntLit" or node.value < 0:
+                    self.error(f"{name} {nm} must be a non-negative integer literal", node)
+                self.infer_expr(node, expected=I32)
+            modes = int(mnode.value)
+            r = int(rnode.value)
+            dh = int(dnode.value)
+            H = int(hnode.value)
+            if H < 1 or H > 16:
+                self.error(f"{name}: H={H} out of range (1..16)", hnode)
+            if dh < 1 or dh > 64:
+                self.error(f"{name}: dh={dh} exceeds the runtime limit 64", dnode)
+            if r < 1 or r > 64:
+                self.error(f"{name}: rank r={r} out of range (1..64)", rnode)
+            if modes >= (1 << (2 * H)):
+                self.error(f"{name}: modes={modes} has bits above head H={H}", mnode)
+            Wt = 0
+            for h in range(H):
+                md = (modes >> (2 * h)) & 3
+                if md == 3:
+                    self.error(f"{name}: head {h} mode 3 is invalid", mnode)
+                if md == 0:
+                    Wt += (dh * dh + 3) // 4 + 1
+                elif md == 1:
+                    if r > dh:
+                        self.error(f"{name}: rank r={r} exceeds dh={dh}", rnode)
+                    Wt += (dh * r + 3) // 4 + (r * dh + 3) // 4 + 1
+                else:
+                    if r < 2 or (r & 1) or (r // 2) > dh:
+                        self.error(f"{name}: mode 2 head {h} needs even r >= 2 with r/2 <= dh={dh}", rnode)
+                    rr = r // 2
+                    Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
+            if len(Hst.shape) != 2 or tuple(Hst.shape) != (1, Wt):
+                self.error(
+                    f"shape mismatch in {name}: Hst must be [1, Wt={Wt}] (H={H}, dh={dh}, "
+                    f"modes={modes}, r={r}), got "
+                    f"{shape_str(Hst.shape) if len(Hst.shape) == 2 else Hst}", expr)
             res = tensor_type((H, dh * dh))
             expr.type = res
             expr.target_kind = "builtin"

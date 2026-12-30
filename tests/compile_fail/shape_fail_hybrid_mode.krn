@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [1, 64]> = rand(1, 0.3);
+    let k: Tensor<f32, [1, 64]> = rand(2, 0.3);
+    let v: Tensor<f32, [1, 64]> = rand(3, 0.3);
+    let wb: Tensor<f32, [1, 4]> = zeros();
+    let wa: Tensor<f32, [1, 4]> = zeros();
+    let st: Tensor<f32, [1, 164]> = zeros();
+    let o = gdn_step_hybrid_i8(q, k, v, wb, wa, st, 213, 4, 0);
+    return 0;
+}
