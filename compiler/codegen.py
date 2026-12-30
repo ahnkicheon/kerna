@@ -927,6 +927,95 @@ class Codegen:
         if name == "gdn_tree_slots":
             parents = self.emit_expr(args[0])
             return f"kerna_gdn_tree_slots({self.addr(parents)})"
+        if name == "gdn_step_rebasis":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            U = self.emit_expr(args[5])
+            M = self.emit_expr(args[6])
+            r = self.emit_expr(args[7])
+            pos = self.emit_expr(args[8])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_step_rebasis(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
+                f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(U)}, "
+                f"{self.addr(M)}, (int32_t)({r}), (int32_t)({pos}));")
+            return tmp
+        if name == "gdn_step_rebasis_i8":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            Uw = self.emit_expr(args[5])
+            Mw = self.emit_expr(args[6])
+            sc = self.emit_expr(args[7])
+            r = self.emit_expr(args[8])
+            pos = self.emit_expr(args[9])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_step_rebasis_i8(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
+                f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(Uw)}, "
+                f"{self.addr(Mw)}, {self.addr(sc)}, (int32_t)({r}), (int32_t)({pos}));")
+            return tmp
+        if name == "gdn_scan_i8":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            Sw = self.emit_expr(args[5])
+            sc = self.emit_expr(args[6])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_scan_i8(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(wb)}, {self.addr(wa)}, {self.addr(Sw)}, {self.addr(sc)});")
+            return tmp
+        if name == "gdn_final_state":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            wb = self.emit_expr(args[3])
+            wa = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_final_state(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(wb)}, {self.addr(wa)});")
+            return tmp
+        if name == "gdn_rebasis_i8_unpack":
+            Uw = self.emit_expr(args[0])
+            Mw = self.emit_expr(args[1])
+            sc = self.emit_expr(args[2])
+            r = self.emit_expr(args[3])
+            dh = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_rebasis_i8_unpack(ctx, &{tmp}, {self.addr(Uw)}, {self.addr(Mw)}, "
+                f"{self.addr(sc)}, (int32_t)({r}), (int32_t)({dh}));")
+            return tmp
+        if name == "gdn_dense_i8_unpack":
+            Sw = self.emit_expr(args[0])
+            sc = self.emit_expr(args[1])
+            dh = self.emit_expr(args[2])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_dense_i8_unpack(ctx, &{tmp}, {self.addr(Sw)}, {self.addr(sc)}, "
+                f"(int32_t)({dh}));")
+            return tmp
         if name == "engram_lookup":
             ids = self.emit_expr(args[0])
             table = self.emit_expr(args[1])

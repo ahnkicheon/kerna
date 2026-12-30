@@ -48,6 +48,11 @@ python3 harness/bench_v1100.py --threads 4 --trials 5     # -> benchmarks/v1100_
 python3 tools/neo_autotune.py --cc "$KERNAC_CC" --threads 4 --trials 5
 # v1.10.0 NumPy/PyTorch parity (pc4 quantizer + decode)
 python3 tests/test_v1100_parity.py --kernac ./kernac --threads 4
+# v1.11.0 release bench: ReBasis low-rank GDN state arms (dense f32 / dense int8 / r4 f32 / r4 i8 / r2 i8,
+#   dh=16,32 x alpha=0.5,0.95) -> benchmarks/v111_release_results.json
+python3 harness/bench_v111_rebasis.py --threads 4 --trials 5
+# v1.11.0 NumPy/PyTorch parity (ReBasis f32/i8 steps + dense-int8 baseline)
+python3 tests/test_v111_parity.py --kernac ./kernac --threads 4
 # v0.4.0 RSI gens 4-6 (mix_induction, 600-step frontier, 3-seed screen -> 5-seed confirmation)
 python3 harness/rsi_loop_v4.py --steps 600 --threads 4
 ```

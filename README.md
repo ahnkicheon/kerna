@@ -19,6 +19,35 @@ typed language with compile-time shape checking, compile-time reverse-mode
 autodiff, and deterministic arena memory can be extremely lean and fast for
 small/medium CPU training loops.
 
+> **v1.11.0 (Phase 21)** ports the Track B round-7 **ReBasis online low-rank GDN
+> recurrent state** (arXiv:2612.27979: expand–read–truncate rank-r factorization
+> `S ≈ U M` with orthonormal `U`) to C11 streaming step kernels.
+> **(a) `gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** keeps f32 factors
+> (`U [H, dh*r]`, `M [H, r*dh]`, rank `r` literal 1..dh): the rank grows 0→r one
+> direction per token, then every token expands to r+1 directions, reads the
+> output from the expanded state and truncates via the smallest eigenvector of
+> `G = M'M'^T` (cyclic Jacobi in f64) + Householder complement. **`gdn_step_rebasis_i8`**
+> stores the factors per-head symmetric int8 (codes 4/word + one f32 scale word
+> per head holding two f16 scales); the stored pre-QR codes are dequantized and
+> re-orthonormalized by modified Gram-Schmidt QR at load (R absorbed into M) —
+> one int8 round trip per factor per token. **(b) `gdn_scan_i8`** dense GDN with
+> per-head int8 state (lab `dense_int8` baseline) + **`gdn_final_state`**,
+> **`gdn_rebasis_i8_unpack`**, **`gdn_dense_i8_unpack`** state materializers;
+> `--print-mem-plan` reports ReBasis / dense-int8 state bytes. State at dh=16,
+> H=4, r=4: **r4 f32 2,048 B/seq**, **r4 i8 528 B/seq (132 B/head, 2.06 B/tok)
+> = 7.76× smaller than dense f32 (4,096 B), 3.88× vs dense fp16 (2,048 B),
+> 1.97× vs dense int8 (1,040 B)**; r2 i8 272 B (15.06× f32); dh=32 H=2 r4 i8
+> 520 B (15.75× f32). Honest A/B (T=256 random sequences, α=0.5): rel L2²
+> r4 f32 **1.60e-3**, r4 i8 **1.64e-3**, r2 i8 3.52e-2, r8 i8 6.6e-5, r16(=dh)
+> f32 **4.4e-14**; dense int8 **4.31e-5**; state Frobenius² 3.24e-3 / 3.30e-3 /
+> 5.66e-5; QR orthogonality max|UᵀU−I| **2.4e-7**. **Limit:** at long-memory decay
+> α=0.95 the state is not low-rank — r4 rel L2² rises to **0.39 (dh16) / 0.54
+> (dh32)** while dense int8 stays 3.4e-4 / 4.7e-4. Scalar C11: r4 i8 **12.5
+> µs/step** vs dense `gdn_scan` 0.13 µs (dh16 AVX-512) — the win is bytes, not
+> speed. Tests **24/24** (`ALL_TESTS_PASSED`, 44/44 compile-fail), v1.11
+> NumPy/PyTorch parity **74/74** (37 keys × 2 engines, independent `eigh`). See
+> [v1.11.0 results](#v1110--phase-21-rebasis-online-low-rank-gdn-state-gdn_step_rebasis--gdn_step_rebasis_i8--dense-int8-baseline-cpu-s0-tiny).
+>
 > **v1.10.0 (Phase 20)** ships the per-channel affine 4-bit GALA KV kernel
 > and a measured-feedback tile autotuner.
 > **(a) `flash_attn_decode_gala_pc4(q, k, v, kcache, vcache, kaux, vaux,
@@ -497,7 +526,7 @@ small/medium CPU training loops.
 
 ---
 
-## Kerna v0.1.0 → v1.10.0 — cumulative evolution
+## Kerna v0.1.0 → v1.11.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -520,6 +549,7 @@ small/medium CPU training loops.
 | **v1.8.0** | `gdn_verify_tree_i8c`: per-channel (per-column) symmetric INT8 snapshot slots (one f32 scale per (head, column); f32 working state kept; 3.20× smaller slot), snapshot-variant A/B (per-head/per-row/per-col/WHT-2D/row×col/fp16 simulated), `--print-mem-plan` per-channel tree-stack report, one-stop integrated example `kerna_infer_v18_full.krn` (GDN_3to1_flash → E8M0 cache → i8c branch tree → sample_topk_topp), 21/21 tests & tag `v1.8.0` | slot **4,096 → 1,280 B (3.20×)**; total state **20,480→9,216 (2.22×) bin31**, 24,576→10,496 (2.34×) bin63, 28,672→11,776 (2.43×) bin127, **32,768→13,056 (2.51×) bin255** (80.0× vs naive); chain16 bit-identical (0.0); outlier-10× rel L2 **0.145–0.261%** (test seeds 0.162–0.241%) vs per-head 0.90–1.71% = **4.6–7.2×** better; uniform **0.264–0.278%**; latency **1.15–1.16×** f32 tree; parity 312/312 (torch max 3.39e-03 flip), scalar-vs-AVX 1.02e-05 (1 flip), 1T-vs-4T / NO_PTHREAD 0.0, example arena 948,288 B == plan |
 | **v1.9.0** | BF16 activation path with F32 islands (`matmul_bf16`, `add_bf16`, `cast_bf16`, `bf16_hw_enabled`; AVX512_BF16 `vdpbf16ps` + software rounder) and the K-axis quantizer study `flash_attn_decode_kaxis` (per-token vs grouped per-channel keys × K8V4/K4V8, fused q·s / q·z per group), `--print-mem-plan` BF16 + K-axis reports, integrated example `kerna_v19_bf16_islands.krn`, 22/22 tests & tag `v1.9.0` | BF16 block (two linears + residual, D=256): **1.78× / 1.68× / 1.59×** at T=256/512/1024 (10× activation outlier 1.53× / 1.34× / 1.30×), 163–199 GFLOP/s vs f32 92–125, rel L2 **0.40%** (max abs 0.094–0.105), residual add exact (0.0), hardware==software bf16 bit-identical; raw `vdpbf16ps` vs `vfmadd` **359 vs 134 GFLOP/s**; K-axis cache 64.0–64.4 B/tok for K8V4/K4V8 (2.48–2.50× smaller than f32 GQA); grouped keys cut key dequant error 0.684%→0.360% (K8) and 11.35%→5.69% (K4) but the K8/K4 gap stays 15.7–17.8×; decode latency 1.18–1.55× f32 at L=512/1024/4096; parity 33/33 (max 4.47e-08), scalar/1T/bf16-off/NO_PTHREAD identical, example arena 153,600 B == plan |
 | **v1.10.0** | `flash_attn_decode_gala_pc4`: per-channel affine 4-bit GALA KV decode (pc_all22_4bit format — one f16 scale + f16 zero per (channel, group), all channels 4-bit, exact in-flight group, fused in-place decode); Neo measured-feedback `matmul_bf16` tile/thread autotuner (`tools/neo_autotune.py`, runtime tile `{mc,ncb,kt,nth}` + generated `runtime/kerna_autotune_bf16.h`), `--print-mem-plan` pc4 report, 23/23 tests & tag `v1.10.0` | pc4 cache **34.0 B/tok** (group 128; 48.0 at group 16) vs 256 f32 GQA / 124 gala_i84 f32-scale / 108 f16-scale = **7.53× / 3.65× / 3.18×** smaller; kernel-level rel L2 **5.42% / 10.8% / 8.41%** at L=512/1024/4096 vs gala_i84 0.02–0.05%; decode **1.53–1.91×** f32 (slower than gala_i84 1.25–1.52×); partial-group replay exact (rel L2² 0.0); memplan pc4 test 3,072 B (48 B/tok) vs 16,384 f32 / 7,936 gala f32-scale; autotune: 64×256×256 **1.88×** in tuner (release bench 1.32× wall / 1.55× CPU, 208→274 GFLOP/s) with mc=8/ncb=4/kt=0/nth=2, 7 other shapes kept fixed (≤3%); parity 21/21 max 3.88e-05, scalar-vs-AVX 4.17e-07, 1T-vs-4T & NO_PTHREAD 0.0, arena_peak 114,432 B == plan |
+| **v1.11.0** | ReBasis online low-rank GDN recurrent state step kernels `gdn_step_rebasis` (f32 factors) / `gdn_step_rebasis_i8` (per-head int8 factors + load-time MGS QR), dense-int8 baseline `gdn_scan_i8`, state materializers `gdn_final_state` / `gdn_rebasis_i8_unpack` / `gdn_dense_i8_unpack`, `--print-mem-plan` ReBasis + dense-int8 state reports, integrated example `examples/kerna_infer_v111_rebasis_pc4.krn` (ReBasis r4 i8 + GALA pc4), 24/24 tests & tag `v1.11.0` | dh16 H4 r4: f32 2,048 B/seq / i8 **528 B/seq (132 B/head)** = **7.76×** smaller than dense f32, 3.88× vs dense fp16, 1.97× vs dense int8; dh32 H2 r4 i8 520 B (15.75×); α=0.5 rel L2² r4f32 1.60e-3 / r4i8 1.64e-3 / r2i8 3.52e-2 / r8i8 6.6e-5 / r16f32 4.4e-14 / dense i8 4.31e-5; orth 2.4e-7; **α=0.95 limit: r4 0.39–0.54**; scalar 12.5 µs/step (r4 i8, dh16); parity **74/74**, compile-fail **44/44**, example arena_peak 37,056 B == plan |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -545,6 +575,7 @@ small/medium CPU training loops.
 | v1.8.0 primitives & runtime | ✅ **`gdn_verify_tree_i8c(q, k, v, wb, wa, parents, state0)`** -> `[N, H*D]` TreeStack GDN tree verification with **per-channel (per-column) symmetric INT8 snapshot slots** (one f32 scale per (head, column), `scale_j = max_i |S[i,j]|/127`, round half away from zero; working state f32; chains bit-identical; slot 4,096→1,280 B = 3.20× smaller; AVX-512 dh=16 one-zmm-per-row pack/unpack), inference-only (`@grad` rejected); `--print-mem-plan` **GDN tree-verify per-channel INT8 snapshot stack** report per shape; **one-stop integrated example `examples/kerna_infer_v18_full.krn`** (GDN_3to1_flash prefill → GALA E8M0 cache + no-underflow check → `gdn_verify_tree_i8c` 8-node branch tree → main-chain E8M0 decode → `sample_topk_topp`, arena == plan); `tests/test_v18_ops.krn`, `tests/test_v18_parity.py` (PyTorch + NumPy, per-channel rule + variant A/B incl. WHT-2D / row×col / fp16 simulation + single-sided outlier probe), `harness/bench_v180.py` |
 | v1.9.0 primitives & runtime | ✅ **BF16 activation path:** `matmul_bf16(A, B)` (BF16 × BF16 with f32 accumulate; 4×64 microkernel of `_mm512_dpbf16_ps`, 16 zmm accumulators with the bf16-rounded store, 2 B/element packed A/B panels, cooperative B pack + spin/condvar barrier, software rounder + f32 FMA fallback via `KERNA_BF16=0`, heap pack scratch outside the arena), `add_bf16(a, b)` (residual in the activation dtype), `cast_bf16(x)` (IEEE RNE, `_mm512_cvtne2ps_pbh` on AVX512_BF16), `bf16_hw_enabled()`. **K-axis quantizer study:** `flash_attn_decode_kaxis(q, k, v, kcache, vcache, kaux, kstage, pos [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]]])` (streaming batch-1 decode; int8/int4 key and value codes; `key_group = 0` per-token symmetric keys, `key_group = g` grouped per-channel affine keys with an exact in-flight group stage and per-group `q·s` / `q·z` hoisting; dh = 8 and 16/+16-chunk AVX-512 paths and scalar fallback; inference-only). `--print-mem-plan` **BF16 activation GEMM** + **KV cache, K-axis quantizer study** reports, `benchmarks/v19_bf16_block.krn`, `benchmarks/v19_kaxis_decode.krn`, `harness/bench_v190.py`, `examples/kerna_v19_bf16_islands.krn`, `tests/test_v19_ops.krn`, `tests/test_v19_parity.py` (NumPy + `torch.bfloat16` references) |
 | v1.10.0 primitives & runtime | ✅ **`flash_attn_decode_gala_pc4(q, k, v, kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq [, group]]]])`** — per-channel affine 4-bit GALA KV decode (Track B pc_all22_4bit format): kcache/vcache `[CAP, DKV/8]` f32 words (2 nibbles per byte, low nibble = even channel), kaux/vaux `[ceil(CAP/group), DKV]` (one word per (channel, group): low16 f16 scale, high16 f16 zero point), kstage/vstage `[group, DKV]` f32 exact in-flight group; group completed at `pos % group == group - 1` → quantized once (s = round_f16(max((max−min)/15, 1e-8)), z = round_f16(min), c = clamp(round_half_away((x−z)/s), 0, 15)); fused decode (per-group q·s / q·z, register value accumulators, zero-point folded once per group with esum); dh % 16 == 0 AVX-512 chunks, dh = 8 256-bit, scalar fallback; inference-only. **Neo measured-feedback matmul_bf16 tile autotuner**: runtime `KernaBf16Tile {mc, ncb, kt, nth}` (4×16/4×32/4×64 microkernels, k-blocking through a 4×64 f32 tile, `kerna_pool_run_n` pool subset), `KERNA_BF16_TILE` override, in-process `kerna_bf16_set_tile` + `kerna_cpu_ms` harness hooks, generated `runtime/kerna_autotune_bf16.h`, `tools/neo_autotune.py`. `--print-mem-plan` **pc_all22_4bit** report, `benchmarks/v1100_pc4_decode.krn`, `benchmarks/v1100_neo_block.krn`, `harness/bench_v1100.py`, `tests/test_v1100_ops.krn`, `tests/test_v1100_parity.py` |
+| v1.11.0 primitives & runtime | ✅ **`gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** — ReBasis token step on f32 factors (U [H, dh*r], M [H, r*dh], rank r literal 1..dh, pos → rc = min(pos, r); expand-read-truncate with f64 cyclic-Jacobi smallest eigenvector + Householder complement; readout from the expanded state before truncation; inference-only). **`gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, r, pos)`** — same with per-head symmetric int8 factor storage (`Uw [H, ceil(dh*r/4)]`, `Mw [H, ceil(r*dh/4)]` codes 4/word; `sc [H, 1]` word = low16 f16 U scale, high16 f16 M scale; round-half-away, amax clamp 1e-8, f16 scale; stored codes dequantized + MGS QR at load, R absorbed into M). **`gdn_scan_i8(q, k, v, wb, wa, Sw, sc)`** dense int8-state baseline (Sw [H, ceil(dh*dh/4)], sc low16 f16 scale). **`gdn_final_state(q, k, v, wb, wa)`** → [H, dh*dh] dense f32 final state. **`gdn_rebasis_i8_unpack(Uw, Mw, sc, r, dh)`** → [H, dh*r + r*dh] (post-QR); **`gdn_dense_i8_unpack(Sw, sc, dh)`** → [H, dh*dh]. `--print-mem-plan` **GDN recurrent state, ReBasis online low-rank step (v1.11.0)** and **GDN dense int8 state (v1.11.0)** reports; `benchmarks/v111_rebasis.krn`, `harness/bench_v111_rebasis.py`, `examples/kerna_infer_v111_rebasis_pc4.krn`, `tests/test_v111_ops.krn`, `tests/test_v111_parity.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -1870,6 +1901,114 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 - `RSI_G4_C1_headsm2` keeps `KERNA_ENGRAM_HEADS=2` via the runtime env knob; the
   record's config carries `engram_heads: 2` and the runner exported
   `KERNA_ENGRAM_HEADS` for build/run/verify.
+
+---
+
+## v1.11.0 — Phase 21: ReBasis online low-rank GDN state (`gdn_step_rebasis` / `gdn_step_rebasis_i8`) + dense-int8 baseline (CPU S0-tiny)
+
+Track B round 7 (`projects/kerna-arch-lab/results/REBASIS_FASTREBASE_2026-12-30.md`,
+ReBasis arXiv:2612.27979) showed the trained GDN recurrent state is extremely
+low-rank: an online **expand–read–truncate** rank-r factorization `S ≈ U M`
+(orthonormal `U`) tracked it at r=4 with lossless model loss (1,584 B/seq int8
+factors vs 6,144 B/seq dense fp16). This release ports the algorithm into scalar
+C11 streaming step kernels that keep the compressed state in caller-visible arena
+tensors across single-token calls, so it composes with the v1.10.0 GALA pc4
+attention decode (see `examples/kerna_infer_v111_rebasis_pc4.krn`).
+
+### What changed in v1.11.0
+
+| Change (v1.11.0) | What it does | Verified |
+|---|---|---|
+| **`gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** | ReBasis token step on f32 factors: `U [H, dh*r]` row-major, `M [H, r*dh]`, rank `r` literal 1..dh, `rc = min(pos, r)`: `c = Uᵀk̂`, `pred = Mᵀc`, `δ = β(v − α·pred)`, `resid = k̂ − Uc`, `ρ = ‖resid‖`, `u = resid/max(ρ,1e-12)`, `U' = [U, u]`, `M' = [[αM + cδᵀ], [ρδᵀ]]`, readout `o_t = M'ᵀ(U'ᵀq̂)` **before** truncation; if `rc == r` truncate with the smallest eigenvector of `G = M'M'ᵀ` (cyclic Jacobi in f64, m = r+1 ≤ 65) and the Householder complement `Q` (`U ← U'Q`, `M ← QᵀM'`); else grow by one column. Same L2-norm/scale/sigmoid/RMSNorm rules as `gdn_scan`. | `r=dh` f32 rel L2² 4.4e-14 (exact, state Frobenius² 1.8e-9 in reference); r=4 rel L2² 1.65e-3 (dh16); r=2 3.39e-2; orth max\|UᵀU−I\| 2.4e-7 |
+| **`gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, r, pos)`** | Same with per-head symmetric int8 factor storage: `Uw [H, ceil(dh*r/4)]` / `Mw [H, ceil(r*dh/4)]` int8 codes (4 per f32 word, memory byte order), `sc [H, 1]` word = low16 f16 U scale + high16 f16 M scale; `amax = max(max\|x\|, 1e-8)`, `s = round_f16(amax/127)`, `code = clamp(q8_round(x/s), −127, 127)`. The stored codes are the quantized pre-QR factors of the last step; at load the dequantized `U` is re-orthonormalized by modified Gram-Schmidt QR with `R` absorbed into `M` (`U ← Q`, `M ← R·M_dq`, product unchanged) — exactly one int8 round trip per factor per token, the same emulation as the lab's `_store_factors`. | r4 i8 rel L2² 1.72e-3 (vs r4 f32 1.65e-3), state Frobenius² 2.84e-3; orth 2.4e-7; r16 i8 7.1e-5 |
+| **`gdn_scan_i8(q, k, v, wb, wa, Sw, sc)`** | Dense GDN scan (same step math as `gdn_scan`) whose `[dh×dh]` per-head state is stored per-head symmetric int8 (`Sw [H, ceil(dh*dh/4)]`, `sc [H, 1]` low16 f16 scale) and rounded back to int8 after every token — the lab `dense_int8` baseline. Scalar step (no AVX-512 dh=16 path). | rel L2² 4.44e-5, state Frobenius² 7.11e-5 (dh16 T=64); 4.50e-5 / 5.97e-5 (dh32) |
+| **`gdn_final_state` / `gdn_rebasis_i8_unpack` / `gdn_dense_i8_unpack`** | State materializers: dense f32 final state `[H, dh*dh]`; load-path i8 factor state (dequantize + MGS QR) → `[H, dh*r + r*dh]`; dense i8 state → `[H, dh*dh]`. Used by `tests/test_v111_ops.krn` and `benchmarks/v111_rebasis.krn` to measure state Frobenius error and QR orthogonality inside Kerna itself. | parity 74/74 (`test_v111_parity.py`, NumPy same Jacobi + PyTorch `eigh`) |
+| **Compiler / sema / codegen / autodiff / memplan** | New builtins with full shape rules (single-token `[1, D]` q/k/v, gates `[1, H]`, `H | D`, `dh ≤ 64`, rank literal `1..dh`, U/M/Uw/Mw/sc shapes, `pos` i32), rejected inside `@grad` (2 new fixtures), added to `TENSOR_RESULT_BUILTINS`; `--print-mem-plan` **GDN recurrent state, ReBasis online low-rank step (v1.11.0)** and **GDN dense int8 state (v1.11.0)** reports; compiler version 1.11.0. | compile-fail **44/44** (3 new shape fixtures + 2 grad rejections) |
+
+### ReBasis state bytes (analytic, per sequence; D=64, T=256)
+
+| Arm | dh=16 H=4 | B/head | B/tok | ×dense f32 | ×dense fp16 | dh=32 H=2 | B/tok | ×dense f32 |
+|---|---|---|---|---|---|---|---|---|
+| DENSE_F32 `gdn_scan` state | 4,096 B | 1,024 | 16.00 | 1.00× | 0.50× | 8,192 B | 32.00 | 1.00× |
+| DENSE_I8 `gdn_scan_i8` | 1,040 B | 260 | 4.06 | 3.94× | 1.97× | 2,056 B | 8.03 | 3.98× |
+| R4F32 `gdn_step_rebasis` | 2,048 B | 512 | 8.00 | 2.00× | 1.00× | 2,048 B | 8.00 | 4.00× |
+| **R4I8 `gdn_step_rebasis_i8`** | **528 B** | **132** | **2.06** | **7.76×** | **3.88×** | **520 B** | **2.03** | **15.75×** |
+| R2I8 `gdn_step_rebasis_i8` | 272 B | 68 | 1.06 | 15.06× | 7.53× | 264 B | 1.03 | 31.03× |
+
+Byte accounting: R4I8 = H·(dh·r + r·dh) int8 code bytes + 4·H B scale words
+(one f32 word holding two f16 scales per head) — 12 heads = 1,584 B/seq matches
+the lab's `rebasis_r4_i8`; the fp16 dense reference is 6,144 B/seq (12 heads)
+→ 3.88× smaller. `gdn_scan_i8` = H·(dh² + 4) B (1,040 B for 4 heads, 3,120 B
+for 12 heads).
+
+### Accuracy and step latency (T=256, random sequences, loadavg 0.37–0.40, 5 trials min, net of copy-only loop)
+
+| Config (dh, α) | Arm | rel L2² vs `gdn_scan` | state Frobenius² | µs/step | ×DENSE_F32 | orth max |
+|---|---|---|---|---|---|---|
+| dh16, α=0.50 | DENSE_F32 | — | — | 0.13 | 1.00× | — |
+| | DENSE_I8 | 4.31e-5 | 5.66e-5 | 1.93 | 14.3× | — |
+| | R4F32 | 1.60e-3 | 3.24e-3 | 7.29 | 54.2× | 2.38e-7 |
+| | R4I8 | 1.64e-3 | 3.30e-3 | 12.48 | 92.8× | 2.38e-7 |
+| | R2I8 | 3.52e-2 | 5.86e-2 | 6.81 | 50.6× | — |
+| dh16, α=0.95 | DENSE_F32 | — | — | 0.15 | 1.00× | — |
+| | DENSE_I8 | 3.35e-4 | 3.15e-4 | 1.88 | 12.8× | — |
+| | R4F32 | **3.90e-1** | 3.02e-1 | 7.10 | 48.3× | 1.19e-7 |
+| | R4I8 | **3.90e-1** | 3.02e-1 | 12.43 | 84.5× | 2.38e-7 |
+| | R2I8 | 7.16e-1 | 6.12e-1 | 7.03 | 47.8× | — |
+| dh32, α=0.50 | DENSE_F32 | — | — | 0.77 | 1.00× | — |
+| | DENSE_I8 | 4.15e-5 | 5.93e-5 | 3.51 | 4.54× | — |
+| | R4F32 | 1.76e-3 | 2.20e-3 | 4.39 | 5.67× | 2.38e-7 |
+| | R4I8 | 1.79e-3 | 2.27e-3 | 9.54 | 12.3× | 1.19e-7 |
+| | R2I8 | 2.77e-2 | 4.11e-2 | 4.02 | 5.20× | — |
+| dh32, α=0.95 | DENSE_F32 | — | — | 0.74 | 1.00× | — |
+| | DENSE_I8 | 4.68e-4 | 4.64e-4 | 3.50 | 4.74× | — |
+| | R4F32 | **5.43e-1** | 5.06e-1 | 4.46 | 6.03× | 1.19e-7 |
+| | R4I8 | **5.44e-1** | 5.07e-1 | 9.50 | 12.9× | 1.79e-7 |
+| | R2I8 | 8.33e-1 | 7.31e-1 | 4.05 | 5.49× | — |
+
+### Honest notes and limits on v1.11.0
+
+- **The rank-4 win is conditional on a low-rank (short-memory) state.** With the
+decay gate pinned to α=0.5 the state energy collapses onto a few directions and
+r=4 is within 1.6e-3 rel L2² (32× better than r=2); with α=0.95 (memory ~20
+tokens) the state accumulates many significant directions and r=4 loses most of
+the output energy (rel L2² 0.39 at dh16, 0.54 at dh32), while dense int8 stays
+at 3.4e-4 / 4.7e-4. The lab's trained model has per-head α mostly 0.17–0.47
+(fast decay), which is why r=4 was lossless there; this kernel gives no adaptive
+rank — pick `r` per workload (r=2 i8 is the 3.8–15× byte tier with 3e-2 error at
+α=0.5, also not safe at α=0.95).
+- **Random synthetic sequences only**: no trained model, no task loss. The lab's
+model-level Δloss 0.0000 and 6,144 → 1,584 B/seq claim is not re-run here; the
+C kernel matches the lab's algorithm (one int8 round trip per factor per token,
+load-time QR re-orthonormalization) and its state bytes match the lab accounting
+(1,584 B for 12 heads), but accuracy is reported as readout/state error on
+uniform random inputs.
+- **r = dh is exact but not orthonormal in f32 mode**: at r=16=dh f32 the state
+stays exact (rel L2² 4.4e-14) although `U` loses orthogonality (max\|UᵀU−I\| ≈
+0.65) because the truncation direction is the left null vector of `M'` (the
+product `U M` is unchanged); with int8 storage the MGS QR restores `UᵀU = I`
+(≤ 2.4e-7) at every step.
+- **Speed is not the point**: all new kernels are scalar C11, single-threaded and
+inference-only. r=4 i8 costs 12.5 µs/step at dh16 H=4 (Jacobi on (r+1)×(r+1)
+doubles + MGS QR + int8 pack per head per token), ~90× the dense `gdn_scan`
+AVX-512 dh=16 path (0.13 µs/step); at dh32 H=2 (half the heads) it is 9.5 vs
+0.77 µs. `gdn_scan_i8` is also scalar (no AVX-512 step), so its 14× vs dense f32
+at dh16 is not an apples-to-apples speed claim — the gain of both is state bytes.
+- **r+1 ≤ 65 Jacobi**: the smallest eigenvector of `G` is computed by cyclic
+Jacobi in f64 (60 sweeps, tolerance 1e-30·‖G‖²) with the Householder complement
+built in f64 and cast to f32; parity vs NumPy (same Jacobi) is ≤ 1e-9 on relative
+metrics, vs PyTorch `torch.linalg.eigh` ≤ 4.6e-6 (independent solver).
+- **Tests**: 24/24 sections `ALL_TESTS_PASSED` (whole suite ran in one command
+window on loadavg ~0.4–2), compile-fail 44/44 (3 new shape fixtures + 2 `@grad`
+rejections), `test_v111_ops.krn` 21/21 checks / 41 keys (scalar-vs-default max
+normalized diff 3.58e-7, 1T-vs-4T and `KERNA_NO_PTHREAD` 0.0, `arena_peak()`
+97,408 B == plan), NumPy/PyTorch parity 74/74.
+- **Integrated example** `examples/kerna_infer_v111_rebasis_pc4.krn`: ReBasis r=4
+i8 GDN streaming over 14 tokens (rel L2² 1.08e-3 vs `gdn_scan`, factor orth
+1.19e-7) feeding `flash_attn_decode_gala_pc4` (GQA 4:2 dh16 DKV 32 CAP 16
+group 8; rel L2² 5.03e-4 vs f32 decode); `arena_peak()` 37,056 B == memplan,
+`arena_cap()` 1,048,576 B == auto plan; memplan reports ReBasis 528 B/seq and
+pc4 1,024 B (64 B/tok).
 
 ---
 
@@ -5252,6 +5391,11 @@ Python 런타임·GC·런타임 autograd 테이프가 없고, 작은/중간 크�
   - **캐시/오차/속도(공유 4vCPU, loadavg 4.15–4.28, 5회 중앙값 비율, GQA 4:2 dh=16 DKV=32):** 캐시 **PC4_128 34.0 B/tok**(K 16 + V 16 + 메타 2.0) vs **F32 256 / GALA 124 / GALAF16 108** = **7.53× / 3.65× / 3.18× 작음**(PC4_16은 48 B/tok). 커널 수준 rel L2: PC4_128 **5.42% / 10.8% / 8.41%**(L=512/1024/4096, rel L2² 2.94e-3 / 1.17e-2 / 7.07e-3), PC4_16 4.48% / 7.50% / 8.47%, gala_i84는 **0.02–0.05%**. 디코드 속도 PC4_128 **1.53× / 1.67× / 1.91×** f32(행별 니블 언팩 + 그룹 메타데이터 비용), gala_i84 1.25× / 1.34× / 1.52× — 즉 pc4는 **더 느리지만 캐시가 7.53× 작음**. 진행 중 그룹은 정확한 stage에서 읽어 8토큰 재생 rel L2² **0.0**. 정직한 한계: Track B의 **모델 수준 Δloss 0.0000(무손실)**은 학습 모델·GALA 업프로젝션이 필요한 것으로 여기서는 재현하지 않았고, 커널 수준 랜덤 픽스처에서 group 128이 group 16보다 오차가 크며, f16 메타데이터는 범위 <1e-7에서 스케일이 0으로 반올림(절대오차 ≤1.5e-7), 단일 스레드·추론 전용.
   - **Neo 실측 피드백 타일 오토튜너 `tools/neo_autotune.py`:** `matmul_bf16`에 런타임 타일 `KernaBf16Tile {mc, ncb, kt, nth}`(행 블록 / 16열 패널 4×16·4×32·4×64 마이크로커널 / k-블록 쌍 / 풀 스레드 부분집합 `kerna_pool_run_n`)와 생성 헤더 `runtime/kerna_autotune_bf16.h`(`KERNA_BF16_TILE` 오버라이드). 공유 호스트 제약 때문에 프로세스 내 C 하니스에서 `kerna_bf16_set_tile`로 후보를 인터리브 측정 — 호출당 **벽시계 최솟값**(CLOCK_MONOTONIC) + **스레드별 CPU 시간 합**(`kerna_cpu_ms`, ns 해상도 CLOCK_THREAD_CPUTIME_ID, 프로세스 CPU 시계는 tick 단위로 거침). 8개 형상 중 **64×256×256만** 5% 마진 통과: `mc=8,ncb=4,kt=0,nth=2` (고정 64행 블록이면 M=64에서 4스레드 중 3개가 놀기 때문) — 튜너 **1.88×**(확인 1.16×), 릴리스 벤치 **1.32× wall / 1.55× CPU**(0.04032→0.03059 ms, 208→274 GFLOP/s). T=256/512/1024/2048 및 나머지 직사각형은 이득 ≤3%로 **고정 타일 유지**(1024×256×1024 후보 1.378×는 CPU 1.05× 경계·확인 미실시로 기각). 모든 타일은 f32 동일 k-순서 누산으로 **수치 동일**(체크섬 일치).
   - 테스트 **23/23** (`ALL_TESTS_PASSED`, compile-fail **41/41**, `test_v1100_ops.krn` **16/16**·24키, NumPy/PyTorch 패리티 **21/21** max **3.88e-05** — f16 메타 왕복이 numpy/torch float16과 비트 일치, scalar-vs-AVX **4.17e-07**, 1T-vs-4T·NO_PTHREAD **0.0**, `arena_peak()` **114,432 B == plan**). 전체 스위트는 호스트 부하(loadavg ~4–5)로 단일 300초 명령 한도를 넘어 3개 구간(섹션 1–11, 12–18b, 19–23)으로 나눠 실행했고 세 구간 모두 `ALL_TESTS_PASSED`(합본 `harness/tests_v1100.json`). 한계: 오토튜너 표는 이 호스트 실측 정확-형상 룩업, ncb 1/2·kt 블로킹은 선택되지 않음, 부하로 인한 2–3× 시간 변동.
+- **v1.11.0 (Phase 21) 추가:**
+  - **`gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** (f32 팩터) / **`gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, r, pos)`** (헤드별 대칭 int8 팩터 저장 + 로드 시 MGS QR 재직교화): Track B 라운드 7 `ReBasis` 온라인 저랭크 GDN 상태(`S ≈ U M`, 확장→읽기→절단: `G = M'M'ᵀ`의 최소 고유벡터 f64 사이클릭 Jacobi + Householder 여집합, 절단 전 확장 상태에서 출력)를 단일 토큰 스트리밍 C11 커널로 이식. `gdn_scan_i8`(dense int8 기준선), `gdn_final_state`, `gdn_rebasis_i8_unpack`, `gdn_dense_i8_unpack` 상태 물질화 빌트인, `--print-mem-plan` ReBasis/dense-int8 상태 바이트 리포트, 통합 예제 `examples/kerna_infer_v111_rebasis_pc4.krn`(ReBasis r4 i8 + GALA pc4).
+  - **상태 바이트(D=64, T=256):** dh16 H4 — DENSE_F32 4,096 B / DENSE_I8 1,040 B(3.94×) / R4F32 2,048 B(2.00×) / **R4I8 528 B = 132 B/head, 2.06 B/tok(7.76× vs dense f32, 3.88× vs dense fp16, 1.97× vs dense int8)** / R2I8 272 B(15.06×); dh32 H2 — R4I8 520 B(15.75×), R2I8 264 B(31.03×). 12헤드 합 1,584 B/seq는 랩 `rebasis_r4_i8` 회계와 일치.
+  - **정직한 A/B(T=256 랜덤 시퀀스, loadavg 0.37–0.40):** α=0.5 — rel L2² r4f32 1.60e-3 / r4i8 1.64e-3 / r2i8 3.52e-2 / r8i8 6.6e-5 / r16(=dh)f32 **4.4e-14** / dense int8 4.31e-5 (dh16), r4i8 1.79e-3 (dh32); 상태 Frobenius² 3.24e-3 / 3.30e-3; QR 직교성 max|UᵀU−I| 2.4e-7; 단조 r2 > r4 > r8 > r16. **한계: α=0.95 장기 기억에서는 상태가 저랭크가 아니어서 r4 rel L2² 0.39(dh16)/0.54(dh32)로 붕괴(반면 dense int8은 3.4e-4/4.7e-4)** — 랩 모델의 학습된 α가 대부분 0.17–0.47이라 r4가 무손실이었던 것. 속도는 스칼라 구현으로 r4 i8 12.5 µs/step vs dense `gdn_scan` 0.13 µs(dh16 AVX-512) — 이득은 바이트지 속도가 아님.
+  - 테스트 **24/24** (`ALL_TESTS_PASSED`, compile-fail **44/44**, `test_v111_ops.krn` **21/21**·41키, NumPy/PyTorch 패리티 **74/74** — NumPy 동일 Jacobi + PyTorch `eigh` 독립 해, scalar-vs-default 3.58e-7, 1T-vs-4T·NO_PTHREAD 0.0, 예제 `arena_peak()` 37,056 B == plan); 한계: 랜덤 합성 시퀀스·모델 loss 미검증, 적응 랭크 없음(α=0.95에서 r=4 불가), 스칼라·단일 스레드·추론 전용, r=dh f32는 상태 정확하나 U 직교성 붕괴(곱은 불변).
 - **v1.9.0 (Phase 19) 추가:**
   - **BF16 활성화 경로 + F32 섬:** **`matmul_bf16(A, B)`** (BF16×BF16, **f32 누산**, `C = round_bf16(round_bf16(A) @ round_bf16(B))`; A/B **2 B/원소** 패킹, 4행×64열 타일 16 zmm 누산기 + `_mm512_dpbf16_ps`(k-쌍 1회 방송 + 패널 4 로드로 16 dp = 1,024 MAC), 결과는 `_mm512_cvtne2ps_pbh`로 bf16 반올림 저장), **`add_bf16`** (잔차 덧셈을 활성화 dtype으로, `cast_bf16(add(cast_bf16(a), cast_bf16(b)))`와 비트 동일 → `RES_MAXDIFF=0`), **`cast_bf16`** (IEEE RNE f32→bf16, AVX512_BF16 `_mm512_cvtne2ps_pbh`), **`bf16_hw_enabled()`**. `KERNA_BF16=0`이면 소프트웨어 반올림 + f32 FMA 경로(같은 바이너리 A/B)이며 하드웨어/소프트웨어 변환은 **모든 유한값에서 비트 동일**. 측정(두 선형 + 잔차, D=256, loadavg 0.13–0.26): T=256/512/1024에서 **1.78× / 1.68× / 1.59×** 빠름(163–199 GFLOP/s, f32는 92–125), rel L2 **0.40%**(max abs 0.094–0.105); 활성화 채널 0을 10× outlier로 두면 **1.53× / 1.34× / 1.30×**. 원시 명령 처리율 `vdpbf16ps` **359 GFLOP/s** vs `vfmadd` **134 GFLOP/s**(2.7×). 정밀도에 민감한 부분은 **바꾸지 않음으로써** f32 섬으로 남김 — GDN 게이트·순환 상태(`gdn_scan`), 출력 사영, 헤드 RMSNorm, 라우터 softmax, RoPE/Q 키(`examples/kerna_v19_bf16_islands.krn`, `arena_peak()` 153,600 B == plan).
   - **K축 양자화 축 실험 `flash_attn_decode_kaxis`:** 스트리밍 단토큰 디코드에서 **K/V 비트 분할**(`k_bits`/`v_bits` = 8/4)과 **키 양자화 기하**를 리터럴로 — `key_group=0`은 토큰별 대칭(논문 baseline), `key_group=g`는 **그룹별 채널 단위 affine**(KIVI 기하: (kv 헤드, 채널, g토큰)마다 스케일+제로포인트, 진행 중 그룹은 `kstage`에 정확히 보관 후 append마다 재양자화). 값은 항상 토큰별 대칭이라 K8V4 vs K4V8이 **동일 페이로드** 비교. 그룹별 모드는 `q·s`와 `Σq·z`를 (질의헤드, 그룹)마다 1회만 계산해 **행별 dequant 비용이 없음**. 측정(batch 1, GQA 4:2, dh=16, DKV=32, append 포함 전체 재생, loadavg 0.26–0.32): 캐시 **64.0–64.4 B/tok**(f32 GQA의 2.48–2.50× 축소), 디코드 **1.18–1.55×** f32(그룹별 키가 토큰별보다 1.5–15% 추가). 정확도: 키 재구성 rel L2 **0.684%→0.360%**(K8), **11.35%→5.69%**(K4)로 그룹별 키가 2.0–2.9× 개선하지만 **K8/K4 격차는 15.7–17.8×로 남음** — 논문이 LLM acceptance에서 보고한 붕괴(−0.25 pp)는 이 커널 수준 지표로 **재현되지 않았고**, g=16에서 4비트 affine 팔의 attention 가중치가 토큰별보다 오히려 조금 나쁨(0.00990 vs 0.00949 L1, 그룹 제로포인트의 그룹 상수 오프셋 때문). L≤4096에서 모든 양자화 팔이 f32 디코드보다 **느림**(캐시가 아직 캐시 상주 → 연산 병목), 따라서 그룹별 키는 기본값이 아니라 **옵션**으로 제공.

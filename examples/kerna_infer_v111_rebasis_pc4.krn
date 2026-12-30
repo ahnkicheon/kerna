@@ -1,0 +1,123 @@
+// Kerna v1.11.0 integrated example: ReBasis r=4 int8-factor GDN streaming
+// decode (gdn_step_rebasis_i8) feeding a GALA pc_all22_4bit attention decode
+// (flash_attn_decode_gala_pc4, group=8).
+//
+// One 14-token sequence (T=14, D=64, H=4 dh=16), deterministic rand inputs:
+//   1. gdn_scan            dense f32 reference over all 14 tokens
+//   2. gdn_step_rebasis_i8 ReBasis rank-4 GDN state in per-head int8 factor
+//                          storage (Uw/Mw [4, 16] codes + sc [4, 1] f16 scale
+//                          pair word), streamed one token at a time (pos 0..13)
+//                          -> gdn [14, 64], compared with gdn_scan
+//   3. gdn_rebasis_i8_unpack -> stored factor state post-QR, U^T U = I check
+//   4. flash_attn_decode_gala_pc4 (GQA 4:2, dh=16, DKV=32, CAP=16, group=8):
+//      prompt = gdn rows 0..7 (fills group 0 -> quantized when token 7 lands),
+//      then 6 continuation rows 8..13 (group 1 open -> decoded from the exact
+//      stage); q = gdn row t, k = gdn row t[0..32], v = gdn row t[32..64]
+//   5. flash_attn_decode f32 over the same 14 positions as the reference
+//
+// run_tests.py section [24/24] checks the printed metrics and that
+// arena_peak() equals the compile-time plan (which reports the ReBasis and
+// pc4 state bytes).
+
+fn relsq(a: Tensor<f32, [14, 64]>, b: Tensor<f32, [14, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..896 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    arena {
+        let qa: Tensor<f32, [14, 64]> = rand(2301, 0.4);
+        let ka: Tensor<f32, [14, 64]> = rand(2302, 0.4);
+        let va: Tensor<f32, [14, 64]> = rand(2303, 0.4);
+        let wb: Tensor<f32, [14, 4]> = rand(2304, 0.5);
+        let wa: Tensor<f32, [14, 4]> = rand(2305, 0.5);
+        let sc = gdn_scan(qa, ka, va, wb, wa);
+        println("DENSE_GDN_SUM=", tensor_sum(sc));
+
+        // ---- (1) ReBasis r=4 int8-factor GDN streaming decode ----
+        let Uw: Tensor<f32, [4, 16]> = zeros();
+        let Mw: Tensor<f32, [4, 16]> = zeros();
+        let ssw: Tensor<f32, [4, 1]> = zeros();
+        let gdn: Tensor<f32, [14, 64]> = zeros();
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+        for t in 0..14 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+            for d in 0..64 { tensor_set(gdn, t * 64 + d, tensor_at(oo, d)); }
+        }
+        println("GDN_REBASIS_R4I8_REL_L2_SQ=", relsq(gdn, sc));
+        println("GDN_REBASIS_R4I8_SUM=", tensor_sum(gdn));
+
+        // ---- (2) stored factor state: dequantize + QR, check U^T U = I ----
+        let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 4, 16);
+        let mut omax: f32 = 0.0;
+        for h in 0..4 {
+            for a in 0..4 {
+                for b in 0..4 {
+                    let mut dot: f32 = 0.0;
+                    for i in 0..16 {
+                        dot = dot + tensor_at(up, h * 128 + i * 4 + a) * tensor_at(up, h * 128 + i * 4 + b);
+                    }
+                    let mut tgt: f32 = 0.0;
+                    if a == b { tgt = 1.0; }
+                    let mut dd = dot - tgt;
+                    if dd < 0.0 { dd = -dd; }
+                    if dd > omax { omax = dd; }
+                }
+            }
+        }
+        println("GDN_FACTOR_ORTH_MAX=", omax);
+
+        // ---- (3) GALA pc4 attention decode over the ReBasis GDN stream ----
+        let kc: Tensor<f32, [16, 4]> = zeros();
+        let vc: Tensor<f32, [16, 4]> = zeros();
+        let kaux: Tensor<f32, [2, 32]> = zeros();
+        let vaux: Tensor<f32, [2, 32]> = zeros();
+        let kst: Tensor<f32, [8, 32]> = zeros();
+        let vst: Tensor<f32, [8, 32]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        let dec: Tensor<f32, [14, 64]> = zeros();
+        let kf: Tensor<f32, [16, 32]> = zeros();
+        let vf: Tensor<f32, [16, 32]> = zeros();
+        let decf: Tensor<f32, [14, 64]> = zeros();
+        for t in 0..14 {
+            for d in 0..64 { tensor_set(qt, d, tensor_at(gdn, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(k1, d, tensor_at(gdn, t * 64 + d));
+                tensor_set(v1, d, tensor_at(gdn, t * 64 + 32 + d));
+            }
+            let o: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 16, 0.25, 4, 8);
+            for d in 0..64 { tensor_set(dec, t * 64 + d, tensor_at(o, d)); }
+            let of: Tensor<f32, [1, 64]> = flash_attn_decode(qt, k1, v1, kf, vf, t, 16, 0.25, 4);
+            for d in 0..64 { tensor_set(decf, t * 64 + d, tensor_at(of, d)); }
+        }
+        println("PC4_DEC_REL_L2_SQ=", relsq(dec, decf));
+        println("PC4_DEC_SUM=", tensor_sum(dec));
+        println("PC4_DEC_F32_SUM=", tensor_sum(decf));
+        println("PC4_DEC_LAST=", tensor_at(dec, 13 * 64 + 63));
+
+        println("ARENA_PEAK=", arena_peak());
+        println("ARENA_CAP=", arena_cap());
+    }
+    return 0;
+}

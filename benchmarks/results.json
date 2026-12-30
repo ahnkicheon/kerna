@@ -31571,5 +31571,160 @@
         "table_wall_ms": 0.09195
       }
     ]
+  },
+  "v1_11_0_release_bench": {
+    "date_utc": "2026-12-30T15:01:53Z",
+    "source": "harness/bench_v111_rebasis.py",
+    "raw_file": "benchmarks/v111_release_results.json",
+    "configs": {
+      "DH16_A50": {
+        "DENSE_F32": {
+          "state_bytes_per_seq": 4096,
+          "readout_rel_l2_sq": 0.0,
+          "state_rel_frob_sq": 0.0,
+          "us_per_step_net": 0.1345703125,
+          "ratio_to_dense_f32": 1.0
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 1040,
+          "readout_rel_l2_sq": 4.30733744e-05,
+          "state_rel_frob_sq": 5.6547171e-05,
+          "us_per_step_net": 1.9295312500000001,
+          "ratio_to_dense_f32": 14.338461538461539
+        },
+        "R4F32": {
+          "state_bytes_per_seq": 2048,
+          "readout_rel_l2_sq": 0.00159975374,
+          "state_rel_frob_sq": 0.003239254,
+          "us_per_step_net": 7.2894609374999995,
+          "ratio_to_dense_f32": 54.16841799709724
+        },
+        "R4I8": {
+          "state_bytes_per_seq": 528,
+          "readout_rel_l2_sq": 0.0016408473,
+          "state_rel_frob_sq": 0.00330192107,
+          "us_per_step_net": 12.483953125000001,
+          "ratio_to_dense_f32": 92.76899854862118
+        },
+        "R2I8": {
+          "state_bytes_per_seq": 272,
+          "readout_rel_l2_sq": 0.035231024,
+          "state_rel_frob_sq": 0.0585779026,
+          "us_per_step_net": 6.81473046875,
+          "ratio_to_dense_f32": 50.64066763425253
+        }
+      },
+      "DH16_A95": {
+        "DENSE_F32": {
+          "state_bytes_per_seq": 4096,
+          "readout_rel_l2_sq": 0.0,
+          "state_rel_frob_sq": 0.0,
+          "us_per_step_net": 0.147109375,
+          "ratio_to_dense_f32": 1.0
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 1040,
+          "readout_rel_l2_sq": 0.000335196091,
+          "state_rel_frob_sq": 0.000315305049,
+          "us_per_step_net": 1.8824257812499998,
+          "ratio_to_dense_f32": 12.796096654275093
+        },
+        "R4F32": {
+          "state_bytes_per_seq": 2048,
+          "readout_rel_l2_sq": 0.389490515,
+          "state_rel_frob_sq": 0.301840156,
+          "us_per_step_net": 7.1039101562499996,
+          "ratio_to_dense_f32": 48.28998937865109
+        },
+        "R4I8": {
+          "state_bytes_per_seq": 528,
+          "readout_rel_l2_sq": 0.38987577,
+          "state_rel_frob_sq": 0.301918954,
+          "us_per_step_net": 12.4307890625,
+          "ratio_to_dense_f32": 84.50031864046736
+        },
+        "R2I8": {
+          "state_bytes_per_seq": 272,
+          "readout_rel_l2_sq": 0.7158553,
+          "state_rel_frob_sq": 0.611908138,
+          "us_per_step_net": 7.0340703125,
+          "ratio_to_dense_f32": 47.815241635687734
+        }
+      },
+      "DH32_A50": {
+        "DENSE_F32": {
+          "state_bytes_per_seq": 8192,
+          "readout_rel_l2_sq": 0.0,
+          "state_rel_frob_sq": 0.0,
+          "us_per_step_net": 0.7736328125,
+          "ratio_to_dense_f32": 1.0
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 2056,
+          "readout_rel_l2_sq": 4.15067734e-05,
+          "state_rel_frob_sq": 5.92954166e-05,
+          "us_per_step_net": 3.5122265625000004,
+          "ratio_to_dense_f32": 4.539914163090129
+        },
+        "R4F32": {
+          "state_bytes_per_seq": 2048,
+          "readout_rel_l2_sq": 0.00175557763,
+          "state_rel_frob_sq": 0.00220008311,
+          "us_per_step_net": 4.38683984375,
+          "ratio_to_dense_f32": 5.670441807624337
+        },
+        "R4I8": {
+          "state_bytes_per_seq": 520,
+          "readout_rel_l2_sq": 0.00178967987,
+          "state_rel_frob_sq": 0.00227017631,
+          "us_per_step_net": 9.544421875000001,
+          "ratio_to_dense_f32": 12.33714718505428
+        },
+        "R2I8": {
+          "state_bytes_per_seq": 264,
+          "readout_rel_l2_sq": 0.0277224462,
+          "state_rel_frob_sq": 0.041128166,
+          "us_per_step_net": 4.01980859375,
+          "ratio_to_dense_f32": 5.196016157535975
+        }
+      },
+      "DH32_A95": {
+        "DENSE_F32": {
+          "state_bytes_per_seq": 8192,
+          "readout_rel_l2_sq": 0.0,
+          "state_rel_frob_sq": 0.0,
+          "us_per_step_net": 0.7386328125,
+          "ratio_to_dense_f32": 1.0
+        },
+        "DENSE_I8": {
+          "state_bytes_per_seq": 2056,
+          "readout_rel_l2_sq": 0.000467856444,
+          "state_rel_frob_sq": 0.000463833276,
+          "us_per_step_net": 3.4992617187499997,
+          "ratio_to_dense_f32": 4.737484795599978
+        },
+        "R4F32": {
+          "state_bytes_per_seq": 2048,
+          "readout_rel_l2_sq": 0.543010056,
+          "state_rel_frob_sq": 0.506023645,
+          "us_per_step_net": 4.455003906249999,
+          "ratio_to_dense_f32": 6.031418901052407
+        },
+        "R4I8": {
+          "state_bytes_per_seq": 520,
+          "readout_rel_l2_sq": 0.543641746,
+          "state_rel_frob_sq": 0.506688178,
+          "us_per_step_net": 9.50394921875,
+          "ratio_to_dense_f32": 12.866946956475752
+        },
+        "R2I8": {
+          "state_bytes_per_seq": 264,
+          "readout_rel_l2_sq": 0.833115339,
+          "state_rel_frob_sq": 0.730584979,
+          "us_per_step_net": 4.05363671875,
+          "ratio_to_dense_f32": 5.488026865513777
+        }
+      }
+    }
   }
 }

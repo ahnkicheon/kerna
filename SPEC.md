@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.10.0)
+# Kerna Language Specification (v1.11.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -470,6 +470,33 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > Tests **23/23** (`ALL_TESTS_PASSED`, 41/41 compile-fail); v1.10 NumPy/PyTorch
 > parity **21/21** (max abs 3.88e-05), scalar-vs-AVX 4.17e-07, 1T-vs-4T /
 > NO_PTHREAD 0.0, `arena_peak()` 114,432 B == plan.
+>
+> v1.11.0 adds Phase 21 (no syntax change): the Track B round-7 **ReBasis
+> online low-rank GDN recurrent state** (arXiv:2612.27979) as streaming C11
+> step kernels. **`gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** keeps f32
+> factors `S ≈ U M` (`U [H, dh*r]`, `M [H, r*dh]`, rank `r` literal 1..dh):
+> rank grows 0→r one direction per token (`rc = min(pos, r)`), then each token
+> expands to r+1 directions (`U' = [U, u]`, `M' = [[αM + cδᵀ], [ρδᵀ]]`), reads
+> the output from the expanded state (`M'ᵀ(U'ᵀq̂)`, RMSNorm), and truncates with
+> the smallest eigenvector of `G = M'M'ᵀ` (cyclic Jacobi in f64) and the
+> Householder complement `Q` (`U ← U'Q`, `M ← QᵀM'`). **`gdn_step_rebasis_i8`**
+> stores the factors per-head symmetric int8 (`Uw [H, ceil(dh*r/4)]`,
+> `Mw [H, ceil(r*dh/4)]` codes 4/word, `sc [H, 1]` word = low16 f16 U scale +
+> high16 f16 M scale); stored pre-QR codes are dequantized and re-orthonormalized
+> by modified Gram-Schmidt QR at load (R absorbed into M). **`gdn_scan_i8`**
+> dense GDN with per-head int8 state (baseline), **`gdn_final_state`**,
+> **`gdn_rebasis_i8_unpack`**, **`gdn_dense_i8_unpack`** state materializers.
+> State at dh=16 H=4 r=4: f32 2,048 B/seq, **i8 528 B/seq (132 B/head) = 7.76×
+> smaller than dense f32, 3.88× vs dense fp16, 1.97× vs dense int8**; dh=32
+> H=2 r4 i8 520 B (15.75×). Honest A/B (T=256 random sequences): α=0.5 rel L2²
+> r4 f32 1.60e-3 / r4 i8 1.64e-3 / r2 i8 3.52e-2 / r8 i8 6.6e-5 / r16(=dh)
+> f32 4.4e-14 / dense int8 4.31e-5, QR orth max|UᵀU−I| 2.4e-7; **α=0.95 limit:
+> r4 rel L2² 0.39 (dh16) / 0.54 (dh32)** while dense int8 stays 3.4e-4 / 4.7e-4.
+> Scalar: r4 i8 12.5 µs/step vs dense `gdn_scan` 0.13 µs (dh16 AVX-512) — the
+> win is bytes. Tests **24/24** (`ALL_TESTS_PASSED`, 44/44 compile-fail); v1.11
+> NumPy/PyTorch parity **74/74** (37 keys × 2 engines, independent `eigh`),
+> scalar-vs-default 3.58e-7, 1T-vs-4T / NO_PTHREAD 0.0, example `arena_peak()`
+> 37,056 B == plan.
 
 
 ---
@@ -698,6 +725,18 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `flash_attn_decode_kaxis(q, k, v, kcache, vcache, kaux, kstage, pos [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]]])` | `[1, DQ]` | Streaming single-token decode (same contract as `flash_attn_decode_i8`) with the key/value bit width and the key quantizer geometry as literals (inference-only). `k_bits`, `v_bits` ∈ {8, 4}; `key_group = 0` → per-token symmetric keys (`scale = amax/(2^(b-1)-1)` per (row, kv head), stored in the row's last `HKV` words), `key_group = g > 0` → grouped per-channel affine keys (one scale + zero point per (kv head, channel, group of `g` tokens) in `kaux [ceil(CAP/g), 2*HKV*dh]`, the in-flight group's exact post-RoPE keys staged in `kstage [g, DKV]` and the whole group re-quantized on every append). Values are per-token symmetric always. Cache rows: K `DKV*k_bits/32` words (+`HKV` when `key_group = 0`), V `DKV*v_bits/32 + HKV` words; 4-bit codes need `DKV % 8 == 0`, 8-bit `DKV % 4 == 0`. The grouped arm hoists `q·s` and `Σ q·z` per (query head, group), so its per-row loop is the per-token dot product plus one add. |
 | `examples/kerna_v19_bf16_islands.krn` (v1.9.0) | program | Integrated example: BF16 linears (Q/K/V projections, SwiGLU FFN) and `add_bf16` residuals, with F32 islands — GDN gate logits + recurrent state (`gdn_scan`), output projection, head RMSNorm, router logits + `softmax`, RoPE/Q keys — then 14 positions decoded through a K4V8 grouped-per-channel-key cache (`key_group = 8`). `arena_peak()` 153,600 B == plan, `arena_cap()` 1,048,576 B == auto plan; block bf16-vs-f32 rel L2² 9.85e-05, K4V8-grouped decode rel L2² 1.17e-03. |
 
+#### v1.11.0 additions (ReBasis online low-rank GDN state + dense-int8 baseline)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)` | `[1, D]` | ReBasis single-token GDN step on f32 factors (inference-only, rejected inside `@grad`). `q/k/v` `[1, D]`, `wb/wa` `[1, H]`, `U` `[H, dh*r]` (row-major `U[h][i*r + j]`), `M` `[H, r*dh]` (`M[h][j*dh + l]`), `r` positive integer literal `1..dh`, `pos` i32 token index -> `rc = min(pos, r)` (rank grows from 0 one direction per token; after `rc == r` every step expands to r+1 and truncates). Math: L2-normalized q/k, q scale `1/sqrt(dh)`, `α = sigmoid(wa)`, `β = sigmoid(wb)`, `c = Uᵀk̂`, `pred = Mᵀc`, `δ = β(v − α·pred)`, `resid = k̂ − Uc`, `ρ = ‖resid‖`, `u = resid/max(ρ, 1e-12)`, `U' = [U, u]`, `M' = [[αM + cδᵀ], [ρδᵀ]]`, readout `o = M'ᵀ(U'ᵀq̂)` before truncation + RMSNorm (eps 1e-6); truncation (`rc == r`): `G = M'M'ᵀ` ((r+1)×(r+1)) -> smallest eigenvector `w` by cyclic Jacobi in f64 (60 sweeps, tolerance 1e-30‖G‖²) -> Householder complement `Q = H[:, 1:]` ((r+1)×r, f64 -> f32) -> `U_new = U'Q`, `M_new = QᵀM'`; else `U_new = [U', 0]`, `M_new = [M'; 0]`. State updated in place in the arena tensors. Scalar, single-threaded, inference-only. |
+| `gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, r, pos)` | `[1, D]` | Same step with per-head symmetric int8 factor storage: `Uw [H, ceil(dh*r/4)]`, `Mw [H, ceil(r*dh/4)]` f32 words holding int8 codes in memory byte order (code `e` at byte `e`), `sc [H, 1]` word = low16 f16 U scale + high16 f16 M scale. Quantizer: `amax = max(max\|x\|, 1e-8)`, `s = round_f16(amax/127)`, `code = clamp(q8_round(x/s), −127, 127)`, `x_dq = code·s`. After the step the new factors are quantized and stored (pre-QR); at the start of the next step (`rc > 0`) the dequantized `U` is re-orthonormalized by modified Gram-Schmidt QR with `R` absorbed into `M` (`U ← Q`, `M ← R·M_dq`, product unchanged) — one int8 round trip per factor per token. Scalar, single-threaded, inference-only. |
+| `gdn_scan_i8(q, k, v, wb, wa, Sw, sc)` | `[T, D]` | Dense GDN scan (`T >= 1`, same step math as `gdn_scan`) whose per-head `[dh×dh]` state is stored per-head symmetric int8 (`Sw [H, ceil(dh*dh/4)]`, `sc [H, 1]` low16 f16 scale, same quantizer, `amax` min 1e-8) and rounded back to int8 after every token (readout before the round trip) — the lab `dense_int8` baseline. Scalar step, inference-only. |
+| `gdn_final_state(q, k, v, wb, wa)` | `[H, dh*dh]` | Dense f32 final GDN state after the sequence (`S[i*dh + j]` per head, zero-initialized state, scalar step identical to `gdn_scan`). Inference-only. |
+| `gdn_rebasis_i8_unpack(Uw, Mw, sc, r, dh)` | `[H, dh*r + r*dh]` | Materialize the int8 ReBasis factor state exactly as the next `gdn_step_rebasis_i8` call loads it: dequantize, MGS QR of `U` with `R` absorbed into `M`; per head: `U [dh×r]` row-major followed by `M [r×dh]` row-major. `r`, `dh` literal. Inference-only. |
+| `gdn_dense_i8_unpack(Sw, sc, dh)` | `[H, dh*dh]` | Dequantize the dense int8 state of `gdn_scan_i8` (`dh` literal). Inference-only. |
+| `tests/test_v111_ops.krn`, `tests/test_v111_parity.py`, `benchmarks/v111_rebasis.krn`, `harness/bench_v111_rebasis.py`, `examples/kerna_infer_v111_rebasis_pc4.krn` (v1.11.0) | tests / bench / example | 21/21 checks (41 keys): r16 f32 rel L2² 4.37e-14, r4 f32 1.653e-3, r4 i8 1.723e-3, r2 i8 3.392e-2, r8 i8 6.623e-5, r16 i8 7.08e-5, dense i8 4.442e-5 (dh16); dh32 r4 f32 1.284e-3, r4 i8 1.312e-3, r2 i8 2.953e-2; state Frobenius² r4 f32 2.76e-3 / r4 i8 2.84e-3; orth 2.38e-7 (f32 and i8); scalar-vs-default 3.58e-7, 1T-vs-4T & NO_PTHREAD 0.0; arena_peak 97,408 B == plan; parity 74/74; example ReBasis r4 i8 rel L2² 1.08e-3 + GALA pc4 5.03e-4, arena_peak 37,056 B == plan. |
+
 #### v1.10.0 additions (pc_all22_4bit per-channel affine 4-bit KV decode + Neo tile autotuner)
 
 | Signature (informal) | Result | Notes |
@@ -806,6 +845,21 @@ Other rules:
   `[ceil(CAP/group), DKV]` (one word per (channel, group)); `kstage`/`vstage`
   `[group, DKV]`; `group` optional positive integer literal (default 128) with
   `group <= CAP`; inference-only.
+- `gdn_step_rebasis` (v1.11.0): `q/k/v` `[1, D]` identical, `wb/wa` `[1, H]`
+  identical, `D % H == 0`, `dh = D/H <= 64`; `U` `[H, dh*r]`, `M` `[H, r*dh]`;
+  `r` positive integer literal `1..dh` (diagnostic `rank r=N exceeds per-head
+  dim dh=M`); `pos` i32; result `[1, D]`.
+- `gdn_step_rebasis_i8` (v1.11.0): same q/k/v/wb/wa/r/pos rules;
+  `Uw [H, ceil(dh*r/4)]`, `Mw [H, ceil(r*dh/4)]`, `sc [H, 1]`; result `[1, D]`.
+- `gdn_scan_i8` (v1.11.0): `q/k/v` identical `[T, D]` (`T >= 1`), `wb/wa`
+  identical `[T, H]`, `dh <= 64`; `Sw [H, ceil(dh*dh/4)]`, `sc [H, 1]`; result
+  `[T, D]`.
+- `gdn_final_state` (v1.11.0): same q/k/v/wb/wa rules as `gdn_scan_i8`; result
+  `[H, dh*dh]`.
+- `gdn_rebasis_i8_unpack` (v1.11.0): `Uw [H, ceil(dh*r/4)]`, `Mw [H, ceil(r*dh/4)]`,
+  `sc [H, 1]`, literal `r` `1..dh`, literal `dh` `1..64`; result `[H, dh*r + r*dh]`.
+- `gdn_dense_i8_unpack` (v1.11.0): `Sw [H, ceil(dh*dh/4)]`, `sc [H, 1]`, literal
+  `dh` `1..64`; result `[H, dh*dh]`.
 - `top_k_idx` (v1.2.0): `x` rank-2 `[rows, vocab]`; `k` must be a positive
   integer literal with `k <= 128` and `k <= vocab`; result `[rows, k]`.
 - `argmax` (v1.2.0): `x` rank-1 or rank-2 tensor; result `i32`.
@@ -924,6 +978,12 @@ the v1.8.0 **GDN tree-verify per-channel INT8 snapshot stack** report per unique
 slot bytes = `H*dh*dh` code bytes + `H*dh` f32 column scales, vs the f32 slot,
 per-slot ratio, vs the v1.7.0 per-head slot, and total `(1+slots)` state for
 `slots=0/4/6/7`; a `tree_i8c sites:` line; heap scratch, outside the arena),
+the v1.11.0 **ReBasis online low-rank step** report per unique
+`gdn_step_rebasis` / `gdn_step_rebasis_i8` shape `[D, H, r, mode]` (f32 state
+bytes = `H*(dh*r + r*dh)*4`, int8 = code bytes + `4*H` B scale words, vs dense
+f32 / dense fp16 / dense int8; a `rebasis sites:` line) and the **GDN dense
+int8 state** report per unique `gdn_scan_i8` shape `[T, D, H]` (int8 codes +
+scale words vs dense f32; a `gdn_scan_i8 sites:` line),
 the peak arena usage from an abstract simulation of every allocation (loop bodies and
 `arena { }` blocks reset their bump mark), and an estimated total peak RSS
 (baseline ~12.0 MB zig-cc C11 binary + arena peak + AdamW + INT8). No runtime
@@ -1123,7 +1183,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.10.0
+## 8. Limits of v1.11.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -1244,6 +1304,31 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   no residual window). Bench windows: BF16 loadavg 0.13–0.26, K-axis
   0.26–0.32; absolute times move 2× or more with host load, only in-run ratios
   are claims.
+- **v1.11.0 caveats:** `gdn_step_rebasis` / `gdn_step_rebasis_i8` reproduce the
+  lab's ReBasis algorithm (one int8 round trip per factor per token, load-time
+  MGS QR re-orthonormalization, stored pre-QR codes) on **random synthetic
+  sequences** — no trained model and no task loss: the lab's model-level Δloss
+  0.0000 (r=4 i8 lossless, 6,144 → 1,584 B/seq over 12 heads) is not re-run.
+  The rank-4 tier is only safe when the state is low-rank: with the decay gate
+  pinned to α=0.5 rel L2² is 1.6e-3 (dh16) / 1.8e-3 (dh32) vs dense int8
+  4.3e-5 / 4.2e-5, but at α=0.95 (memory ~20 tokens) the state is not low-rank
+  and r=4 collapses (rel L2² 0.39 dh16, 0.54 dh32; state Frobenius² 0.30 /
+  0.51) while dense int8 stays 3.4e-4 / 4.7e-4; there is no adaptive rank
+  (r is a literal; r=2 i8 is the 15–31× byte tier with 3e-2 error at α=0.5).
+  At r=dh f32 the state stays exact (rel L2² 4.4e-14) although U loses
+  orthogonality (max|UᵀU−I| ≈ 0.65) because the truncated direction is the left
+  null vector of M' (product unchanged); i8 storage restores orthogonality
+  (≤ 2.4e-7) via MGS QR. The int8 quantizer is discontinuous at rounding
+  boundaries (1-LSB code flips: relative metrics move ~1e-5, raw output sums
+  up to ~0.03% of the L1 scale — parity uses 5e-4·L1 tolerance for sums).
+  Small-matrix eigensolver is cyclic Jacobi in f64 on (r+1)×(r+1) with the
+  Householder complement cast to f32 (an r=dh=64 case would be a 65×65 Jacobi).
+  All new kernels are scalar, single-threaded and inference-only: r4 i8 costs
+  12.5 µs/step at dh16 H=4 (≈90× the dense `gdn_scan` AVX-512 path 0.13 µs),
+  9.5 µs at dh32 H=2 (vs 0.77 µs) — the gain is state bytes, not speed;
+  `gdn_scan_i8` is scalar too (14× dense f32 at dh16 is not apples-to-apples).
+  The host had loadavg 0.37–0.40 during the benchmark window; absolute times
+  are window-specific.
 - **v1.10.0 caveats:** `flash_attn_decode_gala_pc4` reproduces the *format* of the
   Track B `pc_all22_4bit` latent arm (per-channel affine 4-bit, f16 scale + f16
   zero, group 128, all channels), not the trained GALA latent model: Kerna's

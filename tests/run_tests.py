@@ -191,7 +191,8 @@ def main():
                "v18": {}, "v18_nopthread": {}, "v18_parity": {}, "v18_memplan": {},
                "v18_example": {}, "v19": {}, "v19_nopthread": {}, "v19_parity": {},
                "v19_memplan": {}, "v19_example": {},
-               "v1100": {}, "v1100_nopthread": {}, "v1100_parity": {}, "v1100_memplan": {}}
+               "v1100": {}, "v1100_nopthread": {}, "v1100_parity": {}, "v1100_memplan": {},
+               "v1110": {}, "v1110_nopthread": {}, "v1110_parity": {}, "v1110_memplan": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -269,6 +270,9 @@ def main():
             ("shape_fail_kaxis_kw.krn", "shape mismatch in flash_attn_decode_kaxis: kcache width must be DKV*k_bits/32 + HKV (per-token key scales) = 10", 9),
             ("shape_fail_pc4_cache.krn", "shape mismatch in flash_attn_decode_gala_pc4: kcache width must be DKV/8 = 4", 11),
             ("shape_fail_pc4_stage.krn", "shape mismatch in flash_attn_decode_gala_pc4: kstage must be [group=8, DKV=32]", 11),
+            ("shape_fail_rebasis_rank.krn", "shape mismatch in gdn_step_rebasis: rank r=32 exceeds per-head dim dh=16", 9),
+            ("shape_fail_rebasis_state.krn", "shape mismatch in gdn_step_rebasis: U must be [H=4, dh*r=64] (dh=16, r=4), got [4, 32]", 9),
+            ("shape_fail_rebasis_i8_uw.krn", "shape mismatch in gdn_step_rebasis_i8: Uw must be [H=4, ceil(dh*r/4)=16] (dh=16, r=4), got [4, 8]", 10),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -3785,8 +3789,285 @@ def main():
             print("SKIP: torch not available for v1.10 parity")
             results["v1100_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
-        results["passed"] = len(failures) == 0
-        results["failures"] = failures
+        # 24) v1.11.0: ReBasis online low-rank GDN state (f32 / int8 factors) + dense int8 baseline
+        print("\n== [24/24] v1.11.0 gdn_step_rebasis / gdn_step_rebasis_i8 (ReBasis rank-r "
+              "expand-read-truncate GDN state, int8 factors + MGS QR) + gdn_scan_i8 + memplan "
+              "+ NumPy/PyTorch parity ==")
+        v111_src = ROOT / "tests" / "test_v111_ops.krn"
+        v111_bin = td / "test_v111_ops"
+        p = run([KERNAC, "build", str(v111_src), "-o", str(v111_bin)], env=base_env)
+        v111_ok = False
+        if p.returncode != 0:
+            failures.append("v1.11 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v111(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v111(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s111, _ = run_bin_v111(v111_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d111, _ = run_bin_v111(v111_bin, {})
+            rc_1, kv_1111, _ = run_bin_v111(v111_bin, {"KERNA_THREADS": "1"})
+            mp111 = run([KERNAC, "check", str(v111_src), "--print-mem-plan"], env=base_env)
+            m_auto111 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp111.stdout)
+            predicted_auto111 = int(m_auto111.group(1).replace(",", "")) if m_auto111 else -1
+            m_peak111 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp111.stdout)
+            predicted_peak111 = int(m_peak111.group(1).replace(",", "")) if m_peak111 else -1
+            actual_cap111 = int(float(kv_d111.get("ARENA_CAP", "-1")))
+            actual_peak111 = int(float(kv_d111.get("ARENA_PEAK", "-1")))
+
+            def g111(k, d="nan"):
+                try:
+                    return float(kv_d111.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            diff_s111, worst_s111, keys_s111, nonfin_s111 = compare_v111(kv_s111, kv_d111)
+            diff_1111, worst_1111, _, _ = compare_v111(kv_1111, kv_d111)
+            memplan_reb_line = (
+                "GDN recurrent state, ReBasis online low-rank step (v1.11.0, analytic, per sequence):" in mp111.stdout
+                and "gdn_step_rebasis_i8 [D=64, H=4, dh=16, r=4, int8]: state 528 B/seq (132.0 B/head) = "
+                    "int8 codes 512 B + 4 f32 scale words 16 B; vs dense f32 4,096 B -> 7.76x smaller, "
+                    "vs dense fp16 2,048 B -> 3.88x smaller, vs dense int8 1,040 B -> 1.97x smaller" in mp111.stdout
+                and "gdn_step_rebasis [D=64, H=4, dh=16, r=4, f32]: state 2,048 B/seq (512.0 B/head) = "
+                    "U [H, dh*r] + M [H, r*dh] f32; vs dense f32 4,096 B -> 2.00x smaller, "
+                    "vs dense fp16 2,048 B -> 1.00x equal" in mp111.stdout
+                and "rebasis sites: 9 call site(s), 9 unique shape(s)" in mp111.stdout
+                and "GDN dense int8 state (v1.11.0, analytic, per sequence):" in mp111.stdout
+                and "gdn_scan_i8 [T=64, D=64, H=4, dh=16]: state 1,040 B/seq = int8 codes 1,024 B + "
+                    "4 f32 scale words 16 B; vs dense f32 4,096 B -> 3.94x smaller" in mp111.stdout
+                and "gdn_scan_i8 sites: 2 call site(s), 2 unique shape(s)" in mp111.stdout)
+            checks111 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s111.get("SIMD_LEVEL") == "0"
+                                and int(kv_d111.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_4": diff_s111 <= 1.0e-4,
+                "threads1_vs_4t_le_1e_9": diff_1111 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s111 or []),
+                "r16_f32_exact": (0.0 <= g111("M_R16F32_REL_L2_SQ") <= 1.0e-7
+                                  and g111("M_R16F32_MAXDIFF") <= 1.0e-4),
+                "r16_i8_bounded": 0.0 < g111("M_R16I8_REL_L2_SQ") <= 5.0e-4,
+                "r4_f32_bounded": 1.0e-5 < g111("M_R4F32_REL_L2_SQ") <= 5.0e-3,
+                "r4_i8_close_to_f32": (g111("M_R4I8_REL_L2_SQ") <= 1.25 * g111("M_R4F32_REL_L2_SQ")
+                                       and g111("M_R4I8_STATE_REL") <= 1.25 * g111("M_R4F32_STATE_REL")),
+                "rank_monotonic": (g111("M_R2I8_REL_L2_SQ") > g111("M_R4I8_REL_L2_SQ")
+                                   > g111("M_R8I8_REL_L2_SQ") > g111("M_R16F32_REL_L2_SQ")),
+                "state_monotonic": g111("M_R2I8_STATE_REL") > g111("M_R4I8_STATE_REL"),
+                "qr_orth_f32": (g111("M_R4F32_ORTH_MAX") <= 1.0e-5 and g111("D32_R4F32_ORTH_MAX") <= 1.0e-5),
+                "qr_orth_i8": (g111("M_R4I8_ORTH_MAX") <= 1.0e-5 and g111("D32_R4I8_ORTH_MAX") <= 1.0e-5),
+                "dense_i8_baseline": (0.0 < g111("M_I8SCAN_REL_L2_SQ") <= 1.0e-4
+                                      and g111("M_I8SCAN_STATE_REL") <= 1.0e-3
+                                      and 0.0 < g111("D32_I8SCAN_REL_L2_SQ") <= 1.0e-4),
+                "d32_r4_bounded": (1.0e-5 < g111("D32_R4F32_REL_L2_SQ") <= 5.0e-3
+                                   and g111("D32_R4I8_REL_L2_SQ") <= 1.25 * g111("D32_R4F32_REL_L2_SQ")),
+                "arena_peak_matches_plan": (actual_peak111 == predicted_peak111 and predicted_peak111 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap111 == predicted_auto111 and predicted_auto111 > 0),
+                "memplan_rebasis_report": memplan_reb_line,
+            }
+            g111m1 = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_rebasis.krn"),
+                          "--emit-c", str(td / "grad_fail_rebasis.c"), "--emit-only"], env=base_env)
+            gm111_1 = (g111m1.stderr or "") + (g111m1.stdout or "")
+            checks111["grad_rejects_rebasis"] = (
+                g111m1.returncode != 0 and "inference-only" in gm111_1
+                and "gdn_step_rebasis" in gm111_1 and ":5:" in gm111_1)
+            g111m2 = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_rebasis_i8.krn"),
+                          "--emit-c", str(td / "grad_fail_rebasis_i8.c"), "--emit-only"], env=base_env)
+            gm111_2 = (g111m2.stderr or "") + (g111m2.stdout or "")
+            checks111["grad_rejects_rebasis_i8"] = (
+                g111m2.returncode != 0 and "inference-only" in gm111_2
+                and "gdn_step_rebasis_i8" in gm111_2 and ":5:" in gm111_2)
+            npt111_ok = False
+            npt111_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath111 = td / "test_v111_ops.c"
+                npt111_bin = td / "test_v111_ops_nopthread"
+                pe111 = run([KERNAC, "build", str(v111_src), "--emit-c", str(cpath111), "--emit-only"], env=base_env)
+                if pe111.returncode == 0 and Path(cpath111).exists():
+                    cc111 = compiler_cmd(cc)
+                    ce111 = run(cc111 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath111), "-o", str(npt111_bin), "-lm"], env=base_env)
+                    if ce111.returncode == 0:
+                        rc_n111, kv_n111, _ = run_bin_v111(npt111_bin, {})
+                        d_n111, wk_n111, cnt_n111, nonfin_n111 = compare_v111(kv_d111, kv_n111)
+                        npt111_ok = (rc_n111 == 0 and d_n111 <= 1.0e-9 and not nonfin_n111)
+                        npt111_info = {"max_abs_diff": d_n111, "worst_key": wk_n111, "keys": cnt_n111}
+            checks111["nopthread_parity"] = npt111_ok
+            v111_ok = all(checks111.values())
+            results["v1110"] = {
+                "passed": v111_ok, "simd_level_scalar": kv_s111.get("SIMD_LEVEL"),
+                "simd_level_default": kv_d111.get("SIMD_LEVEL"),
+                "keys_checked": keys_s111, "max_abs_diff": diff_s111, "worst_key": worst_s111,
+                "threads1_max_abs_diff": diff_1111, "threads1_worst_key": worst_1111,
+                "checks": checks111,
+                "m_r16f32_rel_l2_sq": g111("M_R16F32_REL_L2_SQ"),
+                "m_r4f32_rel_l2_sq": g111("M_R4F32_REL_L2_SQ"),
+                "m_r4i8_rel_l2_sq": g111("M_R4I8_REL_L2_SQ"),
+                "m_r2i8_rel_l2_sq": g111("M_R2I8_REL_L2_SQ"),
+                "m_r8i8_rel_l2_sq": g111("M_R8I8_REL_L2_SQ"),
+                "m_r16i8_rel_l2_sq": g111("M_R16I8_REL_L2_SQ"),
+                "m_r4f32_state_rel": g111("M_R4F32_STATE_REL"),
+                "m_r4i8_state_rel": g111("M_R4I8_STATE_REL"),
+                "m_r4f32_orth_max": g111("M_R4F32_ORTH_MAX"),
+                "m_r4i8_orth_max": g111("M_R4I8_ORTH_MAX"),
+                "m_i8scan_rel_l2_sq": g111("M_I8SCAN_REL_L2_SQ"),
+                "m_i8scan_state_rel": g111("M_I8SCAN_STATE_REL"),
+                "d32_r4f32_rel_l2_sq": g111("D32_R4F32_REL_L2_SQ"),
+                "d32_r4i8_rel_l2_sq": g111("D32_R4I8_REL_L2_SQ"),
+                "d32_r2i8_rel_l2_sq": g111("D32_R2I8_REL_L2_SQ"),
+                "arena_peak_actual": actual_peak111, "arena_peak_predicted": predicted_peak111,
+                "arena_cap_actual": actual_cap111, "arena_cap_predicted": predicted_auto111,
+            }
+            results["v1110_nopthread"] = {"passed": npt111_ok, **npt111_info}
+            results["v1110_memplan"] = {"passed": memplan_reb_line,
+                                     "predicted_peak": predicted_peak111,
+                                     "predicted_auto": predicted_auto111}
+            bad111 = [k for k, v in checks111.items() if not v]
+            print(f"{'PASS' if v111_ok else 'FAIL'}  test_v111_ops.krn: {sum(checks111.values())}/{len(checks111)} checks "
+                  f"({keys_s111} keys; scalar/1T diffs {diff_s111:.2e}/{diff_1111:.2e}; "
+                  f"r16f32 {g111('M_R16F32_REL_L2_SQ'):.2e}, r4f32 {g111('M_R4F32_REL_L2_SQ'):.3e} / "
+                  f"r4i8 {g111('M_R4I8_REL_L2_SQ'):.3e} / r2i8 {g111('M_R2I8_REL_L2_SQ'):.3e} / "
+                  f"r8i8 {g111('M_R8I8_REL_L2_SQ'):.3e}; orth {g111('M_R4F32_ORTH_MAX'):.2e}/"
+                  f"{g111('M_R4I8_ORTH_MAX'):.2e}; i8scan {g111('M_I8SCAN_REL_L2_SQ'):.2e})"
+                  + (f" failed={bad111}" if bad111 else ""))
+            print(f"{'PASS' if npt111_ok else 'FAIL'}  KERNA_NO_PTHREAD v111 build parity: {npt111_info}")
+            if not v111_ok:
+                failures.append("v1.11 ops checks")
+            if not npt111_ok:
+                failures.append("v1.11 NO_PTHREAD parity")
+
+        # 24c) v1.11 integrated example: ReBasis r=4 i8 GDN stream + GALA pc4 decode
+        ex111_src = ROOT / "examples" / "kerna_infer_v111_rebasis_pc4.krn"
+        ex111_bin = td / "kerna_infer_v111_rebasis_pc4"
+        pex111 = run([KERNAC, "build", str(ex111_src), "-o", str(ex111_bin)], env=base_env)
+        checksx111 = {}
+        if pex111.returncode != 0:
+            failures.append("v1.11 integrated example build")
+            print(pex111.stderr)
+            checksx111["builds"] = False
+        else:
+            rx111 = run([str(ex111_bin)], env=base_env, timeout=900)
+            apx111 = {}
+            for ln in rx111.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    apx111[k.strip()] = v.strip()
+            mpx111 = run([KERNAC, "check", str(ex111_src), "--print-mem-plan"], env=base_env)
+            ma111 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mpx111.stdout)
+            auto111x = int(ma111.group(1).replace(",", "")) if ma111 else -1
+            mp111x = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mpx111.stdout)
+            peak111x = int(mp111x.group(1).replace(",", "")) if mp111x else -1
+
+            def gx111(k, d="nan"):
+                try:
+                    return float(apx111.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            checksx111 = {
+                "runs_ok": rx111.returncode == 0,
+                "gdn_rebasis_error_bounded": 0.0 < gx111("GDN_REBASIS_R4I8_REL_L2_SQ") <= 5.0e-3,
+                "gdn_factor_orth": gx111("GDN_FACTOR_ORTH_MAX") <= 1.0e-5,
+                "pc4_decode_error_bounded": 0.0 < gx111("PC4_DEC_REL_L2_SQ") <= 1.0e-2,
+                "outputs_finite": (math.isfinite(gx111("PC4_DEC_SUM")) and math.isfinite(gx111("PC4_DEC_LAST"))
+                                   and math.isfinite(gx111("DENSE_GDN_SUM"))),
+                "arena_peak_matches_plan": (int(float(apx111.get("ARENA_PEAK", "-1"))) == peak111x
+                                            and peak111x > 0),
+                "arena_cap_matches_auto_plan": (int(float(apx111.get("ARENA_CAP", "-1"))) == auto111x
+                                                and auto111x >= peak111x),
+                "memplan_rebasis_and_pc4": (
+                    "gdn_step_rebasis_i8 [D=64, H=4, dh=16, r=4, int8]: state 528 B/seq (132.0 B/head) = "
+                    "int8 codes 512 B + 4 f32 scale words 16 B; vs dense f32 4,096 B -> 7.76x smaller, "
+                    "vs dense fp16 2,048 B -> 3.88x smaller, vs dense int8 1,040 B -> 1.97x smaller" in mpx111.stdout
+                    and "flash_attn_decode_gala_pc4 [CAP=16, DQ=64, DKV=32, Hq=4, Hkv=2, dh=16, group=8]: "
+                        "1,024.0 B total (64.00 B/tok)" in mpx111.stdout),
+            }
+            ex111_ok = all(checksx111.values())
+            results["v1110_example"] = {
+                "passed": ex111_ok, "checks": checksx111,
+                "dense_gdn_sum": apx111.get("DENSE_GDN_SUM"),
+                "gdn_rebasis_r4i8_rel_l2_sq": apx111.get("GDN_REBASIS_R4I8_REL_L2_SQ"),
+                "gdn_rebasis_r4i8_sum": apx111.get("GDN_REBASIS_R4I8_SUM"),
+                "gdn_factor_orth_max": apx111.get("GDN_FACTOR_ORTH_MAX"),
+                "pc4_dec_rel_l2_sq": apx111.get("PC4_DEC_REL_L2_SQ"),
+                "pc4_dec_sum": apx111.get("PC4_DEC_SUM"),
+                "pc4_dec_last": apx111.get("PC4_DEC_LAST"),
+                "arena_peak_actual": apx111.get("ARENA_PEAK"), "arena_peak_predicted": peak111x,
+                "arena_cap_actual": apx111.get("ARENA_CAP"), "arena_cap_predicted": auto111x,
+            }
+            badx111 = [k for k, v in checksx111.items() if not v]
+            print(f"{'PASS' if ex111_ok else 'FAIL'}  examples/kerna_infer_v111_rebasis_pc4.krn: "
+                  f"gdn r4i8 relL2_sq={apx111.get('GDN_REBASIS_R4I8_REL_L2_SQ')} orth={apx111.get('GDN_FACTOR_ORTH_MAX')} "
+                  f"pc4 relL2_sq={apx111.get('PC4_DEC_REL_L2_SQ')} arena_peak actual={apx111.get('ARENA_PEAK')} "
+                  f"vs plan={peak111x} arena_cap actual={apx111.get('ARENA_CAP')} vs plan={auto111x}"
+                  + (f" failed={badx111}" if badx111 else ""))
+            if not ex111_ok:
+                failures.append("v1.11 integrated example checks")
+
+        # 24b) v1.11 NumPy/PyTorch parity
+        v111_parity_ran = False
+        v111_parity_ok = False
+        v111_parity_info = {}
+        torch_py111 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import torch"]).returncode == 0:
+                torch_py111 = cand
+                break
+        if torch_py111:
+            pj111 = td / "v111_parity.json"
+            cmd = [torch_py111, str(ROOT / "tests" / "test_v111_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj111)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v111_parity_ran = True
+            v111_parity_ok = (r.returncode == 0 and "V111_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v111_parity_ok else 'FAIL'}  v1.11 NumPy/PyTorch parity (ReBasis + int8 factors + dense i8): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v111_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.11 parity")
+            if pj111.exists():
+                try:
+                    pjd = json.loads(pj111.read_text())
+                    v111_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v111_parity_info = {}
+            results["v1110_parity"] = {"ran": True, "passed": v111_parity_ok, "python": torch_py111, **v111_parity_info}
+        if not v111_parity_ran:
+            print("SKIP: torch not available for v1.11 parity")
+            results["v1110_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

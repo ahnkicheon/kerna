@@ -1,0 +1,746 @@
+// Kerna v1.11.0 ReBasis GDN recurrent-state microbenchmark.
+//
+// Streaming GDN recurrence over T=256 tokens, 4 (dh, alpha) configs:
+//   DH16_A50 / DH16_A95 : D=64, H=4 (dh=16),  decay alpha = 0.5 / 0.95
+//   DH32_A50 / DH32_A95 : D=64, H=2 (dh=32),  decay alpha = 0.5 / 0.95
+// (wa is pinned to logit(alpha): 0.0 for 0.5, 2.944439 for 0.95; wb is random.)
+//
+// Arms per config:
+//   DENSE_F32   gdn_scan            dense f32 state, whole-sequence scan
+//   DENSE_I8    gdn_scan_i8         dense state stored per-head symmetric int8
+//   R4F32       gdn_step_rebasis    ReBasis r=4, f32 factors (per-token loop)
+//   R4I8        gdn_step_rebasis_i8 ReBasis r=4, per-head int8 factors + QR
+//   R2I8        gdn_step_rebasis_i8 ReBasis r=2, per-head int8 factors + QR
+//   COPY        copy-only per-token loop baseline (qt/kt/vt/w1/a1 fills, no
+//               kernel) so ReBasis step latency = (arm_ms - copy_ms)/T is
+//               reported net of the Kerna-level input copy.
+//
+// Metrics per arm: output relative L2^2 vs DENSE_F32 (readout error), final
+// state relative Frobenius^2 vs gdn_final_state (state error), max |U^T U - I|
+// for the factor arms, and sums.  harness/bench_v111_rebasis.py turns the ms
+// into us/step and joins the analytic state bytes.
+
+fn relout(a: Tensor<f32, [256, 64]>, b: Tensor<f32, [256, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..256 * 64 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+// ---- dh=16, H=4 state helpers ([4, 256] dense state) ----
+fn relst4(a: Tensor<f32, [4, 256]>, b: Tensor<f32, [4, 256]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn relum_r4(u: Tensor<f32, [4, 64]>, m: Tensor<f32, [4, 64]>, sd: Tensor<f32, [4, 256]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..4 {
+        for i in 0..16 {
+            for j in 0..16 {
+                let mut s: f32 = 0.0;
+                for k in 0..4 {
+                    s = s + tensor_at(u, h * 64 + i * 4 + k) * tensor_at(m, h * 64 + k * 16 + j);
+                }
+                let refv = tensor_at(sd, h * 256 + i * 16 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn relup_r4(up: Tensor<f32, [4, 128]>, sd: Tensor<f32, [4, 256]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..4 {
+        for i in 0..16 {
+            for j in 0..16 {
+                let mut s: f32 = 0.0;
+                for k in 0..4 {
+                    s = s + tensor_at(up, h * 128 + i * 4 + k) * tensor_at(up, h * 128 + 64 + k * 16 + j);
+                }
+                let refv = tensor_at(sd, h * 256 + i * 16 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn relup_r2(up: Tensor<f32, [4, 64]>, sd: Tensor<f32, [4, 256]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..4 {
+        for i in 0..16 {
+            for j in 0..16 {
+                let mut s: f32 = 0.0;
+                for k in 0..2 {
+                    s = s + tensor_at(up, h * 64 + i * 2 + k) * tensor_at(up, h * 64 + 32 + k * 16 + j);
+                }
+                let refv = tensor_at(sd, h * 256 + i * 16 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn orth_f32_r4(u: Tensor<f32, [4, 64]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for h in 0..4 {
+        for a in 0..4 {
+            for b in 0..4 {
+                let mut dot: f32 = 0.0;
+                for i in 0..16 {
+                    dot = dot + tensor_at(u, h * 64 + i * 4 + a) * tensor_at(u, h * 64 + i * 4 + b);
+                }
+                let mut tgt: f32 = 0.0;
+                if a == b { tgt = 1.0; }
+                let mut d = dot - tgt;
+                if d < 0.0 { d = -d; }
+                if d > mx { mx = d; }
+            }
+        }
+    }
+    return mx;
+}
+
+fn orth_up_r4(up: Tensor<f32, [4, 128]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for h in 0..4 {
+        for a in 0..4 {
+            for b in 0..4 {
+                let mut dot: f32 = 0.0;
+                for i in 0..16 {
+                    dot = dot + tensor_at(up, h * 128 + i * 4 + a) * tensor_at(up, h * 128 + i * 4 + b);
+                }
+                let mut tgt: f32 = 0.0;
+                if a == b { tgt = 1.0; }
+                let mut d = dot - tgt;
+                if d < 0.0 { d = -d; }
+                if d > mx { mx = d; }
+            }
+        }
+    }
+    return mx;
+}
+
+// ---- dh=32, H=2 state helpers ([2, 1024] dense state) ----
+fn relst2(a: Tensor<f32, [2, 1024]>, b: Tensor<f32, [2, 1024]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..2048 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn relum_r4_d32(u: Tensor<f32, [2, 128]>, m: Tensor<f32, [2, 128]>, sd: Tensor<f32, [2, 1024]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..2 {
+        for i in 0..32 {
+            for j in 0..32 {
+                let mut s: f32 = 0.0;
+                for k in 0..4 {
+                    s = s + tensor_at(u, h * 128 + i * 4 + k) * tensor_at(m, h * 128 + k * 32 + j);
+                }
+                let refv = tensor_at(sd, h * 1024 + i * 32 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn relup_r4_d32(up: Tensor<f32, [2, 256]>, sd: Tensor<f32, [2, 1024]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..2 {
+        for i in 0..32 {
+            for j in 0..32 {
+                let mut s: f32 = 0.0;
+                for k in 0..4 {
+                    s = s + tensor_at(up, h * 256 + i * 4 + k) * tensor_at(up, h * 256 + 128 + k * 32 + j);
+                }
+                let refv = tensor_at(sd, h * 1024 + i * 32 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn relup_r2_d32(up: Tensor<f32, [2, 128]>, sd: Tensor<f32, [2, 1024]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for h in 0..2 {
+        for i in 0..32 {
+            for j in 0..32 {
+                let mut s: f32 = 0.0;
+                for k in 0..2 {
+                    s = s + tensor_at(up, h * 128 + i * 2 + k) * tensor_at(up, h * 128 + 64 + k * 32 + j);
+                }
+                let refv = tensor_at(sd, h * 1024 + i * 32 + j);
+                let dd = s - refv;
+                ss = ss + dd * dd;
+                rr = rr + refv * refv;
+            }
+        }
+    }
+    return ss / rr;
+}
+
+fn orth_f32_r4_d32(u: Tensor<f32, [2, 128]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for h in 0..2 {
+        for a in 0..4 {
+            for b in 0..4 {
+                let mut dot: f32 = 0.0;
+                for i in 0..32 {
+                    dot = dot + tensor_at(u, h * 128 + i * 4 + a) * tensor_at(u, h * 128 + i * 4 + b);
+                }
+                let mut tgt: f32 = 0.0;
+                if a == b { tgt = 1.0; }
+                let mut d = dot - tgt;
+                if d < 0.0 { d = -d; }
+                if d > mx { mx = d; }
+            }
+        }
+    }
+    return mx;
+}
+
+fn orth_up_r4_d32(up: Tensor<f32, [2, 256]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for h in 0..2 {
+        for a in 0..4 {
+            for b in 0..4 {
+                let mut dot: f32 = 0.0;
+                for i in 0..32 {
+                    dot = dot + tensor_at(up, h * 256 + i * 4 + a) * tensor_at(up, h * 256 + i * 4 + b);
+                }
+                let mut tgt: f32 = 0.0;
+                if a == b { tgt = 1.0; }
+                let mut d = dot - tgt;
+                if d < 0.0 { d = -d; }
+                if d > mx { mx = d; }
+            }
+        }
+    }
+    return mx;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= DH16_A50: dh=16 H=4 alpha=0.0 =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4101, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4102, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4103, 0.4);
+        let wb: Tensor<f32, [256, 4]> = rand(4104, 0.5);
+        let wa: Tensor<f32, [256, 4]> = full(0.0);
+        let sd: Tensor<f32, [4, 256]> = gdn_final_state(qa, ka, va, wb, wa);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+        let mut acc: f32 = 0.0;
+        let t0 = now_ms();
+        let sc = gdn_scan(qa, ka, va, wb, wa);
+        println("DH16_A50_DENSE_F32_MS=", now_ms() - t0);
+        println("DH16_A50_DENSE_F32_SUM=", tensor_sum(sc));
+        let tc = now_ms();
+        for t in 0..256 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            acc = acc + tensor_at(qt, t % 64) + tensor_at(kt, t % 64) + tensor_at(vt, t % 64) + tensor_at(w1, t % 4) + tensor_at(a1, t % 4);
+        }
+        println("DH16_A50_COPY_MS=", now_ms() - tc);
+        println("DH16_A50_COPY_ACC=", acc);
+        arena {
+            let Sw: Tensor<f32, [4, 64]> = zeros();
+            let ssc: Tensor<f32, [4, 1]> = zeros();
+            let t1 = now_ms();
+            let o8 = gdn_scan_i8(qa, ka, va, wb, wa, Sw, ssc);
+            println("DH16_A50_DENSE_I8_MS=", now_ms() - t1);
+            println("DH16_A50_DENSE_I8_REL=", relout(o8, sc));
+            println("DH16_A50_DENSE_I8_SUM=", tensor_sum(o8));
+            let sdu = gdn_dense_i8_unpack(Sw, ssc, 16);
+            println("DH16_A50_DENSE_I8_STATE_REL=", relst4(sdu, sd));
+        }
+        arena {
+            let U: Tensor<f32, [4, 64]> = zeros();
+            let M: Tensor<f32, [4, 64]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis(qt, kt, vt, w1, a1, U, M, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A50_R4F32_MS=", now_ms() - t1);
+            println("DH16_A50_R4F32_REL=", relout(o, sc));
+            println("DH16_A50_R4F32_SUM=", tensor_sum(o));
+            println("DH16_A50_R4F32_STATE_REL=", relum_r4(U, M, sd));
+            println("DH16_A50_R4F32_ORTH=", orth_f32_r4(U));
+        }
+        arena {
+            let Uw: Tensor<f32, [4, 16]> = zeros();
+            let Mw: Tensor<f32, [4, 16]> = zeros();
+            let ssw: Tensor<f32, [4, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A50_R4I8_MS=", now_ms() - t1);
+            println("DH16_A50_R4I8_REL=", relout(o, sc));
+            println("DH16_A50_R4I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 4, 16);
+            println("DH16_A50_R4I8_STATE_REL=", relup_r4(up, sd));
+            println("DH16_A50_R4I8_ORTH=", orth_up_r4(up));
+        }
+        arena {
+            let Uw: Tensor<f32, [4, 8]> = zeros();
+            let Mw: Tensor<f32, [4, 8]> = zeros();
+            let ssw: Tensor<f32, [4, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 2, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A50_R2I8_MS=", now_ms() - t1);
+            println("DH16_A50_R2I8_REL=", relout(o, sc));
+            println("DH16_A50_R2I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 2, 16);
+            println("DH16_A50_R2I8_STATE_REL=", relup_r2(up, sd));
+        }
+    }
+
+    // ================= DH16_A95: dh=16 H=4 alpha=2.944438979 =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4121, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4122, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4123, 0.4);
+        let wb: Tensor<f32, [256, 4]> = rand(4124, 0.5);
+        let wa: Tensor<f32, [256, 4]> = full(2.944438979);
+        let sd: Tensor<f32, [4, 256]> = gdn_final_state(qa, ka, va, wb, wa);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+        let mut acc: f32 = 0.0;
+        let t0 = now_ms();
+        let sc = gdn_scan(qa, ka, va, wb, wa);
+        println("DH16_A95_DENSE_F32_MS=", now_ms() - t0);
+        println("DH16_A95_DENSE_F32_SUM=", tensor_sum(sc));
+        let tc = now_ms();
+        for t in 0..256 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            acc = acc + tensor_at(qt, t % 64) + tensor_at(kt, t % 64) + tensor_at(vt, t % 64) + tensor_at(w1, t % 4) + tensor_at(a1, t % 4);
+        }
+        println("DH16_A95_COPY_MS=", now_ms() - tc);
+        println("DH16_A95_COPY_ACC=", acc);
+        arena {
+            let Sw: Tensor<f32, [4, 64]> = zeros();
+            let ssc: Tensor<f32, [4, 1]> = zeros();
+            let t1 = now_ms();
+            let o8 = gdn_scan_i8(qa, ka, va, wb, wa, Sw, ssc);
+            println("DH16_A95_DENSE_I8_MS=", now_ms() - t1);
+            println("DH16_A95_DENSE_I8_REL=", relout(o8, sc));
+            println("DH16_A95_DENSE_I8_SUM=", tensor_sum(o8));
+            let sdu = gdn_dense_i8_unpack(Sw, ssc, 16);
+            println("DH16_A95_DENSE_I8_STATE_REL=", relst4(sdu, sd));
+        }
+        arena {
+            let U: Tensor<f32, [4, 64]> = zeros();
+            let M: Tensor<f32, [4, 64]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis(qt, kt, vt, w1, a1, U, M, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A95_R4F32_MS=", now_ms() - t1);
+            println("DH16_A95_R4F32_REL=", relout(o, sc));
+            println("DH16_A95_R4F32_SUM=", tensor_sum(o));
+            println("DH16_A95_R4F32_STATE_REL=", relum_r4(U, M, sd));
+            println("DH16_A95_R4F32_ORTH=", orth_f32_r4(U));
+        }
+        arena {
+            let Uw: Tensor<f32, [4, 16]> = zeros();
+            let Mw: Tensor<f32, [4, 16]> = zeros();
+            let ssw: Tensor<f32, [4, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A95_R4I8_MS=", now_ms() - t1);
+            println("DH16_A95_R4I8_REL=", relout(o, sc));
+            println("DH16_A95_R4I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 4, 16);
+            println("DH16_A95_R4I8_STATE_REL=", relup_r4(up, sd));
+            println("DH16_A95_R4I8_ORTH=", orth_up_r4(up));
+        }
+        arena {
+            let Uw: Tensor<f32, [4, 8]> = zeros();
+            let Mw: Tensor<f32, [4, 8]> = zeros();
+            let ssw: Tensor<f32, [4, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..4 {
+                    tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 2, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH16_A95_R2I8_MS=", now_ms() - t1);
+            println("DH16_A95_R2I8_REL=", relout(o, sc));
+            println("DH16_A95_R2I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 2, 16);
+            println("DH16_A95_R2I8_STATE_REL=", relup_r2(up, sd));
+        }
+    }
+
+    // ================= DH32_A50: dh=32 H=2 alpha=0.0 =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4141, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4142, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4143, 0.4);
+        let wb: Tensor<f32, [256, 2]> = rand(4144, 0.5);
+        let wa: Tensor<f32, [256, 2]> = full(0.0);
+        let sd: Tensor<f32, [2, 1024]> = gdn_final_state(qa, ka, va, wb, wa);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 2]> = zeros();
+        let a1: Tensor<f32, [1, 2]> = zeros();
+        let mut acc: f32 = 0.0;
+        let t0 = now_ms();
+        let sc = gdn_scan(qa, ka, va, wb, wa);
+        println("DH32_A50_DENSE_F32_MS=", now_ms() - t0);
+        println("DH32_A50_DENSE_F32_SUM=", tensor_sum(sc));
+        let tc = now_ms();
+        for t in 0..256 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..2 {
+                tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+            }
+            acc = acc + tensor_at(qt, t % 64) + tensor_at(kt, t % 64) + tensor_at(vt, t % 64) + tensor_at(w1, t % 2) + tensor_at(a1, t % 2);
+        }
+        println("DH32_A50_COPY_MS=", now_ms() - tc);
+        println("DH32_A50_COPY_ACC=", acc);
+        arena {
+            let Sw: Tensor<f32, [2, 256]> = zeros();
+            let ssc: Tensor<f32, [2, 1]> = zeros();
+            let t1 = now_ms();
+            let o8 = gdn_scan_i8(qa, ka, va, wb, wa, Sw, ssc);
+            println("DH32_A50_DENSE_I8_MS=", now_ms() - t1);
+            println("DH32_A50_DENSE_I8_REL=", relout(o8, sc));
+            println("DH32_A50_DENSE_I8_SUM=", tensor_sum(o8));
+            let sdu = gdn_dense_i8_unpack(Sw, ssc, 32);
+            println("DH32_A50_DENSE_I8_STATE_REL=", relst2(sdu, sd));
+        }
+        arena {
+            let U: Tensor<f32, [2, 128]> = zeros();
+            let M: Tensor<f32, [2, 128]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis(qt, kt, vt, w1, a1, U, M, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A50_R4F32_MS=", now_ms() - t1);
+            println("DH32_A50_R4F32_REL=", relout(o, sc));
+            println("DH32_A50_R4F32_SUM=", tensor_sum(o));
+            println("DH32_A50_R4F32_STATE_REL=", relum_r4_d32(U, M, sd));
+            println("DH32_A50_R4F32_ORTH=", orth_f32_r4_d32(U));
+        }
+        arena {
+            let Uw: Tensor<f32, [2, 32]> = zeros();
+            let Mw: Tensor<f32, [2, 32]> = zeros();
+            let ssw: Tensor<f32, [2, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A50_R4I8_MS=", now_ms() - t1);
+            println("DH32_A50_R4I8_REL=", relout(o, sc));
+            println("DH32_A50_R4I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 4, 32);
+            println("DH32_A50_R4I8_STATE_REL=", relup_r4_d32(up, sd));
+            println("DH32_A50_R4I8_ORTH=", orth_up_r4_d32(up));
+        }
+        arena {
+            let Uw: Tensor<f32, [2, 16]> = zeros();
+            let Mw: Tensor<f32, [2, 16]> = zeros();
+            let ssw: Tensor<f32, [2, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 2, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A50_R2I8_MS=", now_ms() - t1);
+            println("DH32_A50_R2I8_REL=", relout(o, sc));
+            println("DH32_A50_R2I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 2, 32);
+            println("DH32_A50_R2I8_STATE_REL=", relup_r2_d32(up, sd));
+        }
+    }
+
+    // ================= DH32_A95: dh=32 H=2 alpha=2.944438979 =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4161, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4162, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4163, 0.4);
+        let wb: Tensor<f32, [256, 2]> = rand(4164, 0.5);
+        let wa: Tensor<f32, [256, 2]> = full(2.944438979);
+        let sd: Tensor<f32, [2, 1024]> = gdn_final_state(qa, ka, va, wb, wa);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 2]> = zeros();
+        let a1: Tensor<f32, [1, 2]> = zeros();
+        let mut acc: f32 = 0.0;
+        let t0 = now_ms();
+        let sc = gdn_scan(qa, ka, va, wb, wa);
+        println("DH32_A95_DENSE_F32_MS=", now_ms() - t0);
+        println("DH32_A95_DENSE_F32_SUM=", tensor_sum(sc));
+        let tc = now_ms();
+        for t in 0..256 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..2 {
+                tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+            }
+            acc = acc + tensor_at(qt, t % 64) + tensor_at(kt, t % 64) + tensor_at(vt, t % 64) + tensor_at(w1, t % 2) + tensor_at(a1, t % 2);
+        }
+        println("DH32_A95_COPY_MS=", now_ms() - tc);
+        println("DH32_A95_COPY_ACC=", acc);
+        arena {
+            let Sw: Tensor<f32, [2, 256]> = zeros();
+            let ssc: Tensor<f32, [2, 1]> = zeros();
+            let t1 = now_ms();
+            let o8 = gdn_scan_i8(qa, ka, va, wb, wa, Sw, ssc);
+            println("DH32_A95_DENSE_I8_MS=", now_ms() - t1);
+            println("DH32_A95_DENSE_I8_REL=", relout(o8, sc));
+            println("DH32_A95_DENSE_I8_SUM=", tensor_sum(o8));
+            let sdu = gdn_dense_i8_unpack(Sw, ssc, 32);
+            println("DH32_A95_DENSE_I8_STATE_REL=", relst2(sdu, sd));
+        }
+        arena {
+            let U: Tensor<f32, [2, 128]> = zeros();
+            let M: Tensor<f32, [2, 128]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis(qt, kt, vt, w1, a1, U, M, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A95_R4F32_MS=", now_ms() - t1);
+            println("DH32_A95_R4F32_REL=", relout(o, sc));
+            println("DH32_A95_R4F32_SUM=", tensor_sum(o));
+            println("DH32_A95_R4F32_STATE_REL=", relum_r4_d32(U, M, sd));
+            println("DH32_A95_R4F32_ORTH=", orth_f32_r4_d32(U));
+        }
+        arena {
+            let Uw: Tensor<f32, [2, 32]> = zeros();
+            let Mw: Tensor<f32, [2, 32]> = zeros();
+            let ssw: Tensor<f32, [2, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 4, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A95_R4I8_MS=", now_ms() - t1);
+            println("DH32_A95_R4I8_REL=", relout(o, sc));
+            println("DH32_A95_R4I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 4, 32);
+            println("DH32_A95_R4I8_STATE_REL=", relup_r4_d32(up, sd));
+            println("DH32_A95_R4I8_ORTH=", orth_up_r4_d32(up));
+        }
+        arena {
+            let Uw: Tensor<f32, [2, 16]> = zeros();
+            let Mw: Tensor<f32, [2, 16]> = zeros();
+            let ssw: Tensor<f32, [2, 1]> = zeros();
+            let o: Tensor<f32, [256, 64]> = zeros();
+            let t1 = now_ms();
+            for t in 0..256 {
+                for d in 0..64 {
+                    tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 64 + d));
+                }
+                for h in 0..2 {
+                    tensor_set(w1, h, tensor_at(wb, t * 2 + h));
+                    tensor_set(a1, h, tensor_at(wa, t * 2 + h));
+                }
+                let oo: Tensor<f32, [1, 64]> = gdn_step_rebasis_i8(qt, kt, vt, w1, a1, Uw, Mw, ssw, 2, t);
+                for d in 0..64 { tensor_set(o, t * 64 + d, tensor_at(oo, d)); }
+            }
+            println("DH32_A95_R2I8_MS=", now_ms() - t1);
+            println("DH32_A95_R2I8_REL=", relout(o, sc));
+            println("DH32_A95_R2I8_SUM=", tensor_sum(o));
+            let up = gdn_rebasis_i8_unpack(Uw, Mw, ssw, 2, 32);
+            println("DH32_A95_R2I8_STATE_REL=", relup_r2_d32(up, sd));
+        }
+    }
+
+    return 0;
+}

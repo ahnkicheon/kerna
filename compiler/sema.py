@@ -82,6 +82,9 @@ BUILTIN_NAMES = {
     "flash_attn_decode_kaxis",
     # v1.10 primitives (per-channel affine 4-bit GALA KV decode, pc_all22_4bit format)
     "flash_attn_decode_gala_pc4",
+    # v1.11 primitives (ReBasis online low-rank GDN state, int8 factor storage, dense int8 baseline)
+    "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
+    "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
 }
 
 
@@ -1070,6 +1073,229 @@ class Sema:
                 self.error(
                     f"gdn_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
             res = tensor_type((T, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        # ---- v1.11 primitives: ReBasis online low-rank GDN state ----
+        if name in ("gdn_step_rebasis", "gdn_step_rebasis_i8"):
+            i8m = (name == "gdn_step_rebasis_i8")
+            want = 10 if i8m else 9
+            if len(args) != want:
+                form = ("q, k, v, wb, wa, Uw, Mw, sc, r, pos" if i8m
+                        else "q, k, v, wb, wa, U, M, r, pos")
+                self.error(f"'{name}' expects {want} arguments ({form}), got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], name)
+            k = self.infer_tensor_arg(args[1], name)
+            v = self.infer_tensor_arg(args[2], name)
+            wb = self.infer_tensor_arg(args[3], name)
+            wa = self.infer_tensor_arg(args[4], name)
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"{name} requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    f"shape mismatch in {name}: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            if q.shape[0] != 1:
+                self.error(
+                    f"{name} expects single-token q/k/v of shape [1, D], got {shape_str(q.shape)}", expr)
+            D = q.shape[1]
+            for ty, nm in ((wb, "wb"), (wa, "wa")):
+                if len(ty.shape) != 2:
+                    self.error(f"{name} requires gate tensors of shape [1, H], got {nm}={ty}", expr)
+                if ty.shape[0] != 1:
+                    self.error(
+                        f"{name} requires single-token gate tensors [1, H], got {nm}={shape_str(ty.shape)}", expr)
+            if tuple(wb.shape) != tuple(wa.shape):
+                self.error(
+                    f"shape mismatch in {name}: gate tensors wb {shape_str(wb.shape)} and "
+                    f"wa {shape_str(wa.shape)} must be identical", expr)
+            H = wb.shape[1]
+            if H < 1 or D % H != 0:
+                self.error(
+                    f"shape mismatch in {name}: q width D={D} must be divisible by head count H={H}", expr)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"{name}: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            r_idx = 8 if i8m else 7
+            pos_idx = r_idx + 1
+            rnode = args[r_idx]
+            if rnode.kind != "IntLit" or rnode.value < 1:
+                self.error(
+                    f"{name} rank r must be a positive integer literal (1..dh) so the state layout "
+                    f"is statically known", rnode)
+            self.infer_expr(rnode, expected=I32)
+            r = int(rnode.value)
+            if r > dh:
+                self.error(f"shape mismatch in {name}: rank r={r} exceeds per-head dim dh={dh}", rnode)
+            pt = self.infer_expr(args[pos_idx], expected=I32)
+            if pt != I32:
+                if not self.coerce_literal(args[pos_idx], I32):
+                    self.error(f"{name} pos must be i32, got {pt}", args[pos_idx])
+            if i8m:
+                Uw = self.infer_tensor_arg(args[5], name)
+                Mw = self.infer_tensor_arg(args[6], name)
+                sc = self.infer_tensor_arg(args[7], name)
+                WU = (dh * r + 3) // 4
+                WM = (r * dh + 3) // 4
+                if len(Uw.shape) != 2 or tuple(Uw.shape) != (H, WU):
+                    self.error(
+                        f"shape mismatch in {name}: Uw must be [H={H}, ceil(dh*r/4)={WU}] "
+                        f"(dh={dh}, r={r}), got {shape_str(Uw.shape) if len(Uw.shape) == 2 else Uw}", expr)
+                if len(Mw.shape) != 2 or tuple(Mw.shape) != (H, WM):
+                    self.error(
+                        f"shape mismatch in {name}: Mw must be [H={H}, ceil(r*dh/4)={WM}] "
+                        f"(dh={dh}, r={r}), got {shape_str(Mw.shape) if len(Mw.shape) == 2 else Mw}", expr)
+                if len(sc.shape) != 2 or tuple(sc.shape) != (H, 1):
+                    self.error(
+                        f"shape mismatch in {name}: sc must be [H={H}, 1] (one f32 word per head: "
+                        f"low16 f16 U scale, high16 f16 M scale), got "
+                        f"{shape_str(sc.shape) if len(sc.shape) == 2 else sc}", expr)
+            else:
+                U = self.infer_tensor_arg(args[5], name)
+                M = self.infer_tensor_arg(args[6], name)
+                if len(U.shape) != 2 or tuple(U.shape) != (H, dh * r):
+                    self.error(
+                        f"shape mismatch in {name}: U must be [H={H}, dh*r={dh * r}] (dh={dh}, r={r}), "
+                        f"got {shape_str(U.shape) if len(U.shape) == 2 else U}", expr)
+                if len(M.shape) != 2 or tuple(M.shape) != (H, r * dh):
+                    self.error(
+                        f"shape mismatch in {name}: M must be [H={H}, r*dh={r * dh}] (dh={dh}, r={r}), "
+                        f"got {shape_str(M.shape) if len(M.shape) == 2 else M}", expr)
+            res = tensor_type((1, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gdn_scan_i8" or name == "gdn_final_state":
+            i8s = (name == "gdn_scan_i8")
+            want = 7 if i8s else 5
+            if len(args) != want:
+                form = ("q, k, v, wb, wa, Sw, sc" if i8s else "q, k, v, wb, wa")
+                self.error(f"'{name}' expects {want} arguments ({form}), got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], name)
+            k = self.infer_tensor_arg(args[1], name)
+            v = self.infer_tensor_arg(args[2], name)
+            wb = self.infer_tensor_arg(args[3], name)
+            wa = self.infer_tensor_arg(args[4], name)
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v")):
+                if len(ty.shape) != 2:
+                    self.error(f"{name} requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    f"shape mismatch in {name}: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            T, D = q.shape
+            if T < 1:
+                self.error(f"{name} requires a non-empty sequence (T >= 1)", expr)
+            for ty, nm in ((wb, "wb"), (wa, "wa")):
+                if len(ty.shape) != 2:
+                    self.error(f"{name} requires rank-2 gate tensors [T, H], got {nm}={ty}", expr)
+                if ty.shape[0] != T:
+                    self.error(
+                        f"shape mismatch in {name}: gate {nm} {shape_str(ty.shape)} must have the same "
+                        f"row count T={T} as q {shape_str(q.shape)}", expr)
+            if tuple(wb.shape) != tuple(wa.shape):
+                self.error(
+                    f"shape mismatch in {name}: gate tensors wb {shape_str(wb.shape)} and "
+                    f"wa {shape_str(wa.shape)} must be identical", expr)
+            H = wb.shape[1]
+            if H < 1 or D % H != 0:
+                self.error(
+                    f"shape mismatch in {name}: q width D={D} must be divisible by head count H={H}", expr)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"{name}: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            if i8s:
+                Sw = self.infer_tensor_arg(args[5], name)
+                sc = self.infer_tensor_arg(args[6], name)
+                W = (dh * dh + 3) // 4
+                if len(Sw.shape) != 2 or tuple(Sw.shape) != (H, W):
+                    self.error(
+                        f"shape mismatch in {name}: Sw must be [H={H}, ceil(dh*dh/4)={W}] (dh={dh}), got "
+                        f"{shape_str(Sw.shape) if len(Sw.shape) == 2 else Sw}", expr)
+                if len(sc.shape) != 2 or tuple(sc.shape) != (H, 1):
+                    self.error(
+                        f"shape mismatch in {name}: sc must be [H={H}, 1] (one f32 word per head: "
+                        f"low16 f16 scale), got {shape_str(sc.shape) if len(sc.shape) == 2 else sc}", expr)
+                res = tensor_type((T, D))
+            else:
+                res = tensor_type((H, dh * dh))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gdn_rebasis_i8_unpack":
+            if len(args) != 5:
+                self.error(
+                    f"'gdn_rebasis_i8_unpack' expects 5 arguments (Uw, Mw, sc, r, dh), got {len(args)}", expr)
+            Uw = self.infer_tensor_arg(args[0], name)
+            Mw = self.infer_tensor_arg(args[1], name)
+            sc = self.infer_tensor_arg(args[2], name)
+            rnode = args[3]
+            if rnode.kind != "IntLit" or rnode.value < 1:
+                self.error(f"{name} rank r must be a positive integer literal (1..dh)", rnode)
+            self.infer_expr(rnode, expected=I32)
+            r = int(rnode.value)
+            dnode = args[4]
+            if dnode.kind != "IntLit" or dnode.value < 1:
+                self.error(f"{name} dh must be a positive integer literal (1..64)", dnode)
+            self.infer_expr(dnode, expected=I32)
+            dh = int(dnode.value)
+            if dh > 64:
+                self.error(f"{name}: dh={dh} exceeds the runtime limit 64", dnode)
+            if r > dh:
+                self.error(f"shape mismatch in {name}: rank r={r} exceeds dh={dh}", rnode)
+            if len(Uw.shape) != 2:
+                self.error(f"{name} requires rank-2 tensors, got Uw={Uw}", expr)
+            H = Uw.shape[0]
+            WU = (dh * r + 3) // 4
+            if tuple(Uw.shape) != (H, WU):
+                self.error(
+                    f"shape mismatch in {name}: Uw must be [H={H}, ceil(dh*r/4)={WU}] (dh={dh}, r={r}), "
+                    f"got {shape_str(Uw.shape)}", expr)
+            if len(Mw.shape) != 2 or tuple(Mw.shape) != (H, WU):
+                self.error(
+                    f"shape mismatch in {name}: Mw must be [H={H}, ceil(r*dh/4)={WU}] (dh={dh}, r={r}), "
+                    f"got {shape_str(Mw.shape) if len(Mw.shape) == 2 else Mw}", expr)
+            if len(sc.shape) != 2 or tuple(sc.shape) != (H, 1):
+                self.error(
+                    f"shape mismatch in {name}: sc must be [H={H}, 1], got "
+                    f"{shape_str(sc.shape) if len(sc.shape) == 2 else sc}", expr)
+            res = tensor_type((H, dh * r + r * dh))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gdn_dense_i8_unpack":
+            if len(args) != 3:
+                self.error(
+                    f"'gdn_dense_i8_unpack' expects 3 arguments (Sw, sc, dh), got {len(args)}", expr)
+            Sw = self.infer_tensor_arg(args[0], name)
+            sc = self.infer_tensor_arg(args[1], name)
+            dnode = args[2]
+            if dnode.kind != "IntLit" or dnode.value < 1:
+                self.error(f"{name} dh must be a positive integer literal (1..64)", dnode)
+            self.infer_expr(dnode, expected=I32)
+            dh = int(dnode.value)
+            if dh > 64:
+                self.error(f"{name}: dh={dh} exceeds the runtime limit 64", dnode)
+            if len(Sw.shape) != 2:
+                self.error(f"{name} requires rank-2 tensors, got Sw={Sw}", expr)
+            H = Sw.shape[0]
+            W = (dh * dh + 3) // 4
+            if tuple(Sw.shape) != (H, W):
+                self.error(
+                    f"shape mismatch in {name}: Sw must be [H={H}, ceil(dh*dh/4)={W}] (dh={dh}), got "
+                    f"{shape_str(Sw.shape)}", expr)
+            if len(sc.shape) != 2 or tuple(sc.shape) != (H, 1):
+                self.error(
+                    f"shape mismatch in {name}: sc must be [H={H}, 1], got "
+                    f"{shape_str(sc.shape) if len(sc.shape) == 2 else sc}", expr)
+            res = tensor_type((H, dh * dh))
             expr.type = res
             expr.target_kind = "builtin"
             expr.builtin = name

@@ -8721,6 +8721,608 @@ static void kerna_flash_attn_decode_gala_pc4(KernaCtx *ctx, KernaTensor *out,
     }
 }
 
+
+/* ========================================================================= */
+/* v1.11.0: ReBasis online low-rank GDN recurrent state (inference only)     */
+/* ========================================================================= */
+/*
+ * Track B round 7 (arXiv:2612.27979, ReBasis) showed the GDN recurrent state
+ * is extremely low-rank: an online expand-read-truncate rank-r factorization
+ *
+ *     S_t ~ U_t M_t ,  U_t [dh x r] orthonormal columns, M_t [r x dh]
+ *
+ * tracks the dense state at r=4 with lossless model loss (1,584 B/seq at
+ * r=4 + int8 factors vs 6,144 B/seq dense fp16).  This block ports the
+ * algorithm to C11 streaming decode kernels (state lives in arena tensors so
+ * the caller can persist it across single-token calls):
+ *
+ *   gdn_step_rebasis     (q, k, v, wb, wa, U, M, r, pos)        f32 factors
+ *   gdn_step_rebasis_i8  (q, k, v, wb, wa, Uw, Mw, sc, r, pos)  int8 factors
+ *   gdn_scan_i8          (q, k, v, wb, wa, Sw, sc)              dense-int8
+ *                        baseline (whole-sequence scan, per-head int8 state)
+ *   gdn_final_state      (q, k, v, wb, wa)                      dense f32 final
+ *                        state [H, dh*dh] (test / diagnostic)
+ *   gdn_rebasis_i8_unpack(Uw, Mw, sc, r, dh)                    dequantize +
+ *                        QR re-orthonormalize the i8 factor state -> [H, dh*r + r*dh]
+ *   gdn_dense_i8_unpack  (Sw, sc)                               dequantize dense
+ *                        int8 state -> [H, dh*dh]
+ *
+ * Algorithm (one token, one head; same math as gdn_scan after the L2 norm of
+ * q/k, q scale 1/sqrt(dh), alpha/beta = sigmoid(gate logits) and the output
+ * head RMSNorm):
+ *   rc = min(pos, r)                         (rank grows 0 -> r, then truncates)
+ *   c     = U^T khat                         (rc)
+ *   pred  = M^T c                            (dh)   (= (U M)^T khat)
+ *   delta = beta * (v - alpha * pred)        (dh)
+ *   resid = khat - U c ;  rho = ||resid|| ;  u = resid / max(rho, 1e-12)
+ *   U' = [U, u]              (dh x (rc+1))
+ *   M' = [[alpha M + c delta^T], [rho delta^T]]   ((rc+1) x dh)
+ *   o_t = M'^T (U'^T qhat)   -- readout from the EXPANDED state, before truncation
+ *   if rc+1 > r (rc == r):
+ *       G = M' M'^T ((r+1)x(r+1)); w = smallest eigenvector (cyclic Jacobi, f64)
+ *       Q = Householder complement of w ((r+1) x r, columns span w^perp)
+ *       U_new = U' Q ; M_new = Q^T M'      (rank-r Frobenius optimum)
+ *   else: U_new = [U', 0], M_new = [M'; 0]
+ *
+ * Storage modes:
+ *   f32  : U [H, dh*r] row-major (U[h][i*r + j]), M [H, r*dh] (M[h][j*dh + l]).
+ *          No QR on the f32 path (same as the lab's store="none").
+ *   int8 : per-head symmetric int8, one f16 scale per matrix:
+ *          amax = max(max|x|, 1e-8); s = round_f16(amax / 127);
+ *          code = clamp(q8_round(x / s), -127, 127); x_dq = code * s.
+ *          U codes packed 4 per f32 word in memory byte order: Uw [H, ceil(dh*r/4)],
+ *          Mw [H, ceil(dh*dh/4)] = [H, ceil(r*dh/4)], sc [H, 1] word with
+ *          low16 = f16 U scale, high16 = f16 M scale.
+ *          The stored codes are the quantized pre-QR factors of the last step;
+ *          at the START of every step (rc > 0) the dequantized factors are
+ *          re-orthonormalized by modified Gram-Schmidt QR on U with R absorbed
+ *          into M (U <- Q, M <- R M_dq; the product U M is unchanged), which
+ *          restores the U^T U = I invariant the algorithm assumes.  This is
+ *          exactly one int8 round trip per factor per token, identical to the
+ *          lab's `_store_factors` emulation.
+ *
+ * Dense-int8 baseline gdn_scan_i8: the v0.5 dense GDN step (bit-identical math
+ * to kerna_gdn_tree_step_scalar) with the [dh x dh] state stored per head as
+ * symmetric int8 (amax/127, f16 scale, round half away from zero) and rounded
+ * back to int8 after every token (Sw [H, ceil(dh*dh/4)] words, sc [H, 1] low16
+ * = f16 scale), i.e. the lab's `dense_int8` baseline.
+ *
+ * All kernels are single-threaded, inference-only (rejected inside @grad) and
+ * use a fixed static workspace outside the arena (dh <= 64, r <= dh).
+ */
+#define KERNA_RB_MAX_DH 64
+#define KERNA_RB_MAX_R 64
+
+static float g_kerna_rb_fscratch[46000];
+static double g_kerna_rb_dscratch[17000];
+
+typedef struct {
+    float *Up, *Mp, *Unew, *Mnew, *Qm, *Rm, *Udq, *Mdq, *Ucur, *Mcur, *Qf;
+    float *qhat, *khat, *delta, *o, *resid, *u, *a, *pred, *vr, *c;
+    double *G, *w, *ja, *jv, *vv;
+} KernaRbWs;
+
+static KernaRbWs *kerna_rb_ws(void) {
+    static KernaRbWs ws;
+    static int init = 0;
+    if (!init) {
+        float *p = g_kerna_rb_fscratch;
+        ws.Up = p; p += 64 * 65;
+        ws.Mp = p; p += 65 * 64;
+        ws.Unew = p; p += 64 * 64;
+        ws.Mnew = p; p += 64 * 64;
+        ws.Qm = p; p += 64 * 64;
+        ws.Rm = p; p += 64 * 64;
+        ws.Udq = p; p += 64 * 64;
+        ws.Mdq = p; p += 64 * 64;
+        ws.Ucur = p; p += 64 * 64;
+        ws.Mcur = p; p += 64 * 64;
+        ws.Qf = p; p += 65 * 64;
+        ws.qhat = p; p += 64;
+        ws.khat = p; p += 64;
+        ws.delta = p; p += 64;
+        ws.o = p; p += 64;
+        ws.resid = p; p += 64;
+        ws.u = p; p += 64;
+        ws.a = p; p += 65;
+        ws.pred = p; p += 64;
+        ws.vr = p; p += 64;
+        ws.c = p; p += 64;
+        double *d = g_kerna_rb_dscratch;
+        ws.G = d; d += 65 * 65;
+        ws.w = d; d += 65;
+        ws.ja = d; d += 65 * 65;
+        ws.jv = d; d += 65 * 65;
+        ws.vv = d; d += 65;
+        init = 1;
+    }
+    return &ws;
+}
+
+/* Smallest-eigenvector of the symmetric m x m matrix G (row-major, double)
+ * via cyclic Jacobi rotations.  m <= 65; w receives the unit eigenvector. */
+static void kerna_rb_jacobi_min_eigvec(const double *Gin, int m, double *w,
+                                       double *a, double *v) {
+    memcpy(a, Gin, sizeof(double) * (size_t)m * (size_t)m);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < m; ++j) v[i * m + j] = (i == j) ? 1.0 : 0.0;
+    double norm2 = 0.0;
+    for (int i = 0; i < m * m; ++i) norm2 += a[i] * a[i];
+    if (norm2 <= 0.0) {
+        for (int i = 0; i < m; ++i) w[i] = (i == m - 1) ? 1.0 : 0.0;
+        return;
+    }
+    for (int sweep = 0; sweep < 60; ++sweep) {
+        double off = 0.0;
+        for (int p = 0; p < m - 1; ++p)
+            for (int q = p + 1; q < m; ++q) {
+                double x = a[p * m + q];
+                off += x * x;
+            }
+        if (off <= 1e-30 * norm2) break;
+        for (int p = 0; p < m - 1; ++p) {
+            for (int q = p + 1; q < m; ++q) {
+                double apq = a[p * m + q];
+                if (apq == 0.0) continue;
+                double app = a[p * m + p], aqq = a[q * m + q];
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
+                double c = 1.0 / sqrt(1.0 + t * t);
+                double s = t * c;
+                for (int k = 0; k < m; ++k) {
+                    double akp = a[k * m + p], akq = a[k * m + q];
+                    a[k * m + p] = c * akp - s * akq;
+                    a[k * m + q] = s * akp + c * akq;
+                }
+                for (int k = 0; k < m; ++k) {
+                    double apk = a[p * m + k], aqk = a[q * m + k];
+                    a[p * m + k] = c * apk - s * aqk;
+                    a[q * m + k] = s * apk + c * aqk;
+                }
+                for (int k = 0; k < m; ++k) {
+                    double vkp = v[k * m + p], vkq = v[k * m + q];
+                    v[k * m + p] = c * vkp - s * vkq;
+                    v[k * m + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    int best = 0;
+    double bd = a[0];
+    for (int i = 1; i < m; ++i) {
+        double dii = a[i * m + i];
+        if (dii < bd) { bd = dii; best = i; }
+    }
+    for (int i = 0; i < m; ++i) w[i] = v[i * m + best];
+}
+
+/* Householder complement: unit w (m) -> Q [m x (m-1)] row-major f32 whose
+ * columns span w^perp (H = I - 2 vv vv^T, Q = H[:, 1:]). */
+static void kerna_rb_householder_q(const double *w, int m, float *Q, double *vv) {
+    double sign = (w[0] >= 0.0) ? 1.0 : -1.0;
+    double nv2 = 0.0;
+    for (int i = 0; i < m; ++i) {
+        vv[i] = w[i] + ((i == 0) ? sign : 0.0);
+        nv2 += vv[i] * vv[i];
+    }
+    double nv = sqrt(nv2);
+    if (nv < 1e-12) {
+        vv[0] = 1.0;
+        for (int i = 1; i < m; ++i) vv[i] = 0.0;
+        nv = 1.0;
+    }
+    for (int i = 0; i < m; ++i) vv[i] /= nv;
+    for (int j = 1; j < m; ++j) {
+        double vj = vv[j];
+        for (int i = 0; i < m; ++i) {
+            double hij = ((i == j) ? 1.0 : 0.0) - 2.0 * vv[i] * vj;
+            Q[i * (m - 1) + (j - 1)] = (float)hij;
+        }
+    }
+}
+
+/* Modified Gram-Schmidt QR of U [dh x r] f32 (columns, in-place input copy is
+ * NOT modified): Q [dh x r] (zero columns stay zero), R [r x r] upper
+ * triangular, U = Q R.  Columns that are zero (or collapse) leave Q zero and
+ * R[j,j] = 0, so the product Q (R M) == U M is preserved. */
+static void kerna_rb_mgs_qr(const float *U, int dh, int r, float *Q, float *R) {
+    for (int i = 0; i < dh * r; ++i) Q[i] = 0.0f;
+    for (int i = 0; i < r * r; ++i) R[i] = 0.0f;
+    for (int j = 0; j < r; ++j) {
+        float v[KERNA_RB_MAX_DH];
+        int nz = 0;
+        for (int i = 0; i < dh; ++i) {
+            v[i] = U[i * r + j];
+            if (v[i] != 0.0f) nz = 1;
+        }
+        if (!nz) continue;
+        for (int i = 0; i < j; ++i) {
+            float rij = 0.0f;
+            for (int d = 0; d < dh; ++d) rij += Q[d * r + i] * v[d];
+            R[i * r + j] = rij;
+            for (int d = 0; d < dh; ++d) v[d] -= rij * Q[d * r + i];
+        }
+        float n2 = 0.0f;
+        for (int d = 0; d < dh; ++d) n2 += v[d] * v[d];
+        float n = sqrtf(n2);
+        R[j * r + j] = n;
+        if (n > 1e-12f) {
+            float inv = 1.0f / n;
+            for (int d = 0; d < dh; ++d) Q[d * r + j] = v[d] * inv;
+        } else {
+            R[j * r + j] = 0.0f;
+        }
+    }
+}
+
+/* Per-head symmetric INT8 pack (round half away from zero, f16 scale):
+ * returns the f16 scale bits; codes are written as int8 bytes; when deq is
+ * non-NULL the dequantized f32 values are written there (may alias x). */
+static uint16_t kerna_rb_pack_head_i8(const float *x, int n, uint8_t *codes, float *deq) {
+    float amax = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float a = x[i] < 0.0f ? -x[i] : x[i];
+        if (a > amax) amax = a;
+    }
+    if (amax < 1e-8f) amax = 1e-8f;
+    uint16_t h = kerna_f32_to_f16_bits(amax / 127.0f);
+    float s = kerna_f16_bits_to_f32_hw(h, kerna_f16c_enabled());
+    float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        int c = (int)kerna_q8_round(x[i] * inv);
+        if (c > 127) c = 127;
+        else if (c < -127) c = -127;
+        codes[i] = (uint8_t)(int8_t)c;
+        if (deq) deq[i] = (float)c * s;
+    }
+    return h;
+}
+
+static void kerna_rb_unpack_head_i8(const uint8_t *codes, int n, float s, float *out) {
+    for (int i = 0; i < n; ++i) out[i] = (float)(int8_t)codes[i] * s;
+}
+
+/* One ReBasis token step for one head.  Uin [dh*r], Min [r*dh] are the
+ * current f32 factors (not modified); Uout [dh*r], Mout [r*dh] receive the
+ * updated factors (may not alias Uin/Min).  orow receives the RMSNorm'ed
+ * head output. */
+static void kerna_rb_step_common(const float *Uin, const float *Min,
+                                 int dh, int r, int rc,
+                                 const float *qr, const float *kr, const float *vr,
+                                 float wb_logit, float wa_logit,
+                                 float *orow, float *Uout, float *Mout) {
+    KernaRbWs *ws = kerna_rb_ws();
+    float *qhat = ws->qhat, *khat = ws->khat, *delta = ws->delta, *o = ws->o;
+    float *resid = ws->resid, *u = ws->u, *a = ws->a, *pred = ws->pred, *c = ws->c;
+    float *Up = ws->Up, *Mp = ws->Mp;
+    int m = rc + 1;
+    if (dh > KERNA_RB_MAX_DH || r > dh) kerna_fatal("gdn_step_rebasis: head dim / rank out of range");
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < dh; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    float qs = (1.0f / sqrtf((float)dh)) / nq;
+    float ks = 1.0f / nk;
+    for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
+    float beta = kerna_sigmoidf(wb_logit);
+    float alpha = kerna_sigmoidf(wa_logit);
+    if (rc > 0) {
+        for (int j = 0; j < rc; ++j) {
+            float s = 0.0f;
+            for (int i = 0; i < dh; ++i) s += Uin[i * r + j] * khat[i];
+            c[j] = s;
+        }
+        for (int l = 0; l < dh; ++l) {
+            float s = 0.0f;
+            for (int j = 0; j < rc; ++j) s += Min[j * dh + l] * c[j];
+            pred[l] = s;
+            delta[l] = beta * (vr[l] - alpha * s);
+        }
+        for (int i = 0; i < dh; ++i) {
+            float s = 0.0f;
+            for (int j = 0; j < rc; ++j) s += Uin[i * r + j] * c[j];
+            resid[i] = khat[i] - s;
+        }
+    } else {
+        for (int l = 0; l < dh; ++l) delta[l] = beta * vr[l];
+        for (int i = 0; i < dh; ++i) resid[i] = khat[i];
+    }
+    float rho2 = 0.0f;
+    for (int i = 0; i < dh; ++i) rho2 += resid[i] * resid[i];
+    float rho = sqrtf(rho2);
+    float invrho = 1.0f / (rho > 1e-12f ? rho : 1e-12f);
+    for (int i = 0; i < dh; ++i) u[i] = resid[i] * invrho;
+    /* expand: U' [dh x m], M' [m x dh] */
+    for (int i = 0; i < dh; ++i) {
+        for (int j = 0; j < rc; ++j) Up[i * m + j] = Uin[i * r + j];
+        Up[i * m + rc] = u[i];
+    }
+    for (int j = 0; j < rc; ++j)
+        for (int l = 0; l < dh; ++l)
+            Mp[j * dh + l] = alpha * Min[j * dh + l] + c[j] * delta[l];
+    for (int l = 0; l < dh; ++l) Mp[rc * dh + l] = rho * delta[l];
+    /* readout from the expanded state (before truncation) */
+    for (int j = 0; j < m; ++j) {
+        float s = 0.0f;
+        for (int i = 0; i < dh; ++i) s += Up[i * m + j] * qhat[i];
+        a[j] = s;
+    }
+    for (int l = 0; l < dh; ++l) {
+        float s = 0.0f;
+        for (int j = 0; j < m; ++j) s += Mp[j * dh + l] * a[j];
+        o[l] = s;
+    }
+    float ms = 0.0f;
+    for (int l = 0; l < dh; ++l) ms += o[l] * o[l];
+    ms = ms / (float)dh + KERNA_RMS_EPS;
+    float invrms = 1.0f / sqrtf(ms);
+    for (int l = 0; l < dh; ++l) orow[l] = o[l] * invrms;
+
+    if (m > r) {
+        double *G = ws->G, *wv = ws->w;
+        float *Qf = ws->Qf;
+        for (int x = 0; x < m; ++x) {
+            for (int y = x; y < m; ++y) {
+                double s = 0.0;
+                for (int l = 0; l < dh; ++l)
+                    s += (double)Mp[x * dh + l] * (double)Mp[y * dh + l];
+                G[x * m + y] = s;
+                G[y * m + x] = s;
+            }
+        }
+        kerna_rb_jacobi_min_eigvec(G, m, wv, ws->ja, ws->jv);
+        kerna_rb_householder_q(wv, m, Qf, ws->vv);
+        for (int i = 0; i < dh; ++i) {
+            for (int j = 0; j < r; ++j) {
+                float s = 0.0f;
+                for (int k = 0; k < m; ++k) s += Up[i * m + k] * Qf[k * r + j];
+                Uout[i * r + j] = s;
+            }
+        }
+        for (int j = 0; j < r; ++j) {
+            for (int l = 0; l < dh; ++l) {
+                float s = 0.0f;
+                for (int k = 0; k < m; ++k) s += Qf[k * r + j] * Mp[k * dh + l];
+                Mout[j * dh + l] = s;
+            }
+        }
+    } else {
+        for (int i = 0; i < dh * r; ++i) Uout[i] = 0.0f;
+        for (int i = 0; i < r * dh; ++i) Mout[i] = 0.0f;
+        for (int i = 0; i < dh; ++i)
+            for (int j = 0; j < m; ++j) Uout[i * r + j] = Up[i * m + j];
+        for (int j = 0; j < m; ++j)
+            for (int l = 0; l < dh; ++l) Mout[j * dh + l] = Mp[j * dh + l];
+    }
+}
+
+static void kerna_gdn_step_rebasis(KernaCtx *ctx, KernaTensor *out,
+                                   const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                   const KernaTensor *wb, const KernaTensor *wa,
+                                   KernaTensor *U, KernaTensor *M, int32_t r, int32_t pos) {
+    (void)ctx;
+    int D = q->cols, H = wb->cols;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || wb->rows != 1 || wa->rows != 1)
+        kerna_fatal("gdn_step_rebasis: q/k/v/wb/wa must be single-token [1, *] tensors");
+    if (H < 1 || D % H != 0) kerna_fatal("gdn_step_rebasis: q width must be divisible by head count");
+    int dh = D / H;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_step_rebasis: head dim out of range (1..64)");
+    if (r < 1 || r > dh) kerna_fatal("gdn_step_rebasis: rank r out of range (1..dh)");
+    if (U->rows != H || U->cols != dh * r || M->rows != H || M->cols != r * dh)
+        kerna_fatal("gdn_step_rebasis: U must be [H, dh*r] and M [H, r*dh]");
+    int rc = pos < 0 ? 0 : (pos < r ? (int)pos : (int)r);
+    KernaRbWs *ws = kerna_rb_ws();
+    for (int h = 0; h < H; ++h) {
+        const float *qr = q->d + (size_t)h * dh;
+        const float *kr = k->d + (size_t)h * dh;
+        const float *vr = v->d + (size_t)h * dh;
+        float *orow = out->d + (size_t)h * dh;
+        float *Uh = U->d + (size_t)h * dh * r;
+        float *Mh = M->d + (size_t)h * r * dh;
+        kerna_rb_step_common(Uh, Mh, dh, (int)r, rc, qr, kr, vr, wb->d[h], wa->d[h],
+                             orow, ws->Unew, ws->Mnew);
+        memcpy(Uh, ws->Unew, sizeof(float) * (size_t)dh * (size_t)r);
+        memcpy(Mh, ws->Mnew, sizeof(float) * (size_t)r * (size_t)dh);
+    }
+}
+
+static void kerna_gdn_step_rebasis_i8(KernaCtx *ctx, KernaTensor *out,
+                                      const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                      const KernaTensor *wb, const KernaTensor *wa,
+                                      KernaTensor *Uw, KernaTensor *Mw, KernaTensor *sc,
+                                      int32_t r, int32_t pos) {
+    (void)ctx;
+    int D = q->cols, H = wb->cols;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || wb->rows != 1 || wa->rows != 1)
+        kerna_fatal("gdn_step_rebasis_i8: q/k/v/wb/wa must be single-token [1, *] tensors");
+    if (H < 1 || D % H != 0) kerna_fatal("gdn_step_rebasis_i8: q width must be divisible by head count");
+    int dh = D / H;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_step_rebasis_i8: head dim out of range (1..64)");
+    if (r < 1 || r > dh) kerna_fatal("gdn_step_rebasis_i8: rank r out of range (1..dh)");
+    int nu = dh * (int)r, nm = (int)r * dh;
+    int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+    if (Uw->rows != H || Uw->cols != WU || Mw->rows != H || Mw->cols != WM ||
+        sc->rows != H || sc->cols != 1)
+        kerna_fatal("gdn_step_rebasis_i8: state shapes must be Uw [H, ceil(dh*r/4)], Mw [H, ceil(r*dh/4)], sc [H, 1]");
+    int rc = pos < 0 ? 0 : (pos < r ? (int)pos : (int)r);
+    KernaRbWs *ws = kerna_rb_ws();
+    for (int h = 0; h < H; ++h) {
+        const float *qr = q->d + (size_t)h * dh;
+        const float *kr = k->d + (size_t)h * dh;
+        const float *vr = v->d + (size_t)h * dh;
+        float *orow = out->d + (size_t)h * dh;
+        uint32_t w;
+        memcpy(&w, &sc->d[h], sizeof(w));
+        int hw = kerna_f16c_enabled();
+        float su = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+        float sm = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+        uint8_t *cu = (uint8_t *)(Uw->d + (size_t)h * WU);
+        uint8_t *cm = (uint8_t *)(Mw->d + (size_t)h * WM);
+        kerna_rb_unpack_head_i8(cu, nu, su, ws->Udq);
+        kerna_rb_unpack_head_i8(cm, nm, sm, ws->Mdq);
+        const float *Uin;
+        const float *Min;
+        if (rc > 0) {
+            /* load-time re-orthonormalization: U <- Q, M <- R M_dq */
+            kerna_rb_mgs_qr(ws->Udq, dh, (int)r, ws->Qm, ws->Rm);
+            for (int j = 0; j < r; ++j) {
+                for (int l = 0; l < dh; ++l) {
+                    float s = 0.0f;
+                    for (int i = j; i < r; ++i) s += ws->Rm[j * r + i] * ws->Mdq[i * dh + l];
+                    ws->Mcur[j * dh + l] = s;
+                }
+            }
+            Uin = ws->Qm;
+            Min = ws->Mcur;
+        } else {
+            Uin = ws->Udq;
+            Min = ws->Mdq;
+        }
+        kerna_rb_step_common(Uin, Min, dh, (int)r, rc, qr, kr, vr, wb->d[h], wa->d[h],
+                             orow, ws->Unew, ws->Mnew);
+        uint16_t hu = kerna_rb_pack_head_i8(ws->Unew, nu, cu, NULL);
+        uint16_t hm = kerna_rb_pack_head_i8(ws->Mnew, nm, cm, NULL);
+        w = (uint32_t)hu | ((uint32_t)hm << 16);
+        memcpy(&sc->d[h], &w, sizeof(w));
+    }
+}
+
+/* Dense GDN scan with per-head symmetric int8 state storage (lab
+ * `dense_int8` baseline): same math as gdn_scan; the [dh x dh] state of each
+ * head is rounded to int8 (amax/127, f16 scale) after every token and read
+ * back dequantized.  Sw [H, ceil(dh*dh/4)] words, sc [H, 1] low16 f16 scale. */
+static void kerna_gdn_scan_i8(KernaCtx *ctx, KernaTensor *out,
+                              const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                              const KernaTensor *wb, const KernaTensor *wa,
+                              KernaTensor *Sw, KernaTensor *sc) {
+    (void)ctx;
+    int T = q->rows, D = q->cols, H = wb->cols;
+    if (T < 1) kerna_fatal("gdn_scan_i8: empty sequence");
+    if (H < 1 || D % H != 0) kerna_fatal("gdn_scan_i8: q width must be divisible by head count");
+    int dh = D / H;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_scan_i8: head dim out of range (1..64)");
+    int nn = dh * dh;
+    int W = (nn + 3) / 4;
+    if (Sw->rows != H || Sw->cols != W || sc->rows != H || sc->cols != 1)
+        kerna_fatal("gdn_scan_i8: state shapes must be Sw [H, ceil(dh*dh/4)], sc [H, 1]");
+    KernaRbWs *ws = kerna_rb_ws();
+    float *S = ws->Udq;       /* nn <= 4096 floats */
+    float *orow = ws->o;
+    int hw = kerna_f16c_enabled();
+    for (int h = 0; h < H; ++h) {
+        uint32_t w;
+        memcpy(&w, &sc->d[h], sizeof(w));
+        float s = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+        uint8_t *cw = (uint8_t *)(Sw->d + (size_t)h * W);
+        kerna_rb_unpack_head_i8(cw, nn, s, S);
+        for (int t = 0; t < T; ++t) {
+            const float *qr = q->d + (size_t)t * D + (size_t)h * dh;
+            const float *kr = k->d + (size_t)t * D + (size_t)h * dh;
+            const float *vr = v->d + (size_t)t * D + (size_t)h * dh;
+            float beta = kerna_sigmoidf(wb->d[(size_t)t * H + h]);
+            float alpha = kerna_sigmoidf(wa->d[(size_t)t * H + h]);
+            kerna_gdn_tree_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
+            memcpy(out->d + (size_t)t * D + (size_t)h * dh, orow, sizeof(float) * (size_t)dh);
+            uint16_t hbits = kerna_rb_pack_head_i8(S, nn, cw, S);
+            w = (uint32_t)hbits;
+            memcpy(&sc->d[h], &w, sizeof(w));
+        }
+    }
+}
+
+/* Dense f32 final state of gdn_scan: [H, dh*dh] (row h: S[i*dh + j] after the
+ * last token of the sequence; zero-initialized state). */
+static void kerna_gdn_final_state(KernaCtx *ctx, KernaTensor *out,
+                                  const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
+                                  const KernaTensor *wb, const KernaTensor *wa) {
+    (void)ctx;
+    int T = q->rows, D = q->cols, H = wb->cols;
+    if (T < 1) kerna_fatal("gdn_final_state: empty sequence");
+    if (H < 1 || D % H != 0) kerna_fatal("gdn_final_state: q width must be divisible by head count");
+    int dh = D / H;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_final_state: head dim out of range (1..64)");
+    int nn = dh * dh;
+    if (out->rows != H || out->cols != nn) kerna_fatal("gdn_final_state: out must be [H, dh*dh]");
+    KernaRbWs *ws = kerna_rb_ws();
+    float *S = ws->Udq;
+    float *orow = ws->o;
+    for (int h = 0; h < H; ++h) {
+        for (int i = 0; i < nn; ++i) S[i] = 0.0f;
+        for (int t = 0; t < T; ++t) {
+            const float *qr = q->d + (size_t)t * D + (size_t)h * dh;
+            const float *kr = k->d + (size_t)t * D + (size_t)h * dh;
+            const float *vr = v->d + (size_t)t * D + (size_t)h * dh;
+            float beta = kerna_sigmoidf(wb->d[(size_t)t * H + h]);
+            float alpha = kerna_sigmoidf(wa->d[(size_t)t * H + h]);
+            kerna_gdn_tree_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
+        }
+        memcpy(out->d + (size_t)h * nn, S, sizeof(float) * (size_t)nn);
+    }
+}
+
+/* Materialize the int8 ReBasis factor state exactly as the next
+ * gdn_step_rebasis_i8 call would load it: dequantize, then (rc = min(pos,r),
+ * here pos >= r assumed -> always) MGS QR re-orthonormalize U with R absorbed
+ * into M.  Returns [H, dh*r + r*dh]: per head, U [dh x r] row-major followed
+ * by M [r x dh] row-major. */
+static void kerna_gdn_rebasis_i8_unpack(KernaCtx *ctx, KernaTensor *out,
+                                        const KernaTensor *Uw, const KernaTensor *Mw,
+                                        const KernaTensor *sc, int32_t r, int32_t dh) {
+    (void)ctx;
+    int H = Uw->rows;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH || r < 1 || r > dh)
+        kerna_fatal("gdn_rebasis_i8_unpack: requires 1 <= r <= dh <= 64");
+    int nu = (int)dh * (int)r, nm = (int)r * (int)dh;
+    int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+    if (Uw->cols != WU || Mw->rows != H || Mw->cols != WM || sc->rows != H || sc->cols != 1)
+        kerna_fatal("gdn_rebasis_i8_unpack: state shapes must be Uw [H, ceil(dh*r/4)], Mw [H, ceil(r*dh/4)], sc [H, 1]");
+    if (out->rows != H || out->cols != nu + nm)
+        kerna_fatal("gdn_rebasis_i8_unpack: out must be [H, dh*r + r*dh]");
+    KernaRbWs *ws = kerna_rb_ws();
+    int hw = kerna_f16c_enabled();
+    for (int h = 0; h < H; ++h) {
+        uint32_t w;
+        memcpy(&w, &sc->d[h], sizeof(w));
+        float su = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+        float sm = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+        kerna_rb_unpack_head_i8((const uint8_t *)(Uw->d + (size_t)h * WU), nu, su, ws->Udq);
+        kerna_rb_unpack_head_i8((const uint8_t *)(Mw->d + (size_t)h * WM), nm, sm, ws->Mdq);
+        kerna_rb_mgs_qr(ws->Udq, (int)dh, (int)r, ws->Qm, ws->Rm);
+        for (int j = 0; j < r; ++j)
+            for (int l = 0; l < dh; ++l) {
+                float s = 0.0f;
+                for (int i = j; i < r; ++i) s += ws->Rm[j * r + i] * ws->Mdq[i * dh + l];
+                ws->Mcur[j * dh + l] = s;
+            }
+        float *orow = out->d + (size_t)h * (size_t)(nu + nm);
+        memcpy(orow, ws->Qm, sizeof(float) * (size_t)nu);
+        memcpy(orow + nu, ws->Mcur, sizeof(float) * (size_t)nm);
+    }
+}
+
+/* Dequantize the dense int8 state of gdn_scan_i8 -> [H, dh*dh] f32. */
+static void kerna_gdn_dense_i8_unpack(KernaCtx *ctx, KernaTensor *out,
+                                      const KernaTensor *Sw, const KernaTensor *sc, int32_t dh) {
+    (void)ctx;
+    int H = Sw->rows;
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_dense_i8_unpack: dh out of range (1..64)");
+    int nn = (int)dh * (int)dh;
+    int W = (nn + 3) / 4;
+    if (Sw->cols != W) kerna_fatal("gdn_dense_i8_unpack: Sw must be [H, ceil(dh*dh/4)]");
+    if (sc->rows != H || sc->cols != 1) kerna_fatal("gdn_dense_i8_unpack: sc must be [H, 1]");
+    if (out->rows != H || out->cols != nn) kerna_fatal("gdn_dense_i8_unpack: out must be [H, dh*dh]");
+    int hw = kerna_f16c_enabled();
+    for (int h = 0; h < H; ++h) {
+        uint32_t w;
+        memcpy(&w, &sc->d[h], sizeof(w));
+        float s = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+        kerna_rb_unpack_head_i8((const uint8_t *)(Sw->d + (size_t)h * W), nn, s,
+                                out->d + (size_t)h * (size_t)nn);
+    }
+}
+
+
 /* ------------------------------------------------------------------------- */
 /* Utilities used by generated code                                          */
 /* ------------------------------------------------------------------------- */

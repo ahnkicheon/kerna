@@ -1,0 +1,12 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [1, 64]> = rand(1, 0.3);
+    let k: Tensor<f32, [1, 64]> = rand(2, 0.3);
+    let v: Tensor<f32, [1, 64]> = rand(3, 0.3);
+    let wb: Tensor<f32, [1, 4]> = zeros();
+    let wa: Tensor<f32, [1, 4]> = zeros();
+    let Uw: Tensor<f32, [4, 8]> = zeros();
+    let Mw: Tensor<f32, [4, 16]> = zeros();
+    let sc: Tensor<f32, [4, 1]> = zeros();
+    let o = gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, 4, 0);
+    return 0;
+}

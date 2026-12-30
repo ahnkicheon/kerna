@@ -1,0 +1,10 @@
+@grad(q, k, v, wb, wa, Uw, Mw, sc)
+fn g(q: Tensor<f32, [1, 64]>, k: Tensor<f32, [1, 64]>, v: Tensor<f32, [1, 64]>,
+     wb: Tensor<f32, [1, 4]>, wa: Tensor<f32, [1, 4]>, Uw: Tensor<f32, [4, 16]>,
+     Mw: Tensor<f32, [4, 16]>, sc: Tensor<f32, [4, 1]>) -> Tensor<f32, [1]> {
+    let o = gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, 4, 0);
+    return mse_loss(o, k);
+}
+fn main() -> i32 {
+    return 0;
+}

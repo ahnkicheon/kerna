@@ -37,6 +37,9 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_verify_tree_i8c",
     "matmul_bf16", "cast_bf16", "add_bf16", "flash_attn_decode_kaxis",
     "flash_attn_decode_gala_pc4",
+    # v1.11 ReBasis low-rank GDN state
+    "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
+    "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -872,6 +875,111 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_rebasis(self):
+        """v1.11.0: analytic recurrent-state footprint of the ReBasis GDN step
+        kernels (gdn_step_rebasis f32 factors, gdn_step_rebasis_i8 int8 factors
+        + one f32 scale word per head) at their call sites."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                bn = getattr(n, "builtin", None) if n.kind == "Call" else None
+                if bn in ("gdn_step_rebasis", "gdn_step_rebasis_i8"):
+                    i8 = (bn == "gdn_step_rebasis_i8")
+                    r_idx = 8 if i8 else 7
+                    if len(n.args) > r_idx:
+                        qty = getattr(n.args[0], "type", None)
+                        wty = getattr(n.args[3], "type", None)
+                        rnode = n.args[r_idx]
+                        if (getattr(qty, "kind", None) == "tensor" and getattr(wty, "kind", None) == "tensor"
+                                and len(qty.shape) == 2 and len(wty.shape) == 2
+                                and getattr(rnode, "kind", None) == "IntLit"):
+                            D = qty.shape[1]
+                            H = wty.shape[1]
+                            r = int(rnode.value)
+                            if H > 0 and D % H == 0 and 1 <= r <= D // H:
+                                dh = D // H
+                                sites += 1
+                                key = (D, H, r, i8)
+                                if key not in unique:
+                                    dense_f32 = H * dh * dh * 4
+                                    dense_fp16 = H * dh * dh * 2
+                                    dense_i8 = H * (dh * dh + 4)
+                                    if i8:
+                                        codes = H * (dh * r + r * dh)
+                                        scales = H * 4
+                                        total = codes + scales
+                                        mode = "int8"
+                                    else:
+                                        codes = 0
+                                        scales = 0
+                                        total = H * (dh * r + r * dh) * 4
+                                        mode = "f32"
+                                    unique[key] = {
+                                        "D": D, "H": H, "dh": dh, "r": r, "mode": mode,
+                                        "codes_bytes": codes, "scale_bytes": scales,
+                                        "state_bytes": total,
+                                        "bytes_per_head": total / H,
+                                        "dense_f32_bytes": dense_f32,
+                                        "dense_fp16_bytes": dense_fp16,
+                                        "dense_i8_bytes": dense_i8,
+                                        "vs_dense_f32_x": dense_f32 / total if total else 0.0,
+                                        "vs_dense_fp16_x": dense_fp16 / total if total else 0.0,
+                                        "vs_dense_i8_x": dense_i8 / total if total else 0.0,
+                                    }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
+    def _scan_gdn_scan_i8(self):
+        """v1.11.0: analytic state footprint of the dense-int8 GDN baseline
+        gdn_scan_i8 (per head: int8 codes + one f32 scale word)."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if (n.kind == "Call" and getattr(n, "builtin", None) == "gdn_scan_i8"
+                        and len(n.args) >= 7):
+                    qty = getattr(n.args[0], "type", None)
+                    wty = getattr(n.args[3], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(wty, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(wty.shape) == 2):
+                        T, D = qty.shape
+                        H = wty.shape[1]
+                        if H > 0 and D % H == 0:
+                            dh = D // H
+                            sites += 1
+                            key = (D, H)
+                            if key not in unique:
+                                codes = H * dh * dh
+                                scales = H * 4
+                                total = codes + scales
+                                dense_f32 = H * dh * dh * 4
+                                unique[key] = {
+                                    "T": T, "D": D, "H": H, "dh": dh,
+                                    "codes_bytes": codes, "scale_bytes": scales,
+                                    "state_bytes": total,
+                                    "dense_f32_bytes": dense_f32,
+                                    "vs_dense_f32_x": dense_f32 / total if total else 0.0,
+                                }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def _scan_gdn_tree_i8c(self):
         """v1.8.0: analytic heap-scratch footprint of gdn_verify_tree_i8c call
         sites. Working state W stays f32 (H*dh*dh*4 B); every saved snapshot
@@ -1024,6 +1132,8 @@ class MemPlan:
         decode_gala_sites, decode_gala_shapes = self._scan_flash_decode_gala()
         tree_i8_sites, tree_i8_shapes = self._scan_gdn_tree_i8()
         tree_i8c_sites, tree_i8c_shapes = self._scan_gdn_tree_i8c()
+        rebasis_sites, rebasis_shapes = self._scan_rebasis()
+        gdn_i8_sites, gdn_i8_shapes = self._scan_gdn_scan_i8()
         bf16_sites, bf16_shapes = self._scan_bf16()
         kaxis_sites, kaxis_shapes = self._scan_kaxis_decode()
         pc4_sites, pc4_shapes = self._scan_pc4_decode()
@@ -1066,6 +1176,10 @@ class MemPlan:
             "tree_i8_shapes": tree_i8_shapes,
             "tree_i8c_sites": tree_i8c_sites,
             "tree_i8c_shapes": tree_i8c_shapes,
+            "rebasis_sites": rebasis_sites,
+            "rebasis_shapes": rebasis_shapes,
+            "gdn_i8_sites": gdn_i8_sites,
+            "gdn_i8_shapes": gdn_i8_shapes,
             "bf16_sites": bf16_sites,
             "bf16_shapes": bf16_shapes,
             "kaxis_sites": kaxis_sites,
@@ -1262,6 +1376,52 @@ def format_mem_plan(plan, filename, grad_info_all=None):
             f"    - pc4 sites: {plan['pc4_sites']} call site(s), {len(plan['pc4_shapes'])} unique shape(s); "
             f"per-channel affine 4-bit (one f16 scale + f16 zero per (channel, group)), all channels at 4 bits, "
             f"exact in-flight group staged in kstage/vstage"
+        )
+    if plan.get("rebasis_shapes"):
+        lines.append("  GDN recurrent state, ReBasis online low-rank step (v1.11.0, analytic, per sequence):")
+
+        def _rel_txt(x):
+            if x > 1.005:
+                return f"{x:.2f}x smaller"
+            if x < 0.995:
+                return f"{(1.0 / x):.2f}x larger"
+            return "1.00x equal"
+
+        for s in plan["rebasis_shapes"]:
+            if s["mode"] == "int8":
+                lines.append(
+                    f"    - gdn_step_rebasis_i8 [D={s['D']}, H={s['H']}, dh={s['dh']}, r={s['r']}, int8]: "
+                    f"state {s['state_bytes']:,} B/seq ({s['bytes_per_head']:.1f} B/head) = int8 codes "
+                    f"{s['codes_bytes']:,} B + {s['H']} f32 scale words {s['scale_bytes']:,} B; "
+                    f"vs dense f32 {s['dense_f32_bytes']:,} B -> {_rel_txt(s['vs_dense_f32_x'])}, "
+                    f"vs dense fp16 {s['dense_fp16_bytes']:,} B -> {_rel_txt(s['vs_dense_fp16_x'])}, "
+                    f"vs dense int8 {s['dense_i8_bytes']:,} B -> {_rel_txt(s['vs_dense_i8_x'])}"
+                )
+            else:
+                lines.append(
+                    f"    - gdn_step_rebasis [D={s['D']}, H={s['H']}, dh={s['dh']}, r={s['r']}, f32]: "
+                    f"state {s['state_bytes']:,} B/seq ({s['bytes_per_head']:.1f} B/head) = U [H, dh*r] + "
+                    f"M [H, r*dh] f32; vs dense f32 {s['dense_f32_bytes']:,} B -> "
+                    f"{_rel_txt(s['vs_dense_f32_x'])}, vs dense fp16 {s['dense_fp16_bytes']:,} B -> "
+                    f"{_rel_txt(s['vs_dense_fp16_x'])}"
+                )
+        lines.append(
+            f"    - rebasis sites: {plan['rebasis_sites']} call site(s), {len(plan['rebasis_shapes'])} unique "
+            f"shape(s); rank r literal (1..dh), f32 factors or per-head symmetric int8 codes (4/word) "
+            f"+ f16 scale pair word per head (load-time MGS QR re-orthonormalization)"
+        )
+    if plan.get("gdn_i8_shapes"):
+        lines.append("  GDN dense int8 state (v1.11.0, analytic, per sequence):")
+        for s in plan["gdn_i8_shapes"]:
+            lines.append(
+                f"    - gdn_scan_i8 [T={s['T']}, D={s['D']}, H={s['H']}, dh={s['dh']}]: state "
+                f"{s['state_bytes']:,} B/seq = int8 codes {s['codes_bytes']:,} B + {s['H']} f32 scale words "
+                f"{s['scale_bytes']:,} B; vs dense f32 {s['dense_f32_bytes']:,} B -> "
+                f"{s['vs_dense_f32_x']:.2f}x smaller (per-head symmetric int8 state rounded after every token)"
+            )
+        lines.append(
+            f"    - gdn_scan_i8 sites: {plan['gdn_i8_sites']} call site(s), "
+            f"{len(plan['gdn_i8_shapes'])} unique shape(s)"
         )
     if plan["grad_largest"] is not None:
         gname, ginfo = plan["grad_largest"]
