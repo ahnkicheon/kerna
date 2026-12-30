@@ -1,0 +1,160 @@
+// Kerna v1.9.0 integrated example: BF16 activation path with F32 islands,
+// followed by a K4V8 grouped-per-channel-key KV decode.
+//
+// The block below is the hybrid layout of the v1.0/v1.8 examples, but the
+// activation-heavy work runs through the v1.9.0 BF16 path and every
+// precision-sensitive piece stays on the f32 path ("F32 island"):
+//
+//   BF16 activation path (matmul_bf16 / add_bf16)
+//     - Q / K / V input projections  (activation x weight, f32 accumulate)
+//     - the residual add             (add_bf16)
+//     - the SwiGLU FFN linear        (matmul_bf16)
+//   F32 islands (ordinary f32 builtins, deliberately NOT bf16)
+//     - the GDN write/decay gate logits wb/wa and the recurrent state S inside
+//       gdn_scan (a 10-bit-accurate state would drift across the whole scan)
+//     - the output projection and the head RMSNorm
+//     - the router logits + softmax (the sampling distribution)
+//     - Q / position keys: RoPE happens inside the decode on f32 q/k, and the
+//       key codes are quantized only after the rotation
+//
+// Then 6 continuation positions are decoded through a K4V8 cache whose KEYS use
+// the grouped per-channel affine quantizer (key_group=8 tokens per group) and
+// whose VALUES use per-token symmetric scales, the v1.9 K-axis operating point
+// that kept the 4-bit key error closest to the 8-bit arm in the fixtures.
+//
+// Everything runs in one arena block: arena_peak() is compared against the
+// compile-time plan by run_tests.py section [22/22].
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    println("BF16_HW=", bf16_hw_enabled());
+    arena {
+        // ---- inputs / weights (deterministic) ----
+        let x: Tensor<f32, [8, 64]> = rand(3001, 0.4);
+        let wq: Tensor<f32, [64, 64]> = rand(3002, 0.3);
+        let wk: Tensor<f32, [64, 64]> = rand(3003, 0.3);
+        let wv: Tensor<f32, [64, 64]> = rand(3004, 0.3);
+        let wbg: Tensor<f32, [64, 4]> = rand(3005, 0.3);
+        let wag: Tensor<f32, [64, 4]> = rand(3006, 0.3);
+        let wo: Tensor<f32, [64, 64]> = rand(3007, 0.3);
+        let wg: Tensor<f32, [64, 64]> = rand(3008, 0.3);
+        let wu: Tensor<f32, [64, 64]> = rand(3009, 0.3);
+        let wr: Tensor<f32, [64, 16]> = rand(3010, 0.3);
+
+        // ---- (1) BF16 activation projections ----
+        let qb: Tensor<f32, [8, 64]> = matmul_bf16(x, wq);
+        let kb: Tensor<f32, [8, 64]> = matmul_bf16(x, wk);
+        let vb: Tensor<f32, [8, 64]> = matmul_bf16(x, wv);
+        // ---- (2) F32 island: GDN gate logits + recurrent state ----
+        let bg: Tensor<f32, [8, 4]> = matmul(x, wbg);
+        let ag: Tensor<f32, [8, 4]> = matmul(x, wag);
+        let gdn: Tensor<f32, [8, 64]> = gdn_scan(qb, kb, vb, bg, ag);
+        // ---- (3) BF16 residual add ----
+        let res: Tensor<f32, [8, 64]> = add_bf16(gdn, x);
+        // ---- (4) BF16 SwiGLU FFN ----
+        let ffn: Tensor<f32, [8, 64]> = swiglu(res, wg, wu);
+        let res2: Tensor<f32, [8, 64]> = add_bf16(res, ffn);
+        // ---- (5) F32 islands: output projection, head norm, router softmax ----
+        let y: Tensor<f32, [8, 64]> = matmul(res2, wo);
+        let hn: Tensor<f32, [8, 64]> = rmsnorm(y);
+        let logits: Tensor<f32, [8, 16]> = matmul(hn, wr);
+        let probs: Tensor<f32, [8, 16]> = softmax(logits);
+        let top: Tensor<f32, [8, 4]> = top_k_idx(probs, 4);
+        println("PROBS_SUM=", tensor_sum(probs));
+        println("LOGITS_SUM=", tensor_sum(logits));
+        println("GDN_SUM=", tensor_sum(gdn));
+        println("FFN_SUM=", tensor_sum(ffn));
+        println("TOP0=", tensor_at(top, 0));
+        println("TOP1=", tensor_at(top, 1));
+
+        // cross-check: the bf16 activation path against the f32 path on the
+        // same block (the F32 islands are identical in both, so the difference
+        // is exactly the bf16 rounding of the two linears and the residuals)
+        let qf: Tensor<f32, [8, 64]> = matmul(x, wq);
+        let kf: Tensor<f32, [8, 64]> = matmul(x, wk);
+        let vf: Tensor<f32, [8, 64]> = matmul(x, wv);
+        let gdnf: Tensor<f32, [8, 64]> = gdn_scan(qf, kf, vf, bg, ag);
+        let resf: Tensor<f32, [8, 64]> = add(gdnf, x);
+        let ffnf: Tensor<f32, [8, 64]> = swiglu(resf, wg, wu);
+        let res2f: Tensor<f32, [8, 64]> = add(resf, ffnf);
+        let yf: Tensor<f32, [8, 64]> = matmul(res2f, wo);
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..512 {
+            let d = tensor_at(y, i) - tensor_at(yf, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(yf, i) * tensor_at(yf, i);
+        }
+        println("BLOCK_BF16_VS_F32_REL_L2_SQ=", sumsq / refsq);
+        println("BLOCK_BF16_VS_F32_MAXDIFF=", maxd);
+
+        // ---- (6) K4V8 grouped-per-channel-key decode, 6 positions ----
+        // GQA 4:2 dh=16 => DKV 32.  Key row: 32*4/32 = 4 words of nibbles (no
+        // per-row key scale, the group table carries them), value row:
+        // 32*8/32 = 8 words + 2 f32 per-head scales = 10.
+        let kcache: Tensor<f32, [16, 4]> = zeros();
+        let vcache: Tensor<f32, [16, 10]> = zeros();
+        let kaux: Tensor<f32, [2, 64]> = zeros();      // ceil(16/8)=2 groups x 2*HKV*dh
+        let kstage: Tensor<f32, [8, 32]> = zeros();
+        // prompt keys/values: reuse the block output rows 0..7 as the KV stream
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        let pre: Tensor<f32, [8, 64]> = zeros();
+        let dec: Tensor<f32, [6, 64]> = zeros();
+        for t in 0..8 {
+            for d in 0..64 { tensor_set(qt, d, tensor_at(res2, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(res2, t * 64 + d));
+                tensor_set(vt, d, tensor_at(res2, t * 64 + 32 + d));
+            }
+            let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kcache, vcache,
+                                                                  kaux, kstage, t, 16, 0.25, 4, 4, 8, 8);
+            for d in 0..64 { tensor_set(pre, t * 64 + d, tensor_at(o, d)); }
+        }
+        // 6 continuation positions through the same cache (grouped keys keep
+        // growing / re-quantizing inside their group as tokens arrive)
+        for t in 8..14 {
+            for d in 0..64 { tensor_set(qt, d, tensor_at(res2, (t - 8) * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(res2, (t - 8) * 64 + d));
+                tensor_set(vt, d, tensor_at(res2, (t - 8) * 64 + 32 + d));
+            }
+            let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kcache, vcache,
+                                                                  kaux, kstage, t, 16, 0.25, 4, 4, 8, 8);
+            for d in 0..64 { tensor_set(dec, (t - 8) * 64 + d, tensor_at(o, d)); }
+        }
+        println("PRE_SUM=", tensor_sum(pre));
+        println("DEC_SUM=", tensor_sum(dec));
+        println("DEC_LAST=", tensor_at(dec, 5 * 64 + 63));
+        // f32 decode of the same 14 positions for the K4V8 error at this depth
+        let k32: Tensor<f32, [16, 32]> = zeros();
+        let v32: Tensor<f32, [16, 32]> = zeros();
+        let mut derr: f32 = 0.0;
+        let mut dref: f32 = 0.0;
+        for t in 0..14 {
+            let row = t % 8;
+            for d in 0..64 { tensor_set(qt, d, tensor_at(res2, row * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(res2, row * 64 + d));
+                tensor_set(vt, d, tensor_at(res2, row * 64 + 32 + d));
+            }
+            let of: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, k32, v32, t, 16, 0.25, 4);
+            if t >= 8 {
+                for d in 0..64 {
+                    let diff = tensor_at(dec, (t - 8) * 64 + d) - tensor_at(of, d);
+                    derr = derr + diff * diff;
+                    dref = dref + tensor_at(of, d) * tensor_at(of, d);
+                }
+            }
+        }
+        println("DEC_K4V8_GRP_REL_L2_SQ=", derr / dref);
+    }
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

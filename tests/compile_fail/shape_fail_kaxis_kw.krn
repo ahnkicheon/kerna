@@ -1,0 +1,11 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [1, 32]> = rand(1, 0.3);
+    let k: Tensor<f32, [1, 32]> = rand(2, 0.3);
+    let v: Tensor<f32, [1, 32]> = rand(3, 0.3);
+    let kc: Tensor<f32, [16, 4]> = zeros();
+    let vc: Tensor<f32, [16, 6]> = zeros();
+    let kaux: Tensor<f32, [1, 1]> = zeros();
+    let kst: Tensor<f32, [1, 1]> = zeros();
+    let o = flash_attn_decode_kaxis(q, k, v, kc, vc, kaux, kst, 0, 16, 0.25, 2, 8, 4, 0);
+    return 0;
+}

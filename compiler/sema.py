@@ -77,6 +77,9 @@ BUILTIN_NAMES = {
     "gdn_verify_tree_i8",
     # v1.8 primitives (per-channel INT8 snapshot-stack GDN tree verification)
     "gdn_verify_tree_i8c",
+    # v1.9 primitives (BF16 activation path with F32 islands, K-axis KV quantizer study)
+    "matmul_bf16", "cast_bf16", "add_bf16", "bf16_hw_enabled",
+    "flash_attn_decode_kaxis",
 }
 
 
@@ -1239,6 +1242,196 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type, expr.c_type = q, k, v
             return q
+        if name == "flash_attn_decode_kaxis":
+            if len(args) not in (8, 9, 10, 11, 12, 13, 14):
+                self.error(
+                    "'flash_attn_decode_kaxis' expects 8 to 14 arguments (q, k, v, kcache, vcache, kaux, kstage, "
+                    "pos [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode_kaxis")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode_kaxis")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode_kaxis")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode_kaxis")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode_kaxis")
+            kaux = self.infer_tensor_arg(args[5], "flash_attn_decode_kaxis")
+            kst = self.infer_tensor_arg(args[6], "flash_attn_decode_kaxis")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache"),
+                           (kaux, "kaux"), (kst, "kstage")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode_kaxis requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode_kaxis expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_kaxis: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if kc.shape[0] != vc.shape[0]:
+                self.error(
+                    "shape mismatch in flash_attn_decode_kaxis: kcache and vcache must have the same row count "
+                    f"CAP, got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            pos_t = self.infer_expr(args[7], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[7], I32):
+                    self.error(f"flash_attn_decode_kaxis pos must be i32, got {pos_t}", args[7])
+            if len(args) >= 9:
+                pt = self.infer_expr(args[8], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[8], I32):
+                        self.error(f"flash_attn_decode_kaxis period must be i32, got {pt}", args[8])
+            if len(args) >= 10:
+                st = self.infer_expr(args[9], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[9], F32):
+                        self.error(f"flash_attn_decode_kaxis scale must be f32, got {st}", args[9])
+            hq = 1
+            if len(args) >= 11:
+                if args[10].kind != "IntLit" or args[10].value < 1:
+                    self.error(
+                        "flash_attn_decode_kaxis hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[10])
+                self.infer_expr(args[10], expected=I32)
+                hq = args[10].value
+            k_bits = 8
+            v_bits = 8
+            key_group = 0
+            for idx, nm in ((11, "k_bits"), (12, "v_bits")):
+                if len(args) > idx:
+                    if args[idx].kind != "IntLit" or args[idx].value not in (8, 4):
+                        self.error(
+                            f"flash_attn_decode_kaxis {nm} must be the integer literal 8 or 4 "
+                            "(code width), got a non-literal or other value", args[idx])
+                    self.infer_expr(args[idx], expected=I32)
+                    if nm == "k_bits":
+                        k_bits = args[idx].value
+                    else:
+                        v_bits = args[idx].value
+            if len(args) > 13:
+                if args[13].kind != "IntLit" or args[13].value < 0:
+                    self.error(
+                        "flash_attn_decode_kaxis key_group must be a non-negative integer literal "
+                        "(0 = naive per-token symmetric keys, g > 0 = grouped per-channel affine keys "
+                        "with g tokens per group)", args[13])
+                self.infer_expr(args[13], expected=I32)
+                key_group = args[13].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+                hkv = 1
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(
+                    f"flash_attn_decode_kaxis requires an even head dimension (for RoPE), got head dim={dh} in {q}",
+                    expr)
+            if (k_bits == 4 or v_bits == 4) and DKV % 8 != 0:
+                self.error(
+                    f"flash_attn_decode_kaxis requires k/v width {DKV} divisible by 8 for 4-bit codes",
+                    args[11] if len(args) > 11 else expr)
+            if (k_bits == 8 or v_bits == 8) and DKV % 4 != 0:
+                self.error(
+                    f"flash_attn_decode_kaxis requires k/v width {DKV} divisible by 4 (int8 codes are packed "
+                    "4 per f32 word)", expr)
+            cap = kc.shape[0]
+            if key_group > cap:
+                self.error(
+                    f"flash_attn_decode_kaxis key_group={key_group} exceeds the cache capacity CAP={cap} "
+                    f"(kcache {shape_str(kc.shape)})", args[13])
+            kw = (DKV * k_bits + 31) // 32
+            vw = (DKV * v_bits + 31) // 32
+            row_k = kw + (0 if key_group > 0 else hkv)
+            row_v = vw + hkv
+            if kc.shape[1] != row_k:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kaxis: kcache width must be DKV*k_bits/32"
+                    f"{'' if key_group > 0 else ' + HKV (per-token key scales)'} = {row_k} "
+                    f"(DKV={DKV}, k_bits={k_bits}, hkv={hkv}, key_group={key_group}), got {kc.shape[1]}", expr)
+            if vc.shape[1] != row_v:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kaxis: vcache width must be DKV*v_bits/32 + HKV = "
+                    f"{row_v} (DKV={DKV}, v_bits={v_bits}, hkv={hkv}), got {vc.shape[1]}", expr)
+            if key_group > 0:
+                groups = (cap + key_group - 1) // key_group
+                if kaux.shape[0] < groups or kaux.shape[1] != 2 * hkv * dh:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: kaux must be "
+                        f"[ceil(CAP/key_group)={groups}, 2*HKV*dh={2 * hkv * dh}] for grouped per-channel keys, "
+                        f"got {shape_str(kaux.shape)}", expr)
+                if kst.shape[0] < key_group or kst.shape[1] != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kaxis: kstage must be "
+                        f"[key_group={key_group}, DKV={DKV}] (the in-flight group's exact keys), "
+                        f"got {shape_str(kst.shape)}", expr)
+            # output shape
+            res = tensor_type((1, DQ))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = q
+            return res
+        if name == "matmul_bf16":
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], "matmul_bf16")
+            b = self.infer_tensor_arg(args[1], "matmul_bf16")
+            if len(a.shape) != 2 or len(b.shape) != 2:
+                self.error(f"matmul_bf16 requires rank-2 tensors, got {a} and {b}", expr)
+            M, K = a.shape
+            K2, N = b.shape
+            if K != K2:
+                self.error(f"shape mismatch in matmul_bf16: {shape_str(a.shape)} @ {shape_str(b.shape)} "
+                           f"requires inner dimensions {K} == {K2}", expr)
+            res = tensor_type((M, N))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type = a, b
+            return res
+        if name == "add_bf16":
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], "add_bf16")
+            b = self.infer_tensor_arg(args[1], "add_bf16")
+            sh = self.broadcast(a, b, expr, "add_bf16")
+            res = tensor_type(sh)
+            if len(a.shape) == 1 and len(b.shape) == 1:
+                res = tensor_type(a.shape)
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type, expr.b_type = a, b
+            return res
+        if name == "cast_bf16":
+            self.expect_args(expr, 1, name)
+            a = self.infer_tensor_arg(args[0], "cast_bf16")
+            expr.type = a
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return a
+        if name == "bf16_hw_enabled":
+            self.expect_args(expr, 0, name)
+            expr.type = I32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return I32
         if name == "flash_attn_decode_i8":
             if len(args) not in (6, 7, 8, 9):
                 self.error(

@@ -643,6 +643,48 @@ class Codegen:
             elif name == "rand":
                 self.emit(f"kerna_tensor_rand(&{tmp}, (int32_t)({prepared[0]}), (float)({prepared[1]}));")
             return tmp
+        if name == "flash_attn_decode_kaxis":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            kc = self.emit_expr(args[3])
+            vc = self.emit_expr(args[4])
+            kaux = self.emit_expr(args[5])
+            kst = self.emit_expr(args[6])
+            pos = self.emit_expr(args[7])
+            period = self.emit_expr(args[8]) if len(args) > 8 else "0"
+            scale = self.emit_expr(args[9]) if len(args) > 9 else "0.0f"
+            hq = self.emit_expr(args[10]) if len(args) > 10 else "1"
+            kb = self.emit_expr(args[11]) if len(args) > 11 else "8"
+            vb = self.emit_expr(args[12]) if len(args) > 12 else "8"
+            kg = self.emit_expr(args[13]) if len(args) > 13 else "0"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_decode_kaxis(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(kc)}, {self.addr(vc)}, {self.addr(kaux)}, {self.addr(kst)}, (int32_t)({pos}), "
+                f"(int32_t)({period}), (float)({scale}), (int32_t)({hq}), (int32_t)({kb}), (int32_t)({vb}), "
+                f"(int32_t)({kg}));")
+            return tmp
+        if name in ("matmul_bf16", "add_bf16"):
+            a = self.emit_expr(args[0])
+            b = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            cname = "kerna_matmul_bf16" if name == "matmul_bf16" else "kerna_add_bf16"
+            self.emit(f"{cname}(ctx, &{tmp}, {self.addr(a)}, {self.addr(b)});")
+            return tmp
+        if name == "cast_bf16":
+            a = self.emit_expr(args[0])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_cast_bf16(ctx, &{tmp}, {self.addr(a)});")
+            return tmp
+        if name == "bf16_hw_enabled":
+            return "kerna_bf16_path_avx512()"
         if name in ("matmul", "add", "sub", "mul", "mse_loss", "cross_entropy"):
             a = self.emit_expr(args[0])
             b = self.emit_expr(args[1])

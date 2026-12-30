@@ -1,0 +1,388 @@
+// Kerna v1.9.0 K-axis KV-quantizer microbenchmark (generated layout).
+//
+// Streaming single-token decode (batch = 1) replayed over L tokens, timed for:
+//   f32           flash_attn_decode                 (f32 cache, the baseline)
+//   k8v8_pert     flash_attn_decode_kaxis K8V8, key_group = 0 (per-token keys)
+//   k8v4_pert     K8V4, key_group = 0
+//   k4v8_pert     K4V8, key_group = 0
+//   k8v4_grp32    K8V4, key_group = 32 (grouped per-channel affine keys)
+//   k4v8_grp32    K4V8, key_group = 32
+// Layout: GQA 4:2, dh = 16, DKV = 32, period = L.  Each arm replays the whole
+// sequence inside its own timed region, so the append (quantize + group
+// re-quantize) cost is included — that is part of a decode step.
+// harness/bench_v190.py records us/step, B/token and the loadavg window.
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= L = 512 =================
+    arena {
+        let qa: Tensor<f32, [512, 64]> = rand(2513, 0.5);
+        let ka: Tensor<f32, [512, 32]> = rand(2514, 0.4);
+        let va: Tensor<f32, [512, 32]> = rand(2515, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 511 * 64 + d)); }
+            // ---- L=512 K8V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [520, 10]> = zeros();
+            let vc: Tensor<f32, [520, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 512, 0.25, 4, 8, 8, 0);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("K8V8_PERT_L512_MS=", now_ms() - t0);
+            println("K8V8_PERT_L512_SUM=", tensor_sum(o));
+        }
+        // ---- L=512 K8V4_PERT ----
+        arena {
+            let kc: Tensor<f32, [520, 10]> = zeros();
+            let vc: Tensor<f32, [520, 6]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 512, 0.25, 4, 8, 4, 0);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("K8V4_PERT_L512_MS=", now_ms() - t0);
+            println("K8V4_PERT_L512_SUM=", tensor_sum(o));
+        }
+        // ---- L=512 K4V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [520, 6]> = zeros();
+            let vc: Tensor<f32, [520, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 512, 0.25, 4, 4, 8, 0);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("K4V8_PERT_L512_MS=", now_ms() - t0);
+            println("K4V8_PERT_L512_SUM=", tensor_sum(o));
+        }
+        // ---- L=512 K8V4_GRP ----
+        arena {
+            let kc: Tensor<f32, [520, 8]> = zeros();
+            let vc: Tensor<f32, [520, 6]> = zeros();
+            let kaux: Tensor<f32, [17, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 512, 0.25, 4, 8, 4, 32);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("K8V4_GRP_L512_MS=", now_ms() - t0);
+            println("K8V4_GRP_L512_SUM=", tensor_sum(o));
+        }
+        // ---- L=512 K4V8_GRP ----
+        arena {
+            let kc: Tensor<f32, [520, 4]> = zeros();
+            let vc: Tensor<f32, [520, 10]> = zeros();
+            let kaux: Tensor<f32, [17, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 512, 0.25, 4, 4, 8, 32);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("K4V8_GRP_L512_MS=", now_ms() - t0);
+            println("K4V8_GRP_L512_SUM=", tensor_sum(o));
+        }
+        // ---- L=512 F32 ----
+        arena {
+            let k32: Tensor<f32, [520, 32]> = zeros();
+            let v32: Tensor<f32, [520, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, k32, v32, t, 512, 0.25, 4);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("F32_L512_MS=", now_ms() - t0);
+            println("F32_L512_SUM=", tensor_sum(o));
+        }
+    }
+
+    // ================= L = 1024 =================
+    arena {
+        let qa: Tensor<f32, [1024, 64]> = rand(3025, 0.5);
+        let ka: Tensor<f32, [1024, 32]> = rand(3026, 0.4);
+        let va: Tensor<f32, [1024, 32]> = rand(3027, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 1023 * 64 + d)); }
+            // ---- L=1024 K8V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [1032, 10]> = zeros();
+            let vc: Tensor<f32, [1032, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 1024, 0.25, 4, 8, 8, 0);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("K8V8_PERT_L1024_MS=", now_ms() - t0);
+            println("K8V8_PERT_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- L=1024 K8V4_PERT ----
+        arena {
+            let kc: Tensor<f32, [1032, 10]> = zeros();
+            let vc: Tensor<f32, [1032, 6]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 1024, 0.25, 4, 8, 4, 0);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("K8V4_PERT_L1024_MS=", now_ms() - t0);
+            println("K8V4_PERT_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- L=1024 K4V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [1032, 6]> = zeros();
+            let vc: Tensor<f32, [1032, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 1024, 0.25, 4, 4, 8, 0);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("K4V8_PERT_L1024_MS=", now_ms() - t0);
+            println("K4V8_PERT_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- L=1024 K8V4_GRP ----
+        arena {
+            let kc: Tensor<f32, [1032, 8]> = zeros();
+            let vc: Tensor<f32, [1032, 6]> = zeros();
+            let kaux: Tensor<f32, [33, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 1024, 0.25, 4, 8, 4, 32);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("K8V4_GRP_L1024_MS=", now_ms() - t0);
+            println("K8V4_GRP_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- L=1024 K4V8_GRP ----
+        arena {
+            let kc: Tensor<f32, [1032, 4]> = zeros();
+            let vc: Tensor<f32, [1032, 10]> = zeros();
+            let kaux: Tensor<f32, [33, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 1024, 0.25, 4, 4, 8, 32);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("K4V8_GRP_L1024_MS=", now_ms() - t0);
+            println("K4V8_GRP_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- L=1024 F32 ----
+        arena {
+            let k32: Tensor<f32, [1032, 32]> = zeros();
+            let v32: Tensor<f32, [1032, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, k32, v32, t, 1024, 0.25, 4);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("F32_L1024_MS=", now_ms() - t0);
+            println("F32_L1024_SUM=", tensor_sum(o));
+        }
+    }
+
+    // ================= L = 4096 =================
+    arena {
+        let qa: Tensor<f32, [4096, 64]> = rand(6097, 0.5);
+        let ka: Tensor<f32, [4096, 32]> = rand(6098, 0.4);
+        let va: Tensor<f32, [4096, 32]> = rand(6099, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 4095 * 64 + d)); }
+            // ---- L=4096 K8V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [4104, 10]> = zeros();
+            let vc: Tensor<f32, [4104, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 4096, 0.25, 4, 8, 8, 0);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("K8V8_PERT_L4096_MS=", now_ms() - t0);
+            println("K8V8_PERT_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- L=4096 K8V4_PERT ----
+        arena {
+            let kc: Tensor<f32, [4104, 10]> = zeros();
+            let vc: Tensor<f32, [4104, 6]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 4096, 0.25, 4, 8, 4, 0);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("K8V4_PERT_L4096_MS=", now_ms() - t0);
+            println("K8V4_PERT_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- L=4096 K4V8_PERT ----
+        arena {
+            let kc: Tensor<f32, [4104, 6]> = zeros();
+            let vc: Tensor<f32, [4104, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 4096, 0.25, 4, 4, 8, 0);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("K4V8_PERT_L4096_MS=", now_ms() - t0);
+            println("K4V8_PERT_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- L=4096 K8V4_GRP ----
+        arena {
+            let kc: Tensor<f32, [4104, 8]> = zeros();
+            let vc: Tensor<f32, [4104, 6]> = zeros();
+            let kaux: Tensor<f32, [129, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 4096, 0.25, 4, 8, 4, 32);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("K8V4_GRP_L4096_MS=", now_ms() - t0);
+            println("K8V4_GRP_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- L=4096 K4V8_GRP ----
+        arena {
+            let kc: Tensor<f32, [4104, 4]> = zeros();
+            let vc: Tensor<f32, [4104, 10]> = zeros();
+            let kaux: Tensor<f32, [129, 64]> = zeros();
+            let kst: Tensor<f32, [32, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(qt, kt, vt, kc, vc, kaux, kst, t, 4096, 0.25, 4, 4, 8, 32);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("K4V8_GRP_L4096_MS=", now_ms() - t0);
+            println("K4V8_GRP_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- L=4096 F32 ----
+        arena {
+            let k32: Tensor<f32, [4104, 32]> = zeros();
+            let v32: Tensor<f32, [4104, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, k32, v32, t, 4096, 0.25, 4);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("F32_L4096_MS=", now_ms() - t0);
+            println("F32_L4096_SUM=", tensor_sum(o));
+        }
+    }
+    println("ARENA_PEAK=", arena_peak());
+    return 0;
+}

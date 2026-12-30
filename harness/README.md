@@ -38,6 +38,10 @@ python3 harness/rsi_experiments.py --phases early_exit,net2net,lr_sweep --seeds 
 python3 harness/rsi_loop.py --seeds 101,202,303 --steps 150 --threads 4
 # v0.4.0 unified champion ablation on the harder mix_induction task (5 seeds, 1200 steps)
 python3 harness/arch_v4.py --steps 1200 --threads 4 --emit-example
+# v1.9.0 release bench: BF16 activation block (f32 vs bf16) + K-axis KV decode arms
+python3 harness/bench_v190.py --threads 4 --trials 3      # -> benchmarks/v190_release_results.json
+# v1.9.0 NumPy/PyTorch parity (bf16 RNE against torch.bfloat16 + K-axis arms)
+python3 tests/test_v19_parity.py --kernac ./kernac --threads 4
 # v0.4.0 RSI gens 4-6 (mix_induction, 600-step frontier, 3-seed screen -> 5-seed confirmation)
 python3 harness/rsi_loop_v4.py --steps 600 --threads 4
 ```

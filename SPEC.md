@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.8.0)
+# Kerna Language Specification (v1.9.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -394,6 +394,58 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > (torch max 3.391e-03 boundary flip; numpy 0.0247 one flip); scalar-vs-AVX
 > **1.018e-05** (one 1-LSB flip, BIN63_I8C_SUM, 188 keys); 1T-vs-4T /
 > `KERNA_NO_PTHREAD` **0.0**.
+> v1.9.0 adds Phase 19 (no syntax change), two runtime families:
+>
+> **(a) BF16 activation path with F32 islands.** `matmul_bf16(A, B)` computes
+> `C = round_bf16(round_bf16(A) @ round_bf16(B))` with f32 accumulation: A/B are
+> packed to 2 B/element, a 4-row × 64-column tile keeps 16 zmm accumulators and
+> stores the bf16-rounded result with `_mm512_cvtne2ps_pbh` (no horizontal
+> reduction per output), and each k-pair broadcast feeds 4 panel loads into 16
+> `_mm512_dpbf16_ps` (1,024 MACs). `add_bf16(a, b)` is the residual add in the
+> activation dtype (`round_bf16(round_bf16(a) + round_bf16(b))`, equal to
+> `cast_bf16(add(cast_bf16(a), cast_bf16(b)))` bit-for-bit, measured 0.0).
+> `cast_bf16(x)` is IEEE round-to-nearest-even f32 → bf16 (`_mm512_cvtne2ps_pbh`
+> on AVX512_BF16; bit-identical to the software rounder for every finite value,
+> NaN payloads quieted), `bf16_hw_enabled()` reports the compiled-in hardware
+> path. `KERNA_BF16=0|off|scalar|sw` forces the software rounder + f32-FMA path
+> for a same-binary A/B. A Kerna bf16 activation is still an f32 arena slot
+> holding a bf16-rounded value, so `arena_peak()` is unchanged; what changes is
+> the packed working set (2 B/element) and the dot-product throughput. Measured
+> block (two linears + residual, D = 256, loadavg 0.13–0.26): **1.78× / 1.68× /
+> 1.59×** faster than f32 at T = 256/512/1024 (163–199 GFLOP/s vs 92–125) with
+> rel L2 **0.40%** (max abs 0.094–0.105), and 1.53× / 1.34× / 1.30× with a 10×
+> activation-channel outlier. Raw instruction throughput: `vdpbf16ps` 359
+> GFLOP/s vs `vfmadd` 134 GFLOP/s (2.7×). Precision-sensitive pieces stay f32
+> simply by not switching them — `gdn_scan` gates and recurrent state, output
+> projection, head RMSNorm, router softmax, RoPE/Q keys — which is exactly what
+> `examples/kerna_v19_bf16_islands.krn` does (`arena_peak()` 153,600 B == plan).
+>
+> **(b) Key-quantization axis study.** `flash_attn_decode_kaxis(q, k, v, kcache,
+> vcache, kaux, kstage, pos [, period [, scale [, hq [, k_bits [, v_bits [,
+> key_group]]]]]])` is the streaming single-token decode with the bit split and
+> the key quantizer geometry as literals: `k_bits`/`v_bits` ∈ {8, 4} (signed
+> per-token symmetric codes, `scale = amax/(2^(b-1)-1)`), `key_group = 0` →
+> per-token symmetric keys, `key_group = g` → **grouped per-channel affine**
+> keys (KIVI geometry, `scale = (max-min)/(2^b-1)`, zero point `min`, unsigned
+> codes `0..2^b-1`, one group row per `g` tokens in `kaux`, the in-flight group
+> staged exactly in `kstage` and re-quantized on every append). Values are always
+> per-token symmetric, so K8V4 vs K4V8 is equal payload. The decode hoists
+> `q·s` and `Σ q·z` per (query head, group), so grouped keys have no per-row
+> dequant cost. Measured (batch 1, GQA 4:2, dh = 16, DKV = 32, full replay
+> including the append, loadavg 0.26–0.32): cache **64.0–64.4 B/token** for
+> K8V4/K4V8 (2.48–2.50× smaller than f32 GQA), decode **1.18–1.55×** the f32
+> decode at L = 512/1024/4096 (grouped keys add 1.5–15% over per-token). Grouped
+> keys cut the key reconstruction rel L2 **0.684% → 0.360%** (K8) and **11.35% →
+> 5.69%** (K4) but the K8/K4 gap stays **15.7–17.8×** — the collapse reported for
+> LLM acceptance (−0.25 pp) is **not reproduced** by this kernel-level metric on
+> synthetic fixtures, and at g = 16 the 4-bit affine arm's attention weights are
+> slightly worse than per-token (0.00990 vs 0.00949 L1) because of the per-group
+> zero-point offset. Inference-only (`@grad` rejects it). Tests **22/22**
+> (`ALL_TESTS_PASSED`, 39/39 compile-fail); v1.9 NumPy/PyTorch parity **33/33**
+> (max abs 4.47e-08; bf16 RNE matches `torch.bfloat16` exactly), scalar-vs-AVX
+> **1.20e-07** over 41 keys, 1T-vs-4T / `KERNA_BF16=0` / `KERNA_NO_PTHREAD`
+> **0.0**.
+
 
 ---
 
@@ -609,6 +661,17 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | Signature (informal) | Result | Notes |
 |---|---|---|
 | `gdn_verify_tree_i8(q, k, v, wb, wa, parents, state0)` | `[N, H*D]` | v1.7.0 TreeStack GDN tree verification with **per-head symmetric INT8 snapshot slots** (inference-only, rejected inside `@grad`). Same arguments, shape rules, tree plan (`gdn_tree_slots`), traversal (Ershov-Last, non-last children saved/restored) and per-node math as `gdn_verify_tree`; the active working state `W` stays f32 and `state0` is loaded exactly. On SAVE each head's `[dh*dh]` state is quantized: `scale = amax(S_head)/127`, `code = clamp(round_half_away(S/scale), -127, 127)` (`kerna_q8_round`), stored as `H*dh*dh` int8 bytes + `H` f32 scales; on RESTORE `S = code*scale` writes the dequantized state back into `W`. A chain (slots == 0) never snapshots → bit-identical to `gdn_verify_tree` / `gdn_scan` (max abs diff 0.0); a branch restore pays one single int8 round trip (no per-step requantization error accumulation). Heap scratch (grown once, freed in `kerna_ctx_free` via `kerna_v17_cleanup_all`, not in `arena_peak()`): `H*dh*dh*4` B f32 working state + `slots * (H*dh*dh + 4*H)` B. Per-slot ratio `4*dh*dh/(dh*dh+4)` = **3.94× at dh=16** (1,040 vs 4,096 B), 3.76× at dh=8; total `(1+slots)` state **2.48× / 2.64× / 2.77× / 2.88×** smaller at bin31/63/127/255 (chain16 unchanged 4,096 B). Single-threaded; AVX-512 dh=16 step + scalar fallback. Honest A/B vs the f32 tree (H=4, dh=16, D=64; PyTorch/NumPy reference agrees): uniform bin31/63/127/255 rel L2 **0.0041–0.0048** (max abs 0.037–0.088, MAE 0.0023–0.0027); outlier-10× (q,k channel 0 of every head ×10, v channel 3 ×10) rel L2 **0.0090–0.0171** (max abs 0.13–0.63, MAE 0.0037–0.0043); chains 0.0. Latency: **1.14–1.16×** the f32 tree per call on AVX-512 (pack/unpack cost: 7.2 vs 6.2 µs bin31 … 59.3 vs 52.1 µs bin255; 1.06× scalar), still 1.65–1.71× slower than flat `gdn_scan`. |
+
+#### v1.9.0 additions (BF16 activation path + K-axis quantizer study)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `matmul_bf16(A, B)` | `[M, N]` | BF16 activation × BF16 weight GEMM with **f32 accumulation**: `C = round_bf16(round_bf16(A) @ round_bf16(B))`. Packed A/B at 2 B/element; 4-row × 64-column tile (4 panels of 16) with 16 zmm accumulators, `_mm512_dpbf16_ps` on 4×4 (a,b) pairs per k-pair and `_mm512_cvtne2ps_pbh` for the bf16-rounded store; cooperative B pack + spin/condvar barrier; heap pack scratch outside `arena_peak()`. On AVX512_BF16 with work ≥ 16,384 MACs the hardware path runs; `KERNA_BF16=0|off|scalar|sw`, no AVX512_BF16, or small work use the software path (B rounded once, f32 FMA rows, bf16-rounded result — the same numeric definition). |
+| `add_bf16(a, b)` | same broadcast shape | Residual add in the activation dtype: `round_bf16(round_bf16(a) + round_bf16(b))`; identical to `cast_bf16(add(cast_bf16(a), cast_bf16(b)))` (measured max diff 0.0). Pool-parallel over rows above `KERNA_PAR_MIN_WORK`. |
+| `cast_bf16(x)` | same shape (rank 1 or 2) | IEEE round-to-nearest-even f32 → bf16 (top 16 bits of f32; `u += 0x7FFF + ((u>>16)&1)`; NaN quieted). Vectorised with `_mm512_cvtne2ps_pbh`; bit-identical to the software rounder for all finite values (checked on 4 rounding classes + π + the bf16 minimum subnormal 9.1835e-41 vs NumPy and `torch.bfloat16`). |
+| `bf16_hw_enabled()` | `i32` | 1 when the AVX512_BF16 path is compiled in and not disabled by `KERNA_BF16`; 0 otherwise. |
+| `flash_attn_decode_kaxis(q, k, v, kcache, vcache, kaux, kstage, pos [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]]])` | `[1, DQ]` | Streaming single-token decode (same contract as `flash_attn_decode_i8`) with the key/value bit width and the key quantizer geometry as literals (inference-only). `k_bits`, `v_bits` ∈ {8, 4}; `key_group = 0` → per-token symmetric keys (`scale = amax/(2^(b-1)-1)` per (row, kv head), stored in the row's last `HKV` words), `key_group = g > 0` → grouped per-channel affine keys (one scale + zero point per (kv head, channel, group of `g` tokens) in `kaux [ceil(CAP/g), 2*HKV*dh]`, the in-flight group's exact post-RoPE keys staged in `kstage [g, DKV]` and the whole group re-quantized on every append). Values are per-token symmetric always. Cache rows: K `DKV*k_bits/32` words (+`HKV` when `key_group = 0`), V `DKV*v_bits/32 + HKV` words; 4-bit codes need `DKV % 8 == 0`, 8-bit `DKV % 4 == 0`. The grouped arm hoists `q·s` and `Σ q·z` per (query head, group), so its per-row loop is the per-token dot product plus one add. |
+| `examples/kerna_v19_bf16_islands.krn` (v1.9.0) | program | Integrated example: BF16 linears (Q/K/V projections, SwiGLU FFN) and `add_bf16` residuals, with F32 islands — GDN gate logits + recurrent state (`gdn_scan`), output projection, head RMSNorm, router logits + `softmax`, RoPE/Q keys — then 14 positions decoded through a K4V8 grouped-per-channel-key cache (`key_group = 8`). `arena_peak()` 153,600 B == plan, `arena_cap()` 1,048,576 B == auto plan; block bf16-vs-f32 rel L2² 9.85e-05, K4V8-grouped decode rel L2² 1.17e-03. |
 
 #### v1.8.0 additions (per-channel INT8 snapshot-stack GDN tree verification)
 
@@ -1011,7 +1074,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.8.0
+## 8. Limits of v1.9.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -1103,6 +1166,35 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   a trained model, and its random-weight activations (|V| ≈ 2.4) show the
   GALA positional-dim score error growing with KV amplitude (max abs 0.0059,
   rel L2 0.18% vs the unit-fixture 9.5e-5 / 2.6e-4 at amplitude 0.4).
+- **v1.9.0 caveats:** BF16 is an **arithmetic** path, not a storage format — a
+  bf16 activation stays an f32 arena slot holding a bf16-rounded value, so
+  `arena_peak()` does not move; only the packed GEMM operands are 2 B/element
+  (heap, outside the arena) and the dot products run on `vdpbf16ps`. The block
+  speedup is **1.59–1.78×** (1.30–1.53× with a 10× activation outlier), not the
+  2.7× raw instruction ratio, because of A packing, the per-call B-pack barrier
+  and the bf16 round-trip of every result; error is bf16's 8-bit mantissa
+  (0.40% rel L2 on random operands, max abs 0.094–0.105). The conversion itself
+  is exact RNE and hardware==software bit-identical, so `KERNA_BF16=0` changes
+  speed only. The K-axis study is a **kernel-level** measurement on synthetic
+  random fixtures with a 10× per-channel key outlier — no trained model, no
+  token acceptance, no long-context retrieval; the scalar NumPy reference in
+  `tests/test_v19_parity.py` matches the C kernels to 9e-8 (16-token groups,
+  exact in-flight staging, no BF16 residual key window). Grouped per-channel
+  keys cut key reconstruction rel L2 **0.684% → 0.360%** (K8) and **11.35% →
+  5.69%** (K4), but the K8/K4 gap stays **15.7–17.8×**: the collapse the paper
+  reports for LLM acceptance (−0.25 pp) is **not reproduced** by this metric,
+  and at g = 16 the 4-bit affine arm's attention weights are slightly worse
+  than per-token's (0.00990 vs 0.00949 L1) because the per-group zero point
+  contributes a group-constant score offset. All quantized arms are **slower
+  than the f32 decode at L ≤ 4096** (1.18–1.55×) since the cache is still
+  cache-resident there; the 2.5× B/token saving only pays off once the cache
+  leaves the last level, which was not testable in this container (16K+
+  batch-1 replays exceeded its budget). Grouped-mode metadata (`kaux`,
+  `kstage`) is caller-allocated and visible in the memplan report; `key_group`
+  is a literal and the last group is re-quantized on every append (no padding,
+  no residual window). Bench windows: BF16 loadavg 0.13–0.26, K-axis
+  0.26–0.32; absolute times move 2× or more with host load, only in-run ratios
+  are claims.
 - **v1.8.0 caveats:** `gdn_verify_tree_i8c` fixes the outlier-10× limit of
   v1.7.0 with per-channel (per-column) INT8 snapshot slots: outlier-10× rel L2
   **0.145–0.261%** (bench seeds; test seeds 0.162–0.241%) vs per-head

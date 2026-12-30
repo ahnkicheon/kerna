@@ -72,6 +72,17 @@
 #else
 #define KERNA_HAS_F16C 0
 #endif
+/* v1.9.0: AVX512_BF16 hardware conversion + dot product (compiled in with
+ * -march=native on BF16 hosts such as Zen4/Zen5 or Sapphire Rapids, or
+ * explicitly -mavx512bf16). Supplies `_mm512_cvtne2ps_pbh` (round-to-nearest-
+ * even f32 -> bf16, 32 at a time) and `_mm512_dpbf16_ps` (bf16 pairs dotted
+ * into f32 lanes). The software bf16 rounder stays as the fallback and
+ * KERNA_BF16=0|off|scalar|sw forces it at runtime for the same-binary A/B. */
+#if KERNA_HAS_AVX512 && defined(__AVX512BF16__)
+#define KERNA_HAS_AVX512_BF16 1
+#else
+#define KERNA_HAS_AVX512_BF16 0
+#endif
 
 #define KERNA_MAX_THREADS 32
 #define KERNA_RMS_EPS 1.0e-6f
@@ -419,6 +430,7 @@ static void kerna_v8_cleanup_all(void);
 static void kerna_v9_cleanup_all(void);
 static void kerna_v14_cleanup_all(void);
 static void kerna_v17_cleanup_all(void);
+static void kerna_v19_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
@@ -433,6 +445,7 @@ static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_v9_cleanup_all();
     kerna_v14_cleanup_all();
     kerna_v17_cleanup_all();
+    kerna_v19_cleanup_all();
 }
 
 typedef struct {
@@ -7267,6 +7280,924 @@ static void kerna_grad_gram_cos(KernaCtx *ctx, KernaTensor *ds, KernaTensor *dt,
         for (int i = 0; i < N; ++i) dt->d[(size_t)i * Dt + k] += dtc[(size_t)i * Dt + k] - cm;
     }
     (void)dots;
+}
+
+/* ------------------------------------------------------------------------- */
+/* v1.9.0: BF16 activation path with F32 islands — bf16 utilities            */
+/*   (uses AVX512_BF16 when compiled in, software RNE fallback otherwise)    */
+/* ------------------------------------------------------------------------- */
+/*
+ * Activation-path BF16 inspired by llama.cpp PR #33975 (`--act-type bf16`):
+ * linear / matmul / residual compute runs with BF16 activation values
+ * (1 sign + 8 exponent + 7 mantissa bits = the top 16 bits of IEEE f32) and
+ * F32 accumulation, while precision-sensitive islands (GDN gates a/b, the
+ * recurrent GDN state, output projection / head norm, router softmax, and
+ * Q / position keys) stay on the F32 path (the normal f32 builtins).
+ *
+ * bf16 conversion is IEEE round-to-nearest-even (RNE):
+ *   finite: u = bits(f); u += 0x7FFF + ((u >> 16) & 1); bf = u >> 16
+ *   NaN:    quiet NaN preserved ((u >> 16) | 0x0040)
+ * On an AVX512_BF16 host (__AVX512BF16__, e.g. Zen4/Zen5 or Sapphire Rapids)
+ * the bulk path uses `_mm512_cvtne2ps_pbh` (32 f32 -> 32 bf16 in one
+ * instruction) and `_mm512_dpbf16_ps` (bf16 pair dot product into f32 lanes,
+ * 64 FLOPs per instruction = 2x the f32 FMA peak).  KERNA_BF16=0|off|scalar|sw
+ * forces the software converter + f32-FMA loop at runtime for a same-binary
+ * A/B.  The software rounder is bit-identical to the hardware converter for
+ * every finite value (the same property v1.6.0 verified for F16C).
+ *
+ * Semantics: every bf16 op rounds its operands to bf16 and rounds the result
+ * to bf16 (activations are stored as bf16); accumulation is always f32.
+ */
+
+static inline uint16_t kerna_f32_to_bf16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static inline float kerna_bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float kerna_bf16_round_f32(float f) {
+    return kerna_bf16_bits_to_f32(kerna_f32_to_bf16_bits(f));
+}
+
+static inline float kerna_bf16_word_m(uint32_t w) {
+    return kerna_bf16_bits_to_f32((uint16_t)(w & 0xFFFFu));
+}
+static inline float kerna_bf16_word_s(uint32_t w) {
+    return kerna_bf16_bits_to_f32((uint16_t)(w >> 16));
+}
+static inline uint32_t kerna_bf16_pack_ms(float m, float s) {
+    return (uint32_t)kerna_f32_to_bf16_bits(m) | ((uint32_t)kerna_f32_to_bf16_bits(s) << 16);
+}
+
+/* runtime switch: 1 = hardware AVX512_BF16 path (default when compiled in),
+ * 0 = software rounder + f32 FMA. KERNA_BF16=0|off|scalar|sw|false -> 0. */
+static int g_kerna_bf16_hw = -1;
+static int kerna_bf16_hw_enabled(void) {
+#if KERNA_HAS_AVX512_BF16
+    if (g_kerna_bf16_hw < 0) {
+        const char *env = getenv("KERNA_BF16");
+        int on = 1;
+        if (env && (env[0] == '0' || env[0] == 'o' || env[0] == 's' || env[0] == 'f' || env[0] == 'n'))
+            on = 0;
+        g_kerna_bf16_hw = on;
+    }
+    return g_kerna_bf16_hw;
+#else
+    return 0;
+#endif
+}
+
+static int kerna_bf16_path_avx512(void) {
+#if KERNA_HAS_AVX512_BF16
+    return kerna_simd_enabled() && kerna_bf16_hw_enabled();
+#else
+    return 0;
+#endif
+}
+
+/* heap scratch for the bf16 pack buffers + software B-round buffer (freed in
+ * kerna_ctx_free, outside arena_peak(), the same convention as the v0.4 GEMM
+ * pack scratch). */
+static uint8_t *g_kerna_bf16_bpack = NULL;
+static size_t g_kerna_bf16_bcap = 0;
+static uint8_t *g_kerna_bf16_apack = NULL;
+static size_t g_kerna_bf16_acap = 0;
+static float *g_kerna_bf16_sb = NULL;
+static size_t g_kerna_bf16_sbcap = 0;
+
+static void kerna_v19_cleanup_all(void) {
+    free(g_kerna_bf16_bpack); g_kerna_bf16_bpack = NULL; g_kerna_bf16_bcap = 0;
+    free(g_kerna_bf16_apack); g_kerna_bf16_apack = NULL; g_kerna_bf16_acap = 0;
+    free(g_kerna_bf16_sb); g_kerna_bf16_sb = NULL; g_kerna_bf16_sbcap = 0;
+    g_kerna_bf16_hw = -1;
+}
+
+static uint8_t *kerna_bf16_scratch_bytes(uint8_t **buf, size_t *cap, size_t need, const char *what) {
+    if (need > *cap) {
+        uint8_t *p = (uint8_t *)realloc(*buf, need);
+        if (!p) kerna_fatal(what);
+        *buf = p;
+        *cap = need;
+    }
+    return *buf;
+}
+
+#if KERNA_HAS_AVX512_BF16
+/* round 32 f32 -> bf16 -> f32 through the hardware converter (RNE) */
+static inline void kerna_bf16_round32_hw(const float *src, float *dst) {
+    __m512 a0 = _mm512_loadu_ps(src);
+    __m512 a1 = _mm512_loadu_ps(src + 16);
+    __m512i p = (__m512i)_mm512_cvtne2ps_pbh(a1, a0); /* low 16 = a0, high 16 = a1 */
+    __m256i lo = _mm512_castsi512_si256(p);
+    __m256i hi = _mm512_extracti64x4_epi64(p, 1);
+    _mm512_storeu_ps(dst, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(lo), 16)));
+    _mm512_storeu_ps(dst + 16, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(hi), 16)));
+}
+
+static inline __m512bh kerna_bf16_load32(const uint16_t *p) {
+    return (__m512bh)_mm512_loadu_si512((const void *)p);
+}
+
+static inline float kerna_bf16_hsum512(__m512 v) {
+    __m256 lo = _mm512_castps512_ps256(v);
+    __m256 hi = _mm512_extractf32x8_ps(v, 1);
+    __m256 s = _mm256_add_ps(lo, hi);
+    __m128 l = _mm256_castps256_ps128(s);
+    __m128 h = _mm256_extractf128_ps(s, 1);
+    __m128 s4 = _mm_add_ps(l, h);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+}
+#endif
+
+static void kerna_cast_bf16(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    int n = a->size;
+    if (out->size != n) kerna_fatal("cast_bf16: shape mismatch");
+#if KERNA_HAS_AVX512_BF16
+    if (kerna_bf16_path_avx512()) {
+        int i = 0;
+        for (; i + 32 <= n; i += 32) kerna_bf16_round32_hw(a->d + i, out->d + i);
+        for (; i < n; ++i) out->d[i] = kerna_bf16_round_f32(a->d[i]);
+        return;
+    }
+#endif
+    for (int i = 0; i < n; ++i) out->d[i] = kerna_bf16_round_f32(a->d[i]);
+}
+
+/* residual add in bf16: out = round_bf16(round_bf16(a) + round_bf16(b)) with
+ * the same broadcast rules as add (1-dim broadcast over rows / cols). */
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *a;
+    const KernaTensor *b;
+} KernaBf16AddJob;
+
+static void kerna_add_bf16_task(void *argp, int tid, int nth) {
+    KernaBf16AddJob *job = (KernaBf16AddJob *)argp;
+    KernaTensor *out = job->out;
+    int rows = out->rows, cols = out->cols;
+    int r0, r1;
+    kerna_split_range(rows, tid, nth, &r0, &r1);
+    for (int i = r0; i < r1; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            float av = kerna_bf16_round_f32(kerna_bcast_at(job->a, i, j));
+            float bv = kerna_bf16_round_f32(kerna_bcast_at(job->b, i, j));
+            out->d[(size_t)i * cols + j] = kerna_bf16_round_f32(av + bv);
+        }
+    }
+}
+
+static void kerna_add_bf16(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, const KernaTensor *b) {
+    KernaBf16AddJob job;
+    job.out = out; job.a = a; job.b = b;
+    long long work = (long long)out->size * 4;
+    if (ctx->pool && out->rows > 1 && work >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_add_bf16_task, &job);
+    } else {
+        kerna_add_bf16_task(&job, 0, 1);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* v1.9.0: matmul_bf16 — BF16 activation x BF16 weight, f32 accumulate      */
+/* ------------------------------------------------------------------------- */
+/*
+ * C[M,N] = round_bf16( round_bf16(A[M,K]) @ round_bf16(B[K,N]) )
+ *
+ * Hardware path (AVX512_BF16, KERNA_BF16 not off, work >= KERNA_BF16_MIN_WORK):
+ *   - B is packed cooperatively into VNNI-style 16-column panels
+ *     [jb][kp][16 cols] uint32: word (kp, col) = bf16(B[2kp][col]) in the low
+ *     16 bits and bf16(B[2kp+1][col]) in the high 16 bits (k pairs inside a
+ *     32-bit lane; out-of-range k / col are 0).
+ *   - A is packed per thread per MC=64 row block into [mc][kp] uint32: one
+ *     32-bit word per k pair = (bf16(A[row][2kp]), bf16(A[row][2kp+1])) —
+ *     exactly the 16-word output of one `_mm512_cvtne2ps_pbh` on 32 f32.
+ *   - 4-row x 64-col (4 panels of 16) microkernel: 16 zmm accumulators; per
+ *     k pair one `_mm512_set1_epi32` broadcast of each row's pair + one zmm
+ *     load of each panel + 16 `_mm512_dpbf16_ps`. Every accumulator lane is a
+ *     different output column, so there is NO horizontal reduction: the 16
+ *     accumulators are rounded to bf16 with `_mm512_cvtne2ps_pbh` and stored
+ *     directly. Inner-loop arithmetic intensity is 16 dp (1024 MACs) per
+ *     8 loads, and the packed A/B buffers halve the activation/weight
+ *     footprint and streamed bytes vs the f32 GEMM (2 B/elem vs 4 B/elem).
+ *     Measured raw instruction throughput on the authoring host: vdpbf16ps
+ *     zmm = 359 GFLOP/s vs vfmadd zmm = 134 GFLOP/s (2.7x).
+ * Software path (KERNA_BF16=off|scalar, no AVX512_BF16, or small work):
+ *   B rounded once into a scratch f32 buffer, row loop with f32 FMA, result
+ *   rounded to bf16 — the exact same numeric definition at scalar speed.
+ */
+#define KERNA_BF16_MC 64
+#define KERNA_BF16_NCB 4            /* 4 panels of 16 cols = 64 cols per tile */
+#ifndef KERNA_BF16_MIN_WORK
+#define KERNA_BF16_MIN_WORK 16384LL
+#endif
+
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *a;
+    const KernaTensor *b;
+    uint8_t *bpack;
+    uint8_t *apack;
+    int KP;        /* ceil(K / 2) k pairs */
+    int n_jb;      /* ceil(N / 16) col panels */
+    int n_ktile;   /* B-pack k tiles of 128 k pairs */
+    int nth;
+    int pack_done;
+    int pack_ready;
+    int sleepers;
+    int spin_limit;
+} KernaBf16Job;
+
+#ifndef KERNA_NO_PTHREAD
+static pthread_mutex_t g_kerna_bf16_bmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_kerna_bf16_bcv = PTHREAD_COND_INITIALIZER;
+#endif
+
+static void kerna_bf16_barrier(KernaBf16Job *j) {
+    if (j->nth <= 1) return;
+#ifndef KERNA_NO_PTHREAD
+    int done = __atomic_add_fetch(&j->pack_done, 1, __ATOMIC_ACQ_REL);
+    if (done >= j->nth) {
+        __atomic_store_n(&j->pack_ready, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&j->sleepers, __ATOMIC_ACQUIRE) > 0) {
+            pthread_mutex_lock(&g_kerna_bf16_bmu);
+            pthread_cond_broadcast(&g_kerna_bf16_bcv);
+            pthread_mutex_unlock(&g_kerna_bf16_bmu);
+        }
+        return;
+    }
+    int spins = 0;
+    while (!__atomic_load_n(&j->pack_ready, __ATOMIC_ACQUIRE)) {
+        if (spins < j->spin_limit) {
+            kerna_cpu_pause();
+            ++spins;
+            continue;
+        }
+        pthread_mutex_lock(&g_kerna_bf16_bmu);
+        __atomic_fetch_add(&j->sleepers, 1, __ATOMIC_SEQ_CST);
+        while (!__atomic_load_n(&j->pack_ready, __ATOMIC_ACQUIRE)) {
+            pthread_cond_wait(&g_kerna_bf16_bcv, &g_kerna_bf16_bmu);
+        }
+        __atomic_fetch_sub(&j->sleepers, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_kerna_bf16_bmu);
+        break;
+    }
+#endif
+}
+
+#if KERNA_HAS_AVX512_BF16
+#define KERNA_BF16_KTILE 128 /* k pairs per B-pack work tile */
+
+static inline __m512 kerna_bf16_round_zmm(__m512 v) {
+    __m512i p = (__m512i)_mm512_cvtne2ps_pbh(v, v); /* low 16 bf16 = v */
+    __m256i lo = _mm512_castsi512_si256(p);
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(lo), 16));
+}
+
+/* Pack B panels: word (kp, c) = bf16(B[2kp][j]) | bf16(B[2kp+1][j]) << 16. */
+static void kerna_bf16_pack_b_slice(const KernaBf16Job *j, int tid, int nth) {
+    const float *B = j->b->d;
+    const int K = j->a->cols;
+    const int N = j->b->cols;
+    const int KP = j->KP;
+    const int total = j->n_jb * j->n_ktile;
+    for (int tile = tid; tile < total; tile += nth) {
+        int jb = tile / j->n_ktile;
+        int kt = tile % j->n_ktile;
+        int kp0 = kt * KERNA_BF16_KTILE;
+        int kp1 = kp0 + KERNA_BF16_KTILE;
+        if (kp1 > KP) kp1 = KP;
+        uint32_t *panel = (uint32_t *)(j->bpack + ((size_t)jb * KP + kp0) * 64);
+        for (int kp = kp0; kp < kp1; ++kp) {
+            int k0 = 2 * kp, k1 = k0 + 1;
+            uint32_t *dst = panel + (size_t)(kp - kp0) * 16;
+            const float *r0 = (k0 < K) ? (B + (size_t)k0 * N) : NULL;
+            const float *r1 = (k1 < K) ? (B + (size_t)k1 * N) : NULL;
+            for (int c = 0; c < 16; ++c) {
+                int jj = jb * 16 + c;
+                if (jj < N) {
+                    uint32_t lo = r0 ? (uint32_t)kerna_f32_to_bf16_bits(r0[jj]) : 0u;
+                    uint32_t hi = r1 ? (uint32_t)kerna_f32_to_bf16_bits(r1[jj]) : 0u;
+                    dst[c] = lo | (hi << 16);
+                } else {
+                    dst[c] = 0u;
+                }
+            }
+        }
+    }
+}
+
+/* Fast 4-row x 4-panel (64-col) microkernel over the full K (KP k pairs). */
+static inline void kerna_bf16_ukernel_avx512(const uint32_t *restrict ap, int astride,
+                                         const uint32_t *restrict bp, int bstride,
+                                         float *restrict c, int ldc, int KP,
+                                         const uint32_t *mask) {
+    /* ap: row r at ap + r*astride (uint32 per kp); bp: panel cb at bp + cb*bstride */
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+    const uint32_t *a0 = ap, *a1 = ap + astride, *a2 = ap + 2 * (size_t)astride, *a3 = ap + 3 * (size_t)astride;
+    const uint32_t *b0p = bp, *b1p = bp + bstride, *b2p = bp + 2 * (size_t)bstride, *b3p = bp + 3 * (size_t)bstride;
+    for (int kp = 0; kp < KP; ++kp) {
+        __m512bh va0 = (__m512bh)_mm512_set1_epi32((int)a0[kp]);
+        __m512bh va1 = (__m512bh)_mm512_set1_epi32((int)a1[kp]);
+        __m512bh va2 = (__m512bh)_mm512_set1_epi32((int)a2[kp]);
+        __m512bh va3 = (__m512bh)_mm512_set1_epi32((int)a3[kp]);
+        __m512bh vb0 = (__m512bh)_mm512_loadu_si512((const void *)(b0p + (size_t)kp * 16));
+        __m512bh vb1 = (__m512bh)_mm512_loadu_si512((const void *)(b1p + (size_t)kp * 16));
+        __m512bh vb2 = (__m512bh)_mm512_loadu_si512((const void *)(b2p + (size_t)kp * 16));
+        __m512bh vb3 = (__m512bh)_mm512_loadu_si512((const void *)(b3p + (size_t)kp * 16));
+        c00 = _mm512_dpbf16_ps(c00, va0, vb0); c01 = _mm512_dpbf16_ps(c01, va0, vb1);
+        c02 = _mm512_dpbf16_ps(c02, va0, vb2); c03 = _mm512_dpbf16_ps(c03, va0, vb3);
+        c10 = _mm512_dpbf16_ps(c10, va1, vb0); c11 = _mm512_dpbf16_ps(c11, va1, vb1);
+        c12 = _mm512_dpbf16_ps(c12, va1, vb2); c13 = _mm512_dpbf16_ps(c13, va1, vb3);
+        c20 = _mm512_dpbf16_ps(c20, va2, vb0); c21 = _mm512_dpbf16_ps(c21, va2, vb1);
+        c22 = _mm512_dpbf16_ps(c22, va2, vb2); c23 = _mm512_dpbf16_ps(c23, va2, vb3);
+        c30 = _mm512_dpbf16_ps(c30, va3, vb0); c31 = _mm512_dpbf16_ps(c31, va3, vb1);
+        c32 = _mm512_dpbf16_ps(c32, va3, vb2); c33 = _mm512_dpbf16_ps(c33, va3, vb3);
+    }
+    __m512 r00 = kerna_bf16_round_zmm(c00), r01 = kerna_bf16_round_zmm(c01), r02 = kerna_bf16_round_zmm(c02), r03 = kerna_bf16_round_zmm(c03);
+    __m512 r10 = kerna_bf16_round_zmm(c10), r11 = kerna_bf16_round_zmm(c11), r12 = kerna_bf16_round_zmm(c12), r13 = kerna_bf16_round_zmm(c13);
+    __m512 r20 = kerna_bf16_round_zmm(c20), r21 = kerna_bf16_round_zmm(c21), r22 = kerna_bf16_round_zmm(c22), r23 = kerna_bf16_round_zmm(c23);
+    __m512 r30 = kerna_bf16_round_zmm(c30), r31 = kerna_bf16_round_zmm(c31), r32 = kerna_bf16_round_zmm(c32), r33 = kerna_bf16_round_zmm(c33);
+    __mmask16 m0 = (__mmask16)mask[0], m1 = (__mmask16)mask[1], m2 = (__mmask16)mask[2], m3 = (__mmask16)mask[3];
+    _mm512_mask_storeu_ps(c + 0 * (size_t)ldc, m0, r00); _mm512_mask_storeu_ps(c + 0 * (size_t)ldc + 16, m1, r01);
+    _mm512_mask_storeu_ps(c + 0 * (size_t)ldc + 32, m2, r02); _mm512_mask_storeu_ps(c + 0 * (size_t)ldc + 48, m3, r03);
+    _mm512_mask_storeu_ps(c + 1 * (size_t)ldc, m0, r10); _mm512_mask_storeu_ps(c + 1 * (size_t)ldc + 16, m1, r11);
+    _mm512_mask_storeu_ps(c + 1 * (size_t)ldc + 32, m2, r12); _mm512_mask_storeu_ps(c + 1 * (size_t)ldc + 48, m3, r13);
+    _mm512_mask_storeu_ps(c + 2 * (size_t)ldc, m0, r20); _mm512_mask_storeu_ps(c + 2 * (size_t)ldc + 16, m1, r21);
+    _mm512_mask_storeu_ps(c + 2 * (size_t)ldc + 32, m2, r22); _mm512_mask_storeu_ps(c + 2 * (size_t)ldc + 48, m3, r23);
+    _mm512_mask_storeu_ps(c + 3 * (size_t)ldc, m0, r30); _mm512_mask_storeu_ps(c + 3 * (size_t)ldc + 16, m1, r31);
+    _mm512_mask_storeu_ps(c + 3 * (size_t)ldc + 32, m2, r32); _mm512_mask_storeu_ps(c + 3 * (size_t)ldc + 48, m3, r33);
+}
+
+static void kerna_matmul_bf16_worker(KernaBf16Job *j, int tid, int nth) {
+    kerna_bf16_pack_b_slice(j, tid, nth);
+    kerna_bf16_barrier(j);
+    const float *A = j->a->d;
+    float *C = j->out->d;
+    const int M = j->out->rows, N = j->out->cols, K = j->a->cols;
+    const int KP = j->KP;
+    int n_mb = (M + KERNA_BF16_MC - 1) / KERNA_BF16_MC;
+    int b0, b1;
+    kerna_split_range(n_mb, tid, nth, &b0, &b1);
+    int r0 = b0 * KERNA_BF16_MC;
+    int r1 = b1 * KERNA_BF16_MC;
+    if (r0 > M) r0 = M;
+    if (r1 > M) r1 = M;
+    if (r0 >= r1) return;
+    uint32_t *apack = (uint32_t *)(j->apack + (size_t)tid * ((size_t)KERNA_BF16_MC * KP * 4));
+    for (int ic = r0; ic < r1; ic += KERNA_BF16_MC) {
+        int mc = r1 - ic;
+        if (mc > KERNA_BF16_MC) mc = KERNA_BF16_MC;
+        /* pack A block: apack[row][kp] = pair (bf16(A[row][2kp]), bf16(A[row][2kp+1])) */
+        for (int rr = 0; rr < mc; ++rr) {
+            const float *arow = A + (size_t)(ic + rr) * K;
+            uint32_t *dst = apack + (size_t)rr * KP;
+            int kp = 0;
+            for (; kp + 16 <= KP && 2 * kp + 32 <= K; kp += 16) {
+                __m512 v0 = _mm512_loadu_ps(arow + 2 * kp);
+                __m512 v1 = _mm512_loadu_ps(arow + 2 * kp + 16);
+                __m512i p = (__m512i)_mm512_cvtne2ps_pbh(v1, v0);
+                _mm512_storeu_si512((void *)(dst + kp), p);
+            }
+            for (; kp < KP; ++kp) {
+                int k0 = 2 * kp, k1 = k0 + 1;
+                uint32_t lo = (k0 < K) ? (uint32_t)kerna_f32_to_bf16_bits(arow[k0]) : 0u;
+                uint32_t hi = (k1 < K) ? (uint32_t)kerna_f32_to_bf16_bits(arow[k1]) : 0u;
+                dst[kp] = lo | (hi << 16);
+            }
+        }
+        int n_mrb = (mc + 3) / 4;
+        for (int jb0 = 0; jb0 < j->n_jb; jb0 += KERNA_BF16_NCB) {
+            int ncb = j->n_jb - jb0;
+            if (ncb > KERNA_BF16_NCB) ncb = KERNA_BF16_NCB;
+            uint32_t mask[4];
+            int cols_full = 1;
+            for (int cb = 0; cb < 4; ++cb) {
+                if (cb >= ncb) { mask[cb] = 0; continue; }
+                int j0 = (jb0 + cb) * 16;
+                int ncol = N - j0;
+                if (ncol > 16) ncol = 16;
+                if (ncol < 0) ncol = 0;
+                mask[cb] = (ncol >= 16) ? 0xFFFFu : ((1u << ncol) - 1u);
+                if (ncol < 16) cols_full = 0;
+            }
+            for (int mrb = 0; mrb < n_mrb; ++mrb) {
+                int row0 = ic + mrb * 4;
+                int mrows = mc - mrb * 4;
+                if (mrows > 4) mrows = 4;
+                const uint32_t *ap = apack + (size_t)(mrb * 4) * KP;
+                const uint32_t *bp = (const uint32_t *)(j->bpack + (size_t)jb0 * KP * 64);
+                float *cp = C + (size_t)row0 * N + (size_t)jb0 * 16;
+                if (mrows == 4 && ncb == 4) {
+                    kerna_bf16_ukernel_avx512(ap, KP, bp, KP * 16, cp, N, KP, mask);
+                } else {
+                    /* tail tile (mr < 4 or ncb < 4): rows >= mrows borrow row 0 and
+                     * are never stored; columns past N are masked off in the store. */
+                    __m512 acc[4][4];
+                    for (int r = 0; r < 4; ++r) for (int cb = 0; cb < 4; ++cb) acc[r][cb] = _mm512_setzero_ps();
+                    for (int kp = 0; kp < KP; ++kp) {
+                        __m512bh vb[4];
+                        for (int cb = 0; cb < ncb; ++cb)
+                            vb[cb] = (__m512bh)_mm512_loadu_si512((const void *)(bp + (size_t)cb * KP * 16 + (size_t)kp * 16));
+                        for (int r = 0; r < 4; ++r) {
+                            __m512bh va = (__m512bh)_mm512_set1_epi32((int)ap[(size_t)(r < mrows ? r : 0) * KP + kp]);
+                            for (int cb = 0; cb < ncb; ++cb) acc[r][cb] = _mm512_dpbf16_ps(acc[r][cb], va, vb[cb]);
+                        }
+                    }
+                    for (int r = 0; r < mrows; ++r)
+                        for (int cb = 0; cb < ncb; ++cb)
+                            _mm512_mask_storeu_ps(cp + (size_t)r * N + 16 * cb, (__mmask16)mask[cb],
+                                                  kerna_bf16_round_zmm(acc[r][cb]));
+                }
+            }
+        }
+    }
+}
+#endif /* KERNA_HAS_AVX512_BF16 */
+
+static void kerna_matmul_bf16_task(void *argp, int tid, int nth) {
+#if KERNA_HAS_AVX512_BF16
+    kerna_matmul_bf16_worker((KernaBf16Job *)argp, tid, nth);
+#else
+    (void)argp; (void)tid; (void)nth;
+#endif
+}
+
+static void kerna_matmul_bf16_soft_worker(KernaCtx *ctx, KernaTensor *out, const KernaTensor *A, const KernaTensor *B,
+                                          const float *bround, int r0, int r1) {
+    (void)ctx;
+    int M = out->rows, N = out->cols, K = A->cols;
+    (void)M;
+    for (int i = r0; i < r1; ++i) {
+        float *crow = out->d + (size_t)i * N;
+        for (int j = 0; j < N; ++j) crow[j] = 0.0f;
+        const float *arow = A->d + (size_t)i * K;
+        for (int k = 0; k < K; ++k) {
+            float av = kerna_bf16_round_f32(arow[k]);
+            const float *brow = bround + (size_t)k * N;
+            for (int j = 0; j < N; ++j) crow[j] += av * brow[j];
+        }
+        for (int j = 0; j < N; ++j) crow[j] = kerna_bf16_round_f32(crow[j]);
+    }
+}
+
+static void kerna_matmul_bf16(KernaCtx *ctx, KernaTensor *out, const KernaTensor *A, const KernaTensor *B) {
+    int M = out->rows, N = out->cols, K = A->cols;
+    if (A->rows != M || B->rows != K || B->cols != N)
+        kerna_fatal("matmul_bf16: shape mismatch");
+    long long work = (long long)M * N * K;
+    int use_pool = (ctx->pool && out->rows > 1 && work >= kerna_par_min_work());
+    int nth = use_pool ? ctx->threads : 1;
+    if (nth < 1) nth = 1;
+    if (nth > KERNA_MAX_THREADS) nth = KERNA_MAX_THREADS;
+#if KERNA_HAS_AVX512_BF16
+    if (kerna_bf16_path_avx512() && work >= KERNA_BF16_MIN_WORK) {
+        KernaBf16Job j;
+        j.out = out; j.a = A; j.b = B;
+        j.KP = (K + 1) / 2;
+        j.n_jb = (N + 15) / 16;
+        j.n_ktile = (j.KP + KERNA_BF16_KTILE - 1) / KERNA_BF16_KTILE;
+        j.nth = nth;
+        j.pack_done = 0; j.pack_ready = 0; j.sleepers = 0;
+        j.spin_limit = ctx->pool ? ctx->pool->spin_limit : 0;
+        size_t need_b = (size_t)j.n_jb * j.KP * 64;
+        size_t need_a = (size_t)nth * KERNA_BF16_MC * j.KP * 4;
+        j.bpack = kerna_bf16_scratch_bytes(&g_kerna_bf16_bpack, &g_kerna_bf16_bcap, need_b,
+                                           "could not allocate bf16 B-pack scratch");
+        j.apack = kerna_bf16_scratch_bytes(&g_kerna_bf16_apack, &g_kerna_bf16_acap, need_a,
+                                           "could not allocate bf16 A-pack scratch");
+        if (use_pool) {
+            kerna_pool_run(ctx->pool, kerna_matmul_bf16_task, &j);
+        } else {
+            kerna_matmul_bf16_worker(&j, 0, 1);
+        }
+        return;
+    }
+#endif
+    /* software path: round B once, f32 FMA rows, round result */
+    size_t need_b = (size_t)K * N;
+    if (need_b > g_kerna_bf16_sbcap) {
+        float *p = (float *)realloc(g_kerna_bf16_sb, need_b * sizeof(float));
+        if (!p) kerna_fatal("could not allocate bf16 software B-round scratch");
+        g_kerna_bf16_sb = p;
+        g_kerna_bf16_sbcap = need_b;
+    }
+    for (size_t t = 0; t < need_b; ++t) g_kerna_bf16_sb[t] = kerna_bf16_round_f32(B->d[t]);
+    if (use_pool) {
+        for (int tid = 0; tid < nth; ++tid) {
+            int r0, r1;
+            kerna_split_range(M, tid, nth, &r0, &r1);
+            if (r0 < r1) kerna_matmul_bf16_soft_worker(ctx, out, A, B, g_kerna_bf16_sb, r0, r1);
+        }
+    } else {
+        kerna_matmul_bf16_soft_worker(ctx, out, A, B, g_kerna_bf16_sb, 0, M);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* v1.9.0: K-axis study — naive per-token vs grouped per-channel Key         */
+/* quantization with K8V4 / K4V8 split (flash_attn_decode_kaxis)             */
+/* ------------------------------------------------------------------------- */
+/*
+ * flash_attn_decode_kaxis(q_t, k_t, v_t, kcache, vcache, kaux, kstage, pos
+ *                         [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]])
+ *
+ * Same streaming single-token decode contract as flash_attn_decode_i8 (RoPE on
+ * q/k, causal score over 0..pos, softmax, value accumulation), but with the
+ * Key quantizer *geometry* and the K/V bit split as explicit literals:
+ *
+ *   k_bits  in {8, 4}   key code width
+ *   v_bits  in {8, 4}   value code width
+ *   key_group = 0       naive PER-TOKEN symmetric keys (one f32 amax scale per
+ *                       (row, kv head)) — the paper's "simple" baseline
+ *   key_group = g > 0   GROUPED PER-CHANNEL affine keys (KIVI geometry): one
+ *                       scale + zero point per (kv head, channel, group of g
+ *                       tokens); the group is re-quantized exactly as tokens
+ *                       arrive (the in-flight group's exact f32 keys live in
+ *                       kstage, so no value is ever re-quantized twice)
+ *
+ * Values are always per-token symmetric (per (row, kv head)), as in KIVI and in
+ * arXiv:2611.20565.  This makes K8V4 vs K4V8 an equal-payload comparison:
+ * both arms store the same number of code bits per element, only the split
+ * between keys and values changes.
+ *
+ * Cache layout (f32 words; 4 code bytes per word, little-endian):
+ *   KW = DKV*k_bits/32 words of key codes (byte/nibble d = channel d,
+ *        head-major: hk*DH + d)
+ *   VW = DKV*v_bits/32 words of value codes
+ *   kcache : [CAP, KW + (key_group ? 0 : HKV)]   (per-token key scales last)
+ *   vcache : [CAP, VW + HKV]                     (per-head value scale last)
+ *   kaux   : [CAP/key_group, 2*HKV*DH] f32 when key_group > 0 — row gi holds
+ *            the per-channel key scales [0, HKV*DH) then zero points
+ *            [HKV*DH, 2*HKV*DH); [1, 1] when key_group == 0 (unused)
+ *   kstage : [key_group, DKV] f32 when key_group > 0 — the in-flight group's
+ *            exact post-RoPE keys; [1, 1] when key_group == 0 (unused)
+ *
+ * Fusion (the answer to arXiv:2611.20565 Table 8's unfused batch=1 slowdown):
+ * for a grouped per-channel key, score = sum_d q[d]*s[d]*code[d] +
+ * sum_d q[d]*z[d].  q*s and sum_d q[d]*z[d] depend only on (query head, group),
+ * not on the key row, so they are computed once per group per head; the
+ * per-row inner loop is then the SAME dot product as the per-token arm plus
+ * one scalar add.  Grouped per-channel keys therefore add no per-row work.
+ *
+ * Inference-only (no @grad rule).
+ */
+
+static inline int kerna_kaxis_bits_words(int dkv, int bits) {
+    return (dkv * bits + 31) / 32;
+}
+
+static inline int kerna_kaxis_max_code(int bits) { return bits == 8 ? 127 : 7; }
+
+/* unsigned 16-nibble unpack (0..15), for affine 4-bit codes */
+#if KERNA_HAS_AVX512
+static inline __m128i kerna_i4_unpack16_u(const uint8_t *p) {
+    __m128i x = _mm_loadl_epi64((const __m128i *)(const void *)p);
+    __m128i lo = _mm_and_si128(x, _mm_set1_epi8(0x0F));
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(0x0F));
+    return _mm_unpacklo_epi8(lo, hi);
+}
+#endif
+
+/* round half away from zero, clamped to +-maxc (bits=8 -> 127, bits=4 -> 7) */
+static inline int kerna_kaxis_round_sym(float v, int maxc) {
+    int r = (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+    if (r > maxc) r = maxc;
+    if (r < -maxc) r = -maxc;
+    return r;
+}
+
+/* round half away from zero, clamped to [0, 2^bits-1] (affine codes) */
+static inline int kerna_kaxis_round_aff(float v, int maxc) {
+    int r = (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+    if (r > maxc) r = maxc;
+    if (r < 0) r = 0;
+    return r;
+}
+
+/* write code c (signed or unsigned per call) at channel index d of a packed row */
+static inline void kerna_kaxis_put(uint8_t *codes, int bits, int d, int c) {
+    if (bits == 8) {
+        codes[d] = (uint8_t)(c & 0xFF);
+    } else {
+        uint8_t *p = codes + (d >> 1);
+        if ((d & 1) == 0) *p = (uint8_t)((*p & 0xF0u) | (uint8_t)(c & 0x0F));
+        else *p = (uint8_t)((*p & 0x0Fu) | (uint8_t)((c & 0x0F) << 4));
+    }
+}
+
+/* symmetric codes are signed: 8-bit int8, 4-bit two's complement (-7..7) */
+static inline int kerna_kaxis_get(const uint8_t *codes, int bits, int d) {
+    if (bits == 8) return (int)(int8_t)codes[d];
+    uint8_t b = codes[d >> 1];
+    int nib = (d & 1) ? (int)(b >> 4) : (int)(b & 0x0F);
+    return (nib & 8) ? nib - 16 : nib;
+}
+
+/* affine (grouped per-channel) codes are unsigned: 0..255 at 8 bits, 0..15 at 4 */
+static inline int kerna_kaxis_get_u(const uint8_t *codes, int bits, int d) {
+    if (bits == 8) return (int)codes[d];
+    uint8_t b = codes[d >> 1];
+    return (d & 1) ? (int)(b >> 4) : (int)(b & 0x0F);
+}
+
+/* symmetric per-(row, head) quantization of DH values -> codes + one scale */
+static float kerna_kaxis_quant_sym(const float *src, int DH, int bits, uint8_t *codes) {
+    int maxc = kerna_kaxis_max_code(bits);
+    float amax = 0.0f;
+    for (int d = 0; d < DH; ++d) {
+        float a = src[d] < 0.0f ? -src[d] : src[d];
+        if (a > amax) amax = a;
+    }
+    float s = amax / (float)maxc;
+    float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    for (int d = 0; d < DH; ++d) kerna_kaxis_put(codes, bits, d, kerna_kaxis_round_sym(src[d] * inv, maxc));
+    return s;
+}
+
+/* per-channel dot of one key row's codes against a 16-lane chunk of qs */
+#if KERNA_HAS_AVX512
+static inline float kerna_kaxis_dot16_avx512(const uint8_t *codes, int bits, int unsigned_codes,
+                                             const float *qs, int d0) {
+    __m128i b;
+    if (bits == 8) {
+        b = _mm_loadu_si128((const __m128i *)(const void *)(codes + d0));
+    } else {
+        b = unsigned_codes ? kerna_i4_unpack16_u(codes + (d0 >> 1))
+                           : kerna_i4_unpack16(codes + (d0 >> 1));
+    }
+    __m512 vf = unsigned_codes ? _mm512_cvtepu8_epi32(b) : _mm512_cvtepi8_epi32(b);
+    __m512 p = _mm512_mul_ps(_mm512_cvtepi32_ps(vf), _mm512_loadu_ps(qs + d0));
+    return _mm512_reduce_add_ps(p);
+}
+
+/* dh = 8 helpers (256-bit, no overrun into the neighbouring head) */
+static inline float kerna_kaxis_dot8_avx512(const uint8_t *codes, int bits, int unsigned_codes,
+                                            const float *qs) {
+    __m128i b = (bits == 8) ? _mm_loadl_epi64((const __m128i *)(const void *)codes)
+                            : (unsigned_codes ? kerna_i4_unpack16_u((const uint8_t *)codes)
+                                              : kerna_i4_unpack16((const uint8_t *)codes));
+    __m256 vf = unsigned_codes ? _mm256_cvtepu8_epi32(b) : _mm256_cvtepi8_epi32(b);
+    __m256 p = _mm256_mul_ps(_mm256_cvtepi32_ps(vf), _mm256_loadu_ps(qs));
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+}
+
+static inline void kerna_kaxis_vacc8_avx512(float *orow, const uint8_t *codes, int bits,
+                                            int unsigned_codes, float w) {
+    __m128i b = (bits == 8) ? _mm_loadl_epi64((const __m128i *)(const void *)codes)
+                            : (unsigned_codes ? kerna_i4_unpack16_u((const uint8_t *)codes)
+                                              : kerna_i4_unpack16((const uint8_t *)codes));
+    __m256 vf = unsigned_codes ? _mm256_cvtepu8_epi32(b) : _mm256_cvtepi8_epi32(b);
+    __m256 acc = _mm256_fmadd_ps(_mm256_set1_ps(w), _mm256_cvtepi32_ps(vf), _mm256_loadu_ps(orow));
+    _mm256_storeu_ps(orow, acc);
+}
+
+static inline void kerna_kaxis_vacc16_avx512(float *orow, const uint8_t *codes, int bits,
+                                             int unsigned_codes, int d0, float w) {
+    __m128i b;
+    if (bits == 8) {
+        b = _mm_loadu_si128((const __m128i *)(const void *)(codes + d0));
+    } else {
+        b = unsigned_codes ? kerna_i4_unpack16_u(codes + (d0 >> 1))
+                           : kerna_i4_unpack16(codes + (d0 >> 1));
+    }
+    __m512 vf = unsigned_codes ? _mm512_cvtepu8_epi32(b) : _mm512_cvtepi8_epi32(b);
+    __m512 acc = _mm512_fmadd_ps(_mm512_set1_ps(w), _mm512_cvtepi32_ps(vf), _mm512_loadu_ps(orow + d0));
+    _mm512_storeu_ps(orow + d0, acc);
+}
+#endif
+
+static void kerna_flash_attn_decode_kaxis(KernaCtx *ctx, KernaTensor *out,
+                                          const KernaTensor *q, const KernaTensor *k,
+                                          const KernaTensor *v,
+                                          KernaTensor *kcache, KernaTensor *vcache,
+                                          KernaTensor *kaux, KernaTensor *kstage,
+                                          int32_t pos, int32_t period, float scale,
+                                          int32_t hq, int32_t k_bits, int32_t v_bits,
+                                          int32_t key_group) {
+    (void)ctx;
+    int DQ = q->cols;
+    int HQ = hq > 0 ? (int)hq : 1;
+    if (HQ < 1 || DQ % HQ != 0 || (DQ & 1) != 0)
+        kerna_fatal("flash_attn_decode_kaxis: invalid query shape / head count");
+    int DH = DQ / HQ;
+    int DKV = k->cols;
+    int CAP = kcache->rows;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || v->cols != DKV ||
+        vcache->rows != CAP || (DH & 1) != 0 || DKV % DH != 0)
+        kerna_fatal("flash_attn_decode_kaxis: invalid shapes");
+    int HKV = DKV / DH;
+    if (HKV < 1 || HQ % HKV != 0)
+        kerna_fatal("flash_attn_decode_kaxis: query head count must be a multiple of kv head count");
+    int KB = (int)k_bits, VB = (int)v_bits, G = (int)key_group;
+    if (!(KB == 8 || KB == 4) || !(VB == 8 || VB == 4))
+        kerna_fatal("flash_attn_decode_kaxis: k_bits / v_bits must be 8 or 4");
+    if (G < 0) kerna_fatal("flash_attn_decode_kaxis: key_group must be >= 0");
+    if (G > 0 && G > CAP) kerna_fatal("flash_attn_decode_kaxis: key_group exceeds the cache capacity");
+    if ((KB == 4 || VB == 4) && (DKV & 7) != 0)
+        kerna_fatal("flash_attn_decode_kaxis: 4-bit codes require k/v width divisible by 8");
+    if ((KB == 8 || VB == 8) && (DKV & 3) != 0)
+        kerna_fatal("flash_attn_decode_kaxis: 8-bit codes require k/v width divisible by 4");
+    int KW = kerna_kaxis_bits_words(DKV, KB);
+    int VW = kerna_kaxis_bits_words(DKV, VB);
+    int RK = KW + (G > 0 ? 0 : HKV);
+    int RV = VW + HKV;
+    if (kcache->cols != RK || vcache->cols != RV)
+        kerna_fatal("flash_attn_decode_kaxis: cache width must be K: Dkv*k_bits/32 (+HKV per-token scales), "
+                    "V: Dkv*v_bits/32 + HKV");
+    if (G > 0) {
+        int groups = (CAP + G - 1) / G;
+        if (kaux->rows < groups || kaux->cols != 2 * HKV * DH)
+            kerna_fatal("flash_attn_decode_kaxis: kaux must be [ceil(CAP/key_group), 2*HKV*dh]");
+        if (kstage->rows < G || kstage->cols != DKV)
+            kerna_fatal("flash_attn_decode_kaxis: kstage must be [key_group, Dkv]");
+    }
+    int HG = HQ / HKV;
+    if (pos < 0 || pos >= CAP) kerna_fatal("flash_attn_decode_kaxis: pos out of cache range");
+    if (period <= 0) period = CAP;
+    if (!(scale > 0.0f)) scale = 1.0f / sqrtf((float)DH);
+    int L = (int)pos + 1;
+    /* scratch: scores[L], qrot[HQ*DH], krot[HKV*DH], qs[HQ*DH], qz[HQ] */
+    size_t off = KERNA_FA_ALIGN16((size_t)L);
+    float *scr = kerna_v9_reserve(off + (size_t)HQ * DH * 2 + (size_t)HKV * DH + (size_t)HQ,
+                                  "could not allocate kaxis decode scratch");
+    float *scores = scr;
+    float *qrot = scr + off;
+    float *krot = qrot + (size_t)HQ * DH;
+    float *qs = krot + (size_t)HKV * DH;
+    float *qz = qs + (size_t)HQ * DH;
+    KernaRopeCache *tab = kerna_rope_get_table(period, DH);
+    int ppos = (int)pos % period;
+    const float *cf = tab->fc + (size_t)ppos * DH;
+    const float *sf = tab->fs + (size_t)ppos * DH;
+    for (int h = 0; h < HQ; ++h) {
+        const float *xr = q->d + (size_t)h * DH;
+        float *yr = qrot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    for (int h = 0; h < HKV; ++h) {
+        const float *xr = k->d + (size_t)h * DH;
+        float *yr = krot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+    }
+    /* ---- append: quantize K (post-RoPE) and V at row `pos` ---- */
+    {
+        uint8_t *krow = (uint8_t *)(kcache->d + (size_t)pos * RK);
+        uint8_t *vrow = (uint8_t *)(vcache->d + (size_t)pos * RV);
+        if (G == 0) {
+            float *ksc = kcache->d + (size_t)pos * RK + KW;
+            for (int h = 0; h < HKV; ++h)
+                ksc[h] = kerna_kaxis_quant_sym(krot + (size_t)h * DH, DH, KB, krow + (size_t)h * DH * KB / 8);
+        } else {
+            int gi = (int)pos / G;
+            int r0 = gi * G;
+            int nrow = (int)pos - r0 + 1;
+            float *sc = kaux->d + (size_t)gi * (2 * HKV * DH);
+            float *zp = sc + HKV * DH;
+            /* stage the exact post-RoPE key row */
+            memcpy(kstage->d + (size_t)(nrow - 1) * DKV, krot, (size_t)DKV * sizeof(float));
+            /* per-channel affine range over the group so far (exact values) */
+            float *scales = sc, *zps = zp;
+            for (int d = 0; d < DKV; ++d) {
+                float mn = 1.0e30f, mx = -1.0e30f;
+                for (int r = 0; r < nrow; ++r) {
+                    float x = kstage->d[(size_t)r * DKV + d];
+                    if (x < mn) mn = x;
+                    if (x > mx) mx = x;
+                }
+                float rng = mx - mn;
+                float s = rng / (float)((1 << KB) - 1);
+                if (!(s > 0.0f)) s = 0.0f;
+                scales[d] = s;
+                zps[d] = mn;
+            }
+            /* re-quantize every row of the group with the current range */
+            for (int r = 0; r < nrow; ++r) {
+                const float *src = kstage->d + (size_t)r * DKV;
+                uint8_t *dst = (uint8_t *)(kcache->d + (size_t)(r0 + r) * RK);
+                for (int d = 0; d < DKV; ++d) {
+                    float s = scales[d];
+                    int c = (s > 0.0f) ? kerna_kaxis_round_aff((src[d] - zps[d]) / s, (1 << KB) - 1) : 0;
+                    kerna_kaxis_put(dst, KB, d, c);
+                }
+            }
+        }
+        float *vsc = vcache->d + (size_t)pos * RV + VW;
+        for (int h = 0; h < HKV; ++h)
+            vsc[h] = kerna_kaxis_quant_sym(v->d + (size_t)h * DH, DH, VB, vrow + (size_t)h * DH * VB / 8);
+    }
+    /* ---- scores + softmax + value accumulation ---- */
+    int use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    int chunk16 = (DH % 16) == 0;
+    int chunk8 = (DH == 8);
+    for (int h = 0; h < HQ; ++h) {
+        int hk = h / HG;
+        const float *qh = qrot + (size_t)h * DH;
+        if (G > 0) {
+            /* (re)prepare q*s and sum q*z lazily per group below */
+        }
+        float m = -1.0e30f;
+        int cur_gi = -1;
+        for (int j = 0; j < L; ++j) {
+            const uint8_t *kcode = (const uint8_t *)(kcache->d + (size_t)j * RK) + (size_t)(hk * DH * KB) / 8;
+            float s;
+            if (G == 0) {
+                float ksc = kcache->d[(size_t)j * RK + KW + hk];
+                float acc = 0.0f;
+#if KERNA_HAS_AVX512
+                if (use_avx && chunk16) {
+                    for (int d0 = 0; d0 < DH; d0 += 16)
+                        acc += kerna_kaxis_dot16_avx512(kcode, KB, 0, qh, d0);
+                } else if (use_avx && chunk8) {
+                    acc = kerna_kaxis_dot8_avx512(kcode, KB, 0, qh);
+                } else
+#endif
+                {
+                    for (int d = 0; d < DH; ++d) acc += qh[d] * (float)kerna_kaxis_get(kcode, KB, d);
+                }
+                s = acc * ksc * scale;
+            } else {
+                int gi = j / G;
+                if (gi != cur_gi) {
+                    cur_gi = gi;
+                    const float *ksc = kaux->d + (size_t)gi * (2 * HKV * DH);
+                    const float *kzp = ksc + HKV * DH;
+                    float accz = 0.0f;
+                    for (int d = 0; d < DH; ++d) {
+                        int cd = hk * DH + d;
+                        qs[(size_t)h * DH + d] = qh[d] * ksc[cd];
+                        accz += qh[d] * kzp[cd];
+                    }
+                    qz[h] = accz;
+                }
+                float acc = 0.0f;
+                const float *qsh = qs + (size_t)h * DH;
+#if KERNA_HAS_AVX512
+                if (use_avx && chunk16) {
+                    for (int d0 = 0; d0 < DH; d0 += 16)
+                        acc += kerna_kaxis_dot16_avx512(kcode, KB, 1, qsh, d0);
+                } else if (use_avx && chunk8) {
+                    acc = kerna_kaxis_dot8_avx512(kcode, KB, 1, qsh);
+                } else
+#endif
+                {
+                    for (int d = 0; d < DH; ++d) acc += qsh[d] * (float)kerna_kaxis_get_u(kcode, KB, d);
+                }
+                s = (acc + qz[h]) * scale;
+            }
+            scores[j] = s;
+            if (s > m) m = s;
+        }
+        double sum = 0.0;
+        float *orow = out->d + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d) orow[d] = 0.0f;
+        for (int j = 0; j < L; ++j) {
+            float x = scores[j] - m;
+            float e = (x < -88.0f) ? 0.0f : expf(x);
+            sum += (double)e;
+            const uint8_t *vcode = (const uint8_t *)(vcache->d + (size_t)j * RV) + (size_t)(hk * DH * VB) / 8;
+            float w = e * vcache->d[(size_t)j * RV + VW + hk];
+#if KERNA_HAS_AVX512
+            if (use_avx && chunk16) {
+                for (int d0 = 0; d0 < DH; d0 += 16)
+                    kerna_kaxis_vacc16_avx512(orow, vcode, VB, 0, d0, w);
+            } else if (use_avx && chunk8) {
+                kerna_kaxis_vacc8_avx512(orow, vcode, VB, 0, w);
+            } else
+#endif
+            {
+                for (int d = 0; d < DH; ++d) orow[d] += w * (float)kerna_kaxis_get(vcode, VB, d);
+            }
+        }
+        float inv = (float)(1.0 / sum);
+        for (int d = 0; d < DH; ++d) orow[d] *= inv;
+    }
 }
 
 /* ------------------------------------------------------------------------- */

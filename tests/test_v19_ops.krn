@@ -1,0 +1,412 @@
+// v1.9.0 runtime test: (A) BF16 activation path with F32 islands
+// (matmul_bf16 / add_bf16 / cast_bf16 / bf16_hw_enabled) and (B) the K-axis
+// quantizer study builtin flash_attn_decode_kaxis (naive per-token vs grouped
+// per-channel keys x K8V4 / K4V8).
+//
+// (A) BF16
+//   - CAST probes: the four rounding classes (exact, tie-to-even up/down,
+//     subnormal-of-bf16 range) through cast_bf16.
+//   - MM64:  matmul_bf16 on [64,128]x[128,64] uniform (rel L2 vs matmul).
+//   - MM64O: same with an activation column outlier 10x.
+//   - RES:   add_bf16(a,b) must equal cast_bf16(add(cast_bf16(a), cast_bf16(b)))
+//     bit-for-bit (the residual-add definition).
+//   - The whole section is also run with KERNA_BF16=0 (software rounder + f32
+//     FMA) and KERNA_SIMD=scalar / KERNA_THREADS=1 by run_tests.py, which
+//     asserts bit-identical outputs (the hardware converter is RNE, matching
+//     the software rounder for every finite value).
+//
+// (B) K-axis (H=4 dh=16 DKV=32 CAP=32 L=32 for DEC; HKV=1 DH=16 DKV=16 L=16
+//     and V = identity for W - the decode output of W IS the attention row, so
+//     W isolates key quality from value quality)
+//   Arms: A = K8V4 per-token keys (naive baseline), B = K4V8 per-token,
+//         C = K8V4 grouped per-channel keys (g=16), D = K4V8 grouped (g=16).
+//   Printed per arm: rel L2^2 vs the f32 decode, max abs diff, attention-weight
+//   L1 (W), and the exact cache bytes/token.
+//
+// run_tests.py section [22/22] asserts the bounds below and the memplan report;
+// tests/test_v19_parity.py recomputes every key in NumPy/PyTorch.
+
+fn main() -> i32 {
+    println("SIMD_AVAILABLE=", simd_available());
+    println("SIMD_ENABLED=", simd_enabled());
+    println("SIMD_LEVEL=", simd_level());
+    println("BF16_HW=", bf16_hw_enabled());
+
+    // ================= (A) BF16 activation path =================
+    arena {
+        // rounding classes: exact / tie down / tie up / just above a tie
+        let x: Tensor<f32, [8]> = zeros();
+        tensor_set(x, 0, 1.0);
+        tensor_set(x, 1, 1.00390625);   // 1 + 2^-8 : tie -> even -> 1.0
+        tensor_set(x, 2, 1.01171875);   // 1 + 3*2^-8 : tie -> even -> 1.015625
+        tensor_set(x, 3, 1.0078125);    // 1 + 2^-7 : exact in bf16
+        tensor_set(x, 4, -2.5);
+        tensor_set(x, 5, 0.0);
+        tensor_set(x, 6, 3.14159265);
+        tensor_set(x, 7, 1.0e-40);      // below the bf16 normal range
+        let xc: Tensor<f32, [8]> = cast_bf16(x);
+        println("CAST_SUM=", tensor_sum(xc));
+        println("CAST_0=", tensor_at(xc, 0));
+        println("CAST_1=", tensor_at(xc, 1));
+        println("CAST_2=", tensor_at(xc, 2));
+        println("CAST_3=", tensor_at(xc, 3));
+        println("CAST_4=", tensor_at(xc, 4));
+        println("CAST_6=", tensor_at(xc, 6));
+        println("CAST_7=", tensor_at(xc, 7));
+
+        // MM64: uniform [64,128] x [128,64]
+        let a: Tensor<f32, [64, 128]> = rand(1901, 0.5);
+        let b: Tensor<f32, [128, 64]> = rand(1902, 0.5);
+        let f32o: Tensor<f32, [64, 64]> = matmul(a, b);
+        let bo: Tensor<f32, [64, 64]> = matmul_bf16(a, b);
+        let mut sumabs: f32 = 0.0;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..4096 {
+            let d = tensor_at(bo, i) - tensor_at(f32o, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumabs = sumabs + ad;
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(f32o, i) * tensor_at(f32o, i);
+        }
+        println("MM64_REL_L2_SQ=", sumsq / refsq);
+        println("MM64_MAXDIFF=", maxd);
+        println("MM64_MAE=", sumabs / 4096.0);
+        println("MM64_F32_SUM=", tensor_sum(f32o));
+        println("MM64_BF16_SUM=", tensor_sum(bo));
+
+        // MM64O: activation column 0 is a 10x outlier
+        let ao: Tensor<f32, [64, 128]> = rand(1903, 0.5);
+        for r in 0..64 { tensor_set(ao, r * 128, tensor_at(ao, r * 128) * 10.0); }
+        let f32o2: Tensor<f32, [64, 64]> = matmul(ao, b);
+        let bo2: Tensor<f32, [64, 64]> = matmul_bf16(ao, b);
+        let mut sumabs2: f32 = 0.0;
+        let mut sumsq2: f32 = 0.0;
+        let mut refsq2: f32 = 0.0;
+        for i in 0..4096 {
+            let d = tensor_at(bo2, i) - tensor_at(f32o2, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            sumabs2 = sumabs2 + ad;
+            sumsq2 = sumsq2 + d * d;
+            refsq2 = refsq2 + tensor_at(f32o2, i) * tensor_at(f32o2, i);
+        }
+        println("MM64O_REL_L2_SQ=", sumsq2 / refsq2);
+        println("MM64O_MAE=", sumabs2 / 4096.0);
+
+        // RES: add_bf16 is exactly cast(a_bf16 + b_bf16)
+        let ra: Tensor<f32, [16, 32]> = rand(1904, 0.5);
+        let rb: Tensor<f32, [16, 32]> = rand(1905, 0.5);
+        let r1: Tensor<f32, [16, 32]> = add_bf16(ra, rb);
+        let ah: Tensor<f32, [16, 32]> = cast_bf16(ra);
+        let bh: Tensor<f32, [16, 32]> = cast_bf16(rb);
+        let r2: Tensor<f32, [16, 32]> = cast_bf16(add(ah, bh));
+        let mut rmax: f32 = 0.0;
+        for i in 0..512 {
+            let d = tensor_at(r1, i) - tensor_at(r2, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > rmax { rmax = ad; }
+        }
+        println("RES_MAXDIFF=", rmax);
+        println("RES_SUM=", tensor_sum(r1));
+        println("RES_BROADCAST_SUM=", tensor_sum(add_bf16(r1, ah)));
+    }
+
+    // ================= (B) K-axis quantizer study =================
+    // ---- W: attention-weight fidelity (V = identity, HKV = 1) ----
+    arena {
+        let L = 16;
+        let kr: Tensor<f32, [16, 16]> = rand(1911, 0.5);
+        let ka: Tensor<f32, [16, 16]> = zeros();
+        for t in 0..16 {
+            for d in 0..16 {
+                let mut vv = tensor_at(kr, t * 16 + d);
+                if d == 0 { vv = vv * 8.0; }
+                tensor_set(ka, t * 16 + d, vv);
+            }
+        }
+        let q1: Tensor<f32, [1, 16]> = rand(1912, 0.5);
+        let k1: Tensor<f32, [1, 16]> = zeros();
+        let v1: Tensor<f32, [1, 16]> = zeros();
+        // f32 reference: replay 16 tokens, output = attention row (V = identity)
+        let k32: Tensor<f32, [16, 16]> = zeros();
+        let v32: Tensor<f32, [16, 16]> = zeros();
+        let mut w32: Tensor<f32, [16]> = zeros();
+        for t in 0..16 {
+            for d in 0..16 {
+                tensor_set(k1, d, tensor_at(ka, t * 16 + d));
+                let mut vv: f32 = 0.0;
+                if d == t { vv = 1.0; }
+                tensor_set(v1, d, vv);
+            }
+            let of: Tensor<f32, [1, 16]> = flash_attn_decode(q1, k1, v1, k32, v32, t, 16, 0.25, 1);
+            if t == 15 {
+                for d in 0..16 { tensor_set(w32, d, tensor_at(of, d)); }
+            }
+        }
+        println("W_F32_SUM=", tensor_sum(w32));
+
+        // arm A: K8V4 per-token keys
+        arena {
+            let kc: Tensor<f32, [16, 5]> = zeros();
+            let vc: Tensor<f32, [16, 3]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let mut ow: Tensor<f32, [16]> = zeros();
+            for t in 0..16 {
+                for d in 0..16 {
+                    tensor_set(k1, d, tensor_at(ka, t * 16 + d));
+                    let mut vv: f32 = 0.0;
+                    if d == t { vv = 1.0; }
+                    tensor_set(v1, d, vv);
+                }
+                let o: Tensor<f32, [1, 16]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 16, 0.25, 1, 8, 4, 0);
+                if t == 15 { for d in 0..16 { tensor_set(ow, d, tensor_at(o, d)); } }
+            }
+            let mut l1: f32 = 0.0;
+            for d in 0..16 {
+                let mut dd = tensor_at(ow, d) - tensor_at(w32, d);
+                if dd < 0.0 { dd = -dd; }
+                l1 = l1 + dd;
+            }
+            println("W_A_K8V4_PERT_L1=", l1);
+            println("W_A_SUM=", tensor_sum(ow));
+        }
+        // arm B: K4V8 per-token keys
+        arena {
+            let kc: Tensor<f32, [16, 3]> = zeros();
+            let vc: Tensor<f32, [16, 5]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let mut ow: Tensor<f32, [16]> = zeros();
+            for t in 0..16 {
+                for d in 0..16 {
+                    tensor_set(k1, d, tensor_at(ka, t * 16 + d));
+                    let mut vv: f32 = 0.0;
+                    if d == t { vv = 1.0; }
+                    tensor_set(v1, d, vv);
+                }
+                let o: Tensor<f32, [1, 16]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 16, 0.25, 1, 4, 8, 0);
+                if t == 15 { for d in 0..16 { tensor_set(ow, d, tensor_at(o, d)); } }
+            }
+            let mut l1: f32 = 0.0;
+            for d in 0..16 {
+                let mut dd = tensor_at(ow, d) - tensor_at(w32, d);
+                if dd < 0.0 { dd = -dd; }
+                l1 = l1 + dd;
+            }
+            println("W_B_K4V8_PERT_L1=", l1);
+            println("W_B_SUM=", tensor_sum(ow));
+        }
+        // arm C: K8V4 grouped per-channel keys (g=16)
+        arena {
+            let kc: Tensor<f32, [16, 4]> = zeros();
+            let vc: Tensor<f32, [16, 3]> = zeros();
+            let kaux: Tensor<f32, [2, 32]> = zeros();
+            let kst: Tensor<f32, [16, 16]> = zeros();
+            let mut ow: Tensor<f32, [16]> = zeros();
+            for t in 0..16 {
+                for d in 0..16 {
+                    tensor_set(k1, d, tensor_at(ka, t * 16 + d));
+                    let mut vv: f32 = 0.0;
+                    if d == t { vv = 1.0; }
+                    tensor_set(v1, d, vv);
+                }
+                let o: Tensor<f32, [1, 16]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 16, 0.25, 1, 8, 4, 16);
+                if t == 15 { for d in 0..16 { tensor_set(ow, d, tensor_at(o, d)); } }
+            }
+            let mut l1: f32 = 0.0;
+            for d in 0..16 {
+                let mut dd = tensor_at(ow, d) - tensor_at(w32, d);
+                if dd < 0.0 { dd = -dd; }
+                l1 = l1 + dd;
+            }
+            println("W_C_K8V4_GRP_L1=", l1);
+            println("W_C_SUM=", tensor_sum(ow));
+        }
+        // arm D: K4V8 grouped per-channel keys (g=16)
+        arena {
+            let kc: Tensor<f32, [16, 2]> = zeros();
+            let vc: Tensor<f32, [16, 5]> = zeros();
+            let kaux: Tensor<f32, [2, 32]> = zeros();
+            let kst: Tensor<f32, [16, 16]> = zeros();
+            let mut ow: Tensor<f32, [16]> = zeros();
+            for t in 0..16 {
+                for d in 0..16 {
+                    tensor_set(k1, d, tensor_at(ka, t * 16 + d));
+                    let mut vv: f32 = 0.0;
+                    if d == t { vv = 1.0; }
+                    tensor_set(v1, d, vv);
+                }
+                let o: Tensor<f32, [1, 16]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 16, 0.25, 1, 4, 8, 16);
+                if t == 15 { for d in 0..16 { tensor_set(ow, d, tensor_at(o, d)); } }
+            }
+            let mut l1: f32 = 0.0;
+            for d in 0..16 {
+                let mut dd = tensor_at(ow, d) - tensor_at(w32, d);
+                if dd < 0.0 { dd = -dd; }
+                l1 = l1 + dd;
+            }
+            println("W_D_K4V8_GRP_L1=", l1);
+        }
+    }
+
+    // ---- DEC: 32-token decode chain, GQA 4:2 dh=16 (H=4 dh=16 DKV=32) ----
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(1921, 0.5);
+        let kb: Tensor<f32, [32, 32]> = rand(1922, 0.4);
+        let vb: Tensor<f32, [32, 32]> = rand(1923, 0.4);
+        let ka: Tensor<f32, [32, 32]> = zeros();
+        for t in 0..32 {
+            for d in 0..32 {
+                let mut vv = tensor_at(kb, t * 32 + d);
+                if d == 0 { vv = vv * 8.0; }
+                tensor_set(ka, t * 32 + d, vv);
+            }
+        }
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for d in 0..64 { tensor_set(q1, d, tensor_at(qa, 31 * 64 + d)); }
+        let k32: Tensor<f32, [32, 32]> = zeros();
+        let v32: Tensor<f32, [32, 32]> = zeros();
+        let mut of: Tensor<f32, [64]> = zeros();
+        for t in 0..32 {
+            for d in 0..32 {
+                tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+            }
+            let o: Tensor<f32, [1, 64]> = flash_attn_decode(q1, k1, v1, k32, v32, t, 32, 0.25, 4);
+            if t == 31 { for d in 0..64 { tensor_set(of, d, tensor_at(o, d)); } }
+        }
+        println("DEC_F32_SUM=", tensor_sum(of));
+
+        // A: K8V4 per-token
+        arena {
+            let kc: Tensor<f32, [32, 10]> = zeros();
+            let vc: Tensor<f32, [32, 6]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let mut oo: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 32, 0.25, 4, 8, 4, 0);
+                if t == 31 { for d in 0..64 { tensor_set(oo, d, tensor_at(o, d)); } }
+            }
+            let mut sumsq: f32 = 0.0;
+            let mut refsq: f32 = 0.0;
+            let mut maxd: f32 = 0.0;
+            for i in 0..64 {
+                let d = tensor_at(oo, i) - tensor_at(of, i);
+                let mut ad = d;
+                if ad < 0.0 { ad = -ad; }
+                if ad > maxd { maxd = ad; }
+                sumsq = sumsq + d * d;
+                refsq = refsq + tensor_at(of, i) * tensor_at(of, i);
+            }
+            println("DEC_A_K8V4_PERT_REL_L2_SQ=", sumsq / refsq);
+            println("DEC_A_MAXDIFF=", maxd);
+            println("DEC_A_SUM=", tensor_sum(oo));
+        }
+        // B: K4V8 per-token
+        arena {
+            let kc: Tensor<f32, [32, 6]> = zeros();
+            let vc: Tensor<f32, [32, 10]> = zeros();
+            let kaux: Tensor<f32, [1, 1]> = zeros();
+            let kst: Tensor<f32, [1, 1]> = zeros();
+            let mut oo: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 32, 0.25, 4, 4, 8, 0);
+                if t == 31 { for d in 0..64 { tensor_set(oo, d, tensor_at(o, d)); } }
+            }
+            let mut sumsq: f32 = 0.0;
+            let mut refsq: f32 = 0.0;
+            let mut maxd: f32 = 0.0;
+            for i in 0..64 {
+                let d = tensor_at(oo, i) - tensor_at(of, i);
+                let mut ad = d;
+                if ad < 0.0 { ad = -ad; }
+                if ad > maxd { maxd = ad; }
+                sumsq = sumsq + d * d;
+                refsq = refsq + tensor_at(of, i) * tensor_at(of, i);
+            }
+            println("DEC_B_K4V8_PERT_REL_L2_SQ=", sumsq / refsq);
+            println("DEC_B_MAXDIFF=", maxd);
+            println("DEC_B_SUM=", tensor_sum(oo));
+        }
+        // C: K8V4 grouped g=16
+        arena {
+            let kc: Tensor<f32, [32, 8]> = zeros();
+            let vc: Tensor<f32, [32, 6]> = zeros();
+            let kaux: Tensor<f32, [2, 64]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let mut oo: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 32, 0.25, 4, 8, 4, 16);
+                if t == 31 { for d in 0..64 { tensor_set(oo, d, tensor_at(o, d)); } }
+            }
+            let mut sumsq: f32 = 0.0;
+            let mut refsq: f32 = 0.0;
+            let mut maxd: f32 = 0.0;
+            for i in 0..64 {
+                let d = tensor_at(oo, i) - tensor_at(of, i);
+                let mut ad = d;
+                if ad < 0.0 { ad = -ad; }
+                if ad > maxd { maxd = ad; }
+                sumsq = sumsq + d * d;
+                refsq = refsq + tensor_at(of, i) * tensor_at(of, i);
+            }
+            println("DEC_C_K8V4_GRP_REL_L2_SQ=", sumsq / refsq);
+            println("DEC_C_MAXDIFF=", maxd);
+            println("DEC_C_SUM=", tensor_sum(oo));
+        }
+        // D: K4V8 grouped g=16
+        arena {
+            let kc: Tensor<f32, [32, 4]> = zeros();
+            let vc: Tensor<f32, [32, 10]> = zeros();
+            let kaux: Tensor<f32, [2, 64]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let mut oo: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kaxis(q1, k1, v1, kc, vc, kaux, kst, t, 32, 0.25, 4, 4, 8, 16);
+                if t == 31 { for d in 0..64 { tensor_set(oo, d, tensor_at(o, d)); } }
+            }
+            let mut sumsq: f32 = 0.0;
+            let mut refsq: f32 = 0.0;
+            let mut maxd: f32 = 0.0;
+            for i in 0..64 {
+                let d = tensor_at(oo, i) - tensor_at(of, i);
+                let mut ad = d;
+                if ad < 0.0 { ad = -ad; }
+                if ad > maxd { maxd = ad; }
+                sumsq = sumsq + d * d;
+                refsq = refsq + tensor_at(of, i) * tensor_at(of, i);
+            }
+            println("DEC_D_K4V8_GRP_REL_L2_SQ=", sumsq / refsq);
+            println("DEC_D_MAXDIFF=", maxd);
+            println("DEC_D_SUM=", tensor_sum(oo));
+        }
+    }
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

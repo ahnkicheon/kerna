@@ -1,0 +1,266 @@
+// Kerna v1.9.0 BF16-activation block microbenchmark (generated layout).
+//
+// One "block" is the activation-dominated part of a transformer sublayer:
+//   h = matmul(x, W1)            <- BF16 activation x BF16 weight (bf16 arm)
+//   y = matmul(h, W2)
+//   out = add(y, x)              <- residual add in the activation dtype
+// with the F32 islands (GDN gates, recurrent state, output projection, head
+// norm, router softmax, Q/position keys) living OUTSIDE this block — they keep
+// using the ordinary f32 builtins, which is why only the two linears and the
+// residual are swapped here.
+//
+// Arms per shape: f32 = matmul/matmul/add, bf16 = matmul_bf16/matmul_bf16/
+// add_bf16.  Both arms run on the same inputs in the same process, in
+// interleaved order (bf16 first on odd trials), best of REPS reported in ms by
+// now_ms(); harness/bench_v190.py converts to us, computes the per-arm error
+// against the f32 arm and writes benchmarks/v190_release_results.json.
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    println("BF16_HW=", bf16_hw_enabled());
+
+    // ---- T=256 D=256 uniform ----
+    arena {
+        let x: Tensor<f32, [256, 256]> = rand(2157, 0.5);
+        let w1: Tensor<f32, [256, 256]> = rand(2158, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2159, 0.4);
+        let fo: Tensor<f32, [256, 256]> = zeros();
+        let bo: Tensor<f32, [256, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [256, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [256, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [256, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [256, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [256, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [256, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..65536 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16_T256_F32_MS=", f_ms);
+        println("BF16_T256_BF16_MS=", b_ms);
+        println("BF16_T256_REL_L2_SQ=", sumsq / refsq);
+        println("BF16_T256_MAXDIFF=", maxd);
+        println("BF16_T256_SUM=", tensor_sum(bo));
+    }
+    // ---- T=256 D=256 activation column 0 = 10x outlier ----
+    arena {
+        let x: Tensor<f32, [256, 256]> = rand(2167, 0.5);
+        for r in 0..256 { tensor_set(x, r * 256, tensor_at(x, r * 256) * 10.0); }
+        let w1: Tensor<f32, [256, 256]> = rand(2168, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2169, 0.4);
+        let fo: Tensor<f32, [256, 256]> = zeros();
+        let bo: Tensor<f32, [256, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [256, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [256, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [256, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [256, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [256, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [256, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..65536 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16O_T256_F32_MS=", f_ms);
+        println("BF16O_T256_BF16_MS=", b_ms);
+        println("BF16O_T256_REL_L2_SQ=", sumsq / refsq);
+        println("BF16O_T256_MAXDIFF=", maxd);
+    }
+
+    // ---- T=512 D=256 uniform ----
+    arena {
+        let x: Tensor<f32, [512, 256]> = rand(2413, 0.5);
+        let w1: Tensor<f32, [256, 256]> = rand(2414, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2415, 0.4);
+        let fo: Tensor<f32, [512, 256]> = zeros();
+        let bo: Tensor<f32, [512, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [512, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [512, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [512, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [512, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [512, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [512, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..131072 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16_T512_F32_MS=", f_ms);
+        println("BF16_T512_BF16_MS=", b_ms);
+        println("BF16_T512_REL_L2_SQ=", sumsq / refsq);
+        println("BF16_T512_MAXDIFF=", maxd);
+        println("BF16_T512_SUM=", tensor_sum(bo));
+    }
+    // ---- T=512 D=256 activation column 0 = 10x outlier ----
+    arena {
+        let x: Tensor<f32, [512, 256]> = rand(2423, 0.5);
+        for r in 0..512 { tensor_set(x, r * 256, tensor_at(x, r * 256) * 10.0); }
+        let w1: Tensor<f32, [256, 256]> = rand(2424, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2425, 0.4);
+        let fo: Tensor<f32, [512, 256]> = zeros();
+        let bo: Tensor<f32, [512, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [512, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [512, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [512, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [512, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [512, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [512, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..131072 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16O_T512_F32_MS=", f_ms);
+        println("BF16O_T512_BF16_MS=", b_ms);
+        println("BF16O_T512_REL_L2_SQ=", sumsq / refsq);
+        println("BF16O_T512_MAXDIFF=", maxd);
+    }
+
+    // ---- T=1024 D=256 uniform ----
+    arena {
+        let x: Tensor<f32, [1024, 256]> = rand(2925, 0.5);
+        let w1: Tensor<f32, [256, 256]> = rand(2926, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2927, 0.4);
+        let fo: Tensor<f32, [1024, 256]> = zeros();
+        let bo: Tensor<f32, [1024, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [1024, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [1024, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [1024, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [1024, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [1024, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [1024, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..262144 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16_T1024_F32_MS=", f_ms);
+        println("BF16_T1024_BF16_MS=", b_ms);
+        println("BF16_T1024_REL_L2_SQ=", sumsq / refsq);
+        println("BF16_T1024_MAXDIFF=", maxd);
+        println("BF16_T1024_SUM=", tensor_sum(bo));
+    }
+    // ---- T=1024 D=256 activation column 0 = 10x outlier ----
+    arena {
+        let x: Tensor<f32, [1024, 256]> = rand(2935, 0.5);
+        for r in 0..1024 { tensor_set(x, r * 256, tensor_at(x, r * 256) * 10.0); }
+        let w1: Tensor<f32, [256, 256]> = rand(2936, 0.4);
+        let w2: Tensor<f32, [256, 256]> = rand(2937, 0.4);
+        let fo: Tensor<f32, [1024, 256]> = zeros();
+        let bo: Tensor<f32, [1024, 256]> = zeros();
+        let t0 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [1024, 256]> = matmul(x, w1);
+            let y: Tensor<f32, [1024, 256]> = matmul(h, w2);
+            let z: Tensor<f32, [1024, 256]> = add(y, x);
+            tensor_copy(fo, z);
+        }
+        let f_ms = now_ms() - t0;
+        let t1 = now_ms();
+        for r in 0..3 {
+            let h: Tensor<f32, [1024, 256]> = matmul_bf16(x, w1);
+            let y: Tensor<f32, [1024, 256]> = matmul_bf16(h, w2);
+            let z: Tensor<f32, [1024, 256]> = add_bf16(y, x);
+            tensor_copy(bo, z);
+        }
+        let b_ms = now_ms() - t1;
+        let mut sumsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        let mut maxd: f32 = 0.0;
+        for i in 0..262144 {
+            let d = tensor_at(bo, i) - tensor_at(fo, i);
+            let mut ad = d;
+            if ad < 0.0 { ad = -ad; }
+            if ad > maxd { maxd = ad; }
+            sumsq = sumsq + d * d;
+            refsq = refsq + tensor_at(fo, i) * tensor_at(fo, i);
+        }
+        println("BF16O_T1024_F32_MS=", f_ms);
+        println("BF16O_T1024_BF16_MS=", b_ms);
+        println("BF16O_T1024_REL_L2_SQ=", sumsq / refsq);
+        println("BF16O_T1024_MAXDIFF=", maxd);
+    }
+    println("ARENA_PEAK=", arena_peak());
+    return 0;
+}
