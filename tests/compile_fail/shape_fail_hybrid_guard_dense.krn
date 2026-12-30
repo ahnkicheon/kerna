@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let st: Tensor<f32, [1, 164]> = zeros();
+    let d = gdn_hybrid_i8_dense(st, 21, 4, 16, 4, 5);
+    return 0;
+}

@@ -31781,5 +31781,92 @@
         }
       }
     }
+  },
+  "v1_13_0_release_bench": {
+    "date_utc": "2026-12-30T17:52:04Z",
+    "source": "harness/bench_v113.py",
+    "raw_file": "benchmarks/v113_release_results.json",
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "arms": {
+      "D8": {
+        "scalar_us_per_call": 7.6777405,
+        "default_us_per_call": 3.4487375,
+        "speedup": 2.2262467062222044,
+        "speedup_median_paired": 2.201336960300479,
+        "slots": 4,
+        "checksum_match": true
+      },
+      "D16": {
+        "scalar_us_per_call": 33.154184,
+        "default_us_per_call": 8.674511,
+        "speedup": 3.822023397053736,
+        "speedup_median_paired": 3.7788505902241445,
+        "slots": 4,
+        "checksum_match": true
+      },
+      "D32": {
+        "scalar_us_per_call": 54.684239,
+        "default_us_per_call": 22.9232265,
+        "speedup": 2.3855384842967022,
+        "speedup_median_paired": 2.3655491567825697,
+        "slots": 4,
+        "checksum_match": true
+      },
+      "D48": {
+        "scalar_us_per_call": 25.052878,
+        "default_us_per_call": 9.6590465,
+        "speedup": 2.5937216473696445,
+        "speedup_median_paired": 2.5937216473696445,
+        "slots": 3,
+        "checksum_match": true
+      },
+      "D64": {
+        "scalar_us_per_call": 43.289046,
+        "default_us_per_call": 13.3714095,
+        "speedup": 3.2374332713391207,
+        "speedup_median_paired": 3.5389509910607413,
+        "slots": 3,
+        "checksum_match": true
+      }
+    },
+    "probe": {
+      "PROBE_HAS_AVX512": "1",
+      "P_DH8_CODE_FLIPS": "0",
+      "P_DH8_SCALE_BIT_DIFFS": "0",
+      "P_DH8_UNPACK_MAXDIFF": "0",
+      "P_DH8_STEP_STATE_MAXDIFF": "1.86264515e-09",
+      "P_DH8_STEP_OUT_MAXDIFF": "1.1920929e-07",
+      "P_DH8_STEP_STATE_BIT_SAME": "0",
+      "P_DH8_STEP_OUT_BIT_SAME": "0",
+      "P_DH16_CODE_FLIPS": "0",
+      "P_DH16_SCALE_BIT_DIFFS": "0",
+      "P_DH16_UNPACK_MAXDIFF": "0",
+      "P_DH16_STEP_STATE_MAXDIFF": "1.86264515e-09",
+      "P_DH16_STEP_OUT_MAXDIFF": "2.38418579e-07",
+      "P_DH16_STEP_STATE_BIT_SAME": "0",
+      "P_DH16_STEP_OUT_BIT_SAME": "0",
+      "P_DH32_CODE_FLIPS": "0",
+      "P_DH32_SCALE_BIT_DIFFS": "0",
+      "P_DH32_UNPACK_MAXDIFF": "0",
+      "P_DH32_STEP_STATE_MAXDIFF": "3.7252903e-09",
+      "P_DH32_STEP_OUT_MAXDIFF": "3.57627869e-07",
+      "P_DH32_STEP_STATE_BIT_SAME": "0",
+      "P_DH32_STEP_OUT_BIT_SAME": "0",
+      "P_DH48_CODE_FLIPS": "0",
+      "P_DH48_SCALE_BIT_DIFFS": "0",
+      "P_DH48_UNPACK_MAXDIFF": "0",
+      "P_DH48_STEP_STATE_MAXDIFF": "7.4505806e-09",
+      "P_DH48_STEP_OUT_MAXDIFF": "4.76837158e-07",
+      "P_DH48_STEP_STATE_BIT_SAME": "0",
+      "P_DH48_STEP_OUT_BIT_SAME": "0",
+      "P_DH64_CODE_FLIPS": "0",
+      "P_DH64_SCALE_BIT_DIFFS": "0",
+      "P_DH64_UNPACK_MAXDIFF": "0",
+      "P_DH64_STEP_STATE_MAXDIFF": "7.4505806e-09",
+      "P_DH64_STEP_OUT_MAXDIFF": "7.15255737e-07",
+      "P_DH64_STEP_STATE_BIT_SAME": "0",
+      "P_DH64_STEP_OUT_BIT_SAME": "0"
+    }
   }
 }

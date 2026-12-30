@@ -1,0 +1,277 @@
+// Kerna v1.13.0 integrated example: "kerna_infer_v113_unified" - the unified
+// inference pipeline that composes the v1.0-v1.13 inference builtins:
+//
+//   stage 1  PREFILL   GDN_3to1_flash hybrid stack (3 x gdn_scan 4 heads x
+//            dh=16 + 1 x GQA 4:2 RoPE flash_attn_rope, residual + LayerScale,
+//            RMSNorm, LM head) on 8 prompt tokens -> logits [8, 64]
+//   stage 2  SAMPLE    sample_topk_topp: S0 from the last prefill row, 7
+//            draft tokens from rows 1..7 -> 8-node draft tree (parents
+//            -1,0,1,2,3,4,1,3; gdn_tree_slots = 1)
+//   stage 3  GALA KV   the prompt q/k/v replay through two streaming decoders:
+//              flash_attn_decode_gala_i84 scale_f16=2 (packed 8-bit E8M0
+//              scales, kc [16,12], vc [16,13]) -> E8M0 cache
+//              flash_attn_decode_gala_pc4 group=8 (per-channel affine 4-bit,
+//              kc/vc [16,4]) -> pc4 cache
+//            both compared against the stage-1 f32 flash output
+//   stage 4  HYBRID GDN with Orbit guard (gdn_step_hybrid_i8 10-arg form):
+//            the 8 tree-node tokens (block-0 projections) streamed one token
+//            at a time with modes=21 (3x ReBasis r4 + 1x dense), r=4 and
+//            min_rank=5 = d-1 for S_6: gdn_hybrid_select_mode(21,4,4,5) = 0
+//            so every head falls back to dense_i8 (1,040 B state, the exact
+//            dense_i8 arm)
+//   stage 5  VERIFY TREE (gdn_verify_tree_i8c, per-channel INT8 snapshot
+//            stack; v1.13.0 AVX-512 step for dh=16) over the 8-node draft
+//            tree, cross-checked against the f32 gdn_verify_tree -> residual
+//   stage 6  DECODE CHAIN: main chain nodes 0..5 decode pos 8..13 from the
+//            warmed E8M0 cache, residual + RMSNorm + LM head -> logits [6,64]
+//   stage 7  SAMPLE    sample_topk_topp over the 6 chain rows -> GEN0..GEN5
+//
+// Weights are deterministic rand() tensors (integration / memplan demo, not a
+// trained model).  The program prints arena_peak() (== --print-mem-plan
+// "peak arena usage (static sim)") and arena_cap() (== "auto static arena"),
+// checked by tests/run_tests.py section [26/26].
+//
+// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    println("ORBIT_SELECT_21_4_4_5=", i2f(gdn_hybrid_select_mode(21, 4, 4, 5)));
+
+    arena {
+        // ---------------- weights (deterministic) ----------------
+        let emb: Tensor<f32, [64, 64]> = rand(5101, 0.15);
+        let whead: Tensor<f32, [64, 64]> = rand(5102, 0.15);
+        // GDN blocks 0..2 (gdn_scan, 4 heads x dh=16)
+        let wq0: Tensor<f32, [64, 64]> = rand(5110, 0.2);
+        let wk0: Tensor<f32, [64, 64]> = rand(5111, 0.2);
+        let wv0: Tensor<f32, [64, 64]> = rand(5112, 0.2);
+        let wbg0: Tensor<f32, [64, 4]> = rand(5113, 0.2);
+        let wag0: Tensor<f32, [64, 4]> = rand(5114, 0.2);
+        let wo0: Tensor<f32, [64, 64]> = rand(5115, 0.2);
+        let lso0: Tensor<f32, [1, 64]> = rand(5116, 0.1);
+        let wq1: Tensor<f32, [64, 64]> = rand(5121, 0.2);
+        let wk1: Tensor<f32, [64, 64]> = rand(5122, 0.2);
+        let wv1: Tensor<f32, [64, 64]> = rand(5123, 0.2);
+        let wbg1: Tensor<f32, [64, 4]> = rand(5124, 0.2);
+        let wag1: Tensor<f32, [64, 4]> = rand(5125, 0.2);
+        let wo1: Tensor<f32, [64, 64]> = rand(5126, 0.2);
+        let lso1: Tensor<f32, [1, 64]> = rand(5127, 0.1);
+        let wq2: Tensor<f32, [64, 64]> = rand(5131, 0.2);
+        let wk2: Tensor<f32, [64, 64]> = rand(5132, 0.2);
+        let wv2: Tensor<f32, [64, 64]> = rand(5133, 0.2);
+        let wbg2: Tensor<f32, [64, 4]> = rand(5134, 0.2);
+        let wag2: Tensor<f32, [64, 4]> = rand(5135, 0.2);
+        let wo2: Tensor<f32, [64, 64]> = rand(5136, 0.2);
+        let lso2: Tensor<f32, [1, 64]> = rand(5137, 0.1);
+        // attention block 3 (GQA 4:2, dh=16: q width 64, k/v width 32)
+        let wq3: Tensor<f32, [64, 64]> = rand(5140, 0.2);
+        let wk3: Tensor<f32, [64, 32]> = rand(5141, 0.2);
+        let wv3: Tensor<f32, [64, 32]> = rand(5142, 0.2);
+        let wo3: Tensor<f32, [64, 64]> = rand(5143, 0.2);
+        let lso3: Tensor<f32, [1, 64]> = rand(5144, 0.1);
+
+        // ---------------- stage 1: prefill (GDN_3to1_flash, T0=8) ----------------
+        let ids: [i32; 8] = [3, 17, 42, 8, 55, 21, 60, 12];
+        let xoh: Tensor<f32, [8, 64]> = zeros();
+        for t in 0..8 { tensor_set(xoh, t * 64 + ids[t], 1.0); }
+        let x0 = matmul(xoh, emb);
+        let n0 = rmsnorm(x0);
+        let q0 = matmul(n0, wq0);
+        let k0 = matmul(n0, wk0);
+        let v0 = matmul(n0, wv0);
+        let bg0 = matmul(n0, wbg0);
+        let ag0 = matmul(n0, wag0);
+        let o0 = gdn_scan(q0, k0, v0, bg0, ag0);
+        let h1 = add(mul(matmul(o0, wo0), lso0), x0);
+        let n1 = rmsnorm(h1);
+        let q1 = matmul(n1, wq1);
+        let k1 = matmul(n1, wk1);
+        let v1 = matmul(n1, wv1);
+        let bg1 = matmul(n1, wbg1);
+        let ag1 = matmul(n1, wag1);
+        let o1 = gdn_scan(q1, k1, v1, bg1, ag1);
+        let h2 = add(mul(matmul(o1, wo1), lso1), h1);
+        let n2 = rmsnorm(h2);
+        let q2 = matmul(n2, wq2);
+        let k2 = matmul(n2, wk2);
+        let v2 = matmul(n2, wv2);
+        let bg2 = matmul(n2, wbg2);
+        let ag2 = matmul(n2, wag2);
+        let o2 = gdn_scan(q2, k2, v2, bg2, ag2);
+        let h3 = add(mul(matmul(o2, wo2), lso2), h2);
+        let n3 = rmsnorm(h3);
+        let qr3 = matmul(n3, wq3);
+        let kr3 = matmul(n3, wk3);
+        let vv3 = matmul(n3, wv3);
+        let c3 = flash_attn_rope(qr3, kr3, vv3, 16, 0.25, 1, 4);
+        let h4 = add(mul(matmul(c3, wo3), lso3), h3);
+        let hz = rmsnorm(h4);
+        let logits = matmul(hz, whead);
+        println("PREFILL_LOGITS_SUM=", tensor_sum(logits));
+
+        // ---------------- stage 2: S0 + 7 draft tokens (draft tree) ----------------
+        let lastrow: Tensor<f32, [1, 64]> = zeros();
+        for j in 0..64 { tensor_set(lastrow, j, tensor_at(logits, 7 * 64 + j)); }
+        let s0 = sample_topk_topp(lastrow, 8, 0.9, 0.8, 2026);
+        let s0id = tensor_at(s0, 0);
+        println("S0=", s0id);
+        let draftrows: Tensor<f32, [7, 64]> = zeros();
+        for r in 0..7 {
+            for j in 0..64 { tensor_set(draftrows, r * 64 + j, tensor_at(logits, (r + 1) * 64 + j)); }
+        }
+        let draft7 = sample_topk_topp(draftrows, 8, 0.9, 0.8, 77);
+        println("DRAFT_SUM=", tensor_sum(draft7));
+
+        // ---------------- stage 3: GALA E8M0 + pc4 KV caches over the prompt ----------------
+        let kce: Tensor<f32, [16, 12]> = zeros();
+        let vce: Tensor<f32, [16, 13]> = zeros();
+        let kcp: Tensor<f32, [16, 4]> = zeros();
+        let vcp: Tensor<f32, [16, 4]> = zeros();
+        let kaux: Tensor<f32, [2, 32]> = zeros();
+        let vaux: Tensor<f32, [2, 32]> = zeros();
+        let kst: Tensor<f32, [8, 32]> = zeros();
+        let vst: Tensor<f32, [8, 32]> = zeros();
+        let dec8: Tensor<f32, [8, 64]> = zeros();
+        let decp: Tensor<f32, [8, 64]> = zeros();
+        for t in 0..8 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(qr3, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(kr3, t * 32 + d));
+                tensor_set(vt, d, tensor_at(vv3, t * 32 + d));
+            }
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, t, 16, 0.25, 4, 4, 2);
+            let op = flash_attn_decode_gala_pc4(qt, kt, vt, kcp, vcp, kaux, vaux, kst, vst, t, 16, 0.25, 4, 8);
+            for d in 0..64 { tensor_set(dec8, t * 64 + d, tensor_at(oe, d)); }
+            for d in 0..64 { tensor_set(decp, t * 64 + d, tensor_at(op, d)); }
+        }
+        let mut e8sq: f32 = 0.0;
+        let mut pcsq: f32 = 0.0;
+        let mut refsq: f32 = 0.0;
+        for i in 0..512 {
+            let rv = tensor_at(c3, i);
+            refsq = refsq + rv * rv;
+            let de = tensor_at(dec8, i) - rv;
+            e8sq = e8sq + de * de;
+            let dp = tensor_at(decp, i) - rv;
+            pcsq = pcsq + dp * dp;
+        }
+        println("PREFILL_GALA_E8_VS_FLASH_REL=", e8sq / refsq);
+        println("PREFILL_GALA_PC4_VS_FLASH_REL=", pcsq / refsq);
+        println("KV_E8_CACHE_BYTES=", 16.0 * (12.0 + 13.0) * 4.0);
+        println("KV_PC4_CACHE_BYTES=", 16.0 * (4.0 + 4.0) * 4.0);
+
+        // ---------------- stage 4: tree embeddings + hybrid GDN step with the Orbit guard ----------------
+        let xoh8: Tensor<f32, [8, 64]> = zeros();
+        for j in 0..64 { if s0id == i2f(j) { tensor_set(xoh8, j, 1.0); } }
+        for t in 0..7 {
+            let idv: f32 = tensor_at(draft7, t);
+            for j in 0..64 { if idv == i2f(j) { tensor_set(xoh8, (t + 1) * 64 + j, 1.0); } }
+        }
+        let xc0 = matmul(xoh8, emb);
+        let nc0 = rmsnorm(xc0);
+        let qc0 = matmul(nc0, wq0);
+        let kc0 = matmul(nc0, wk0);
+        let vc0 = matmul(nc0, wv0);
+        let bgc0 = matmul(nc0, wbg0);
+        let agc0 = matmul(nc0, wag0);
+
+        // gdn_step_hybrid_i8 10-arg form: modes=21 r=4 min_rank=5 (Orbit guard,
+        // tracked group S_6 d-1 = 5) -> effective modes 0 = 4x dense_i8 (260 words)
+        let hst: Tensor<f32, [1, 260]> = zeros();
+        let hyb: Tensor<f32, [8, 64]> = zeros();
+        let qt1: Tensor<f32, [1, 64]> = zeros();
+        let kt1: Tensor<f32, [1, 64]> = zeros();
+        let vt1: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+        for t in 0..8 {
+            for d in 0..64 {
+                tensor_set(qt1, d, tensor_at(qc0, t * 64 + d));
+                tensor_set(kt1, d, tensor_at(kc0, t * 64 + d));
+                tensor_set(vt1, d, tensor_at(vc0, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(bgc0, t * 4 + h));
+                tensor_set(a1, h, tensor_at(agc0, t * 4 + h));
+            }
+            let oh: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt1, kt1, vt1, w1, a1, hst, 21, 4, t, 5);
+            for d in 0..64 { tensor_set(hyb, t * 64 + d, tensor_at(oh, d)); }
+        }
+        println("HYB_GUARD_SUM=", tensor_sum(hyb));
+        println("HYB_GUARD_STATE_SUM=", tensor_sum(gdn_hybrid_i8_dense(hst, 21, 4, 16, 4, 5)));
+
+        // ---------------- stage 5: gdn_verify_tree_i8c over the 8-node draft tree ----------------
+        let par: Tensor<f32, [8]> = zeros();
+        tensor_set(par, 0, -1.0);
+        tensor_set(par, 1, 0.0);
+        tensor_set(par, 2, 1.0);
+        tensor_set(par, 3, 2.0);
+        tensor_set(par, 4, 3.0);
+        tensor_set(par, 5, 4.0);
+        tensor_set(par, 6, 1.0);
+        tensor_set(par, 7, 3.0);
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let oc0 = gdn_verify_tree_i8c(qc0, kc0, vc0, bgc0, agc0, par, st0);
+        let o32 = gdn_verify_tree(qc0, kc0, vc0, bgc0, agc0, par, st0);
+        let mut tsq: f32 = 0.0;
+        let mut tref: f32 = 0.0;
+        for i in 0..512 {
+            let rv = tensor_at(o32, i);
+            tref = tref + rv * rv;
+            let dd = tensor_at(oc0, i) - rv;
+            tsq = tsq + dd * dd;
+        }
+        println("TREE_SLOTS=", i2f(gdn_tree_slots(par)));
+        println("TREE_I8C_VS_F32_REL=", tsq / tref);
+        println("TREE_I8C_SUM=", tensor_sum(oc0));
+        let h5 = add(mul(matmul(oc0, wo0), lso0), xc0);
+        println("TREE_H5_SUM=", tensor_sum(h5));
+
+        // ---------------- stage 6: decode the main chain (nodes 0..5) at pos 8..13 ----------------
+        let nc5 = rmsnorm(h5);
+        let qr6 = matmul(nc5, wq3);
+        let kr6 = matmul(nc5, wk3);
+        let vv6 = matmul(nc5, wv3);
+        let dec6: Tensor<f32, [6, 64]> = zeros();
+        let decp6: Tensor<f32, [6, 64]> = zeros();
+        for t in 0..6 {
+            let qt: Tensor<f32, [1, 64]> = zeros();
+            let kt: Tensor<f32, [1, 32]> = zeros();
+            let vt: Tensor<f32, [1, 32]> = zeros();
+            for d in 0..64 { tensor_set(qt, d, tensor_at(qr6, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(kt, d, tensor_at(kr6, t * 32 + d));
+                tensor_set(vt, d, tensor_at(vv6, t * 32 + d));
+            }
+            let oe = flash_attn_decode_gala_i84(qt, kt, vt, kce, vce, 8 + t, 16, 0.25, 4, 4, 2);
+            let op = flash_attn_decode_gala_pc4(qt, kt, vt, kcp, vcp, kaux, vaux, kst, vst, 8 + t, 16, 0.25, 4, 8);
+            for d in 0..64 { tensor_set(dec6, t * 64 + d, tensor_at(oe, d)); }
+            for d in 0..64 { tensor_set(decp6, t * 64 + d, tensor_at(op, d)); }
+        }
+        println("CHAIN_DEC6_SUM=", tensor_sum(dec6));
+        println("CHAIN_DECP6_SUM=", tensor_sum(decp6));
+        let h5m: Tensor<f32, [6, 64]> = zeros();
+        for i in 0..384 { tensor_set(h5m, i, tensor_at(h5, i)); }
+        let ac3 = add(mul(matmul(dec6, wo3), lso3), h5m);
+        let mc3 = rmsnorm(ac3);
+        let logits6 = matmul(mc3, whead);
+        println("CHAIN_LOGITS_SUM=", tensor_sum(logits6));
+
+        // ---------------- stage 7: sample one token per main-chain node ----------------
+        let gen6 = sample_topk_topp(logits6, 8, 0.9, 0.8, 99);
+        println("GEN0=", tensor_at(gen6, 0));
+        println("GEN1=", tensor_at(gen6, 1));
+        println("GEN2=", tensor_at(gen6, 2));
+        println("GEN3=", tensor_at(gen6, 3));
+        println("GEN4=", tensor_at(gen6, 4));
+        println("GEN5=", tensor_at(gen6, 5));
+        println("GEN_SUM=", tensor_sum(gen6));
+    }
+
+    println("ARENA_PEAK_BYTES=", arena_peak());
+    println("ARENA_CAP_BYTES=", arena_cap());
+    return 0;
+}

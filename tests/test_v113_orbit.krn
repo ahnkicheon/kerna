@@ -1,0 +1,695 @@
+// v1.13.0 runtime test: Orbit r >= d-1 safety guard
+// (gdn_step_hybrid_i8 10-arg min_rank form, gdn_hybrid_select_mode,
+//  gdn_hybrid_i8_dense 6-arg form, gdn_hybrid_i8_from_dense).
+//
+// Track B round 10 (arXiv:2612.47027): carrying the running product of a
+// non-commutative finite group S_d in a linear-recurrent state S (16x16 head,
+// d x d permutation block embedded top-left, S_0 = I_d) collapses exactly
+// when the ReBasis rank falls below d-1, and a decay alpha < 1 does not lower
+// that requirement.  One token is one transposition (i j) applied on the LEFT
+// as the Householder reflection I - 2 k k^T, k = (e_i - e_j)/sqrt(2), which
+// is one GDN delta-rule step with alpha = beta = 1 and v = -S^T k:
+//
+//     S <- alpha S + beta k (v - (alpha S)^T k)^T
+//        = S + k (-2 S^T k)^T = (I - 2 k k^T) S
+//
+// (wa = wb = logit 20 -> sigmoid rounds to 1.0f; v is computed from the
+//  materialised state of the arm itself, so the step is delta = -2 pred,
+//  the probe's beta=2 / v=0 reflection written in the kernel's
+//  sigmoid-gated form.)  S_0 is packed into the arm's int8 state layout with
+// gdn_hybrid_i8_from_dense (truncated-SVD rank-r factors for ReBasis heads),
+// and after every step the state is materialised with gdn_hybrid_i8_dense and
+// decoded by the nearest permutation template rho(g) (argmax over all d!
+// permutations of sum_i S[p[i], i], lexicographic tie-break; accuracy counts
+// steps whose argmax is the exact running product).
+//
+// Fixture: 64 transposition steps, LCG st = (257 st + 17) % 65521,
+// i = st % d, j = (st / d) % (d-1) (j >= i -> j+1).  Arms (the kernel's
+// 2-bit per-head mode field always starts at mode 1 = ReBasis rank r):
+//   S6_DENSE   modes=0            (dense_i8 baseline)
+//   S6_R4_UNG  modes=1 r=4        (unguarded, r < d-1 = 5 -> collapse)
+//   S6_R4_GRD  modes=1 r=4 min_rank=5 (Orbit guard -> dense_i8 fallback)
+//   S6_R5_UNG  modes=1 r=5        (r = d-1 -> tracks)
+//   S6_R5_GRD  modes=1 r=5 min_rank=5 (r >= min_rank -> stays ReBasis)
+//   S5_R4_UNG  modes=1 r=4        (d-1 = 4 -> tracks)
+//   S5_R3_UNG  modes=1 r=3        (r < d-1 -> collapse)
+//   S5_R3_GRD  modes=1 r=3 min_rank=4 (fallback)
+//
+// run_tests.py section [26/26] asserts the accuracy bounds, the guarded ==
+// dense output sums (bit-identical), the r >= min_rank non-fallback equality
+// and the scalar-vs-AVX-512 numeric parity; tests/test_v113_parity.py
+// recomputes every ORBIT_* key in NumPy.
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- S6_DENSE: d=6 dense_i8 baseline (modes=0) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..6 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 0, 4, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 0, 4, 16, 1);
+        let mut g: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut pm: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut bp: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 6;
+            let mut jb: i32 = (st / 6) % 5;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 0, 4, t + 4);
+            osum = osum + tensor_sum(oo);
+            for x in 0..6 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 0, 4, 16, 1);
+            let mut tsc: f32 = 0.0;
+            for i in 0..6 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..6 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..6 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..6 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 4;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 5;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 5;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..6 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S6_DENSE_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S6_DENSE_SUM=", osum);
+        println("ORBIT_S6_DENSE_ACC_N=", acc);
+    }
+    println();
+    // ---- S6_R4_UNG: d=6 unguarded ReBasis r4 (r < d-1=5: collapse) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..6 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 1, 4, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1);
+        let mut g: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut pm: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut bp: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 6;
+            let mut jb: i32 = (st / 6) % 5;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 4, t + 4);
+            osum = osum + tensor_sum(oo);
+            for x in 0..6 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1);
+            let mut tsc: f32 = 0.0;
+            for i in 0..6 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..6 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..6 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..6 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 4;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 5;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 5;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..6 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S6_R4_UNG_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S6_R4_UNG_SUM=", osum);
+        println("ORBIT_S6_R4_UNG_ACC_N=", acc);
+    }
+    println();
+    // ---- S6_R4_GRD: d=6 guarded ReBasis r4 (min_rank=5 -> dense_i8 fallback) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..6 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 0, 4, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1, 5);
+        let mut g: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut pm: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut bp: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 6;
+            let mut jb: i32 = (st / 6) % 5;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 4, t + 4, 5);
+            osum = osum + tensor_sum(oo);
+            for x in 0..6 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1, 5);
+            let mut tsc: f32 = 0.0;
+            for i in 0..6 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..6 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..6 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..6 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 4;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 5;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 5;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..6 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S6_R4_GRD_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S6_R4_GRD_SUM=", osum);
+        println("ORBIT_S6_R4_GRD_ACC_N=", acc);
+    }
+    println();
+    // ---- S6_R5_UNG: d=6 unguarded ReBasis r5 (r = d-1: tracks) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..6 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 1, 5, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 5, 16, 1);
+        let mut g: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut pm: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut bp: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 6;
+            let mut jb: i32 = (st / 6) % 5;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 5, t + 5);
+            osum = osum + tensor_sum(oo);
+            for x in 0..6 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 5, 16, 1);
+            let mut tsc: f32 = 0.0;
+            for i in 0..6 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..6 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..6 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..6 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 4;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 5;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 5;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..6 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S6_R5_UNG_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S6_R5_UNG_SUM=", osum);
+        println("ORBIT_S6_R5_UNG_ACC_N=", acc);
+    }
+    println();
+    // ---- S6_R5_GRD: d=6 guarded ReBasis r5 (r >= min_rank: stays rebasis) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..6 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 1, 5, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 5, 16, 1, 5);
+        let mut g: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut pm: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut bp: [i32; 6] = [0, 1, 2, 3, 4, 5];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 6;
+            let mut jb: i32 = (st / 6) % 5;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 5, t + 5, 5);
+            osum = osum + tensor_sum(oo);
+            for x in 0..6 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 5, 16, 1, 5);
+            let mut tsc: f32 = 0.0;
+            for i in 0..6 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..6 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..6 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..6 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 4;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 5;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 5;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..6 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S6_R5_GRD_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S6_R5_GRD_SUM=", osum);
+        println("ORBIT_S6_R5_GRD_ACC_N=", acc);
+    }
+    println();
+    // ---- S5_R4_UNG: d=5 S5 unguarded r4 (d-1=4: tracks) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..5 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 1, 4, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1);
+        let mut g: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut pm: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut bp: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 5;
+            let mut jb: i32 = (st / 5) % 4;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 4, t + 4);
+            osum = osum + tensor_sum(oo);
+            for x in 0..5 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 4, 16, 1);
+            let mut tsc: f32 = 0.0;
+            for i in 0..5 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..5 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..5 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..5 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 3;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 4;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 4;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..5 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S5_R4_UNG_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S5_R4_UNG_SUM=", osum);
+        println("ORBIT_S5_R4_UNG_ACC_N=", acc);
+    }
+    println();
+    // ---- S5_R3_UNG: d=5 S5 unguarded r3 (r < d-1=4: collapse) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..5 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 1, 3, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 3, 16, 1);
+        let mut g: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut pm: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut bp: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 5;
+            let mut jb: i32 = (st / 5) % 4;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 3, t + 3);
+            osum = osum + tensor_sum(oo);
+            for x in 0..5 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 3, 16, 1);
+            let mut tsc: f32 = 0.0;
+            for i in 0..5 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..5 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..5 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..5 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 3;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 4;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 4;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..5 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S5_R3_UNG_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S5_R3_UNG_SUM=", osum);
+        println("ORBIT_S5_R3_UNG_ACC_N=", acc);
+    }
+    println();
+    // ---- S5_R3_GRD: d=5 S5 guarded r3 (min_rank=4 -> dense_i8 fallback) ----
+    arena {
+        let Sd0: Tensor<f32, [1, 256]> = zeros();
+        for i in 0..5 { tensor_set(Sd0, i * 16 + i, 1.0); }
+        let Hst = gdn_hybrid_i8_from_dense(Sd0, 0, 3, 16, 1);
+        let qt: Tensor<f32, [1, 16]> = zeros();
+        tensor_set(qt, 0, 1.0);
+        let kt: Tensor<f32, [1, 16]> = zeros();
+        let vt: Tensor<f32, [1, 16]> = zeros();
+        let w1: Tensor<f32, [1, 1]> = full(20.0);
+        let a1: Tensor<f32, [1, 1]> = full(20.0);
+        let mut Sm = gdn_hybrid_i8_dense(Hst, 1, 3, 16, 1, 4);
+        let mut g: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut pm: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut bp: [i32; 5] = [0, 1, 2, 3, 4];
+        let mut st: i32 = 12345;
+        let mut acc: i32 = 0;
+        let mut osum: f32 = 0.0;
+        for t in 0..64 {
+            st = (st * 257 + 17) % 65521;
+            let mut ia: i32 = st % 5;
+            let mut jb: i32 = (st / 5) % 4;
+            if jb >= ia { jb = jb + 1; }
+            for q in 0..16 { tensor_set(kt, q, 0.0); tensor_set(vt, q, 0.0); }
+            tensor_set(kt, ia, 0.70710678);
+            tensor_set(kt, jb, -0.70710678);
+            for l in 0..16 {
+                let mut s: f32 = 0.0;
+                for i in 0..16 { s = s + tensor_at(Sm, i * 16 + l) * tensor_at(kt, i); }
+                tensor_set(vt, l, -s);
+            }
+            let oo = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, Hst, 1, 3, t + 3, 4);
+            osum = osum + tensor_sum(oo);
+            for x in 0..5 {
+                if g[x] == ia { g[x] = jb; } else { if g[x] == jb { g[x] = ia; } }
+            }
+            Sm = gdn_hybrid_i8_dense(Hst, 1, 3, 16, 1, 4);
+            let mut tsc: f32 = 0.0;
+            for i in 0..5 { tsc = tsc + tensor_at(Sm, g[i] * 16 + i); }
+            let mut best: f32 = -1000000.0;
+            for i in 0..5 { pm[i] = i; }
+            let mut done: i32 = 0;
+            while done == 0 {
+                let mut sc: f32 = 0.0;
+                for i in 0..5 { sc = sc + tensor_at(Sm, pm[i] * 16 + i); }
+                if sc > best {
+                    best = sc;
+                    for i in 0..5 { bp[i] = pm[i]; }
+                }
+                let mut kk: i32 = 3;
+                let mut mv: i32 = 1;
+                while mv == 1 {
+                    if kk >= 0 {
+                        if pm[kk] >= pm[kk + 1] { kk = kk - 1; } else { mv = 0; }
+                    } else { mv = 0; }
+                }
+                if kk < 0 { done = 1; }
+                else {
+                    let mut ll: i32 = 4;
+                    let mut mv2: i32 = 1;
+                    while mv2 == 1 {
+                        if pm[ll] > pm[kk] { mv2 = 0; } else { ll = ll - 1; }
+                    }
+                    let mut tmp: i32 = pm[kk]; pm[kk] = pm[ll]; pm[ll] = tmp;
+                    let mut a: i32 = kk + 1;
+                    let mut b: i32 = 4;
+                    while a < b {
+                        let mut tt: i32 = pm[a]; pm[a] = pm[b]; pm[b] = tt;
+                        a = a + 1; b = b - 1;
+                    }
+                }
+            }
+            let mut eq: i32 = 1;
+            for i in 0..5 { if bp[i] != g[i] { eq = 0; } }
+            if eq == 1 { acc = acc + 1; }
+        }
+        println("ORBIT_S5_R3_GRD_ACC=", i2f(acc) / 64.0);
+        println("ORBIT_S5_R3_GRD_SUM=", osum);
+        println("ORBIT_S5_R3_GRD_ACC_N=", acc);
+    }
+    println();
+    return 0;
+}

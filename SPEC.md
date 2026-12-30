@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.12.0)
+# Kerna Language Specification (v1.13.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -471,6 +471,21 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > parity **21/21** (max abs 3.88e-05), scalar-vs-AVX 4.17e-07, 1T-vs-4T /
 > NO_PTHREAD 0.0, `arena_peak()` 114,432 B == plan.
 >
+> v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
+> guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
+> literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
+> `gdn_hybrid_i8_dense(..., H [, min_rank])`; a ReBasis head with effective
+> rank below `min_rank` falls back to `dense_i8` regardless of its decay gate,
+> state layout follows the effective modes, 0/omitted = v1.12.0
+> bit-identical), the dense→hybrid int8 state pack **`gdn_hybrid_i8_from_dense
+> (Sd, modes, r, dh, H) -> [1, Wt]`** (truncated-SVD ReBasis factors) and
+> **`gdn_verify_tree_i8c` AVX-512 for dh = 8/32/48/64** (tree step +
+> per-column int8 snapshot pack/unpack, scalar fallback). Reflection ladder
+> (16×16, T=64): S6 r4 unguarded 0.594 -> guarded 1.000 == dense; S5 r4 1.000,
+> r3 0.516 -> guarded 1.000. i8c code flips 0, paired-median speedup
+> 2.20×/3.78×/2.37×/2.59×/3.54×. Tests 26/26, compile-fail 52/52, v1.13 NumPy
+> parity 81/81.
+>
 > v1.12.0 adds Phase 22 (no syntax change): the **Per-Head Hybrid GDN int8
 > step** and **AVX-512 SIMD** paths. **`gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)`**
 > routes each head with a 2-bit field of the i32 literal `modes`
@@ -746,6 +761,18 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)` | `[1, D]` | Per-head hybrid int8 GDN token step (inference-only). `q/k/v [1, D]` identical, `wb/wa [1, H]` identical, `D % H == 0`, `H <= 16`, `dh = D/H <= 64`. `modes` non-negative i32 literal with 2 bits per head (`(modes >> 2h) & 3`): **0 = dense_i8** (`ceil(dh*dh/4)+1` words: symmetric int8 state + f16 scale word, `gdn_scan_i8` math), **1 = ReBasis int8 factors rank `r`** (`ceil(dh*r/4) + ceil(r*dh/4) + 1` words, `gdn_step_rebasis_i8` math), **2 = ReBasis rank `r/2`** (`r` even ≥ 2). Mode 3 is rejected. `r` positive integer literal ≤ 64 (`r <= dh` for mode 1; `r/2 <= dh` for mode 2). `Hst [1, Wt]` where `Wt` is the sum of the per-head word counts in head order — heads packed without padding, state bytes = `4*Wt`. `pos` i32 drives `rc = min(pos, rr)` for the ReBasis heads. |
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
+
+#### v1.13.0 additions (Orbit r ≥ d−1 safety guard, hybrid dense→int8 state pack, i8c AVX-512 head dims)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn_hybrid_select_mode(modes, H, r, min_rank)` | `i32` | v1.13.0 Orbit `r ≥ d−1` guard as a pure helper (runtime i32 arguments): returns the effective 2-bit per-head mode mask of `gdn_step_hybrid_i8`. For each head `md = (modes >> 2h) & 3`, effective rank `rr = r` (mode 1) / `r/2` (mode 2) / 0 (mode 0); if `md != 0 && rr < min_rank` the head is rewritten to mode 0 (`dense_i8`) regardless of its decay gate. `min_rank <= 0` (or `H` outside 1..16) returns `modes` unchanged. |
+| `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos [, min_rank])` | `[1, D]` | v1.12.0 kernel + optional 10th integer-literal argument `min_rank` (0..64; `0` or omitted = v1.12.0 bit-identical). The effective modes (`gdn_hybrid_select_mode`) drive head routing **and** the flat state layout: `Wt` and the `Hst [1, Wt]` shape check (sema/memplan) follow the effective modes (e.g. `modes=21 r=4 min_rank=5` → 4 dense heads → 260 words = 1,040 B). `pos` semantics unchanged. Inference-only. |
+| `gdn_hybrid_i8_dense(Hst, modes, r, dh, H [, min_rank])` | `[H, dh*dh]` | Materialiser with the same optional guard literal: `Hst` is interpreted (and shape-checked) with the effective modes. |
+| `gdn_hybrid_i8_from_dense(Sd, modes, r, dh, H)` | `[1, Wt]` | Pack a dense f32 state `Sd [H, dh*dh]` into the hybrid int8 word layout of `modes`. Dense heads: per-head symmetric int8 (round half away from zero, `amax/127` f16 scale word). ReBasis heads: truncated-SVD rank-`rr` factors — f64 cyclic Jacobi eigendecomposition of `SᵀS`, top-`rr` singular triplets (`u_j = S v_j / σ_j`, `m_j = σ_j v_jᵀ`), f32 factors packed as the per-head int8 U/M codes + f16 scale pair word. `Wt` follows `modes`. Inference-only. |
+| Orbit reflection fixture `tests/test_v113_orbit.krn` | test program | 16×16 head state `S₀ = I_d` embedded, `α = β = 1` (gate logit 20 → sigmoid 1.0f), `v = −Sᵀk` from the arm's own materialised state, one transposition = Householder reflection; 64 steps, decoded against all `d!` permutation templates. S6 r4 unguarded 38/64 → guarded (min_rank 5) 64/64 == dense arm sum; S6 r5 64/64; S5 r4 64/64; S5 r3 33/64 → guarded 64/64. |
+| `gdn_verify_tree_i8c` AVX-512 head dims (`dh = 8, 32, 48, 64`) | runtime | v1.8.0's AVX-512 path covered `dh = 16` only: v1.13.0 adds the AVX-512 tree step (`dh = 8` masked 8-lane zmm rows; `dh = 32/48/64` streaming zmm column blocks of 16; the one step dispatch shared by `gdn_verify_tree` / `gdn_verify_tree_i8` / `gdn_verify_tree_i8c`, so chain == f32 tree stays bit-identical at every dh) and the AVX-512 per-column int8 snapshot pack/unpack for all `dh ∈ {8, 16, 32, 48, 64}`, with the C11 scalar fallback (`KERNA_SIMD=scalar`). Scalar vs AVX-512: int8 code flips 0, scale bit diffs 0, unpack maxdiff 0, step state maxdiff ≤ 7.5e-9, output ≤ 7.2e-7. |
+| `tests/test_v113_ops.krn`, `tests/test_v113_orbit.krn`, `tests/test_v113_parity.py`, `benchmarks/v113_i8c_tree.krn`, `harness/bench_v113.py`, `examples/kerna_infer_v113_unified.krn` (v1.13.0) | tests / bench / example | 17/17 ops checks (57 keys, scalar-vs-SIMD 7.84e-7, NO_PTHREAD 0.0) + 9/9 orbit checks + 81/81 NumPy parity; i8c rel L2² vs f32 8.05e-6 / 3.74e-6 / 1.44e-6 / 3.26e-6 (dh 8/32/48/64, slots 3/3/2/2); paired-median AVX-512 speedup 2.20× / 3.78× / 2.37× / 2.59× / 3.54× (dh 8/16/32/48/64; scalar 7.68/33.15/54.68/25.05/43.29 → 3.45/8.67/22.92/9.66/13.37 µs/call, 7 trials, loadavg ~5.4); example arena_peak 422,656 B == memplan. |
 
 #### v1.11.0 additions (ReBasis online low-rank GDN state + dense-int8 baseline)
 
@@ -1221,7 +1248,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.12.0
+## 8. Limits of v1.13.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -1342,6 +1369,19 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   no residual window). Bench windows: BF16 loadavg 0.13–0.26, K-axis
   0.26–0.32; absolute times move 2× or more with host load, only in-run ratios
   are claims.
+- **v1.13.0 caveats:** the Orbit guard is static rank gating: `min_rank` is a
+  compile-time integer literal supplied by the caller (e.g. `d−1` for a tracked
+  non-commutative `S_d`); the kernel does not detect the group or its
+  commutativity, and `min_rank=0`/omitted keeps the v1.12.0 α-rule behaviour.
+  The guard changes the required `Hst` layout (size it from the effective
+  modes; sema/memplan report it). `gdn_hybrid_i8_from_dense` uses the top-`rr`
+  truncated SVD (degenerate singular values keep the standard basis in index
+  order). The new i8c AVX-512 paths are single-threaded, 1T-vs-4T identical,
+  the new dh=8/32/48/64 step kernels are shared by all three tree builtins
+  (chain == f32 tree stays bit-identical; the dh=16 behaviour is unchanged)
+  while the new AVX-512 snapshot pack/unpack paths are per-column (i8c)
+  only; speed numbers come from a shared busy host (paired median of 7
+  alternating scalar/AVX-512 trials).
 - **v1.12.0 caveats:** the hybrid mode mask is a compile-time literal (the
   flat state shape depends on it) — the α-rule (`r / n_eff` from lab round 9)
   is applied by the caller, no adaptive rank per token. SIMD head-parallelism

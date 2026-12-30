@@ -87,7 +87,25 @@ BUILTIN_NAMES = {
     "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
     # v1.12 primitives (per-head hybrid GDN int8 step + state materializer)
     "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
+    # v1.13 primitives (Orbit r >= d-1 safety guard, hybrid dense -> int8 state pack)
+    "gdn_hybrid_select_mode", "gdn_hybrid_i8_from_dense",
 }
+
+
+def hybrid_effective_modes(modes, H, r, min_rank):
+    """v1.13.0 Orbit guard: per-head effective mode mask.  A head whose
+    effective ReBasis rank (r for mode 1, r/2 for mode 2) is below min_rank
+    falls back to dense_i8 (mode 0); min_rank <= 0 leaves modes unchanged."""
+    if min_rank <= 0:
+        return modes
+    eff = 0
+    for h in range(H):
+        md = (modes >> (2 * h)) & 3
+        rr = r if md == 1 else (r // 2 if md == 2 else 0)
+        if md != 0 and rr < min_rank:
+            md = 0
+        eff |= md << (2 * h)
+    return eff
 
 
 class Sema:
@@ -1304,10 +1322,11 @@ class Sema:
             return res
         # ---- v1.12 primitives: per-head hybrid GDN (dense_i8 + ReBasis i8) ----
         if name == "gdn_step_hybrid_i8":
-            if len(args) != 9:
+            if len(args) not in (9, 10):
                 self.error(
-                    "'gdn_step_hybrid_i8' expects 9 arguments (q, k, v, wb, wa, Hst, modes, r, pos), "
-                    f"got {len(args)}", expr)
+                    "'gdn_step_hybrid_i8' expects 9 arguments (q, k, v, wb, wa, Hst, modes, r, pos) "
+                    "or 10 with the Orbit guard min_rank, got "
+                    f"{len(args)}", expr)
             q = self.infer_tensor_arg(args[0], name)
             k = self.infer_tensor_arg(args[1], name)
             v = self.infer_tensor_arg(args[2], name)
@@ -1362,6 +1381,18 @@ class Sema:
             r = int(rnode.value)
             if r > 64:
                 self.error(f"{name}: rank r={r} exceeds the runtime limit 64", rnode)
+            min_rank = 0
+            if len(args) == 10:
+                krnode = args[9]
+                if krnode.kind != "IntLit" or krnode.value < 0:
+                    self.error(
+                        f"{name} min_rank (Orbit r >= d-1 guard) must be a non-negative integer "
+                        "literal (0 = off; e.g. tracked non-commutative group dim d-1)", krnode)
+                self.infer_expr(krnode, expected=I32)
+                min_rank = int(krnode.value)
+                if min_rank > 64:
+                    self.error(f"{name}: min_rank={min_rank} exceeds the runtime limit 64", krnode)
+            eff_modes = hybrid_effective_modes(modes, H, r, min_rank)
             Wt = 0
             n_dense = n_reb = 0
             for h in range(H):
@@ -1370,28 +1401,30 @@ class Sema:
                     self.error(
                         f"{name}: head {h} mode 3 is invalid (2 bits per head: 0=dense_i8, "
                         "1=rebasis rank r, 2=rebasis rank r/2)", mnode)
-                if md == 0:
+                if md == 1 and r > dh:
+                    self.error(
+                        f"shape mismatch in {name}: rank r={r} exceeds per-head dim dh={dh} "
+                        f"(head {h} is rebasis mode 1)", rnode)
+                if md == 2 and (r < 2 or (r & 1) or (r // 2) > dh):
+                    self.error(
+                        f"shape mismatch in {name}: head {h} mode 2 needs even r >= 2 with "
+                        f"r/2 <= dh={dh}, got r={r}", rnode)
+                emd = (eff_modes >> (2 * h)) & 3
+                if emd == 0:
                     Wt += (dh * dh + 3) // 4 + 1
                     n_dense += 1
-                elif md == 1:
-                    if r > dh:
-                        self.error(
-                            f"shape mismatch in {name}: rank r={r} exceeds per-head dim dh={dh} "
-                            f"(head {h} is rebasis mode 1)", rnode)
+                elif emd == 1:
                     Wt += (dh * r + 3) // 4 + (r * dh + 3) // 4 + 1
                     n_reb += 1
                 else:
-                    if r < 2 or (r & 1) or (r // 2) > dh:
-                        self.error(
-                            f"shape mismatch in {name}: head {h} mode 2 needs even r >= 2 with "
-                            f"r/2 <= dh={dh}, got r={r}", rnode)
                     rr = r // 2
                     Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
                     n_reb += 1
+            guard_txt = "" if min_rank <= 0 else f", min_rank={min_rank} -> effective modes={eff_modes}"
             if len(Hst.shape) != 2 or tuple(Hst.shape) != (1, Wt):
                 self.error(
                     f"shape mismatch in {name}: Hst must be [1, Wt={Wt}] (H={H}, dh={dh}, "
-                    f"modes={modes}, r={r}: {n_dense} dense_i8 + {n_reb} rebasis heads), "
+                    f"modes={modes}{guard_txt}, r={r}: {n_dense} dense_i8 + {n_reb} rebasis heads), "
                     f"got {shape_str(Hst.shape) if len(Hst.shape) == 2 else Hst}", expr)
             pt = self.infer_expr(args[8], expected=I32)
             if pt != I32:
@@ -1403,11 +1436,87 @@ class Sema:
             expr.builtin = name
             return res
         if name == "gdn_hybrid_i8_dense":
+            if len(args) not in (5, 6):
+                self.error(
+                    "'gdn_hybrid_i8_dense' expects 5 arguments (Hst, modes, r, dh, H) or 6 with "
+                    f"the Orbit guard min_rank, got {len(args)}", expr)
+            Hst = self.infer_tensor_arg(args[0], name)
+            mnode, rnode, dnode, hnode = args[1], args[2], args[3], args[4]
+            for node, nm in ((mnode, "modes"), (rnode, "r"), (dnode, "dh"), (hnode, "H")):
+                if node.kind != "IntLit" or node.value < 0:
+                    self.error(f"{name} {nm} must be a non-negative integer literal", node)
+                self.infer_expr(node, expected=I32)
+            modes = int(mnode.value)
+            r = int(rnode.value)
+            dh = int(dnode.value)
+            H = int(hnode.value)
+            if H < 1 or H > 16:
+                self.error(f"{name}: H={H} out of range (1..16)", hnode)
+            if dh < 1 or dh > 64:
+                self.error(f"{name}: dh={dh} exceeds the runtime limit 64", dnode)
+            if r < 1 or r > 64:
+                self.error(f"{name}: rank r={r} out of range (1..64)", rnode)
+            if modes >= (1 << (2 * H)):
+                self.error(f"{name}: modes={modes} has bits above head H={H}", mnode)
+            min_rank = 0
+            if len(args) == 6:
+                krnode = args[5]
+                if krnode.kind != "IntLit" or krnode.value < 0:
+                    self.error(
+                        f"{name} min_rank (Orbit r >= d-1 guard) must be a non-negative integer "
+                        "literal (0 = off)", krnode)
+                self.infer_expr(krnode, expected=I32)
+                min_rank = int(krnode.value)
+                if min_rank > 64:
+                    self.error(f"{name}: min_rank={min_rank} exceeds the runtime limit 64", krnode)
+            eff_modes = hybrid_effective_modes(modes, H, r, min_rank)
+            Wt = 0
+            for h in range(H):
+                md = (modes >> (2 * h)) & 3
+                if md == 3:
+                    self.error(f"{name}: head {h} mode 3 is invalid", mnode)
+                if md == 1 and r > dh:
+                    self.error(f"{name}: rank r={r} exceeds dh={dh}", rnode)
+                if md == 2 and (r < 2 or (r & 1) or (r // 2) > dh):
+                    self.error(f"{name}: mode 2 head {h} needs even r >= 2 with r/2 <= dh={dh}", rnode)
+                emd = (eff_modes >> (2 * h)) & 3
+                if emd == 0:
+                    Wt += (dh * dh + 3) // 4 + 1
+                elif emd == 1:
+                    Wt += (dh * r + 3) // 4 + (r * dh + 3) // 4 + 1
+                else:
+                    rr = r // 2
+                    Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
+            guard_txt = "" if min_rank <= 0 else f", min_rank={min_rank} -> effective modes={eff_modes}"
+            if len(Hst.shape) != 2 or tuple(Hst.shape) != (1, Wt):
+                self.error(
+                    f"shape mismatch in {name}: Hst must be [1, Wt={Wt}] (H={H}, dh={dh}, "
+                    f"modes={modes}{guard_txt}, r={r}), got "
+                    f"{shape_str(Hst.shape) if len(Hst.shape) == 2 else Hst}", expr)
+            res = tensor_type((H, dh * dh))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        if name == "gdn_hybrid_select_mode":
+            if len(args) != 4:
+                self.error(
+                    "'gdn_hybrid_select_mode' expects 4 arguments (modes, H, r, min_rank), got "
+                    f"{len(args)}", expr)
+            for i, nm in enumerate(("modes", "H", "r", "min_rank")):
+                t = self.infer_expr(args[i], expected=I32)
+                if t != I32 and not self.coerce_literal(args[i], I32):
+                    self.error(f"gdn_hybrid_select_mode {nm} must be i32, got {t}", args[i])
+            expr.type = I32
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return I32
+        if name == "gdn_hybrid_i8_from_dense":
             if len(args) != 5:
                 self.error(
-                    "'gdn_hybrid_i8_dense' expects 5 arguments (Hst, modes, r, dh, H), got "
-                    f"{len(args)}", expr)
-            Hst = self.infer_tensor_arg(args[0], name)
+                    "'gdn_hybrid_i8_from_dense' expects 5 arguments (dense state, modes, r, dh, H), "
+                    f"got {len(args)}", expr)
+            Sd = self.infer_tensor_arg(args[0], name)
             mnode, rnode, dnode, hnode = args[1], args[2], args[3], args[4]
             for node, nm in ((mnode, "modes"), (rnode, "r"), (dnode, "dh"), (hnode, "H")):
                 if node.kind != "IntLit" or node.value < 0:
@@ -1441,12 +1550,12 @@ class Sema:
                         self.error(f"{name}: mode 2 head {h} needs even r >= 2 with r/2 <= dh={dh}", rnode)
                     rr = r // 2
                     Wt += (dh * rr + 3) // 4 + (rr * dh + 3) // 4 + 1
-            if len(Hst.shape) != 2 or tuple(Hst.shape) != (1, Wt):
+            if len(Sd.shape) != 2 or tuple(Sd.shape) != (H, dh * dh):
                 self.error(
-                    f"shape mismatch in {name}: Hst must be [1, Wt={Wt}] (H={H}, dh={dh}, "
-                    f"modes={modes}, r={r}), got "
-                    f"{shape_str(Hst.shape) if len(Hst.shape) == 2 else Hst}", expr)
-            res = tensor_type((H, dh * dh))
+                    f"shape mismatch in {name}: dense state must be [H={H}, dh*dh={dh * dh}] "
+                    f"(dh={dh}), got "
+                    f"{shape_str(Sd.shape) if len(Sd.shape) == 2 else Sd}", expr)
+            res = tensor_type((1, Wt))
             expr.type = res
             expr.target_kind = "builtin"
             expr.builtin = name

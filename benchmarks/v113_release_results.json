@@ -1,0 +1,530 @@
+{
+  "date_utc": "2026-12-30T17:52:04Z",
+  "kerna_version": "1.13.0",
+  "threads": 1,
+  "reps_per_arm": 2000,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "source": "harness/bench_v113.py",
+  "raw_file": "benchmarks/v113_i8c_tree.krn",
+  "arms": {
+    "D8": {
+      "reps": 2000,
+      "scalar_ms_min": 15.355481,
+      "scalar_us_per_call": 7.6777405,
+      "scalar_ms_trials": [
+        28.12889,
+        15.367271,
+        15.421131,
+        15.355481,
+        31.803123,
+        15.598492,
+        16.839242
+      ],
+      "default_ms_min": 6.897475,
+      "default_us_per_call": 3.4487375,
+      "default_ms_trials": [
+        7.262016,
+        7.102185,
+        6.897475,
+        6.975525,
+        15.459041,
+        15.431831,
+        6.919625
+      ],
+      "paired_ratios": [
+        3.8734271585190667,
+        2.1637384832977458,
+        2.235764682003197,
+        2.201336960300479,
+        2.057250705266905,
+        1.01079982018984,
+        2.433548349802193
+      ],
+      "speedup_median_paired": 2.201336960300479,
+      "speedup": 2.2262467062222044,
+      "checksum_scalar": "-1354.16016",
+      "checksum_default": "-1354.16016",
+      "checksum_match": true,
+      "slots": 4
+    },
+    "D16": {
+      "reps": 2000,
+      "scalar_ms_min": 66.308368,
+      "scalar_us_per_call": 33.154184,
+      "scalar_ms_trials": [
+        137.032188,
+        66.496667,
+        67.345818,
+        66.308368,
+        103.499554,
+        71.400031,
+        72.116381
+      ],
+      "default_ms_min": 17.349022,
+      "default_us_per_call": 8.674511,
+      "default_ms_trials": [
+        20.416424,
+        17.349022,
+        17.837463,
+        17.547232,
+        34.820255,
+        34.355385,
+        18.628793
+      ],
+      "paired_ratios": [
+        6.711860411989877,
+        3.8328769771575595,
+        3.7755267102726435,
+        3.7788505902241445,
+        2.97239506143766,
+        2.078277713959544,
+        3.8712320760663346
+      ],
+      "speedup_median_paired": 3.7788505902241445,
+      "speedup": 3.822023397053736,
+      "checksum_scalar": "-1106.47192",
+      "checksum_default": "-1106.47192",
+      "checksum_match": true,
+      "slots": 4
+    },
+    "D32": {
+      "reps": 2000,
+      "scalar_ms_min": 109.368478,
+      "scalar_us_per_call": 54.684239,
+      "scalar_ms_trials": [
+        137.161228,
+        109.993239,
+        112.869921,
+        109.368478,
+        111.471199,
+        121.133466,
+        113.180441
+      ],
+      "default_ms_min": 45.846453,
+      "default_us_per_call": 22.9232265,
+      "default_ms_trials": [
+        46.046573,
+        47.073764,
+        46.455503,
+        46.233864,
+        96.541719,
+        95.595758,
+        45.846453
+      ],
+      "paired_ratios": [
+        2.978749971251932,
+        2.3366144886990554,
+        2.429635106953852,
+        2.3655491567825697,
+        1.1546427819459066,
+        1.2671426905783831,
+        2.4686847857128664
+      ],
+      "speedup_median_paired": 2.3655491567825697,
+      "speedup": 2.3855384842967022,
+      "checksum_scalar": "-1125.33435",
+      "checksum_default": "-1125.33435",
+      "checksum_match": true,
+      "slots": 4
+    },
+    "D48": {
+      "reps": 2000,
+      "scalar_ms_min": 50.105756,
+      "scalar_us_per_call": 25.052878,
+      "scalar_ms_trials": [
+        51.255327,
+        51.781967,
+        50.721006,
+        50.105756,
+        51.882138,
+        61.777315,
+        60.515754
+      ],
+      "default_ms_min": 19.318093,
+      "default_us_per_call": 9.6590465,
+      "default_ms_trials": [
+        19.639324,
+        19.723124,
+        19.633714,
+        19.318093,
+        20.408535,
+        28.170631,
+        19.483494
+      ],
+      "paired_ratios": [
+        2.609831529842881,
+        2.6254444782682502,
+        2.5833627809796966,
+        2.5937216473696445,
+        2.54217845621942,
+        2.192968804994109,
+        3.106001110478439
+      ],
+      "speedup_median_paired": 2.5937216473696445,
+      "speedup": 2.5937216473696445,
+      "checksum_scalar": "529.710999",
+      "checksum_default": "529.710999",
+      "checksum_match": true,
+      "slots": 3
+    },
+    "D64": {
+      "reps": 2000,
+      "scalar_ms_min": 86.578092,
+      "scalar_us_per_call": 43.289046,
+      "scalar_ms_trials": [
+        87.577073,
+        94.874318,
+        86.578092,
+        128.197542,
+        106.783946,
+        92.724846,
+        147.546845
+      ],
+      "default_ms_min": 26.742819,
+      "default_us_per_call": 13.3714095,
+      "default_ms_trials": [
+        27.17475,
+        26.808599,
+        26.742819,
+        26.97258,
+        27.20072,
+        26.979869,
+        26.849519
+      ],
+      "paired_ratios": [
+        3.2227370260995962,
+        3.5389509910607413,
+        3.2374332713391207,
+        4.752883928789904,
+        3.925776450035146,
+        3.436816020122262,
+        5.4953254469847295
+      ],
+      "speedup_median_paired": 3.5389509910607413,
+      "speedup": 3.2374332713391207,
+      "checksum_scalar": "-1071.68262",
+      "checksum_default": "-1071.68262",
+      "checksum_match": true,
+      "slots": 3
+    }
+  },
+  "load_windows": [
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "scalar",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    },
+    {
+      "bench": "v113_i8c_tree",
+      "mode": "default",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ],
+      "after": [
+        "5.43",
+        "5.26",
+        "4.08"
+      ]
+    }
+  ],
+  "notes": [
+    "same binary for both modes: KERNA_SIMD=scalar forces the C11 scalar fallback, default uses the v1.13.0 AVX-512 paths; trial order alternates between modes",
+    "tree kernels are single-threaded DFS; KERNA_THREADS=1 is pinned",
+    "us/call = MS * 1000 / reps; speedup = scalar / avx512 of the same arm",
+    "shared busy host: loadavg was high and drifting across this run; speedup_median_paired is the median of the per-trial adjacent scalar/avx512 ratio (the robust signal), speedup_min_ms uses the minimum ms of each mode"
+  ],
+  "simd_level_scalar": "0",
+  "simd_level_default": "512",
+  "probe": {
+    "PROBE_HAS_AVX512": "1",
+    "P_DH8_CODE_FLIPS": "0",
+    "P_DH8_SCALE_BIT_DIFFS": "0",
+    "P_DH8_UNPACK_MAXDIFF": "0",
+    "P_DH8_STEP_STATE_MAXDIFF": "1.86264515e-09",
+    "P_DH8_STEP_OUT_MAXDIFF": "1.1920929e-07",
+    "P_DH8_STEP_STATE_BIT_SAME": "0",
+    "P_DH8_STEP_OUT_BIT_SAME": "0",
+    "P_DH16_CODE_FLIPS": "0",
+    "P_DH16_SCALE_BIT_DIFFS": "0",
+    "P_DH16_UNPACK_MAXDIFF": "0",
+    "P_DH16_STEP_STATE_MAXDIFF": "1.86264515e-09",
+    "P_DH16_STEP_OUT_MAXDIFF": "2.38418579e-07",
+    "P_DH16_STEP_STATE_BIT_SAME": "0",
+    "P_DH16_STEP_OUT_BIT_SAME": "0",
+    "P_DH32_CODE_FLIPS": "0",
+    "P_DH32_SCALE_BIT_DIFFS": "0",
+    "P_DH32_UNPACK_MAXDIFF": "0",
+    "P_DH32_STEP_STATE_MAXDIFF": "3.7252903e-09",
+    "P_DH32_STEP_OUT_MAXDIFF": "3.57627869e-07",
+    "P_DH32_STEP_STATE_BIT_SAME": "0",
+    "P_DH32_STEP_OUT_BIT_SAME": "0",
+    "P_DH48_CODE_FLIPS": "0",
+    "P_DH48_SCALE_BIT_DIFFS": "0",
+    "P_DH48_UNPACK_MAXDIFF": "0",
+    "P_DH48_STEP_STATE_MAXDIFF": "7.4505806e-09",
+    "P_DH48_STEP_OUT_MAXDIFF": "4.76837158e-07",
+    "P_DH48_STEP_STATE_BIT_SAME": "0",
+    "P_DH48_STEP_OUT_BIT_SAME": "0",
+    "P_DH64_CODE_FLIPS": "0",
+    "P_DH64_SCALE_BIT_DIFFS": "0",
+    "P_DH64_UNPACK_MAXDIFF": "0",
+    "P_DH64_STEP_STATE_MAXDIFF": "7.4505806e-09",
+    "P_DH64_STEP_OUT_MAXDIFF": "7.15255737e-07",
+    "P_DH64_STEP_STATE_BIT_SAME": "0",
+    "P_DH64_STEP_OUT_BIT_SAME": "0"
+  },
+  "probe_cc": "zig"
+}

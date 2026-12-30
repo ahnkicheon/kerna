@@ -942,7 +942,10 @@ class MemPlan:
     def _scan_hybrid(self):
         """v1.12.0: analytic per-head hybrid GDN state footprint at
         gdn_step_hybrid_i8 call sites (2-bit mode per head: 0 = dense_i8
-        dh*dh+4 B, 1 = rebasis rank r int8 factors, 2 = rebasis rank r/2)."""
+        dh*dh+4 B, 1 = rebasis rank r int8 factors, 2 = rebasis rank r/2).
+        v1.13.0: an optional 10th literal argument min_rank is the Orbit
+        r >= d-1 guard; heads whose effective rank is below min_rank are
+        counted at their effective dense_i8 layout (0 = off, unchanged)."""
         sites = 0
         unique = {}
 
@@ -962,17 +965,29 @@ class MemPlan:
                         H = wty.shape[1]
                         modes = int(mnode.value)
                         r = int(rnode.value)
+                        min_rank = 0
+                        if len(n.args) >= 10 and getattr(n.args[9], "kind", None) == "IntLit":
+                            min_rank = int(n.args[9].value)
                         if H > 0 and D % H == 0 and 1 <= H <= 16:
                             dh = D // H
                             sites += 1
-                            key = (D, H, modes, r)
+                            key = (D, H, modes, r, min_rank)
                             if key not in unique:
+                                eff_modes = modes
+                                if min_rank > 0:
+                                    eff_modes = 0
+                                    for h in range(H):
+                                        md = (modes >> (2 * h)) & 3
+                                        rr = r if md == 1 else (r // 2 if md == 2 else 0)
+                                        if md != 0 and rr < min_rank:
+                                            md = 0
+                                        eff_modes |= md << (2 * h)
                                 n_dense = n_r = n_r2 = 0
                                 dense_bytes = reb_bytes = 0
                                 Wt = 0
                                 ok = True
                                 for h in range(H):
-                                    md = (modes >> (2 * h)) & 3
+                                    md = (eff_modes >> (2 * h)) & 3
                                     if md == 0:
                                         n_dense += 1
                                         dense_bytes += dh * dh + 4
@@ -995,7 +1010,9 @@ class MemPlan:
                                     unif_r = H * (dh * r + r * dh) + 4 * H if r <= dh else None
                                     unique[key] = {
                                         "D": D, "H": H, "dh": dh, "modes": modes, "r": r,
+                                        "min_rank": min_rank, "eff_modes": eff_modes,
                                         "n_dense": n_dense, "n_r": n_r, "n_r2": n_r2,
+                                        "n_reb_eff": n_r + n_r2,
                                         "dense_bytes": dense_bytes, "rebasis_bytes": reb_bytes,
                                         "state_bytes": total, "bytes_per_head": total / H,
                                         "dense_i8_all_bytes": dense_all,
@@ -1531,6 +1548,11 @@ def format_mem_plan(plan, filename, grad_info_all=None):
                 f"{s['vs_dense_i8_all_x']:.2f}x smaller, vs dense f32 {s['dense_f32_bytes']:,} B -> "
                 f"{s['vs_dense_f32_x']:.2f}x smaller" + tail
             )
+            if s.get("min_rank", 0) > 0:
+                lines.append(
+                    f"      Orbit guard min_rank={s['min_rank']} -> effective modes={s['eff_modes']} "
+                    f"({s['n_dense']} dense_i8 + {s['n_reb_eff']} rebasis heads)"
+                )
         lines.append(
             f"    - gdn_step_hybrid_i8 sites: {plan['hybrid_sites']} call site(s), "
             f"{len(plan['hybrid_shapes'])} unique shape(s); per-head 2-bit mode (0=dense_i8, "

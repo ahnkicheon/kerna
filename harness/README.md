@@ -100,6 +100,11 @@ layer-skip arm would set `mutation_type: "dynamic_early_exit"`,
 `saved_flops_pct: <measured>`, `budget_flops: <spent>`, and a Net2Net expansion
 would point `parent_id` at the checkpoint arm it grew from. Append-only: never
 edit a prior line; record reversals as new lines with a reason.
+# v1.13.0 release bench: gdn_verify_tree_i8c AVX-512 head dims (dh 8/16/32/48/64, scalar vs AVX-512 same
+#   binary, paired median ratios) + in-process int8 code-flip / step parity probe -> benchmarks/v113_release_results.json
+python3 harness/bench_v113.py --threads 1 --trials 7
+# v1.13.0 NumPy parity (Orbit r >= d-1 reflection fixture + gdn_hybrid_i8_from_dense + i8c dh=8/32/48/64)
+python3 tests/test_v113_parity.py --kernac ./kernac --threads 4
 # v1.12.0 release bench: Per-Head Hybrid GDN + AVX-512 SIMD (R4I8 / HYB / DENSE_I8,
 #   dh16 modes=21, dh32 modes=1, scalar vs default same binary) -> benchmarks/v112_release_results.json
 python3 harness/bench_v112_hybrid.py --threads 4 --trials 11

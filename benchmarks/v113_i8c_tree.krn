@@ -1,0 +1,130 @@
+// Kerna v1.13.0 microbenchmark: gdn_verify_tree_i8c AVX-512 head dims.
+//
+// Perfect binary trees (parent i = (i-1)/2, root 0) over five head dims,
+// each repeated R times inside one arena loop (single-threaded tree DFS):
+//   D8   dh=8   H=2 D=16 N=31   (slots 4)
+//   D16  dh=16  H=4 D=64 N=31   (slots 4)
+//   D32  dh=32  H=2 D=64 N=31   (slots 4)
+//   D48  dh=48  H=1 D=48 N=15   (slots 3)
+//   D64  dh=64  H=1 D=64 N=15   (slots 3)
+//
+// harness/bench_v113.py runs the SAME binary with KERNA_SIMD=scalar (C11
+// scalar fallback, v1.8.0 code paths) and with the default AVX-512 build,
+// alternating trial order, and reports us/call and the scalar -> AVX-512
+// speedup per dh, plus the output checksum of each arm (parity) and the
+// per-dh int8 snapshot code-flip probe (see the driver's C probe).
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- D8: dh=8, H=2, D=16, N=31 ----
+    arena {
+        let qa: Tensor<f32, [31, 16]> = rand(5101, 0.4);
+        let ka: Tensor<f32, [31, 16]> = rand(5102, 0.4);
+        let va: Tensor<f32, [31, 16]> = rand(5103, 0.4);
+        let wb: Tensor<f32, [31, 2]> = rand(5104, 0.5);
+        let wa: Tensor<f32, [31, 2]> = rand(5105, 0.5);
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [2, 64]> = zeros();
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+            chk = chk + tensor_at(o, 0);
+        }
+        println("D8_I8C_MS=", now_ms() - t0);
+        println("D8_I8C_CHK=", chk);
+        println("D8_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- D16: dh=16, H=4, D=64, N=31 ----
+    arena {
+        let qa: Tensor<f32, [31, 64]> = rand(5111, 0.4);
+        let ka: Tensor<f32, [31, 64]> = rand(5112, 0.4);
+        let va: Tensor<f32, [31, 64]> = rand(5113, 0.4);
+        let wb: Tensor<f32, [31, 4]> = rand(5114, 0.5);
+        let wa: Tensor<f32, [31, 4]> = rand(5115, 0.5);
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [4, 256]> = zeros();
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+            chk = chk + tensor_at(o, 0);
+        }
+        println("D16_I8C_MS=", now_ms() - t0);
+        println("D16_I8C_CHK=", chk);
+        println("D16_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- D32: dh=32, H=2, D=64, N=31 ----
+    arena {
+        let qa: Tensor<f32, [31, 64]> = rand(5121, 0.4);
+        let ka: Tensor<f32, [31, 64]> = rand(5122, 0.4);
+        let va: Tensor<f32, [31, 64]> = rand(5123, 0.4);
+        let wb: Tensor<f32, [31, 2]> = rand(5124, 0.5);
+        let wa: Tensor<f32, [31, 2]> = rand(5125, 0.5);
+        let par: Tensor<f32, [31]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..31 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [2, 1024]> = zeros();
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+            chk = chk + tensor_at(o, 0);
+        }
+        println("D32_I8C_MS=", now_ms() - t0);
+        println("D32_I8C_CHK=", chk);
+        println("D32_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- D48: dh=48, H=1, D=48, N=15 ----
+    arena {
+        let qa: Tensor<f32, [15, 48]> = rand(5131, 0.4);
+        let ka: Tensor<f32, [15, 48]> = rand(5132, 0.4);
+        let va: Tensor<f32, [15, 48]> = rand(5133, 0.4);
+        let wb: Tensor<f32, [15, 1]> = rand(5134, 0.5);
+        let wa: Tensor<f32, [15, 1]> = rand(5135, 0.5);
+        let par: Tensor<f32, [15]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..15 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [1, 2304]> = zeros();
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+            chk = chk + tensor_at(o, 0);
+        }
+        println("D48_I8C_MS=", now_ms() - t0);
+        println("D48_I8C_CHK=", chk);
+        println("D48_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+
+    // ---- D64: dh=64, H=1, D=64, N=15 ----
+    arena {
+        let qa: Tensor<f32, [15, 64]> = rand(5141, 0.4);
+        let ka: Tensor<f32, [15, 64]> = rand(5142, 0.4);
+        let va: Tensor<f32, [15, 64]> = rand(5143, 0.4);
+        let wb: Tensor<f32, [15, 1]> = rand(5144, 0.5);
+        let wa: Tensor<f32, [15, 1]> = rand(5145, 0.5);
+        let par: Tensor<f32, [15]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..15 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [1, 4096]> = zeros();
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..2000 {
+            let o = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+            chk = chk + tensor_at(o, 0);
+        }
+        println("D64_I8C_MS=", now_ms() - t0);
+        println("D64_I8C_CHK=", chk);
+        println("D64_SLOTS=", i2f(gdn_tree_slots(par)));
+    }
+    return 0;
+}

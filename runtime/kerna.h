@@ -6440,9 +6440,19 @@ static void kerna_gdn_tree_step16_avx512(float *S, const float *qr, const float 
 }
 #endif
 
+#if KERNA_HAS_AVX512
+/* v1.13.0 dh=8 / dh%16==0 tree step kernels (defined after the dispatcher) */
+static void kerna_gdn_tree_step8_avx512(float *S, const float *qr, const float *kr,
+                                        const float *vr, float beta, float alpha,
+                                        float *orow);
+static void kerna_gdn_tree_step_avx512(float *S, const float *qr, const float *kr,
+                                       const float *vr, float beta, float alpha,
+                                       float *orow, int dh);
+#endif
+
 static void kerna_gdn_tree_enter(float *W, int node, const KernaTensor *q, const KernaTensor *k,
                                  const KernaTensor *v, const KernaTensor *wb, const KernaTensor *wa,
-                                 int H, int D, int dh, int nn, int use_avx16, float *outd) {
+                                 int H, int D, int dh, int nn, float *outd) {
     for (int h = 0; h < H; ++h) {
         const float *qr = q->d + (size_t)node * D + (size_t)h * dh;
         const float *kr = k->d + (size_t)node * D + (size_t)h * dh;
@@ -6451,16 +6461,139 @@ static void kerna_gdn_tree_enter(float *W, int node, const KernaTensor *q, const
         float alpha = kerna_sigmoidf(wa->d[(size_t)node * H + h]);
         float *S = W + (size_t)h * nn;
         float *orow = outd + (size_t)node * D + (size_t)h * dh;
+        /* v1.13.0: one step dispatch shared by gdn_verify_tree (f32),
+         * gdn_verify_tree_i8 and gdn_verify_tree_i8c: AVX-512 for
+         * dh=8/16/32/48/64 when SIMD is enabled, C11 scalar otherwise.  Using
+         * the same kernel for the same dh keeps the chain (slots == 0)
+         * output bit-identical across the three tree builtins. */
 #if KERNA_HAS_AVX512
-        if (use_avx16) {
-            kerna_gdn_tree_step16_avx512(S, qr, kr, vr, beta, alpha, orow);
-            continue;
+        if (kerna_simd_enabled()) {
+            if (dh == 16) { kerna_gdn_tree_step16_avx512(S, qr, kr, vr, beta, alpha, orow); continue; }
+            if (dh == 8) { kerna_gdn_tree_step8_avx512(S, qr, kr, vr, beta, alpha, orow); continue; }
+            if (dh > 16 && (dh & 15) == 0) {
+                kerna_gdn_tree_step_avx512(S, qr, kr, vr, beta, alpha, orow, dh);
+                continue;
+            }
         }
 #endif
-        (void)use_avx16;
         kerna_gdn_tree_step_scalar(S, qr, kr, vr, beta, alpha, orow, dh);
     }
 }
+
+/* ========================================================================= */
+/* v1.13.0: AVX-512 tree-verification step for the remaining i8c head dims    */
+/* ========================================================================= */
+/*
+ * gdn_verify_tree_i8c (v1.8.0) already ran the dh=16 tree step through the
+ * v1.5.0 register-resident kernel; its dh=8, 32, 48 and 64 fixtures fell back
+ * to the scalar step and dh=8/32/64 snapshots to the scalar pack/unpack.  The
+ * kernels below fill those paths (selected at runtime, KERNA_SIMD=scalar
+ * keeps the C11 scalar fallback).  The step kernels are used by the one
+ * kerna_gdn_tree_enter dispatch shared by gdn_verify_tree (f32),
+ * gdn_verify_tree_i8 and gdn_verify_tree_i8c (chain == f32 tree stays
+ * bit-identical at every dh); the per-column snapshot pack/unpack is i8c's:
+ *
+ *   dh = 8          one 8-lane masked zmm row per state row
+ *   dh = 32/48/64   streaming zmm column blocks of 16, rows read from memory
+ * Per column the accumulation over i is ascending and fused (fma), the same
+ * op order as kerna_gdn_tree_step_scalar; only the horizontal RMS sum is
+ * summed over the stored rows sequentially (same order as the scalar loop).
+ */
+#if KERNA_HAS_AVX512
+static void kerna_gdn_tree_step8_avx512(float *S, const float *qr, const float *kr,
+                                        const float *vr, float beta, float alpha,
+                                        float *orow) {
+    const __mmask16 km = (__mmask16)0xFF;
+    __m512 ss[8];
+    for (int i = 0; i < 8; ++i) ss[i] = _mm512_maskz_loadu_ps(km, S + i * 8);
+    const float scale = 1.0f / sqrtf(8.0f);
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < 8; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    float qs = scale / nq, ks = 1.0f / nk;
+    float ka[16], qa[16];
+    __m512 qv = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, qr), _mm512_set1_ps(qs));
+    __m512 kv = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, kr), _mm512_set1_ps(ks));
+    __m512 vv = _mm512_maskz_loadu_ps(km, vr);
+    __m512 va = _mm512_set1_ps(alpha);
+    for (int i = 0; i < 8; ++i) ss[i] = _mm512_mul_ps(ss[i], va);
+    _mm512_storeu_ps(ka, kv);
+    _mm512_storeu_ps(qa, qv);
+    __m512 pred = _mm512_setzero_ps();
+    for (int i = 0; i < 8; ++i)
+        pred = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), ss[i], pred);
+    __m512 err = _mm512_sub_ps(vv, pred);
+    for (int i = 0; i < 8; ++i)
+        ss[i] = _mm512_fmadd_ps(_mm512_set1_ps(beta * ka[i]), err, ss[i]);
+    __m512 o = _mm512_setzero_ps();
+    for (int i = 0; i < 8; ++i)
+        o = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), ss[i], o);
+    float ov[16];
+    _mm512_storeu_ps(ov, o);
+    float ms = 0.0f;
+    for (int j = 0; j < 8; ++j) ms += ov[j] * ov[j];
+    ms = ms / 8.0f + KERNA_RMS_EPS;
+    __m512 y = _mm512_mul_ps(o, _mm512_set1_ps(1.0f / sqrtf(ms)));
+    _mm512_mask_storeu_ps(orow, km, y);
+    for (int i = 0; i < 8; ++i) _mm512_mask_storeu_ps(S + i * 8, km, ss[i]);
+}
+
+static void kerna_gdn_tree_step_avx512(float *S, const float *qr, const float *kr,
+                                       const float *vr, float beta, float alpha,
+                                       float *orow, int dh) {
+    float khat[64], qhat[64];
+    float nq = 0.0f, nk = 0.0f;
+    for (int i = 0; i < dh; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+    nq = sqrtf(nq); nk = sqrtf(nk);
+    if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+    if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+    const float scale = 1.0f / sqrtf((float)dh);
+    float qs = scale / nq, ks = 1.0f / nk;
+    for (int i = 0; i < dh; ++i) { qhat[i] = qr[i] * qs; khat[i] = kr[i] * ks; }
+    int nc = dh / 16;
+    __m512 va = _mm512_set1_ps(alpha);
+    __m512 pred[4], err[4], o[4];
+    for (int c = 0; c < nc; ++c) pred[c] = _mm512_setzero_ps();
+    for (int i = 0; i < dh; ++i) {
+        float *row = S + (size_t)i * dh;
+        __m512 kv = _mm512_set1_ps(khat[i]);
+        for (int c = 0; c < nc; ++c) {
+            __m512 sv = _mm512_mul_ps(_mm512_loadu_ps(row + 16 * c), va);
+            _mm512_storeu_ps(row + 16 * c, sv);
+            pred[c] = _mm512_fmadd_ps(kv, sv, pred[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c)
+        err[c] = _mm512_sub_ps(_mm512_loadu_ps(vr + 16 * c), pred[c]);
+    for (int i = 0; i < dh; ++i) {
+        float *row = S + (size_t)i * dh;
+        __m512 bk = _mm512_set1_ps(beta * khat[i]);
+        for (int c = 0; c < nc; ++c)
+            _mm512_storeu_ps(row + 16 * c,
+                             _mm512_fmadd_ps(bk, err[c], _mm512_loadu_ps(row + 16 * c)));
+    }
+    for (int c = 0; c < nc; ++c) o[c] = _mm512_setzero_ps();
+    for (int i = 0; i < dh; ++i) {
+        const float *row = S + (size_t)i * dh;
+        __m512 qv = _mm512_set1_ps(qhat[i]);
+        for (int c = 0; c < nc; ++c)
+            o[c] = _mm512_fmadd_ps(qv, _mm512_loadu_ps(row + 16 * c), o[c]);
+    }
+    float ov[64];
+    for (int c = 0; c < nc; ++c) _mm512_storeu_ps(ov + 16 * c, o[c]);
+    float ms = 0.0f;
+    for (int j = 0; j < dh; ++j) ms += ov[j] * ov[j];
+    ms = ms / (float)dh + KERNA_RMS_EPS;
+    __m512 inv = _mm512_set1_ps(1.0f / sqrtf(ms));
+    for (int c = 0; c < nc; ++c) _mm512_storeu_ps(orow + 16 * c, _mm512_mul_ps(o[c], inv));
+}
+#endif
+
+/* Node step dispatch for gdn_verify_tree_i8c (v1.13.0) is the shared
+ * kerna_gdn_tree_enter above (AVX-512 for dh=8/16/32/48/64 when SIMD is
+ * enabled, scalar otherwise). */
 
 #define KERNA_TREE_EV_ENTER 0
 #define KERNA_TREE_EV_SAVE 1
@@ -6510,7 +6643,6 @@ static void kerna_gdn_verify_tree(KernaCtx *ctx, KernaTensor *out,
     float *slotbuf = fmem + (size_t)H * nn;
     memcpy(W, state0->d, (size_t)H * nn * sizeof(float));
 
-    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
     int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
     int sp_slots = 0;
     while (evsp > 0) {
@@ -6528,7 +6660,7 @@ static void kerna_gdn_verify_tree(KernaCtx *ctx, KernaTensor *out,
             --sp_slots;
         } else {
             int u = val;
-            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, out->d);
             int m = pl.deg[u];
             if (m > 0)
                 evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
@@ -6630,7 +6762,6 @@ static void kerna_gdn_verify_tree_i8(KernaCtx *ctx, KernaTensor *out,
         codes = kerna_v17_scratch_b((size_t)pl.slots * (size_t)H * (size_t)nn);
     memcpy(W, state0->d, (size_t)H * (size_t)nn * sizeof(float));
 
-    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
     int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
     int sp_slots = 0;
     while (evsp > 0) {
@@ -6656,7 +6787,7 @@ static void kerna_gdn_verify_tree_i8(KernaCtx *ctx, KernaTensor *out,
             --sp_slots;
         } else {
             int u = val;
-            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, out->d);
             int m = pl.deg[u];
             if (m > 0)
                 evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
@@ -6703,28 +6834,49 @@ static void kerna_gdn_tree_pack_head_i8c(const float *S, int dh, int8_t *codes, 
     /* Row-major loops (inner index j is contiguous in S and codes): the
      * column amax is accumulated over rows with unit-stride vector loads, then
      * each row is quantized with its column's inv scale.  Column-strided inner
-     * loops cost ~3x extra latency on AVX-512 (measured in bench_v180). */
+     * loops cost ~3x extra latency on AVX-512 (measured in bench_v180).
+     *
+     * v1.13.0: the AVX-512 path now covers every dh that is 8 or a multiple
+     * of 16 (dh = 8 via an 8-lane mask, dh = 32/48/64 column blocks of 16);
+     * any other dh and KERNA_SIMD=scalar keep the C11 scalar fallback. */
 #if KERNA_HAS_AVX512
-    if (dh == 16 && kerna_simd_enabled()) {
+    if (kerna_simd_enabled() && (dh == 8 || (dh & 15) == 0)) {
         const __m512 sgn = _mm512_set1_ps(-0.0f);
-        __m512 amax = _mm512_setzero_ps();
-        for (int i = 0; i < 16; ++i) {
-            __m512 r = _mm512_loadu_ps(S + i * 16);
-            amax = _mm512_max_ps(amax, _mm512_andnot_ps(sgn, r));
-        }
-        __m512 sc = _mm512_div_ps(amax, _mm512_set1_ps(127.0f));
-        _mm512_storeu_ps(scales, sc);
-        __mmask16 nz = _mm512_cmp_ps_mask(sc, _mm512_setzero_ps(), _CMP_GT_OQ);
-        __m512 inv = _mm512_maskz_div_ps(nz, _mm512_set1_ps(1.0f), sc);
         const __m512 h127 = _mm512_set1_ps(127.0f);
-        for (int i = 0; i < 16; ++i) {
-            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(S + i * 16), inv);
-            __m512 a = _mm512_add_ps(_mm512_andnot_ps(sgn, v), _mm512_set1_ps(0.5f));
-            a = _mm512_min_ps(_mm512_floor_ps(a), h127);
-            __m512i iv = _mm512_cvtps_epi32(a);   /* trunc of non-negative = round half away */
-            __mmask16 neg = _mm512_cmp_ps_mask(v, _mm512_setzero_ps(), _CMP_LT_OQ);
-            iv = _mm512_mask_sub_epi32(iv, neg, _mm512_setzero_si512(), iv);
-            _mm_storeu_si128((__m128i *)(void *)(codes + i * 16), _mm512_cvtepi32_epi8(iv));
+        const __m512 vhalf = _mm512_set1_ps(0.5f);
+        int nc = dh < 16 ? 1 : dh / 16;
+        for (int c = 0; c < nc; ++c) {
+            int w = dh - 16 * c < 16 ? dh - 16 * c : 16;
+            __mmask16 km = (w == 16) ? (__mmask16)0xFFFF : (__mmask16)((1u << w) - 1u);
+            __m512 amax = _mm512_setzero_ps();
+            for (int i = 0; i < dh; ++i) {
+                __m512 r = (km == (__mmask16)0xFFFF)
+                               ? _mm512_loadu_ps(S + i * dh + 16 * c)
+                               : _mm512_maskz_loadu_ps(km, S + i * dh + 16 * c);
+                amax = _mm512_max_ps(amax, _mm512_andnot_ps(sgn, r));
+            }
+            __m512 sc = _mm512_div_ps(amax, h127);
+            if (km == (__mmask16)0xFFFF) _mm512_storeu_ps(scales + 16 * c, sc);
+            else _mm512_mask_storeu_ps(scales + 16 * c, km, sc);
+            __mmask16 nz = _mm512_mask_cmp_ps_mask(km, sc, _mm512_setzero_ps(), _CMP_GT_OQ);
+            __m512 inv = _mm512_maskz_div_ps(nz, _mm512_set1_ps(1.0f), sc);
+            for (int i = 0; i < dh; ++i) {
+                __m512 x = (km == (__mmask16)0xFFFF)
+                               ? _mm512_loadu_ps(S + i * dh + 16 * c)
+                               : _mm512_maskz_loadu_ps(km, S + i * dh + 16 * c);
+                __m512 v = _mm512_mul_ps(x, inv);
+                __m512 a = _mm512_add_ps(_mm512_andnot_ps(sgn, v), vhalf);
+                a = _mm512_min_ps(_mm512_floor_ps(a), h127);
+                __m512i iv = _mm512_cvtps_epi32(a);   /* trunc of non-negative = round half away */
+                __mmask16 neg = _mm512_mask_cmp_ps_mask(km, v, _mm512_setzero_ps(), _CMP_LT_OQ);
+                iv = _mm512_mask_sub_epi32(iv, neg, _mm512_setzero_si512(), iv);
+                if (km == (__mmask16)0xFFFF)
+                    _mm_storeu_si128((__m128i *)(void *)(codes + i * dh + 16 * c),
+                                     _mm512_cvtepi32_epi8(iv));
+                else
+                    _mm_mask_storeu_epi8((__m128i *)(void *)(codes + i * dh + 16 * c), km,
+                                         _mm512_cvtepi32_epi8(iv));
+            }
         }
         return;
     }
@@ -6752,12 +6904,24 @@ static void kerna_gdn_tree_pack_head_i8c(const float *S, int dh, int8_t *codes, 
 
 static void kerna_gdn_tree_unpack_head_i8c(const int8_t *codes, int dh, const float *scales, float *S) {
 #if KERNA_HAS_AVX512
-    if (dh == 16 && kerna_simd_enabled()) {
-        __m512 sc = _mm512_loadu_ps(scales);
-        for (int i = 0; i < 16; ++i) {
-            __m128i c = _mm_loadu_si128((const __m128i *)(const void *)(codes + i * 16));
-            __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c));
-            _mm512_storeu_ps(S + i * 16, _mm512_mul_ps(f, sc));
+    if (kerna_simd_enabled() && (dh == 8 || (dh & 15) == 0)) {
+        int nc = dh < 16 ? 1 : dh / 16;
+        for (int c = 0; c < nc; ++c) {
+            int w = dh - 16 * c < 16 ? dh - 16 * c : 16;
+            __mmask16 km = (w == 16) ? (__mmask16)0xFFFF : (__mmask16)((1u << w) - 1u);
+            __m512 sc = (km == (__mmask16)0xFFFF)
+                            ? _mm512_loadu_ps(scales + 16 * c)
+                            : _mm512_maskz_loadu_ps(km, scales + 16 * c);
+            for (int i = 0; i < dh; ++i) {
+                const int8_t *cp = codes + i * dh + 16 * c;
+                __m128i cb = (km == (__mmask16)0xFFFF)
+                                 ? _mm_loadu_si128((const __m128i *)(const void *)cp)
+                                 : _mm_maskz_loadu_epi8(km, cp);
+                __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(cb));
+                __m512 r = _mm512_mul_ps(f, sc);
+                if (km == (__mmask16)0xFFFF) _mm512_storeu_ps(S + i * dh + 16 * c, r);
+                else _mm512_mask_storeu_ps(S + i * dh + 16 * c, km, r);
+            }
         }
         return;
     }
@@ -6799,7 +6963,6 @@ static void kerna_gdn_verify_tree_i8c(KernaCtx *ctx, KernaTensor *out,
         codes = kerna_v17_scratch_b((size_t)pl.slots * (size_t)H * (size_t)nn);
     memcpy(W, state0->d, (size_t)H * (size_t)nn * sizeof(float));
 
-    int use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
     int evsp = kerna_tree_push_children(ev, 0, pl.roots, pl.nroots, 0);
     int sp_slots = 0;
     while (evsp > 0) {
@@ -6825,7 +6988,8 @@ static void kerna_gdn_verify_tree_i8c(KernaCtx *ctx, KernaTensor *out,
             --sp_slots;
         } else {
             int u = val;
-            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, use_avx16, out->d);
+            /* v1.13.0: i8c step dispatch (shared AVX-512 dh=8/16/32/48/64) */
+            kerna_gdn_tree_enter(W, u, q, k, v, wb, wa, H, D, dh, nn, out->d);
             int m = pl.deg[u];
             if (m > 0)
                 evsp = kerna_tree_push_children(ev, evsp, pl.child + pl.off[u], m, sp_slots);
@@ -10007,10 +10171,31 @@ static int kerna_hybrid_total_words(int H, int dh, int mode_mask, int r) {
     return tot;
 }
 
+/* v1.13.0: Orbit r >= d-1 safety guard (Track B round 10, arXiv:2612.47027).
+ * Tracking the running product of a non-commutative finite group S_d with a
+ * low-rank recurrent state collapses below rank d-1 (the error grows as
+ * 1/(d-r)!), and a decay alpha < 1 does not lower that rank requirement.
+ * `min_rank` is the tracked-group dimension bound (d-1); a head whose
+ * effective ReBasis rank (r for mode 1, r/2 for mode 2) is below min_rank is
+ * routed to dense_i8 regardless of its decay gate.  min_rank <= 0 returns
+ * `modes` unchanged (v1.12.0 behaviour, bit-identical). */
+static int32_t kerna_hybrid_select_mode(int32_t modes, int32_t H, int32_t r, int32_t min_rank) {
+    if (min_rank <= 0 || H < 1 || H > 16) return modes;
+    uint32_t eff = 0;
+    for (int h = 0; h < H; ++h) {
+        uint32_t md = ((uint32_t)modes >> (2 * h)) & 3u;
+        int rr = (md == 1) ? r : (md == 2 ? (r / 2) : 0);
+        if (md != 0 && rr < min_rank) md = 0;
+        eff |= md << (2 * h);
+    }
+    return (int32_t)eff;
+}
+
 static void kerna_gdn_step_hybrid_i8(KernaCtx *ctx, KernaTensor *out,
                                      const KernaTensor *q, const KernaTensor *k, const KernaTensor *v,
                                      const KernaTensor *wb, const KernaTensor *wa,
-                                     KernaTensor *Hst, int32_t modes, int32_t r, int32_t pos) {
+                                     KernaTensor *Hst, int32_t modes, int32_t r, int32_t pos,
+                                     int32_t min_rank) {
     (void)ctx;
     int D = q->cols, H = wb->cols;
     if (q->rows != 1 || k->rows != 1 || v->rows != 1 || wb->rows != 1 || wa->rows != 1)
@@ -10020,9 +10205,12 @@ static void kerna_gdn_step_hybrid_i8(KernaCtx *ctx, KernaTensor *out,
     int dh = D / H;
     if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_step_hybrid_i8: head dim out of range (1..64)");
     if (r < 1 || r > KERNA_RB_MAX_R) kerna_fatal("gdn_step_hybrid_i8: rank r out of range (1..64)");
+    /* Orbit guard: heads below min_rank fall back to dense_i8 (min_rank <= 0
+     * leaves `modes` untouched).  The state layout follows effective modes. */
+    int32_t eff_modes = kerna_hybrid_select_mode(modes, H, r, min_rank);
     int Wt = 0;
     for (int h = 0; h < H; ++h) {
-        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        int md = ((uint32_t)eff_modes >> (2 * h)) & 3u;
         if (md == 3) kerna_fatal("gdn_step_hybrid_i8: invalid head mode 3");
         if (md == 1 && r > dh) kerna_fatal("gdn_step_hybrid_i8: rank r out of range (1..dh)");
         if (md == 2 && ((r & 1) || r < 2 || (r / 2) > dh))
@@ -10035,7 +10223,7 @@ static void kerna_gdn_step_hybrid_i8(KernaCtx *ctx, KernaTensor *out,
     {
         int off = 0;
         for (int h = 0; h < H; ++h) {
-            mds[h] = (int)(((uint32_t)modes >> (2 * h)) & 3u);
+            mds[h] = (int)(((uint32_t)eff_modes >> (2 * h)) & 3u);
             offs[h] = off;
             off += kerna_hybrid_head_words(dh, mds[h], r);
         }
@@ -10137,11 +10325,14 @@ static void kerna_gdn_step_hybrid_i8(KernaCtx *ctx, KernaTensor *out,
  * (R absorbed into M) and reconstructed as Q * M. */
 static void kerna_gdn_hybrid_i8_dense(KernaCtx *ctx, KernaTensor *out,
                                       const KernaTensor *Hst, int32_t modes,
-                                      int32_t r, int32_t dh, int32_t H) {
+                                      int32_t r, int32_t dh, int32_t H, int32_t min_rank) {
     (void)ctx;
     if (H < 1 || H > 16) kerna_fatal("gdn_hybrid_i8_dense: H out of range (1..16)");
     if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_hybrid_i8_dense: dh out of range (1..64)");
     if (r < 1 || r > KERNA_RB_MAX_R) kerna_fatal("gdn_hybrid_i8_dense: rank r out of range (1..64)");
+    /* v1.13.0: the Orbit guard applies the same r -> dense_i8 fallback here so
+     * the state layout matches the guarded gdn_step_hybrid_i8. */
+    modes = kerna_hybrid_select_mode(modes, H, r, min_rank);
     int Wt = 0;
     for (int h = 0; h < H; ++h) {
         int md = ((uint32_t)modes >> (2 * h)) & 3u;
@@ -10191,6 +10382,135 @@ static void kerna_gdn_hybrid_i8_dense(KernaCtx *ctx, KernaTensor *out,
                     for (int j = 0; j < rr; ++j) s += ws->Qm[i * rr + j] * ws->Mcur[j * dh + l];
                     orow[i * dh + l] = s;
                 }
+        }
+        off += kerna_hybrid_head_words(dh, md, r);
+    }
+}
+
+/* v1.13.0: truncated-SVD factorisation of one [dh x dh] dense state S into an
+ * orthonormal U [dh x rr] and M [rr x dh] (best rank-rr Frobenius
+ * approximation): f64 cyclic Jacobi eigendecomposition of G = S^T S, top-rr
+ * singular triplets (u_j = S v_j / sigma_j, m_j = sigma_j v_j^T). */
+static void kerna_hyb_trunc_svd(const float *S, int m, int rr, float *Uf, float *Mf) {
+#pragma clang fp reassociate(off)
+
+    double *a = (double *)malloc(sizeof(double) * (size_t)m * (size_t)m);
+    double *v = (double *)malloc(sizeof(double) * (size_t)m * (size_t)m);
+    double *ev = (double *)malloc(sizeof(double) * (size_t)m);
+    if (!a || !v || !ev) kerna_fatal("gdn_hybrid_i8_from_dense: out of memory");
+    for (int p = 0; p < m; ++p)
+        for (int q = 0; q < m; ++q) {
+            double s = 0.0;
+            for (int i = 0; i < m; ++i) s += (double)S[i * m + p] * (double)S[i * m + q];
+            a[p * m + q] = s;
+        }
+    for (int i = 0; i < m * m; ++i) v[i] = 0.0;
+    for (int i = 0; i < m; ++i) v[i * m + i] = 1.0;
+    double norm2 = 0.0;
+    for (int i = 0; i < m * m; ++i) norm2 += a[i] * a[i];
+    if (norm2 > 0.0) {
+        for (int sweep = 0; sweep < 60; ++sweep) {
+            double off = 0.0;
+            for (int p = 0; p < m - 1; ++p)
+                for (int q = p + 1; q < m; ++q) { double x = a[p * m + q]; off += x * x; }
+            if (off <= 1e-30 * norm2) break;
+            for (int p = 0; p < m - 1; ++p) {
+                for (int q = p + 1; q < m; ++q) {
+                    double apq = a[p * m + q];
+                    if (apq == 0.0) continue;
+                    double app = a[p * m + p], aqq = a[q * m + q];
+                    double tau = (aqq - app) / (2.0 * apq);
+                    double t = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
+                    double c = 1.0 / sqrt(1.0 + t * t);
+                    double s = t * c;
+                    for (int k = 0; k < m; ++k) {
+                        double akp = a[k * m + p], akq = a[k * m + q];
+                        a[k * m + p] = c * akp - s * akq;
+                        a[k * m + q] = s * akp + c * akq;
+                    }
+                    for (int k = 0; k < m; ++k) {
+                        double apk = a[p * m + k], aqk = a[q * m + k];
+                        a[p * m + k] = c * apk - s * aqk;
+                        a[q * m + k] = s * apk + c * aqk;
+                    }
+                    for (int k = 0; k < m; ++k) {
+                        double vkp = v[k * m + p], vkq = v[k * m + q];
+                        v[k * m + p] = c * vkp - s * vkq;
+                        v[k * m + q] = s * vkp + c * vkq;
+                    }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < m; ++i) ev[i] = a[i * m + i];
+    int idx[64];
+    for (int i = 0; i < m; ++i) idx[i] = i;
+    for (int i = 0; i < m - 1; ++i) {
+        int best = i;
+        for (int j = i + 1; j < m; ++j) if (ev[idx[j]] > ev[idx[best]]) best = j;
+        int t = idx[i]; idx[i] = idx[best]; idx[best] = t;
+    }
+    for (int j = 0; j < rr; ++j) {
+        int c = idx[j];
+        double lam = ev[c];
+        double sg = lam > 1e-24 ? sqrt(lam) : 0.0;
+        for (int i = 0; i < m; ++i) Mf[j * m + i] = (float)(sg * v[i * m + c]);
+        double inv = sg > 1e-12 ? 1.0 / sg : 0.0;
+        for (int i = 0; i < m; ++i) {
+            double s = 0.0;
+            for (int l = 0; l < m; ++l) s += (double)S[i * m + l] * v[l * m + c];
+            Uf[i * rr + j] = (float)(s * inv);
+        }
+    }
+    free(a); free(v); free(ev);
+}
+
+/* v1.13.0: pack a dense f32 [H, dh*dh] GDN state into the per-head hybrid int8
+ * word layout of gdn_step_hybrid_i8 (companion of gdn_hybrid_i8_dense): dense
+ * heads use the kernel's per-head symmetric int8 rule; ReBasis heads are
+ * factorised by truncated SVD to their effective rank (r or r/2) and the f32
+ * factors are packed as the per-head int8 U / M codes + f16 scale word. */
+static void kerna_gdn_hybrid_i8_from_dense(KernaCtx *ctx, KernaTensor *out,
+                                           const KernaTensor *Sd, int32_t modes,
+                                           int32_t r, int32_t dh, int32_t H) {
+    (void)ctx;
+    if (H < 1 || H > 16) kerna_fatal("gdn_hybrid_i8_from_dense: H out of range (1..16)");
+    if (dh < 1 || dh > KERNA_RB_MAX_DH) kerna_fatal("gdn_hybrid_i8_from_dense: dh out of range (1..64)");
+    if (r < 1 || r > KERNA_RB_MAX_R) kerna_fatal("gdn_hybrid_i8_from_dense: rank r out of range (1..64)");
+    int Wt = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        if (md == 3) kerna_fatal("gdn_hybrid_i8_from_dense: invalid head mode 3");
+        if (md == 1 && r > dh) kerna_fatal("gdn_hybrid_i8_from_dense: rank r out of range (1..dh)");
+        if (md == 2 && ((r & 1) || r < 2 || (r / 2) > dh))
+            kerna_fatal("gdn_hybrid_i8_from_dense: mode 2 needs even r >= 2 with r/2 <= dh");
+        Wt += kerna_hybrid_head_words(dh, md, r);
+    }
+    int nn = (int)dh * (int)dh;
+    if (Sd->rows != H || Sd->cols != nn)
+        kerna_fatal("gdn_hybrid_i8_from_dense: dense state must be [H, dh*dh]");
+    if (out->rows != 1 || out->cols != Wt)
+        kerna_fatal("gdn_hybrid_i8_from_dense: out must be [1, Wt]");
+    static float Uf[64 * 64], Mf[64 * 64];
+    int off = 0;
+    for (int h = 0; h < H; ++h) {
+        int md = ((uint32_t)modes >> (2 * h)) & 3u;
+        float *cell = out->d + off;
+        const float *Srow = Sd->d + (size_t)h * nn;
+        if (md == 0) {
+            int Wd = (nn + 3) / 4;
+            uint16_t hb = kerna_rb_pack_head_i8(Srow, nn, (uint8_t *)cell, NULL);
+            uint32_t w = (uint32_t)hb;
+            memcpy(cell + Wd, &w, 4);
+        } else {
+            int rr = (md == 1) ? r : r / 2;
+            int nu = (int)dh * rr, nm = rr * (int)dh;
+            int WU = (nu + 3) / 4, WM = (nm + 3) / 4;
+            kerna_hyb_trunc_svd(Srow, (int)dh, rr, Uf, Mf);
+            uint16_t hu = kerna_rb_pack_head_i8(Uf, nu, (uint8_t *)cell, NULL);
+            uint16_t hm = kerna_rb_pack_head_i8(Mf, nm, (uint8_t *)(cell + WU), NULL);
+            uint32_t w = (uint32_t)hu | ((uint32_t)hm << 16);
+            memcpy(cell + WU + WM, &w, 4);
         }
         off += kerna_hybrid_head_words(dh, md, r);
     }

@@ -1,0 +1,420 @@
+// v1.13.0 runtime test: Orbit r >= d-1 safety guard + hybrid dense->int8 state
+// pack + gdn_verify_tree_i8c AVX-512 paths for the remaining head dims.
+//
+//   gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32    effective 2-bit
+//       per-head mode mask: a ReBasis head (mode 1 rank r, mode 2 rank r/2)
+//       whose rank is below min_rank falls back to dense_i8 (mode 0);
+//       min_rank <= 0 returns modes unchanged.
+//   gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos [, min_rank])
+//       -> [1, D]   the 10th argument is the Orbit guard; the state layout
+//       (Wt) follows the EFFECTIVE modes.
+//   gdn_hybrid_i8_dense(Hst, modes, r, dh, H [, min_rank]) -> [H, dh*dh]
+//   gdn_hybrid_i8_from_dense(Sd, modes, r, dh, H) -> [1, Wt]   packs a dense
+//       f32 state into the hybrid int8 word layout (dense heads: per-head
+//       int8; ReBasis heads: truncated-SVD rank-rr factors packed as int8).
+//
+// Sections:
+//   SEL      gdn_hybrid_select_mode values (literal + runtime i32 arguments)
+//   FD       gdn_hybrid_i8_from_dense -> gdn_hybrid_i8_dense round trips
+//            (dense / r4 / r8 / r16 at H=1 dh=16, mixed modes=1 H=2 dh=32)
+//   GUARD    T=16 D=64 H=4 (dh=16) hybrid step with/without the guard:
+//            modes=21 r=4 min_rank=5 -> dense_i8 (== modes=0 arm, maxdiff 0);
+//            modes=21 r=4 min_rank=4 -> unchanged (== unguarded hybrid);
+//            modes=22 r=4 min_rank=3 -> per-head fallback (head 0 r2 -> dense,
+//            heads 1,2 stay r4, head 3 dense), 196 words = 784 B
+//   I8C_D8/32/48/64  gdn_verify_tree_i8c vs f32 gdn_verify_tree on perfect
+//            binary trees (H=2 dh=8 D=16 N=15; H=2 dh=32 D=64 N=15;
+//            H=1 dh=48 D=48 N=7; H=1 dh=64 D=64 N=7) exercising the v1.13.0
+//            AVX-512 step / per-column int8 snapshot paths
+//
+// run_tests.py section [26/26] asserts the bounds and the KERNA_SIMD=scalar
+// vs default parity (same binary); tests/test_v113_parity.py recomputes the
+// keys in NumPy.
+
+fn rel_q1(a: Tensor<f32, [1, 256]>, b: Tensor<f32, [1, 256]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..256 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn rel_q2(a: Tensor<f32, [2, 1024]>, b: Tensor<f32, [2, 1024]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..2048 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn rel_q2_head(a: Tensor<f32, [2, 1024]>, b: Tensor<f32, [2, 1024]>, h: i32) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let idx = h * 1024 + i;
+        let dd = tensor_at(a, idx) - tensor_at(b, idx);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, idx) * tensor_at(b, idx);
+    }
+    return ss / rr;
+}
+
+fn rel_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn maxdiff_16x64_heads(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>, hlo: i32, hhi: i32) -> f32 {
+    let mut mx: f32 = 0.0;
+    for t in 0..16 {
+        for h in hlo..hhi {
+            for i in 0..16 {
+                let idx = t * 64 + h * 16 + i;
+                let mut ad = tensor_at(a, idx) - tensor_at(b, idx);
+                if ad < 0.0 { ad = 0.0 - ad; }
+                if ad > mx { mx = ad; }
+            }
+        }
+    }
+    return mx;
+}
+
+fn maxdiff_state4(a: Tensor<f32, [4, 256]>, b: Tensor<f32, [4, 256]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for i in 0..1024 {
+        let mut ad = tensor_at(a, i) - tensor_at(b, i);
+        if ad < 0.0 { ad = 0.0 - ad; }
+        if ad > mx { mx = ad; }
+    }
+    return mx;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= SEL: gdn_hybrid_select_mode =================
+    println("SEL_A=", i2f(gdn_hybrid_select_mode(1, 1, 4, 5)));
+    println("SEL_B=", i2f(gdn_hybrid_select_mode(1, 1, 4, 4)));
+    println("SEL_C=", i2f(gdn_hybrid_select_mode(85, 4, 4, 5)));
+    println("SEL_D=", i2f(gdn_hybrid_select_mode(85, 4, 4, 4)));
+    println("SEL_E=", i2f(gdn_hybrid_select_mode(22, 4, 4, 2)));
+    println("SEL_F=", i2f(gdn_hybrid_select_mode(22, 4, 4, 3)));
+    println("SEL_G=", i2f(gdn_hybrid_select_mode(2, 1, 8, 5)));
+    println("SEL_H=", i2f(gdn_hybrid_select_mode(2, 1, 10, 5)));
+    println("SEL_I=", i2f(gdn_hybrid_select_mode(1, 1, 4, 0)));
+    let mmv: i32 = 21;
+    let rrv: i32 = 4;
+    let mrv: i32 = 5;
+    println("SEL_RT=", i2f(gdn_hybrid_select_mode(mmv, 4, rrv, mrv)));
+
+    // ================= FD: gdn_hybrid_i8_from_dense round trips =================
+    arena {
+        let sd: Tensor<f32, [1, 256]> = rand(3301, 0.5);
+        let h_d = gdn_hybrid_i8_from_dense(sd, 0, 4, 16, 1);
+        let b_d = gdn_hybrid_i8_dense(h_d, 0, 4, 16, 1);
+        println("FD_DENSE_REL=", rel_q1(b_d, sd));
+        let h_r4 = gdn_hybrid_i8_from_dense(sd, 1, 4, 16, 1);
+        let b_r4 = gdn_hybrid_i8_dense(h_r4, 1, 4, 16, 1);
+        println("FD_R4_REL=", rel_q1(b_r4, sd));
+        let h_r8 = gdn_hybrid_i8_from_dense(sd, 1, 8, 16, 1);
+        let b_r8 = gdn_hybrid_i8_dense(h_r8, 1, 8, 16, 1);
+        println("FD_R8_REL=", rel_q1(b_r8, sd));
+        let h_r16 = gdn_hybrid_i8_from_dense(sd, 1, 16, 16, 1);
+        let b_r16 = gdn_hybrid_i8_dense(h_r16, 1, 16, 16, 1);
+        println("FD_R16_REL=", rel_q1(b_r16, sd));
+        println("FD_DENSE_SUM=", tensor_sum(b_d));
+        println("FD_R4_SUM=", tensor_sum(b_r4));
+    }
+    arena {
+        // mixed H=2 dh=32 modes=1: head 0 ReBasis r4, head 1 dense_i8
+        let sd2: Tensor<f32, [2, 1024]> = rand(3302, 0.5);
+        let h_m = gdn_hybrid_i8_from_dense(sd2, 1, 4, 32, 2);
+        let b_m = gdn_hybrid_i8_dense(h_m, 1, 4, 32, 2);
+        println("FD_D32_REL=", rel_q2(b_m, sd2));
+        println("FD_D32_H0_REL=", rel_q2_head(b_m, sd2, 0));
+        println("FD_D32_H1_REL=", rel_q2_head(b_m, sd2, 1));
+        // guarded materialiser: dense layout, modes=1 r=4 min_rank=5 -> all dense
+        let h_g = gdn_hybrid_i8_from_dense(sd2, 0, 4, 32, 2);
+        let b_g = gdn_hybrid_i8_dense(h_g, 1, 4, 32, 2, 5);
+        let b_d = gdn_hybrid_i8_dense(h_g, 0, 4, 32, 2);
+        println("FD_GUARD_REL=", rel_q2(b_g, sd2));
+        println("FD_GUARD_EQ_DENSE=", rel_q2(b_g, b_d));
+    }
+
+    // ================= GUARD: T=16 D=64 H=4 (dh=16) hybrid step =================
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(3311, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(3312, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(3313, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(3314, 0.5);
+        let wa: Tensor<f32, [16, 4]> = zeros();
+        for t in 0..16 {
+            tensor_set(wa, t * 4 + 3, 2.944439);
+        }
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 64]> = zeros();
+        let vt: Tensor<f32, [1, 64]> = zeros();
+        let w1: Tensor<f32, [1, 4]> = zeros();
+        let a1: Tensor<f32, [1, 4]> = zeros();
+
+        // arm 0: all dense_i8 (modes=0, 260 words = 1,040 B)
+        let o_d: Tensor<f32, [16, 64]> = zeros();
+        let st_d: Tensor<f32, [1, 260]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let od: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_d, 0, 4, t);
+            for d in 0..64 { tensor_set(o_d, t * 64 + d, tensor_at(od, d)); }
+        }
+        println("GUARD_DENSE_SUM=", tensor_sum(o_d));
+
+        // arm 1: modes=21 r=4 min_rank=5 -> effective modes 0 (same 260-word layout)
+        let o_g5: Tensor<f32, [16, 64]> = zeros();
+        let st_g5: Tensor<f32, [1, 260]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let og: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_g5, 21, 4, t, 5);
+            for d in 0..64 { tensor_set(o_g5, t * 64 + d, tensor_at(og, d)); }
+        }
+        println("GUARD_G5_SUM=", tensor_sum(o_g5));
+        println("GUARD_G5_EQ_DENSE_MAXDIFF=", maxdiff_16x64_heads(o_g5, o_d, 0, 4));
+        let sd_g5 = gdn_hybrid_i8_dense(st_g5, 21, 4, 16, 4, 5);
+        let sd_d = gdn_hybrid_i8_dense(st_d, 0, 4, 16, 4);
+        println("GUARD_G5_STATE_EQ_DENSE_MAXDIFF=", maxdiff_state4(sd_g5, sd_d));
+
+        // arm 2: unguarded hybrid modes=21 r=4 (164 words = 656 B)
+        let o_h: Tensor<f32, [16, 64]> = zeros();
+        let st_h: Tensor<f32, [1, 164]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let oh: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_h, 21, 4, t);
+            for d in 0..64 { tensor_set(o_h, t * 64 + d, tensor_at(oh, d)); }
+        }
+        println("GUARD_HYB_SUM=", tensor_sum(o_h));
+
+        // arm 3: modes=21 r=4 min_rank=4 -> r=4 >= 4, no fallback (== arm 2)
+        let o_g4: Tensor<f32, [16, 64]> = zeros();
+        let st_g4: Tensor<f32, [1, 164]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let og4: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_g4, 21, 4, t, 4);
+            for d in 0..64 { tensor_set(o_g4, t * 64 + d, tensor_at(og4, d)); }
+        }
+        println("GUARD_G4_EQ_HYB_MAXDIFF=", maxdiff_16x64_heads(o_g4, o_h, 0, 4));
+        println("GUARD_G4_SUM=", tensor_sum(o_g4));
+
+        // arm 4: ladder modes=22 (h0 r2, h1/h2 r4, h3 dense) r=4 min_rank=3
+        // -> only head 0 falls back to dense_i8 (effective modes 20, 196 words)
+        let o_m: Tensor<f32, [16, 64]> = zeros();
+        let st_m: Tensor<f32, [1, 196]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let om: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_m, 22, 4, t, 3);
+            for d in 0..64 { tensor_set(o_m, t * 64 + d, tensor_at(om, d)); }
+        }
+        // ladder unguarded comparison arm (modes=22, 148 words)
+        let o_l: Tensor<f32, [16, 64]> = zeros();
+        let st_l: Tensor<f32, [1, 148]> = zeros();
+        for t in 0..16 {
+            for d in 0..64 {
+                tensor_set(qt, d, tensor_at(qa, t * 64 + d));
+                tensor_set(kt, d, tensor_at(ka, t * 64 + d));
+                tensor_set(vt, d, tensor_at(va, t * 64 + d));
+            }
+            for h in 0..4 {
+                tensor_set(w1, h, tensor_at(wb, t * 4 + h));
+                tensor_set(a1, h, tensor_at(wa, t * 4 + h));
+            }
+            let ol: Tensor<f32, [1, 64]> = gdn_step_hybrid_i8(qt, kt, vt, w1, a1, st_l, 22, 4, t);
+            for d in 0..64 { tensor_set(o_l, t * 64 + d, tensor_at(ol, d)); }
+        }
+        // head 0 (fell back) + head 3 (dense) must equal the all-dense arm
+        println("GUARD_MIX_H0_MAXDIFF=", maxdiff_16x64_heads(o_m, o_d, 0, 1));
+        println("GUARD_MIX_H3_MAXDIFF=", maxdiff_16x64_heads(o_m, o_d, 3, 4));
+        // heads 1..2 (still ReBasis r4) must equal the unguarded ladder arm
+        println("GUARD_STILL_REBASIS_HEADS_MAXDIFF=", maxdiff_16x64_heads(o_m, o_l, 1, 3));
+        println("GUARD_MIXED_SUM=", tensor_sum(o_m));
+        println("GUARD_LADDER_SUM=", tensor_sum(o_l));
+    }
+
+    // ================= I8C: AVX-512 dh=8 / 32 / 48 / 64 tree fixtures =================
+    // dh=8: H=2 D=16 N=15 perfect binary tree (slots 3)
+    arena {
+        let qa: Tensor<f32, [15, 16]> = rand(3411, 0.4);
+        let ka: Tensor<f32, [15, 16]> = rand(3412, 0.4);
+        let va: Tensor<f32, [15, 16]> = rand(3413, 0.4);
+        let wb: Tensor<f32, [15, 2]> = rand(3414, 0.5);
+        let wa: Tensor<f32, [15, 2]> = rand(3415, 0.5);
+        let par: Tensor<f32, [15]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..15 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [2, 64]> = zeros();
+        let r32 = gdn_verify_tree(qa, ka, va, wb, wa, par, st0);
+        let r8c = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+        let mut ss: f32 = 0.0;
+        let mut rr: f32 = 0.0;
+        let mut md: f32 = 0.0;
+        for i in 0..240 {
+            let dd = tensor_at(r8c, i) - tensor_at(r32, i);
+            ss = ss + dd * dd;
+            rr = rr + tensor_at(r32, i) * tensor_at(r32, i);
+            let mut ad = dd;
+            if ad < 0.0 { ad = 0.0 - ad; }
+            if ad > md { md = ad; }
+        }
+        println("I8C_D8_SLOTS=", i2f(gdn_tree_slots(par)));
+        println("I8C_D8_REL=", ss / rr);
+        println("I8C_D8_MAXDIFF=", md);
+        println("I8C_D8_SUM=", tensor_sum(r8c));
+        println("I8C_D8_REF_SUM=", tensor_sum(r32));
+        println("I8C_D8_LAST=", tensor_at(r8c, 239));
+    }
+
+    // dh=32: H=2 D=64 N=15 perfect binary tree (slots 3)
+    arena {
+        let qa: Tensor<f32, [15, 64]> = rand(3421, 0.4);
+        let ka: Tensor<f32, [15, 64]> = rand(3422, 0.4);
+        let va: Tensor<f32, [15, 64]> = rand(3423, 0.4);
+        let wb: Tensor<f32, [15, 2]> = rand(3424, 0.5);
+        let wa: Tensor<f32, [15, 2]> = rand(3425, 0.5);
+        let par: Tensor<f32, [15]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..15 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [2, 1024]> = zeros();
+        let r32 = gdn_verify_tree(qa, ka, va, wb, wa, par, st0);
+        let r8c = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+        let mut ss: f32 = 0.0;
+        let mut rr: f32 = 0.0;
+        let mut md: f32 = 0.0;
+        for i in 0..960 {
+            let dd = tensor_at(r8c, i) - tensor_at(r32, i);
+            ss = ss + dd * dd;
+            rr = rr + tensor_at(r32, i) * tensor_at(r32, i);
+            let mut ad = dd;
+            if ad < 0.0 { ad = 0.0 - ad; }
+            if ad > md { md = ad; }
+        }
+        println("I8C_D32_SLOTS=", i2f(gdn_tree_slots(par)));
+        println("I8C_D32_REL=", ss / rr);
+        println("I8C_D32_MAXDIFF=", md);
+        println("I8C_D32_SUM=", tensor_sum(r8c));
+        println("I8C_D32_REF_SUM=", tensor_sum(r32));
+        println("I8C_D32_LAST=", tensor_at(r8c, 959));
+    }
+
+    // dh=48: H=1 D=48 N=7 perfect binary tree (slots 2)
+    arena {
+        let qa: Tensor<f32, [7, 48]> = rand(3431, 0.4);
+        let ka: Tensor<f32, [7, 48]> = rand(3432, 0.4);
+        let va: Tensor<f32, [7, 48]> = rand(3433, 0.4);
+        let wb: Tensor<f32, [7, 1]> = rand(3434, 0.5);
+        let wa: Tensor<f32, [7, 1]> = rand(3435, 0.5);
+        let par: Tensor<f32, [7]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..7 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [1, 2304]> = zeros();
+        let r32 = gdn_verify_tree(qa, ka, va, wb, wa, par, st0);
+        let r8c = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+        let mut ss: f32 = 0.0;
+        let mut rr: f32 = 0.0;
+        let mut md: f32 = 0.0;
+        for i in 0..336 {
+            let dd = tensor_at(r8c, i) - tensor_at(r32, i);
+            ss = ss + dd * dd;
+            rr = rr + tensor_at(r32, i) * tensor_at(r32, i);
+            let mut ad = dd;
+            if ad < 0.0 { ad = 0.0 - ad; }
+            if ad > md { md = ad; }
+        }
+        println("I8C_D48_SLOTS=", i2f(gdn_tree_slots(par)));
+        println("I8C_D48_REL=", ss / rr);
+        println("I8C_D48_MAXDIFF=", md);
+        println("I8C_D48_SUM=", tensor_sum(r8c));
+        println("I8C_D48_REF_SUM=", tensor_sum(r32));
+        println("I8C_D48_LAST=", tensor_at(r8c, 335));
+    }
+
+    // dh=64: H=1 D=64 N=7 perfect binary tree (slots 2)
+    arena {
+        let qa: Tensor<f32, [7, 64]> = rand(3441, 0.4);
+        let ka: Tensor<f32, [7, 64]> = rand(3442, 0.4);
+        let va: Tensor<f32, [7, 64]> = rand(3443, 0.4);
+        let wb: Tensor<f32, [7, 1]> = rand(3444, 0.5);
+        let wa: Tensor<f32, [7, 1]> = rand(3445, 0.5);
+        let par: Tensor<f32, [7]> = zeros();
+        tensor_set(par, 0, -1.0);
+        for i in 1..7 { tensor_set(par, i, i2f((i - 1) / 2)); }
+        let st0: Tensor<f32, [1, 4096]> = zeros();
+        let r32 = gdn_verify_tree(qa, ka, va, wb, wa, par, st0);
+        let r8c = gdn_verify_tree_i8c(qa, ka, va, wb, wa, par, st0);
+        let mut ss: f32 = 0.0;
+        let mut rr: f32 = 0.0;
+        let mut md: f32 = 0.0;
+        for i in 0..448 {
+            let dd = tensor_at(r8c, i) - tensor_at(r32, i);
+            ss = ss + dd * dd;
+            rr = rr + tensor_at(r32, i) * tensor_at(r32, i);
+            let mut ad = dd;
+            if ad < 0.0 { ad = 0.0 - ad; }
+            if ad > md { md = ad; }
+        }
+        println("I8C_D64_SLOTS=", i2f(gdn_tree_slots(par)));
+        println("I8C_D64_REL=", ss / rr);
+        println("I8C_D64_MAXDIFF=", md);
+        println("I8C_D64_SUM=", tensor_sum(r8c));
+        println("I8C_D64_REF_SUM=", tensor_sum(r32));
+        println("I8C_D64_LAST=", tensor_at(r8c, 447));
+    }
+    return 0;
+}

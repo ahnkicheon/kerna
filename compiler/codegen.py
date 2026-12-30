@@ -1026,16 +1026,38 @@ class Codegen:
             modes = self.emit_expr(args[6])
             r = self.emit_expr(args[7])
             pos = self.emit_expr(args[8])
+            min_rank = self.emit_expr(args[9]) if len(args) == 10 else "0"
             rows, cols = self.tdims(expr.type)
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(
                 f"kerna_gdn_step_hybrid_i8(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, "
                 f"{self.addr(v)}, {self.addr(wb)}, {self.addr(wa)}, {self.addr(Hst)}, "
-                f"(int32_t)({modes}), (int32_t)({r}), (int32_t)({pos}));")
+                f"(int32_t)({modes}), (int32_t)({r}), (int32_t)({pos}), (int32_t)({min_rank}));")
             return tmp
         if name == "gdn_hybrid_i8_dense":
             Hst = self.emit_expr(args[0])
+            modes = self.emit_expr(args[1])
+            r = self.emit_expr(args[2])
+            dh = self.emit_expr(args[3])
+            Hh = self.emit_expr(args[4])
+            min_rank = self.emit_expr(args[5]) if len(args) == 6 else "0"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn_hybrid_i8_dense(ctx, &{tmp}, {self.addr(Hst)}, (int32_t)({modes}), "
+                f"(int32_t)({r}), (int32_t)({dh}), (int32_t)({Hh}), (int32_t)({min_rank}));")
+            return tmp
+        if name == "gdn_hybrid_select_mode":
+            modes = self.emit_expr(args[0])
+            Hh = self.emit_expr(args[1])
+            r = self.emit_expr(args[2])
+            min_rank = self.emit_expr(args[3])
+            return (f"((int32_t)kerna_hybrid_select_mode((int32_t)({modes}), (int32_t)({Hh}), "
+                    f"(int32_t)({r}), (int32_t)({min_rank})))")
+        if name == "gdn_hybrid_i8_from_dense":
+            Sd = self.emit_expr(args[0])
             modes = self.emit_expr(args[1])
             r = self.emit_expr(args[2])
             dh = self.emit_expr(args[3])
@@ -1044,7 +1066,7 @@ class Codegen:
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(
-                f"kerna_gdn_hybrid_i8_dense(ctx, &{tmp}, {self.addr(Hst)}, (int32_t)({modes}), "
+                f"kerna_gdn_hybrid_i8_from_dense(ctx, &{tmp}, {self.addr(Sd)}, (int32_t)({modes}), "
                 f"(int32_t)({r}), (int32_t)({dh}), (int32_t)({Hh}));")
             return tmp
         if name == "engram_lookup":

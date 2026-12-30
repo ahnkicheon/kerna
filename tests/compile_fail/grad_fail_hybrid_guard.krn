@@ -1,0 +1,10 @@
+@grad(q, k, v, wb, wa, sd)
+fn g(q: Tensor<f32, [1, 64]>, k: Tensor<f32, [1, 64]>, v: Tensor<f32, [1, 64]>,
+     wb: Tensor<f32, [1, 4]>, wa: Tensor<f32, [1, 4]>, sd: Tensor<f32, [4, 256]>) -> Tensor<f32, [1]> {
+    let h = gdn_hybrid_i8_from_dense(sd, 0, 4, 16, 4);
+    let o = gdn_step_hybrid_i8(q, k, v, wb, wa, h, 0, 4, 0);
+    return mse_loss(o, k);
+}
+fn main() -> i32 {
+    return 0;
+}

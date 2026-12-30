@@ -192,7 +192,10 @@ def main():
                "v18_example": {}, "v19": {}, "v19_nopthread": {}, "v19_parity": {},
                "v19_memplan": {}, "v19_example": {},
                "v1100": {}, "v1100_nopthread": {}, "v1100_parity": {}, "v1100_memplan": {},
-               "v1110": {}, "v1110_nopthread": {}, "v1110_parity": {}, "v1110_memplan": {}}
+               "v1110": {}, "v1110_nopthread": {}, "v1110_parity": {}, "v1110_memplan": {},
+               "v1120": {}, "v1120_nopthread": {}, "v1120_parity": {}, "v1120_memplan": {},
+               "v1130": {}, "v1130_nopthread": {}, "v1130_parity": {}, "v1130_memplan": {},
+               "v1130_orbit": {}, "v1130_example": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -277,6 +280,10 @@ def main():
             ("shape_fail_hybrid_mode.krn", "gdn_step_hybrid_i8: head 3 mode 3 is invalid", 8),
             ("shape_fail_hybrid_rank.krn", "shape mismatch in gdn_step_hybrid_i8: rank r=32 exceeds per-head dim dh=16 (head 0 is rebasis mode 1)", 8),
             ("shape_fail_hybrid_dense.krn", "shape mismatch in gdn_hybrid_i8_dense: Hst must be [1, Wt=164] (H=4, dh=16, modes=21, r=4), got [1, 160]", 3),
+            ("shape_fail_hybrid_guard.krn", "shape mismatch in gdn_step_hybrid_i8: Hst must be [1, Wt=260] (H=4, dh=16, modes=21, min_rank=5 -> effective modes=0, r=4: 4 dense_i8 + 0 rebasis heads), got [1, 164]", 8),
+            ("shape_fail_hybrid_guard_dense.krn", "shape mismatch in gdn_hybrid_i8_dense: Hst must be [1, Wt=260] (H=4, dh=16, modes=21, min_rank=5 -> effective modes=0, r=4), got [1, 164]", 3),
+            ("shape_fail_hybrid_guard_neg.krn", "gdn_step_hybrid_i8 min_rank (Orbit r >= d-1 guard) must be a non-negative integer literal", 8),
+            ("shape_fail_hybrid_from_dense.krn", "shape mismatch in gdn_hybrid_i8_from_dense: dense state must be [H=2, dh*dh=256] (dh=16), got [1, 256]", 3),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -4282,6 +4289,386 @@ def main():
         if not v112_parity_ran:
             print("SKIP: torch not available for v1.12 parity")
             results["v1120_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
+
+        # 26) v1.13.0: Orbit r >= d-1 safety guard + gdn_hybrid_i8_from_dense + i8c AVX-512 dims
+        print("\n== [26/26] v1.13.0: Orbit r >= d-1 guard + gdn_hybrid_i8_from_dense + gdn_verify_tree_i8c AVX-512 (dh=8/32/48/64) ==")
+        v113_src = ROOT / "tests" / "test_v113_ops.krn"
+        v113_bin = td / "test_v113_ops"
+        p = run([KERNAC, "build", str(v113_src), "-o", str(v113_bin)], env=base_env)
+        v113_ok = False
+        if p.returncode != 0:
+            failures.append("v1.13 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v113(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v113(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s113, _ = run_bin_v113(v113_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d113, _ = run_bin_v113(v113_bin, {})
+            rc_1, kv_1131, _ = run_bin_v113(v113_bin, {"KERNA_THREADS": "1"})
+            mp113 = run([KERNAC, "check", str(v113_src), "--print-mem-plan"], env=base_env)
+
+            def g113(k, d="nan"):
+                try:
+                    return float(kv_d113.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            def gs113(k, d="nan"):
+                try:
+                    return float(kv_s113.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            diff_s113, worst_s113, keys_s113, nonfin_s113 = compare_v113(kv_s113, kv_d113)
+            diff_1131, worst_1131, _, _ = compare_v113(kv_1131, kv_d113)
+            sel_expected = {"SEL_A": 0, "SEL_B": 1, "SEL_C": 0, "SEL_D": 85, "SEL_E": 22,
+                            "SEL_F": 20, "SEL_G": 0, "SEL_H": 2, "SEL_I": 1, "SEL_RT": 0}
+            sel_ok = all(g113(k, "-999") == float(v) and gs113(k, "-999") == float(v)
+                         for k, v in sel_expected.items())
+
+            def i8c_ok(tag, slots):
+                return (g113(f"I8C_{tag}_SLOTS", "-1") == float(slots)
+                        and gs113(f"I8C_{tag}_SLOTS", "-1") == float(slots)
+                        and 0.0 < g113(f"I8C_{tag}_REL", "-1") < 1.0e-4
+                        and g113(f"I8C_{tag}_MAXDIFF", "-1") < 1.0e-1
+                        and abs(g113(f"I8C_{tag}_SUM") - g113(f"I8C_{tag}_REF_SUM")) < 0.1
+                        and math.isfinite(g113(f"I8C_{tag}_LAST")))
+
+            memplan_113 = (
+                "GDN per-head hybrid int8 state (v1.12.0, analytic, per sequence):" in mp113.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=4, dh=16, modes=21, r=4]: state 1,040 B/seq "
+                    "(260.0 B/head) = 4x dense_i8 260 B;" in mp113.stdout
+                and "Orbit guard min_rank=5 -> effective modes=0 (4 dense_i8 + 0 rebasis heads)"
+                    in mp113.stdout
+                and "Orbit guard min_rank=4 -> effective modes=21 (1 dense_i8 + 3 rebasis heads)"
+                    in mp113.stdout
+                and "gdn_step_hybrid_i8 [D=64, H=4, dh=16, modes=22, r=4]: state 784 B/seq "
+                    "(196.0 B/head) = 2x dense_i8 260 B + 2x rebasis r4 132 B;" in mp113.stdout
+                and "Orbit guard min_rank=3 -> effective modes=20 (2 dense_i8 + 2 rebasis heads)"
+                    in mp113.stdout
+                and "gdn_step_hybrid_i8 sites: 6 call site(s), 6 unique shape(s)" in mp113.stdout)
+            checks113 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s113.get("SIMD_LEVEL") == "0"
+                                and int(kv_d113.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_6": diff_s113 <= 1.0e-6,
+                "threads1_vs_4t_le_1e_9": diff_1131 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s113 or []),
+                "select_mode_values": sel_ok,
+                "from_dense_bounds": (0.0 < g113("FD_DENSE_REL") < 3.0e-5
+                                      and 0.25 < g113("FD_R4_REL") < 0.5
+                                      and g113("FD_R8_REL") < g113("FD_R4_REL")
+                                      and 0.0 < g113("FD_R16_REL") < 2.0e-4
+                                      and g113("FD_D32_H1_REL") < 3.0e-5
+                                      and g113("FD_D32_H0_REL") > 0.4
+                                      and g113("FD_GUARD_REL") < 3.0e-5
+                                      and g113("FD_GUARD_EQ_DENSE") == 0.0),
+                "guard_falls_back_to_dense": (g113("GUARD_G5_SUM") == g113("GUARD_DENSE_SUM")
+                                              and g113("GUARD_G5_EQ_DENSE_MAXDIFF") == 0.0
+                                              and g113("GUARD_G5_STATE_EQ_DENSE_MAXDIFF") == 0.0
+                                              and abs(g113("GUARD_G5_SUM") - g113("GUARD_HYB_SUM")) > 0.1),
+                "guard_keeps_rank_at_threshold": (g113("GUARD_G4_SUM") == g113("GUARD_HYB_SUM")
+                                                  and g113("GUARD_G4_EQ_HYB_MAXDIFF") == 0.0),
+                "guard_per_head_fallback": (g113("GUARD_MIX_H0_MAXDIFF") == 0.0
+                                            and g113("GUARD_MIX_H3_MAXDIFF") == 0.0
+                                            and g113("GUARD_STILL_REBASIS_HEADS_MAXDIFF") == 0.0),
+                "i8c_d8": i8c_ok("D8", 3),
+                "i8c_d32": i8c_ok("D32", 3),
+                "i8c_d48": i8c_ok("D48", 2),
+                "i8c_d64": i8c_ok("D64", 2),
+                "memplan_hybrid_guard_report": memplan_113,
+            }
+            g113m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_hybrid_guard.krn"),
+                         "--emit-c", str(td / "grad_fail_hybrid_guard.c"), "--emit-only"], env=base_env)
+            gm113 = (g113m.stderr or "") + (g113m.stdout or "")
+            checks113["grad_rejects_from_dense"] = (
+                g113m.returncode != 0 and "inference-only" in gm113
+                and "gdn_hybrid_select_mode and gdn_hybrid_i8_from_dense are inference-only" in gm113
+                and ":4:" in gm113)
+            npt113_ok = False
+            npt113_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath113 = td / "test_v113_ops.c"
+                npt113_bin = td / "test_v113_ops_nopthread"
+                pe113 = run([KERNAC, "build", str(v113_src), "--emit-c", str(cpath113), "--emit-only"], env=base_env)
+                if pe113.returncode == 0 and Path(cpath113).exists():
+                    cc113 = compiler_cmd(cc)
+                    ce113 = run(cc113 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath113), "-o", str(npt113_bin), "-lm"], env=base_env)
+                    if ce113.returncode == 0:
+                        rc_n113, kv_n113, _ = run_bin_v113(npt113_bin, {})
+                        d_n113, wk_n113, cnt_n113, nonfin_n113 = compare_v113(kv_d113, kv_n113)
+                        npt113_ok = (rc_n113 == 0 and d_n113 <= 1.0e-9 and not nonfin_n113)
+                        npt113_info = {"max_abs_diff": d_n113, "worst_key": wk_n113, "keys": cnt_n113}
+            checks113["nopthread_parity"] = npt113_ok
+            v113_ok = all(checks113.values())
+            results["v1130"] = {
+                "passed": v113_ok, "keys_checked": keys_s113,
+                "max_abs_diff_scalar_vs_simd": diff_s113, "worst_key": worst_s113,
+                "threads1_max_abs_diff": diff_1131, "checks": checks113,
+                "fd_dense_rel": g113("FD_DENSE_REL"), "fd_r4_rel": g113("FD_R4_REL"),
+                "fd_r8_rel": g113("FD_R8_REL"), "fd_r16_rel": g113("FD_R16_REL"),
+                "guard_dense_sum": g113("GUARD_DENSE_SUM"), "guard_hyb_sum": g113("GUARD_HYB_SUM"),
+                "guard_mixed_sum": g113("GUARD_MIXED_SUM"), "guard_ladder_sum": g113("GUARD_LADDER_SUM"),
+                "i8c_d8_rel": g113("I8C_D8_REL"), "i8c_d32_rel": g113("I8C_D32_REL"),
+                "i8c_d48_rel": g113("I8C_D48_REL"), "i8c_d64_rel": g113("I8C_D64_REL"),
+            }
+            results["v1130_nopthread"] = {"passed": npt113_ok, **npt113_info}
+            results["v1130_memplan"] = {"passed": memplan_113}
+            bad113 = [k for k, v in checks113.items() if not v]
+            print(f"{'PASS' if v113_ok else 'FAIL'}  test_v113_ops.krn: {sum(checks113.values())}/{len(checks113)} checks "
+                  f"({keys_s113} keys; scalar/1T diffs {diff_s113:.2e}/{diff_1131:.2e}; "
+                  f"FD rel dense {g113('FD_DENSE_REL'):.2e} r4 {g113('FD_R4_REL'):.3f} r8 {g113('FD_R8_REL'):.3f} "
+                  f"r16 {g113('FD_R16_REL'):.2e}; guard G5==dense maxdiff {g113('GUARD_G5_EQ_DENSE_MAXDIFF'):.1f} "
+                  f"sum {g113('GUARD_G5_SUM'):.3f} vs unguarded {g113('GUARD_HYB_SUM'):.3f}; "
+                  f"i8c rel D8 {g113('I8C_D8_REL'):.2e} D32 {g113('I8C_D32_REL'):.2e} "
+                  f"D48 {g113('I8C_D48_REL'):.2e} D64 {g113('I8C_D64_REL'):.2e})"
+                  + (f" failed={bad113}" if bad113 else ""))
+            print(f"{'PASS' if npt113_ok else 'FAIL'}  KERNA_NO_PTHREAD v113 build parity: {npt113_info}")
+            if not v113_ok:
+                failures.append("v1.13 ops checks")
+            if not npt113_ok:
+                failures.append("v1.13 NO_PTHREAD parity")
+
+        # 26b) v1.13.0 Orbit reflection-composition fixture (S_d transpositions, guarded vs unguarded)
+        orb_src = ROOT / "tests" / "test_v113_orbit.krn"
+        orb_bin = td / "test_v113_orbit"
+        po = run([KERNAC, "build", str(orb_src), "-o", str(orb_bin)], env=base_env)
+        orb_ok = False
+        if po.returncode != 0:
+            failures.append("v1.13 orbit build")
+            print(po.stderr)
+        else:
+            def run_bin_orb(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(orb_bin)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_os, kv_os = run_bin_orb({"KERNA_SIMD": "scalar"})
+            rc_od, kv_od = run_bin_orb({})
+
+            def go(k, src=kv_od, d="nan"):
+                try:
+                    return float(src.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            orb_acc_keys = [k for k in kv_od if k.startswith("ORBIT_") and
+                            (k.endswith("_ACC") or k.endswith("_ACC_N"))]
+            orb_acc_same = all(kv_os.get(k) == kv_od.get(k) for k in orb_acc_keys)
+            orb_sum_keys = [k for k in kv_od if k.startswith("ORBIT_") and k.endswith("_SUM")]
+            orb_sum_diff = 0.0
+            for k in orb_sum_keys:
+                a = float(kv_os.get(k, "nan")); b = float(kv_od.get(k, "nan"))
+                if not (math.isfinite(a) and math.isfinite(b)):
+                    orb_sum_diff = float("inf"); break
+                orb_sum_diff = max(orb_sum_diff, abs(a - b) / max(1.0, abs(b)))
+            checks_orb = {
+                "runs_ok": rc_os == 0 and rc_od == 0,
+                "s6_dense_acc_1": go("ORBIT_S6_DENSE_ACC", kv_od) == 1.0 and go("ORBIT_S6_DENSE_ACC", kv_os) == 1.0,
+                "s6_r4_unguarded_collapse": (0.2 < go("ORBIT_S6_R4_UNG_ACC") < 0.8
+                                             and go("ORBIT_S6_R4_UNG_ACC") == go("ORBIT_S6_R4_UNG_ACC", kv_os)),
+                "s6_r4_guarded_acc_1": (go("ORBIT_S6_R4_GRD_ACC") == 1.0
+                                        and go("ORBIT_S6_R4_GRD_ACC", kv_os) == 1.0),
+                "s6_r4_guarded_equals_dense": (kv_od.get("ORBIT_S6_R4_GRD_SUM") == kv_od.get("ORBIT_S6_DENSE_SUM")
+                                               and abs(go("ORBIT_S6_R4_GRD_SUM") - go("ORBIT_S6_R4_UNG_SUM")) > 1.0),
+                "s6_r5_tracks_and_not_replaced": (go("ORBIT_S6_R5_UNG_ACC") == 1.0
+                                                  and go("ORBIT_S6_R5_GRD_ACC") == 1.0
+                                                  and kv_od.get("ORBIT_S6_R5_GRD_SUM") == kv_od.get("ORBIT_S6_R5_UNG_SUM")),
+                "s5_boundary": (go("ORBIT_S5_R4_UNG_ACC") == 1.0
+                                and 0.2 < go("ORBIT_S5_R3_UNG_ACC") < 0.8
+                                and go("ORBIT_S5_R3_GRD_ACC") == 1.0
+                                and kv_od.get("ORBIT_S5_R3_GRD_SUM") == kv_od.get("ORBIT_S6_DENSE_SUM")),
+                "scalar_vs_simd_acc_identical": orb_acc_same,
+                "scalar_vs_simd_sums_le_1e_5": orb_sum_diff <= 1.0e-5,
+            }
+            orb_ok = all(checks_orb.values())
+            results["v1130_orbit"] = {
+                "passed": orb_ok, "checks": checks_orb, "sum_rel_diff": orb_sum_diff,
+                "acc": {k: kv_od.get(k) for k in sorted(orb_acc_keys)},
+            }
+            badorb = [k for k, v in checks_orb.items() if not v]
+            print(f"{'PASS' if orb_ok else 'FAIL'}  test_v113_orbit.krn: {sum(checks_orb.values())}/{len(checks_orb)} checks "
+                  f"(S6 r4 unguarded acc {go('ORBIT_S6_R4_UNG_ACC'):.3f} -> guarded {go('ORBIT_S6_R4_GRD_ACC'):.3f}, "
+                  f"dense {go('ORBIT_S6_DENSE_ACC'):.3f}; S6 r5 {go('ORBIT_S6_R5_UNG_ACC'):.3f}; "
+                  f"S5 r4 {go('ORBIT_S5_R4_UNG_ACC'):.3f} / r3 unguarded {go('ORBIT_S5_R3_UNG_ACC'):.3f} "
+                  f"-> guarded {go('ORBIT_S5_R3_GRD_ACC'):.3f}; scalar/simd sum rel diff {orb_sum_diff:.2e})"
+                  + (f" failed={badorb}" if badorb else ""))
+            if not orb_ok:
+                failures.append("v1.13 orbit guard fixture checks")
+
+        # 26c) v1.13.0 NumPy parity
+        v113_parity_ran = False
+        v113_parity_ok = False
+        v113_parity_info = {}
+        torch_py113 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py113 = cand
+                break
+        if torch_py113:
+            pj113 = td / "v113_parity.json"
+            cmd = [torch_py113, str(ROOT / "tests" / "test_v113_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj113)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v113_parity_ran = True
+            v113_parity_ok = (r.returncode == 0 and "V113_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v113_parity_ok else 'FAIL'}  v1.13 NumPy parity (Orbit guard + from_dense + i8c dh=8/32/48/64): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v113_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.13 parity")
+            if pj113.exists():
+                try:
+                    pjd = json.loads(pj113.read_text())
+                    v113_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v113_parity_info = {}
+            results["v1130_parity"] = {"ran": True, "passed": v113_parity_ok, "python": torch_py113,
+                                       **v113_parity_info}
+        if not v113_parity_ran:
+            print("SKIP: python/numpy not available for v1.13 parity")
+            results["v1130_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 26d) v1.13.0 unified integrated example
+        ex113_src = ROOT / "examples" / "kerna_infer_v113_unified.krn"
+        ex113_text = ex113_src.read_text(encoding="utf-8")
+        ex113_code = [ln for ln in ex113_text.splitlines() if not ln.lstrip().startswith("//")]
+        ex113_struct = {
+            "gdn_scan": sum(1 for ln in ex113_code if "gdn_scan(" in ln),
+            "flash_attn_rope": sum(1 for ln in ex113_code if "flash_attn_rope(" in ln),
+            "gala_i84_e8m0": sum(1 for ln in ex113_code if "flash_attn_decode_gala_i84(" in ln),
+            "gala_pc4": sum(1 for ln in ex113_code if "flash_attn_decode_gala_pc4(" in ln),
+            "gdn_step_hybrid_i8": sum(1 for ln in ex113_code if "gdn_step_hybrid_i8(" in ln),
+            "gdn_verify_tree_i8c": sum(1 for ln in ex113_code if "gdn_verify_tree_i8c(" in ln),
+            "sample_topk_topp": sum(1 for ln in ex113_code if "sample_topk_topp(" in ln),
+        }
+        mpex113 = run([KERNAC, "check", str(ex113_src), "--print-mem-plan"], env=base_env)
+        m_peak113 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mpex113.stdout)
+        predicted_peak113 = int(m_peak113.group(1).replace(",", "")) if m_peak113 else -1
+        m_auto113 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mpex113.stdout)
+        predicted_auto113 = int(m_auto113.group(1).replace(",", "")) if m_auto113 else -1
+        ex113_bin = td / "kerna_infer_v113_unified"
+        pbe = run([KERNAC, "build", str(ex113_src), "-o", str(ex113_bin)], env=base_env)
+        ex113_ok = False
+        if pbe.returncode != 0:
+            failures.append("v1.13 integrated example build")
+            print(pbe.stderr)
+        else:
+            def run_ex113(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(ex113_bin)], env=env, timeout=600)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_e, ap = run_ex113({})
+            rc_es, ap_s = run_ex113({"KERNA_SIMD": "scalar"})
+            de113, wke113, cnte113, nonfine113 = compare_v113(ap_s, ap)
+
+            def ge(k, d="nan"):
+                try:
+                    return float(ap.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            gens = [ge(f"GEN{i}", "-1") for i in range(6)]
+            checks_e113 = {
+                "build_run_ok": rc_e == 0 and rc_es == 0,
+                "structure_calls": ex113_struct == {
+                    "gdn_scan": 3, "flash_attn_rope": 1, "gala_i84_e8m0": 2, "gala_pc4": 2,
+                    "gdn_step_hybrid_i8": 1, "gdn_verify_tree_i8c": 1, "sample_topk_topp": 3},
+                "scalar_vs_default_le_5e-5": de113 <= 5e-5 and cnte113 > 20 and not (nonfine113 or []),
+                "orbit_select_effective_0": ge("ORBIT_SELECT_21_4_4_5", "-1") == 0.0,
+                "s0_valid": 0.0 <= ge("S0", "-1") <= 63.0 and ge("DRAFT_SUM", "-1") > 0.0,
+                "gen_tokens_valid": (all(0.0 <= x <= 63.0 for x in gens)
+                                     and ge("GEN_SUM", "-1") == sum(gens)),
+                "gala_recovers_flash": (0.0 < ge("PREFILL_GALA_E8_VS_FLASH_REL", "9") <= 1.0e-4
+                                        and 0.0 < ge("PREFILL_GALA_PC4_VS_FLASH_REL", "9") <= 1.0e-3),
+                "hybrid_guard_ran": (math.isfinite(ge("HYB_GUARD_SUM"))
+                                     and math.isfinite(ge("HYB_GUARD_STATE_SUM"))),
+                "tree_i8c_close_to_f32": (ge("TREE_SLOTS", "-1") == 1.0
+                                          and 0.0 < ge("TREE_I8C_VS_F32_REL", "9") <= 1.0e-4),
+                "arena_peak_matches_plan": (int(ge("ARENA_PEAK_BYTES", "-1")) == predicted_peak113
+                                            and predicted_peak113 > 0),
+                "arena_cap_matches_auto_plan": (int(ge("ARENA_CAP_BYTES", "-1")) == predicted_auto113
+                                                and predicted_auto113 >= predicted_peak113),
+                "memplan_unified_lines": (
+                    "Orbit guard min_rank=5 -> effective modes=0 (4 dense_i8 + 0 rebasis heads)" in mpex113.stdout
+                    and "gdn_verify_tree_i8c [N=8, D=64, H=4, dh=16]: working state f32 4,096 B + per-channel "
+                        "INT8 snapshot slot 1,280 B" in mpex113.stdout
+                    and "tree_i8c sites: 1 call site(s), 1 unique shape(s)" in mpex113.stdout
+                    and "flash_attn_decode_gala_pc4 [CAP=16, DQ=64, DKV=32, Hq=4, Hkv=2, dh=16, group=8]: "
+                        "1,024.0 B total" in mpex113.stdout
+                    and "flash_attn_decode_gala_i84 [CAP=16, DQ=64, DKV=32, Hq=4, Hkv=2, dh=16, pos_dims=4, "
+                        "scale_f16=2]: mixed 8b/4b KV cache (packed 8-bit E8M0 scales) 1,600 B" in mpex113.stdout),
+            }
+            ex113_ok = all(checks_e113.values())
+            results["v1130_example"] = {
+                "passed": ex113_ok, "checks": checks_e113, "structure": ex113_struct,
+                "s0": ap.get("S0"), "gen": [ap.get(f"GEN{i}") for i in range(6)],
+                "arena_peak_actual": ap.get("ARENA_PEAK_BYTES"),
+                "arena_peak_predicted": predicted_peak113,
+                "arena_cap_actual": ap.get("ARENA_CAP_BYTES"),
+                "arena_cap_predicted": predicted_auto113,
+                "scalar_vs_default_max_diff": de113,
+            }
+            bade = [k for k, v in checks_e113.items() if not v]
+            print(f"{'PASS' if ex113_ok else 'FAIL'}  examples/kerna_infer_v113_unified.krn: S0={ap.get('S0')} "
+                  f"GEN={[ap.get(f'GEN{i}') for i in range(6)]} "
+                  f"e8/pc4 vs flash rel {ap.get('PREFILL_GALA_E8_VS_FLASH_REL')}/{ap.get('PREFILL_GALA_PC4_VS_FLASH_REL')} "
+                  f"guard sum {ap.get('HYB_GUARD_SUM')} tree rel {ap.get('TREE_I8C_VS_F32_REL')} "
+                  f"arena_peak {ap.get('ARENA_PEAK_BYTES')} vs plan {predicted_peak113} "
+                  f"arena_cap {ap.get('ARENA_CAP_BYTES')} vs plan {predicted_auto113} "
+                  f"scalar_diff={de113:.3e}"
+                  + (f" failed={bade}" if bade else ""))
+            if not ex113_ok:
+                failures.append("v1.13 integrated example checks")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures
