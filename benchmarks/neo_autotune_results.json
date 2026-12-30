@@ -1,0 +1,1385 @@
+{
+  "date_utc": "2026-12-30T13:55:52Z",
+  "kerna_version": "1.10.0",
+  "compiler": "/workspace/scratch/toolchain/zig-x86_64-linux-0.15.2/zig",
+  "pool_threads": 4,
+  "trials": 6,
+  "margin": 0.05,
+  "baseline_tile": {
+    "mc": 64,
+    "ncb": 4,
+    "kt": 0,
+    "nth": 4,
+    "note": "v1.9.0 fixed 4x64 tile, full K, all pool threads"
+  },
+  "loadavg_before": [
+    "4.28",
+    "3.73",
+    "2.29"
+  ],
+  "shapes": [
+    {
+      "shape": [
+        256,
+        256,
+        256
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.04463,
+      "baseline_cpu_ms": 0.08857,
+      "baseline_chk": -171.733,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04506,
+          "cpu_min": 0.08721,
+          "speedup_wall": 1.0286284953395473
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04586,
+          "cpu_min": 0.08843,
+          "speedup_wall": 1.0106846925425208
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04617,
+          "cpu_min": 0.09429,
+          "speedup_wall": 1.0038986354775827
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04635,
+          "cpu_min": 0.14141,
+          "speedup_wall": 1.0
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04971,
+          "cpu_min": 0.10122,
+          "speedup_wall": 0.9324079662039833
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04344,
+          "cpu_min": 0.08386,
+          "speedup_wall": 1.0273941068139965,
+          "speedup_cpu": 1.0561650369663724
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04444,
+          "cpu_min": 0.08686,
+          "speedup_wall": 1.0042754275427543,
+          "speedup_cpu": 1.0196868524061706
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04463,
+          "cpu_min": 0.08857,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04483,
+          "cpu_min": 0.08499,
+          "speedup_wall": 0.9955387017622128,
+          "speedup_cpu": 1.0421226026591364
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04598,
+          "cpu_min": 0.09168,
+          "speedup_wall": 0.9706394084384515,
+          "speedup_cpu": 0.9660776614310645
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.04676,
+          "cpu_min": 0.08978,
+          "speedup_wall": 0.954448246364414,
+          "speedup_cpu": 0.9865226108264646
+        },
+        {
+          "cfg": [
+            64,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.05422,
+          "cpu_min": 0.11201,
+          "speedup_wall": 0.8231279970490595,
+          "speedup_cpu": 0.7907329702705115
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0273941068139965,
+      "measured_speedup_best_cpu": 1.0561650369663724,
+      "loadavg": [
+        "4.34",
+        "3.75",
+        "2.30"
+      ]
+    },
+    {
+      "shape": [
+        512,
+        256,
+        256
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.06497,
+      "baseline_cpu_ms": 0.1594,
+      "baseline_chk": -303.3963,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.06587,
+          "cpu_min": 0.20754,
+          "speedup_wall": 1.0
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.08646,
+          "cpu_min": 0.16661,
+          "speedup_wall": 0.7618551931529031
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.08671,
+          "cpu_min": 0.17465,
+          "speedup_wall": 0.7596586322223504
+        },
+        {
+          "cfg": [
+            4,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.10075,
+          "cpu_min": 0.28425,
+          "speedup_wall": 0.6537965260545905
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.10294,
+          "cpu_min": 0.19533,
+          "speedup_wall": 0.6398873129978628
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.06497,
+          "cpu_min": 0.1594,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.06972,
+          "cpu_min": 0.15662,
+          "speedup_wall": 0.9318703384968444,
+          "speedup_cpu": 1.0177499680755968
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.07452,
+          "cpu_min": 0.15873,
+          "speedup_wall": 0.8718464841653247,
+          "speedup_cpu": 1.004221004221004
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.09056,
+          "cpu_min": 0.16242,
+          "speedup_wall": 0.7174249116607774,
+          "speedup_cpu": 0.9814062307597585
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.10329,
+          "cpu_min": 0.15681,
+          "speedup_wall": 0.6290057120728046,
+          "speedup_cpu": 1.0165168037752692
+        },
+        {
+          "cfg": [
+            4,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.105,
+          "cpu_min": 0.21639,
+          "speedup_wall": 0.6187619047619047,
+          "speedup_cpu": 0.7366329312814824
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.13705,
+          "cpu_min": 0.15696,
+          "speedup_wall": 0.47406056183874495,
+          "speedup_cpu": 1.0155453618756372
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0,
+      "measured_speedup_best_cpu": 1.0,
+      "loadavg": [
+        "4.39",
+        "3.78",
+        "2.32"
+      ]
+    },
+    {
+      "shape": [
+        1024,
+        256,
+        256
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.102191,
+      "baseline_cpu_ms": 0.30253,
+      "baseline_chk": -393.4334,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.10112,
+          "cpu_min": 0.35556,
+          "speedup_wall": 1.0
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.12014,
+          "cpu_min": 0.363761,
+          "speedup_wall": 0.8416847011819544
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.14486,
+          "cpu_min": 0.44746,
+          "speedup_wall": 0.6980532928344609
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.14687,
+          "cpu_min": 0.481,
+          "speedup_wall": 0.6885000340437122
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.17233,
+          "cpu_min": 0.33847,
+          "speedup_wall": 0.5867811756513666
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.102191,
+          "cpu_min": 0.30253,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.106641,
+          "cpu_min": 0.285601,
+          "speedup_wall": 0.958271209009668,
+          "speedup_cpu": 1.0592750025385067
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.11612,
+          "cpu_min": 0.34705,
+          "speedup_wall": 0.880046503616948,
+          "speedup_cpu": 0.8717187725111656
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.117931,
+          "cpu_min": 0.28814,
+          "speedup_wall": 0.8665321247169956,
+          "speedup_cpu": 1.049941000902339
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.1362,
+          "cpu_min": 0.384911,
+          "speedup_wall": 0.750301027900147,
+          "speedup_cpu": 0.7859739004601064
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.14385,
+          "cpu_min": 0.38561,
+          "speedup_wall": 0.7103997219325686,
+          "speedup_cpu": 0.7845491558828869
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.17018,
+          "cpu_min": 0.33107,
+          "speedup_wall": 0.6004877188858856,
+          "speedup_cpu": 0.9137946657806507
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0,
+      "measured_speedup_best_cpu": 1.0,
+      "loadavg": [
+        "4.44",
+        "3.80",
+        "2.33"
+      ]
+    },
+    {
+      "shape": [
+        2048,
+        256,
+        256
+      ],
+      "reps": 22,
+      "baseline_wall_ms": 0.16984,
+      "baseline_cpu_ms": 0.6173,
+      "baseline_chk": -95.33679,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.19273,
+          "cpu_min": 0.60737,
+          "speedup_wall": 1.5463601930161366
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.22016,
+          "cpu_min": 0.58368,
+          "speedup_wall": 1.3536973110465118
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.24329,
+          "cpu_min": 0.87152,
+          "speedup_wall": 1.224998972419746
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.25093,
+          "cpu_min": 0.87354,
+          "speedup_wall": 1.1877017494918902
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.283001,
+          "cpu_min": 0.55883,
+          "speedup_wall": 1.0531058194140657
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.16984,
+          "cpu_min": 0.6173,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.18295,
+          "cpu_min": 0.61309,
+          "speedup_wall": 0.928341076796939,
+          "speedup_cpu": 1.0068668547847786
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.2045,
+          "cpu_min": 0.62557,
+          "speedup_wall": 0.8305134474327629,
+          "speedup_cpu": 0.9867800565883914
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.24003,
+          "cpu_min": 0.84312,
+          "speedup_wall": 0.707578219389243,
+          "speedup_cpu": 0.7321614953980453
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.25226,
+          "cpu_min": 0.85929,
+          "speedup_wall": 0.6732736065963688,
+          "speedup_cpu": 0.7183837819595247
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.31392,
+          "cpu_min": 0.6105,
+          "speedup_wall": 0.5410295616717635,
+          "speedup_cpu": 1.011138411138411
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.32895,
+          "cpu_min": 0.589951,
+          "speedup_wall": 0.5163094695242437,
+          "speedup_cpu": 1.0463580873665779
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0,
+      "measured_speedup_best_cpu": 1.0,
+      "loadavg": [
+        "4.49",
+        "3.82",
+        "2.35"
+      ]
+    },
+    {
+      "shape": [
+        256,
+        1024,
+        256
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.122,
+      "baseline_cpu_ms": 0.3201,
+      "baseline_chk": 345.8681,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.134,
+          "cpu_min": 0.31785,
+          "speedup_wall": 1.5488805970149253
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.16822,
+          "cpu_min": 0.33031,
+          "speedup_wall": 1.2338009749138035
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.17026,
+          "cpu_min": 0.43427,
+          "speedup_wall": 1.2190179725126278
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.20368,
+          "cpu_min": 0.39752,
+          "speedup_wall": 1.0190003927729774
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.20581,
+          "cpu_min": 0.31549,
+          "speedup_wall": 1.0084543996890336
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.122,
+          "cpu_min": 0.3201,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.12757,
+          "cpu_min": 0.31654,
+          "speedup_wall": 0.9563376969506938,
+          "speedup_cpu": 1.0112466039047199
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.13174,
+          "cpu_min": 0.33371,
+          "speedup_wall": 0.9260664946105966,
+          "speedup_cpu": 0.95921608582302
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.14827,
+          "cpu_min": 0.330401,
+          "speedup_wall": 0.8228232278950562,
+          "speedup_cpu": 0.968822733587368
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.162691,
+          "cpu_min": 0.42063,
+          "speedup_wall": 0.7498878241574518,
+          "speedup_cpu": 0.7610013551101918
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.202091,
+          "cpu_min": 0.318231,
+          "speedup_wall": 0.6036884373871176,
+          "speedup_cpu": 1.0058730921877503
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.205111,
+          "cpu_min": 0.31126,
+          "speedup_wall": 0.5947998888406766,
+          "speedup_cpu": 1.028400693953608
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0,
+      "measured_speedup_best_cpu": 1.0,
+      "loadavg": [
+        "4.45",
+        "3.82",
+        "2.36"
+      ]
+    },
+    {
+      "shape": [
+        64,
+        256,
+        256
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.03585,
+      "baseline_cpu_ms": 0.05297,
+      "baseline_chk": -173.6732,
+      "candidates": 45,
+      "stage1_top5": [
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.01844,
+          "cpu_min": 0.032,
+          "speedup_wall": 2.0455531453362252
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.01932,
+          "cpu_min": 0.03363,
+          "speedup_wall": 1.952380952380952
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.0195,
+          "cpu_min": 0.03409,
+          "speedup_wall": 1.9343589743589742
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.02053,
+          "cpu_min": 0.03936,
+          "speedup_wall": 1.837311251826595
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            2
+          ],
+          "wall_min": 0.02245,
+          "cpu_min": 0.03968,
+          "speedup_wall": 1.6801781737193762
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.01912,
+          "cpu_min": 0.03681,
+          "speedup_wall": 1.8749999999999998,
+          "speedup_cpu": 1.439011138277642
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.01926,
+          "cpu_min": 0.03671,
+          "speedup_wall": 1.8613707165109035,
+          "speedup_cpu": 1.4429310814491965
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.01959,
+          "cpu_min": 0.03755,
+          "speedup_wall": 1.8300153139356814,
+          "speedup_cpu": 1.410652463382157
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            2
+          ],
+          "wall_min": 0.02085,
+          "cpu_min": 0.03799,
+          "speedup_wall": 1.7194244604316546,
+          "speedup_cpu": 1.3943142932350618
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            1
+          ],
+          "wall_min": 0.02244,
+          "cpu_min": 0.02241,
+          "speedup_wall": 1.5975935828877004,
+          "speedup_cpu": 2.3636769299419904
+        },
+        {
+          "cfg": [
+            32,
+            2,
+            0,
+            2
+          ],
+          "wall_min": 0.02324,
+          "cpu_min": 0.04386,
+          "speedup_wall": 1.5425989672977625,
+          "speedup_cpu": 1.2077063383492932
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.03585,
+          "cpu_min": 0.05297,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        }
+      ],
+      "confirmation": {
+        "wall_speedup": 1.1586582048957388,
+        "cpu_speedup": 1.1011490532448618
+      },
+      "accepted": true,
+      "accepted_cfg": {
+        "mc": 8,
+        "ncb": 4,
+        "kt": 0,
+        "nth": 2
+      },
+      "speedup": 1.8749999999999998,
+      "measured_speedup_best_wall": 1.8749999999999998,
+      "measured_speedup_best_cpu": 1.439011138277642,
+      "loadavg": [
+        "4.49",
+        "3.84",
+        "2.37"
+      ]
+    },
+    {
+      "shape": [
+        1024,
+        256,
+        1024
+      ],
+      "reps": 11,
+      "baseline_wall_ms": 0.804181,
+      "baseline_cpu_ms": 1.076011,
+      "baseline_chk": 608.3313,
+      "candidates": 90,
+      "stage1_top5": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.300041,
+          "cpu_min": 1.14651,
+          "speedup_wall": 1.0
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.30849,
+          "cpu_min": 1.088551,
+          "speedup_wall": 0.9726117540276833
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.32026,
+          "cpu_min": 1.191131,
+          "speedup_wall": 0.9368669206269906
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.325211,
+          "cpu_min": 1.212554,
+          "speedup_wall": 0.9226040939574616
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.39198,
+          "cpu_min": 1.195431,
+          "speedup_wall": 0.7654497678452983
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            4,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.58346,
+          "cpu_min": 1.1307,
+          "speedup_wall": 1.3782967127138108,
+          "speedup_cpu": 0.9516326169629433
+        },
+        {
+          "cfg": [
+            4,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.59728,
+          "cpu_min": 1.15798,
+          "speedup_wall": 1.3464053710152692,
+          "speedup_cpu": 0.9292138033472082
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.598451,
+          "cpu_min": 1.18635,
+          "speedup_wall": 1.3437708350391262,
+          "speedup_cpu": 0.9069928773127661
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.60269,
+          "cpu_min": 1.173431,
+          "speedup_wall": 1.3343194677197234,
+          "speedup_cpu": 0.9169785015054146
+        },
+        {
+          "cfg": [
+            16,
+            2,
+            0,
+            4
+          ],
+          "wall_min": 0.79442,
+          "cpu_min": 1.555841,
+          "speedup_wall": 1.0122869514866193,
+          "speedup_cpu": 0.6915944495613626
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.804181,
+          "cpu_min": 1.076011,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.83029,
+          "cpu_min": 1.109222,
+          "speedup_wall": 0.9685543605246361,
+          "speedup_cpu": 0.9700591946427317
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.3782967127138108,
+      "measured_speedup_best_cpu": 0.9516326169629433,
+      "loadavg": [
+        "4.53",
+        "3.86",
+        "2.39"
+      ]
+    },
+    {
+      "shape": [
+        512,
+        64,
+        512
+      ],
+      "reps": 40,
+      "baseline_wall_ms": 0.0407,
+      "baseline_cpu_ms": 0.12085,
+      "baseline_chk": -121.759,
+      "candidates": 90,
+      "stage1_top5": [
+        {
+          "cfg": [
+            32,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.03882,
+          "cpu_min": 0.12625,
+          "speedup_wall": 1.0899021123132406
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.03913,
+          "cpu_min": 0.12776,
+          "speedup_wall": 1.0812675696396628
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.03946,
+          "cpu_min": 0.11741,
+          "speedup_wall": 1.072225038013178
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04231,
+          "cpu_min": 0.11515,
+          "speedup_wall": 1.0
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04352,
+          "cpu_min": 0.12737,
+          "speedup_wall": 0.9721966911764706
+        }
+      ],
+      "refined": [
+        {
+          "cfg": [
+            64,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.0407,
+          "cpu_min": 0.12085,
+          "speedup_wall": 1.0,
+          "speedup_cpu": 1.0
+        },
+        {
+          "cfg": [
+            64,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.0416,
+          "cpu_min": 0.12554,
+          "speedup_wall": 0.9783653846153847,
+          "speedup_cpu": 0.9626413891986617
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.0416,
+          "cpu_min": 0.12115,
+          "speedup_wall": 0.9783653846153847,
+          "speedup_cpu": 0.9975237309120925
+        },
+        {
+          "cfg": [
+            8,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.04833,
+          "cpu_min": 0.12682,
+          "speedup_wall": 0.8421270432443617,
+          "speedup_cpu": 0.952925406087368
+        },
+        {
+          "cfg": [
+            32,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.04887,
+          "cpu_min": 0.12375,
+          "speedup_wall": 0.8328217720482914,
+          "speedup_cpu": 0.9765656565656565
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            0,
+            4
+          ],
+          "wall_min": 0.05766,
+          "cpu_min": 0.12348,
+          "speedup_wall": 0.7058619493583073,
+          "speedup_cpu": 0.9787010042112082
+        },
+        {
+          "cfg": [
+            16,
+            4,
+            128,
+            4
+          ],
+          "wall_min": 0.05993,
+          "cpu_min": 0.12663,
+          "speedup_wall": 0.6791256465876857,
+          "speedup_cpu": 0.9543552080865514
+        }
+      ],
+      "confirmation": null,
+      "accepted": false,
+      "accepted_cfg": null,
+      "speedup": 1.0,
+      "measured_speedup_best_wall": 1.0,
+      "measured_speedup_best_cpu": 1.0,
+      "loadavg": [
+        "4.57",
+        "3.88",
+        "2.40"
+      ]
+    }
+  ],
+  "accepted": [
+    {
+      "shape": [
+        64,
+        256,
+        256
+      ],
+      "mc": 8,
+      "ncb": 4,
+      "kt": 0,
+      "nth": 2,
+      "speedup": 1.8749999999999998
+    }
+  ],
+  "notes": [
+    "ms per matmul_bf16 call = per-call minimum over `reps` iterations inside ONE process, timed as the summed per-thread CPU time of main + pool workers (cpu_min, ns-resolution CLOCK_THREAD_CPUTIME_ID, the selection metric) and CLOCK_MONOTONIC (wall_min, reported for reference)",
+    "the authoring host is a shared 4-vCPU container; CPU time excludes time the process was preempted, which makes the ranking stable under host load (loadavg recorded)",
+    "stage 1 = all candidates, two interleaved passes; stage 2 = best 6 + baseline, `trials` interleaved passes",
+    "acceptance: tuned wall_min <= baseline wall_min / (1 + margin), tuned cpu_min <= 1.05 x baseline cpu_min, output checksum equals the baseline, and the win reproduces in a fresh confirmation run",
+    "a shape with no accepted entry keeps the v1.9.0 fixed schedule"
+  ],
+  "loadavg_after": [
+    "4.57",
+    "3.88",
+    "2.40"
+  ],
+  "header_entries": 1
+}

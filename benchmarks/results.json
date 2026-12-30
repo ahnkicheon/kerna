@@ -31347,5 +31347,229 @@
         }
       }
     }
+  },
+  "v1_10_0_release_bench": {
+    "date_utc": "2026-12-30T14:00:11Z",
+    "source": "harness/bench_v1100.py",
+    "raw_file": "benchmarks/v1100_release_results.json",
+    "pc4_decode": {
+      "L512": {
+        "f32_us": 5.093126953125,
+        "arms": {
+          "GALA": {
+            "us_per_step": 7.11191796875,
+            "ratio_to_f32": 1.251262670518078,
+            "bytes_per_tok": 124,
+            "rel_l2_sq": 5.20374321e-08
+          },
+          "GALAF16": {
+            "us_per_step": 7.397017578124999,
+            "ratio_to_f32": 1.3052301946804614,
+            "bytes_per_tok": 108,
+            "rel_l2_sq": 4.40922285e-08
+          },
+          "PC4_128": {
+            "us_per_step": 8.606880859375,
+            "ratio_to_f32": 1.5263324103416305,
+            "bytes_per_tok": 34.0,
+            "rel_l2_sq": 0.00293875649
+          },
+          "PC4_16": {
+            "us_per_step": 10.066609375,
+            "ratio_to_f32": 1.7873407873675904,
+            "bytes_per_tok": 48.0,
+            "rel_l2_sq": 0.00200441619
+          }
+        }
+      },
+      "L1024": {
+        "f32_us": 9.943162109375,
+        "arms": {
+          "GALA": {
+            "us_per_step": 13.353203124999999,
+            "ratio_to_f32": 1.3372534534053475,
+            "bytes_per_tok": 124,
+            "rel_l2_sq": 2.27304199e-07
+          },
+          "GALAF16": {
+            "us_per_step": 13.909960937500001,
+            "ratio_to_f32": 1.3930098363875043,
+            "bytes_per_tok": 108,
+            "rel_l2_sq": 1.58970053e-07
+          },
+          "PC4_128": {
+            "us_per_step": 16.552052734375,
+            "ratio_to_f32": 1.6646668888932974,
+            "bytes_per_tok": 34.0,
+            "rel_l2_sq": 0.0116616664
+          },
+          "PC4_16": {
+            "us_per_step": 19.3651123046875,
+            "ratio_to_f32": 1.7231655616509143,
+            "bytes_per_tok": 48.0,
+            "rel_l2_sq": 0.0056278808
+          }
+        }
+      },
+      "L4096": {
+        "f32_us": 39.212288574218746,
+        "arms": {
+          "GALA": {
+            "us_per_step": 52.915252685546875,
+            "ratio_to_f32": 1.5155029086970935,
+            "bytes_per_tok": 124,
+            "rel_l2_sq": 1.32255622e-07
+          },
+          "GALAF16": {
+            "us_per_step": 55.76143383789062,
+            "ratio_to_f32": 1.5352104154205086,
+            "bytes_per_tok": 108,
+            "rel_l2_sq": 1.89238548e-07
+          },
+          "PC4_128": {
+            "us_per_step": 72.01656030273438,
+            "ratio_to_f32": 1.9055809393995404,
+            "bytes_per_tok": 34.0,
+            "rel_l2_sq": 0.00707041705
+          },
+          "PC4_16": {
+            "us_per_step": 86.22702197265625,
+            "ratio_to_f32": 2.378151303429229,
+            "bytes_per_tok": 48.0,
+            "rel_l2_sq": 0.00718055433
+          }
+        }
+      }
+    },
+    "neo": [
+      {
+        "M": 256,
+        "N": 256,
+        "K": 256,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.04593,
+        "table_wall_ms": 0.04593
+      },
+      {
+        "M": 512,
+        "N": 256,
+        "K": 256,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.06652,
+        "table_wall_ms": 0.06652
+      },
+      {
+        "M": 1024,
+        "N": 256,
+        "K": 256,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.102591,
+        "table_wall_ms": 0.102591
+      },
+      {
+        "M": 2048,
+        "N": 256,
+        "K": 256,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.18414,
+        "table_wall_ms": 0.18414
+      },
+      {
+        "M": 64,
+        "N": 256,
+        "K": 256,
+        "table_cfg": [
+          8,
+          4,
+          0,
+          2
+        ],
+        "table_applied": true,
+        "speedup_wall": 1.3180778032036615,
+        "speedup_cpu": 1.5508408796895214,
+        "fixed_wall_ms": 0.04032,
+        "table_wall_ms": 0.03059
+      },
+      {
+        "M": 256,
+        "N": 1024,
+        "K": 256,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.2127,
+        "table_wall_ms": 0.2127
+      },
+      {
+        "M": 1024,
+        "N": 256,
+        "K": 1024,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.33532,
+        "table_wall_ms": 0.33532
+      },
+      {
+        "M": 512,
+        "N": 64,
+        "K": 512,
+        "table_cfg": [
+          64,
+          4,
+          0,
+          4
+        ],
+        "table_applied": false,
+        "speedup_wall": 1.0,
+        "speedup_cpu": 1.0,
+        "fixed_wall_ms": 0.09195,
+        "table_wall_ms": 0.09195
+      }
+    ]
   }
 }

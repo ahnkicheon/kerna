@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.9.0)
+# Kerna Language Specification (v1.10.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -445,6 +445,31 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > (max abs 4.47e-08; bf16 RNE matches `torch.bfloat16` exactly), scalar-vs-AVX
 > **1.20e-07** over 41 keys, 1T-vs-4T / `KERNA_BF16=0` / `KERNA_NO_PTHREAD`
 > **0.0**.
+> v1.10.0 adds Phase 20 (no syntax change), two runtime additions:
+>
+> **(a) `flash_attn_decode_gala_pc4(q, k, v, kcache, vcache, kaux, vaux, kstage, vstage,
+> pos [, period [, scale [, hq [, group]]]])`** implements the Track B
+> `pc_all22_4bit` format at the kernel level: one f16 scale + f16 zero point per
+> (channel, group of `group` tokens, default 128), every K/V channel at 4 bits
+> (2 codes per byte), the exact in-flight group staged in `kstage`/`vstage` and
+> quantized once when it completes (`s = round_f16(max((max-min)/15, 1e-8))`,
+> `z = round_f16(min)`), fused in-place decode (per-group `q·s` / `q·z` hoisting;
+> value zero point folded once per group with the group's softmax weight sum;
+> register accumulators for `dh % 16 == 0`). Cache 34.0 B/tok at group 128 vs
+> 256 f32 GQA / 124 gala_i84 f32-scale / 108 f16-scale (7.53x / 3.65x / 3.18x);
+> kernel-level rel L2 5.42% / 10.8% / 8.41% at L=512/1024/4096 vs gala_i84
+> 0.02-0.05%; decode 1.53-1.91x f32 (slower than gala_i84 1.25-1.52x); open
+> group exact (8-token replay rel L2^2 0.0). Inference-only.
+>
+> **(b) Neo-style measured-feedback tile autotuner** for `matmul_bf16`:
+> runtime tile `{mc, ncb, kt, nth}` (row block / 4x16,4x32,4x64 panel microkernels /
+> k-block pairs / pool threads via `kerna_pool_run_n`), `KERNA_BF16_TILE` override,
+> generated `runtime/kerna_autotune_bf16.h` (one accepted shape 64x256x256:
+> `mc=8,ncb=4,kt=0,nth=2`, 1.88x tuner / 1.32x release-bench wall, 1.55x CPU;
+> 7 other shapes kept the v1.9.0 fixed tile), `tools/neo_autotune.py`.
+> Tests **23/23** (`ALL_TESTS_PASSED`, 41/41 compile-fail); v1.10 NumPy/PyTorch
+> parity **21/21** (max abs 3.88e-05), scalar-vs-AVX 4.17e-07, 1T-vs-4T /
+> NO_PTHREAD 0.0, `arena_peak()` 114,432 B == plan.
 
 
 ---
@@ -673,6 +698,15 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `flash_attn_decode_kaxis(q, k, v, kcache, vcache, kaux, kstage, pos [, period [, scale [, hq [, k_bits [, v_bits [, key_group]]]]]])` | `[1, DQ]` | Streaming single-token decode (same contract as `flash_attn_decode_i8`) with the key/value bit width and the key quantizer geometry as literals (inference-only). `k_bits`, `v_bits` ∈ {8, 4}; `key_group = 0` → per-token symmetric keys (`scale = amax/(2^(b-1)-1)` per (row, kv head), stored in the row's last `HKV` words), `key_group = g > 0` → grouped per-channel affine keys (one scale + zero point per (kv head, channel, group of `g` tokens) in `kaux [ceil(CAP/g), 2*HKV*dh]`, the in-flight group's exact post-RoPE keys staged in `kstage [g, DKV]` and the whole group re-quantized on every append). Values are per-token symmetric always. Cache rows: K `DKV*k_bits/32` words (+`HKV` when `key_group = 0`), V `DKV*v_bits/32 + HKV` words; 4-bit codes need `DKV % 8 == 0`, 8-bit `DKV % 4 == 0`. The grouped arm hoists `q·s` and `Σ q·z` per (query head, group), so its per-row loop is the per-token dot product plus one add. |
 | `examples/kerna_v19_bf16_islands.krn` (v1.9.0) | program | Integrated example: BF16 linears (Q/K/V projections, SwiGLU FFN) and `add_bf16` residuals, with F32 islands — GDN gate logits + recurrent state (`gdn_scan`), output projection, head RMSNorm, router logits + `softmax`, RoPE/Q keys — then 14 positions decoded through a K4V8 grouped-per-channel-key cache (`key_group = 8`). `arena_peak()` 153,600 B == plan, `arena_cap()` 1,048,576 B == auto plan; block bf16-vs-f32 rel L2² 9.85e-05, K4V8-grouped decode rel L2² 1.17e-03. |
 
+#### v1.10.0 additions (pc_all22_4bit per-channel affine 4-bit KV decode + Neo tile autotuner)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_decode_gala_pc4(q, k, v, kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq [, group]]]])` | `[1, DQ]` | Streaming single-token decode (RoPE on q/k, causal softmax over `0..pos`, same contract as `flash_attn_decode_i8`) with per-channel affine 4-bit KV storage (Track B `pc_all22_4bit` format, inference-only, rejected inside `@grad`). `kcache`/`vcache` `[CAP, DKV/8]` f32 words = DKV/2 bytes per row, 2 channels per byte (channel d → byte d>>1, low nibble if d even), unsigned codes 0..15; `kaux`/`vaux` `[ceil(CAP/group), DKV]` = one f32 word per (channel, group): low16 IEEE binary16 scale, high16 binary16 zero point (group min); `kstage`/`vstage` `[group, DKV]` f32 exact in-flight group rows. When `pos % group == group - 1` the whole group is quantized once: `mn/mx` over the group, `s = round_f16(max((mx-mn)/15, 1e-8))`, `z = round_f16(mn)`, `c = clamp(round_half_away((x-z)/s), 0, 15)` (s=0 → c=0); encoder and decoder both use the f16-rounded s and z. Rows of completed groups decode from the 4-bit cache, rows of the open group decode exactly from the stage. Fused decode: `score_j = Σ_d (q[d]*s_k[d])*code_j[d] + Σ_d q[d]*z_k[d]` (hoisted per (head, group)); `out[d] = Σ_g (s_v[d]*Σ_{j∈g} e_j*code_j[d] + z_v[d]*Σ_{j∈g} e_j)` with one register accumulator per 16-dim chunk for `dh % 16 == 0`, a 4-byte-safe 256-bit unpack for `dh == 8`, scalar fallback otherwise. `group` is a literal (default 128) and must be ≤ CAP; `DKV % 8 == 0`. `--print-mem-plan` prints a `KV cache, pc_all22_4bit per-channel affine 4-bit decode (v1.10.0, analytic, per sequence)` line (codes, metadata, stage scratch, vs f32 GQA / v1.3.0 gala_i84 f32-scale / f16-scale). |
+| `matmul_bf16` runtime tile (v1.10.0) | `[M, N]` | Same numeric definition as v1.9.0 (`round_bf16(round_bf16(A) @ round_bf16(B))`, f32 accumulate in increasing k-pair order — bit-identical across tiles). `KernaBf16Tile {mc, ncb, kt, nth}`: row block `mc` (multiple of 4, unit of the M-block thread split), `ncb` ∈ {1,2,4} 16-col panels per tile (4×16 / 4×32 / 4×64 microkernels; `mrows==4 && ncb==4 && kt==0` keeps the v1.9.0 4×64 fast path), `kt` k pairs per k-block (0 = full K; blocking accumulates through a 4×64 f32 tile in L1), `nth` threads used (`kerna_pool_run_n`; ≤1 runs inline). Selection: `KERNA_BF16_TILE="mc,ncb,kt,nth"` env override → else exact-shape lookup in the generated `runtime/kerna_autotune_bf16.h` → else fixed default `{64, 4, 0, all}`. |
+| `tools/neo_autotune.py` + `runtime/kerna_autotune_bf16.h` | tool / header | Measured-feedback search over `(mc ∈ {4,8,16,32,64}, ncb ∈ {1,2,4}, kt ∈ {0,128 if K>256}, nth ∈ {1,2,4})` per shape. Generates a C harness that includes `runtime/kerna.h`, sweeps configs in one process via `kerna_bf16_set_tile()`, times every call with CLOCK_MONOTONIC (wall min, selection metric) and summed per-thread CLOCK_THREAD_CPUTIME_ID (`kerna_cpu_ms`), checks output checksum equality, then refines top-6 + baseline interleaved and requires a fresh confirmation run (5% default margin, CPU ≤ 1.05×). 8 shapes: accepted only `64×256×256 → {mc=8, ncb=4, kt=0, nth=2}` (1.875× tuner, confirmation 1.16×; release bench 1.318× wall, 1.551× CPU, 208→274 GFLOP/s, checksum equal); T=256/512/1024/2048, 256×1024×256, 512×64×512 kept the fixed tile (gains ≤ 3%), 1024×256×1024's 1.378× candidate was rejected (CPU 1.05× boundary, unconfirmed). |
+| `tests/test_v1100_ops.krn`, `tests/test_v1100_parity.py`, `benchmarks/v1100_pc4_decode.krn`, `benchmarks/v1100_neo_block.krn`, `harness/bench_v1100.py` (v1.10.0) | tests / bench | 16/16 checks (24 keys): main GQA 4:2 dh=16 CAP=64 group=16 (rel L2^2 3.451e-3 vs f32, gala_i84 1.805e-07, gala f16 2.059e-07, partial-8 0.0, group-16 3.870e-3), dh=8 (2.152e-3), dh=12 scalar (5.711e-3), dh=32 two chunks (3.405e-3); scalar-vs-AVX 4.17e-07, 1T-vs-4T and NO_PTHREAD 0.0; memplan pc4 test 3,072 B (48.00 B/tok) vs f32 16,384 B / gala f32-scale 7,936 B (2.58×) / f16-scale 6,912 B (2.25×); parity 21/21 max 3.88e-05 (f16 metadata round-trip bit-identical to numpy/torch float16 on 512 metadata values). |
+
 #### v1.8.0 additions (per-channel INT8 snapshot-stack GDN tree verification)
 
 | Signature (informal) | Result | Notes |
@@ -703,6 +737,14 @@ Runtime environment knobs (v0.3.0/v0.4.0):
   converter in the GALA `scale_f16=1` path (compiled default: F16C hardware
   conversion when the runtime is built with F16C; `KERNA_SIMD=scalar` does NOT
   disable F16C — the two switches are independent).
+- `KERNA_BF16_TILE="mc,ncb,kt,nth"` (v1.10.0) overrides the `matmul_bf16`
+  tile selection (otherwise the exact-shape table in
+  `runtime/kerna_autotune_bf16.h` is consulted, else the v1.9.0 fixed
+  `{64, 4, 0, all threads}`); `nth` is clamped to the pool width. The
+  C harness hooks `kerna_bf16_set_tile()` / `kerna_cpu_ms()` are for
+  `tools/neo_autotune.py` (in-process tile sweep and summed per-thread CPU
+  time); `KERNA_POOL_SPIN=0` was used there so idle-worker spin cycles are
+  not counted as CPU time.
 - `KERNA_SOFTMAX_LONG_MIN_D=N` (v1.6.0) overrides the multi-block long-row
   softmax column threshold (compiled default 16384 with AVX-512, 4096 with
   `KERNA_SIMD=scalar`; `1` forces the long path at every D — used by the v1.6
@@ -757,6 +799,13 @@ Other rules:
   + ceil((HKV + (HKV if content > 0))/4)`; `vcache [CAP, ROW_WV]` with
   `ROW_WV = DKV/4 + ceil(HKV*dh/8) + 2*HKV (scale_f16=0) / + HKV (scale_f16=1) /
   + ceil(2*HKV/4) (scale_f16=2)`.
+- `flash_attn_decode_gala_pc4` (v1.10.0): `q/k/v` first dimension 1, `k`/`v` identical
+  `[1, DKV]`, same `CAP` for both caches, `hq`/`dh`/`hkv` GQA rules as
+  `flash_attn_rope`, `dh` even, `DKV % 8 == 0`; `kcache`/`vcache` `[CAP, DKV/8]`
+  f32 words (DKV/2 bytes per row, 2 nibbles per byte); `kaux`/`vaux`
+  `[ceil(CAP/group), DKV]` (one word per (channel, group)); `kstage`/`vstage`
+  `[group, DKV]`; `group` optional positive integer literal (default 128) with
+  `group <= CAP`; inference-only.
 - `top_k_idx` (v1.2.0): `x` rank-2 `[rows, vocab]`; `k` must be a positive
   integer literal with `k <= 128` and `k <= vocab`; result `[rows, k]`.
 - `argmax` (v1.2.0): `x` rank-1 or rank-2 tensor; result `i32`.
@@ -1074,7 +1123,7 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - It does not lower arbitrary Kerna programs or autodiff to GPU yet. GPU training,
   multi-GPU collectives, and a TPU/PJRT backend are roadmap items.
 
-## 8. Limits of v1.9.0
+## 8. Limits of v1.10.0
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
@@ -1195,6 +1244,37 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   no residual window). Bench windows: BF16 loadavg 0.13–0.26, K-axis
   0.26–0.32; absolute times move 2× or more with host load, only in-run ratios
   are claims.
+- **v1.10.0 caveats:** `flash_attn_decode_gala_pc4` reproduces the *format* of the
+  Track B `pc_all22_4bit` latent arm (per-channel affine 4-bit, f16 scale + f16
+  zero, group 128, all channels), not the trained GALA latent model: Kerna's
+  caches hold post-RoPE K and V directly (no 22-channel shared latent, no
+  up-projection), so the model-level `Δloss 0.0000` lossless claim is **not
+  re-run**; the kernel-level error on random GQA 4:2 dh=16 fixtures is rel L2
+  **5.42% / 10.8% / 8.41%** at L=512/1024/4096 (rel L2² 2.94e-3 / 1.17e-2 /
+  7.07e-3) for group 128 and 4.48–8.47% for group 16, against gala_i84's
+  0.02–0.05%. Positional (RoPE) dims are quantized like every other channel
+  (the all22 arm had no pos_dims exemption). f16 metadata rounds scale/zero to
+  binary16: a range below ~1e-7 rounds the scale to 0 and collapses the group
+  to its zero point (absolute error ≤ 1.5e-7); no f32/E8M0 metadata variant.
+  pc4 decode is **1.53–1.91× the f32 decode** at L ≤ 4096 and slower than
+  gala_i84 (1.25–1.52×) because of the per-row unsigned nibble unpack and
+  per-group metadata; the benefit is the 34.0 B/tok cache (7.53× smaller than
+  f32 GQA, 3.65× / 3.18× smaller than gala_i84 f32/f16-scale). The stage
+  buffers (2 × group × DKV × 4 B) are caller scratch outside the B/tok figure.
+  Single-threaded, inference-only, literal group, last partial group (< group)
+  stays exact in the stage. Autotuner: the authoring host was under loadavg
+  ~4–5 so wall minima swing 2–3×; the tool times summed per-thread CPU time
+  with ns-resolution clocks and takes per-call minima over interleaved
+  configs/passes, yet a `CLOCK_PROCESS_CPUTIME_ID`-based measurement is
+  tick-coarse here and was not used. The generated table is an exact-shape
+  lookup from this host; only 64×256×256 cleared the 5% margin (mc=8, ncb=4,
+  kt=0, nth=2; 1.88× tuner, 1.32× release-bench wall, 1.16× confirmation) —
+  the other 7 measured shapes kept the fixed tile, and ncb 1/2 microkernels
+  and kt blocking were never selected. `KERNA_POOL_SPIN=0` is used by the
+  tuner harness so idle worker spin time is not counted. The full test suite
+  was run as 3 consecutive parts (host load exceeded the single-command time
+  budget); every part printed `ALL_TESTS_PASSED` and `harness/tests_v1100.json`
+  merges the results (41/41 compile-fail, v1.10 parity 21/21).
 - **v1.8.0 caveats:** `gdn_verify_tree_i8c` fixes the outlier-10× limit of
   v1.7.0 with per-channel (per-column) INT8 snapshot slots: outlier-10× rel L2
   **0.145–0.261%** (bench seeds; test seeds 0.162–0.241%) vs per-head

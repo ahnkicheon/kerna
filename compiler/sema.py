@@ -80,6 +80,8 @@ BUILTIN_NAMES = {
     # v1.9 primitives (BF16 activation path with F32 islands, K-axis KV quantizer study)
     "matmul_bf16", "cast_bf16", "add_bf16", "bf16_hw_enabled",
     "flash_attn_decode_kaxis",
+    # v1.10 primitives (per-channel affine 4-bit GALA KV decode, pc_all22_4bit format)
+    "flash_attn_decode_gala_pc4",
 }
 
 
@@ -1382,6 +1384,137 @@ class Sema:
                         f"[key_group={key_group}, DKV={DKV}] (the in-flight group's exact keys), "
                         f"got {shape_str(kst.shape)}", expr)
             # output shape
+            res = tensor_type((1, DQ))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = q
+            return res
+        if name == "flash_attn_decode_gala_pc4":
+            if len(args) not in (10, 11, 12, 13, 14):
+                self.error(
+                    "'flash_attn_decode_gala_pc4' expects 10 to 14 arguments (q, k, v, kcache, vcache, kaux, "
+                    "vaux, kstage, vstage, pos [, period [, scale [, hq [, group]]]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode_gala_pc4")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode_gala_pc4")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode_gala_pc4")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode_gala_pc4")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode_gala_pc4")
+            kaux = self.infer_tensor_arg(args[5], "flash_attn_decode_gala_pc4")
+            vaux = self.infer_tensor_arg(args[6], "flash_attn_decode_gala_pc4")
+            kst = self.infer_tensor_arg(args[7], "flash_attn_decode_gala_pc4")
+            vst = self.infer_tensor_arg(args[8], "flash_attn_decode_gala_pc4")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache"),
+                           (kaux, "kaux"), (vaux, "vaux"), (kst, "kstage"), (vst, "vstage")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode_gala_pc4 requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode_gala_pc4 expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_gala_pc4: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if kc.shape[0] != vc.shape[0]:
+                self.error(
+                    "shape mismatch in flash_attn_decode_gala_pc4: kcache and vcache must have the same row "
+                    f"count CAP, got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            pos_t = self.infer_expr(args[9], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[9], I32):
+                    self.error(f"flash_attn_decode_gala_pc4 pos must be i32, got {pos_t}", args[9])
+            if len(args) >= 11:
+                pt = self.infer_expr(args[10], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[10], I32):
+                        self.error(f"flash_attn_decode_gala_pc4 period must be i32, got {pt}", args[10])
+            if len(args) >= 12:
+                st = self.infer_expr(args[11], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[11], F32):
+                        self.error(f"flash_attn_decode_gala_pc4 scale must be f32, got {st}", args[11])
+            hq = 1
+            if len(args) >= 13:
+                if args[12].kind != "IntLit" or args[12].value < 1:
+                    self.error(
+                        "flash_attn_decode_gala_pc4 hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[12])
+                self.infer_expr(args[12], expected=I32)
+                hq = args[12].value
+            group = 128
+            if len(args) >= 14:
+                if args[13].kind != "IntLit" or args[13].value < 1:
+                    self.error(
+                        "flash_attn_decode_gala_pc4 group (tokens per quantization group) must be a positive "
+                        "integer literal", args[13])
+                self.infer_expr(args[13], expected=I32)
+                group = args[13].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_pc4: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+                hkv = 1
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_pc4: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_pc4: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_gala_pc4: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(
+                    f"flash_attn_decode_gala_pc4 requires an even head dimension (for RoPE), got head dim={dh} in {q}",
+                    expr)
+            if DKV % 8 != 0:
+                self.error(
+                    f"flash_attn_decode_gala_pc4 requires k/v width {DKV} divisible by 8 "
+                    "(4-bit codes are packed 2 per byte, 8 bytes per f32 row word group)", expr)
+            cap = kc.shape[0]
+            if group > cap:
+                self.error(
+                    f"flash_attn_decode_gala_pc4 group={group} exceeds the cache capacity CAP={cap} "
+                    f"(kcache {shape_str(kc.shape)})", args[13] if len(args) >= 14 else expr)
+            row_w = DKV // 8
+            if kc.shape[1] != row_w:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: kcache width must be DKV/8 = {row_w} "
+                    f"f32 words (DKV={DKV} nibbles, 2 per byte), got {kc.shape[1]}", expr)
+            if vc.shape[1] != row_w:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: vcache width must be DKV/8 = {row_w} "
+                    f"f32 words (DKV={DKV} nibbles, 2 per byte), got {vc.shape[1]}", expr)
+            groups = (cap + group - 1) // group
+            if kaux.shape[0] < groups or kaux.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: kaux must be "
+                    f"[ceil(CAP/group)={groups}, DKV={DKV}] (one f32 word per (channel, group): "
+                    f"low16 f16 scale, high16 f16 zero), got {shape_str(kaux.shape)}", expr)
+            if vaux.shape[0] < groups or vaux.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: vaux must be "
+                    f"[ceil(CAP/group)={groups}, DKV={DKV}], got {shape_str(vaux.shape)}", expr)
+            if kst.shape[0] < group or kst.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: kstage must be [group={group}, "
+                    f"DKV={DKV}] (exact in-flight group rows), got {shape_str(kst.shape)}", expr)
+            if vst.shape[0] < group or vst.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_gala_pc4: vstage must be [group={group}, "
+                    f"DKV={DKV}], got {shape_str(vst.shape)}", expr)
             res = tensor_type((1, DQ))
             expr.type = res
             expr.target_kind = "builtin"

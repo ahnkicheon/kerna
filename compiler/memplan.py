@@ -36,6 +36,7 @@ TENSOR_RESULT_BUILTINS = {
     "sample_topk_topp", "gdn_verify_tree", "gdn_verify_tree_i8",
     "gdn_verify_tree_i8c",
     "matmul_bf16", "cast_bf16", "add_bf16", "flash_attn_decode_kaxis",
+    "flash_attn_decode_gala_pc4",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -789,6 +790,88 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_pc4_decode(self):
+        """v1.10.0: analytic KV-cache footprint of flash_attn_decode_gala_pc4 sites.
+
+        Per sequence: 4-bit affine codes = DKV/2 B per row for K and for V
+        (2 channels per byte) + one f32 metadata word (low16 f16 scale, high16
+        f16 zero) per (channel, group) for K and V + the exact in-flight stage
+        buffers [group, DKV] f32 each (scratch tensors, reported separately)."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if (n.kind == "Call" and getattr(n, "builtin", None) == "flash_attn_decode_gala_pc4"
+                        and len(n.args) >= 10):
+                    qty = getattr(n.args[0], "type", None)
+                    kc = getattr(n.args[3], "type", None)
+                    vc = getattr(n.args[4], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(kc, "kind", None) == "tensor"
+                            and getattr(vc, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(kc.shape) == 2):
+                        DQ = qty.shape[1]
+                        CAP = kc.shape[0]
+                        hq = 1
+                        if len(n.args) >= 13 and getattr(n.args[12], "kind", None) == "IntLit":
+                            hq = int(n.args[12].value)
+                        if hq < 1 or DQ % hq != 0:
+                            hq = 1
+                        dh = DQ // hq
+                        group = 128
+                        if len(n.args) >= 14 and getattr(n.args[13], "kind", None) == "IntLit":
+                            group = int(n.args[13].value)
+                        RW = kc.shape[1]
+                        DKV = RW * 8
+                        if DKV <= 0 or dh <= 0 or DKV % dh != 0 or group < 1:
+                            return
+                        HKV = DKV // dh
+                        if HKV < 1 or hq % HKV != 0:
+                            return
+                        sites += 1
+                        key = (CAP, DQ, DKV, hq, group)
+                        if key not in unique:
+                            groups = (CAP + group - 1) // group
+                            k_payload = CAP * DKV / 2.0
+                            v_payload = CAP * DKV / 2.0
+                            meta_k = groups * DKV * 4.0
+                            meta_v = groups * DKV * 4.0
+                            stage = 2.0 * group * DKV * 4.0
+                            total = k_payload + v_payload + meta_k + meta_v
+                            f32_gqa = 2 * CAP * DKV * 4
+                            # v1.3.0 gala_i84 layouts for the same shape (default pos_dims)
+                            pos_dims = (dh // 4) & ~1
+                            ncont = HKV * (dh - pos_dims)
+                            sw = (ncont + 7) // 8
+                            sw_v = (DKV + 7) // 8
+                            gala_rows_k = DKV // 4 + sw + HKV + (HKV if ncont > 0 else 0)
+                            gala_rows_v = DKV // 4 + sw_v + 2 * HKV
+                            gala_f32 = CAP * (gala_rows_k + gala_rows_v) * 4
+                            gala_f16 = CAP * ((DKV // 4 + sw + HKV) + (DKV // 4 + sw_v + HKV)) * 4
+                            unique[key] = {
+                                "CAP": CAP, "DQ": DQ, "DKV": DKV, "Hq": hq, "Hkv": HKV, "dh": dh,
+                                "group": group, "groups": groups, "RW": RW,
+                                "k_payload": k_payload, "v_payload": v_payload,
+                                "meta_k": meta_k, "meta_v": meta_v, "stage_bytes": stage,
+                                "cache_bytes": total,
+                                "bytes_per_tok": total / CAP if CAP else 0.0,
+                                "f32_gqa_bytes": f32_gqa,
+                                "vs_f32_gqa_x": (f32_gqa / total) if total else 0.0,
+                                "gala_i84_f32_scale_bytes": gala_f32,
+                                "gala_i84_f16_scale_bytes": gala_f16,
+                                "vs_gala_i84_f32_x": (gala_f32 / total) if total else 0.0,
+                                "vs_gala_i84_f16_x": (gala_f16 / total) if total else 0.0,
+                            }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def _scan_gdn_tree_i8c(self):
         """v1.8.0: analytic heap-scratch footprint of gdn_verify_tree_i8c call
         sites. Working state W stays f32 (H*dh*dh*4 B); every saved snapshot
@@ -943,6 +1026,7 @@ class MemPlan:
         tree_i8c_sites, tree_i8c_shapes = self._scan_gdn_tree_i8c()
         bf16_sites, bf16_shapes = self._scan_bf16()
         kaxis_sites, kaxis_shapes = self._scan_kaxis_decode()
+        pc4_sites, pc4_shapes = self._scan_pc4_decode()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -986,6 +1070,8 @@ class MemPlan:
             "bf16_shapes": bf16_shapes,
             "kaxis_sites": kaxis_sites,
             "kaxis_shapes": kaxis_shapes,
+            "pc4_sites": pc4_sites,
+            "pc4_shapes": pc4_shapes,
             "peak_arena": peak_arena,
             "auto_arena": auto_arena_bytes(peak_arena),
             "verifier_peak": vpeak,
@@ -1158,6 +1244,24 @@ def format_mem_plan(plan, filename, grad_info_all=None):
             f"key_group=0 = per-token symmetric keys (one f32 scale per (row, kv head)), "
             f"key_group=g = grouped per-channel affine keys (scale + zero point per (kv head, channel, g tokens), "
             f"exact in-flight group staged in kstage)"
+        )
+    if plan.get("pc4_shapes"):
+        lines.append("  KV cache, pc_all22_4bit per-channel affine 4-bit decode (v1.10.0, analytic, per sequence):")
+        for s in plan["pc4_shapes"]:
+            lines.append(
+                f"    - flash_attn_decode_gala_pc4 [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, "
+                f"Hkv={s['Hkv']}, dh={s['dh']}, group={s['group']}]: {s['cache_bytes']:,.1f} B total "
+                f"({s['bytes_per_tok']:.2f} B/tok) = K codes {s['k_payload']:,.0f} B + V codes {s['v_payload']:,.0f} B + "
+                f"K metadata {s['meta_k']:,.0f} B + V metadata {s['meta_v']:,.0f} B; rows {s['RW']} words each; "
+                f"stage scratch {s['stage_bytes']:,.0f} B (kstage+vstage, exact in-flight group); "
+                f"vs f32 GQA {s['f32_gqa_bytes']:,} B -> {s['vs_f32_gqa_x']:.2f}x smaller, "
+                f"vs v1.3.0 gala_i84 f32-scale {s['gala_i84_f32_scale_bytes']:,} B ({s['vs_gala_i84_f32_x']:.2f}x), "
+                f"f16-scale {s['gala_i84_f16_scale_bytes']:,} B ({s['vs_gala_i84_f16_x']:.2f}x)"
+            )
+        lines.append(
+            f"    - pc4 sites: {plan['pc4_sites']} call site(s), {len(plan['pc4_shapes'])} unique shape(s); "
+            f"per-channel affine 4-bit (one f16 scale + f16 zero per (channel, group)), all channels at 4 bits, "
+            f"exact in-flight group staged in kstage/vstage"
         )
     if plan["grad_largest"] is not None:
         gname, ginfo = plan["grad_largest"]

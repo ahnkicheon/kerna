@@ -1,0 +1,10 @@
+@grad(q, k, v, kc, vc, kaux, vaux, kst, vst)
+fn g(q: Tensor<f32, [1, 64]>, k: Tensor<f32, [1, 32]>, v: Tensor<f32, [1, 32]>,
+     kc: Tensor<f32, [8, 4]>, vc: Tensor<f32, [8, 4]>, kaux: Tensor<f32, [1, 32]>,
+     vaux: Tensor<f32, [1, 32]>, kst: Tensor<f32, [8, 32]>, vst: Tensor<f32, [8, 32]>) -> Tensor<f32, [1]> {
+    let o = flash_attn_decode_gala_pc4(q, k, v, kc, vc, kaux, vaux, kst, vst, 0, 8, 0.25, 4, 8);
+    return mse_loss(o, q);
+}
+fn main() -> i32 {
+    return 0;
+}

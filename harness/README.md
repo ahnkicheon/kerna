@@ -42,6 +42,12 @@ python3 harness/arch_v4.py --steps 1200 --threads 4 --emit-example
 python3 harness/bench_v190.py --threads 4 --trials 3      # -> benchmarks/v190_release_results.json
 # v1.9.0 NumPy/PyTorch parity (bf16 RNE against torch.bfloat16 + K-axis arms)
 python3 tests/test_v19_parity.py --kernac ./kernac --threads 4
+# v1.10.0 release bench: pc4 decode arms (f32 / gala_i84 / pc4 group 128,16) + Neo matmul_bf16 tile A/B
+python3 harness/bench_v1100.py --threads 4 --trials 5     # -> benchmarks/v1100_release_results.json
+# v1.10.0 Neo measured-feedback tile autotuner (writes benchmarks/neo_autotune_results.json + runtime/kerna_autotune_bf16.h)
+python3 tools/neo_autotune.py --cc "$KERNAC_CC" --threads 4 --trials 5
+# v1.10.0 NumPy/PyTorch parity (pc4 quantizer + decode)
+python3 tests/test_v1100_parity.py --kernac ./kernac --threads 4
 # v0.4.0 RSI gens 4-6 (mix_induction, 600-step frontier, 3-seed screen -> 5-seed confirmation)
 python3 harness/rsi_loop_v4.py --steps 600 --threads 4
 ```

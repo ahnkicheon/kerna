@@ -101,6 +101,18 @@ Covers:
      fixture, 32-token decode rel L2 vs f32, cache bytes, memplan K-axis
      report) + PyTorch/NumPy parity (tests/test_v19_parity.py)
 
+ 23. v1.10.0 flash_attn_decode_gala_pc4 — per-channel affine 4-bit GALA KV
+     decode (the Track B pc_all22_4bit format: one f16 scale + f16 zero point
+     per (channel, group), all channels at 4 bits, 2 codes per byte, exact
+     in-flight group staged in kstage/vstage, fused in-place decode with no
+     per-row dequant buffer): decode rel-L2 vs f32 and vs v1.3.0 gala_i84
+     (f32 scales) / v1.5.0 gala_i84 (f16 scales), partial-group exactness and
+     group-boundary quantization, three head-dim paths (dh=8 256-bit, dh=12
+     scalar, dh=32 two 16-dim chunks), scalar-vs-AVX-512, 1T-vs-4T,
+     KERNA_NO_PTHREAD parity, memplan pc4 report, @grad + shape compile-fail
+     rejection, arena_peak() == memplan, and NumPy/PyTorch parity
+     (tests/test_v1100_parity.py)
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -178,7 +190,8 @@ def main():
                "v17": {}, "v17_nopthread": {}, "v17_parity": {}, "v17_memplan": {},
                "v18": {}, "v18_nopthread": {}, "v18_parity": {}, "v18_memplan": {},
                "v18_example": {}, "v19": {}, "v19_nopthread": {}, "v19_parity": {},
-               "v19_memplan": {}, "v19_example": {}}
+               "v19_memplan": {}, "v19_example": {},
+               "v1100": {}, "v1100_nopthread": {}, "v1100_parity": {}, "v1100_memplan": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -254,6 +267,8 @@ def main():
             ("shape_fail_tree_i8c_state.krn", "shape mismatch in gdn_verify_tree_i8c: state0 must be [H=4, dh*dh=64]", 9),
             ("shape_fail_matmul_bf16.krn", "shape mismatch in matmul_bf16: [8, 16] @ [12, 4] requires inner dimensions 16 == 12", 4),
             ("shape_fail_kaxis_kw.krn", "shape mismatch in flash_attn_decode_kaxis: kcache width must be DKV*k_bits/32 + HKV (per-token key scales) = 10", 9),
+            ("shape_fail_pc4_cache.krn", "shape mismatch in flash_attn_decode_gala_pc4: kcache width must be DKV/8 = 4", 11),
+            ("shape_fail_pc4_stage.krn", "shape mismatch in flash_attn_decode_gala_pc4: kstage must be [group=8, DKV=32]", 11),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -3583,6 +3598,192 @@ def main():
                   + (f" failed={badx}" if badx else ""))
             if not ex19_ok:
                 failures.append("v1.9 integrated example checks")
+
+        # 23) v1.10.0: per-channel affine 4-bit GALA KV decode (pc_all22_4bit format)
+        print("\n== [23/23] v1.10.0 flash_attn_decode_gala_pc4 (pc_all22_4bit per-channel affine 4-bit, "
+              "f16 scale+zero per (channel, group), fused in-place decode, exact in-flight group) + "
+              "memplan + PyTorch/NumPy parity ==")
+        v110_src = ROOT / "tests" / "test_v1100_ops.krn"
+        v110_bin = td / "test_v110_ops"
+        p = run([KERNAC, "build", str(v110_src), "-o", str(v110_bin)], env=base_env)
+        v110_ok = False
+        if p.returncode != 0:
+            failures.append("v1.10 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v110(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v110(ka, kb, skip=("SIMD_LEVEL", "SIMD_ENABLED", "SIMD_AVAILABLE")):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s110, _ = run_bin_v110(v110_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d110, _ = run_bin_v110(v110_bin, {})
+            rc_1, kv_1110, _ = run_bin_v110(v110_bin, {"KERNA_THREADS": "1"})
+            mp110 = run([KERNAC, "check", str(v110_src), "--print-mem-plan"], env=base_env)
+            m_auto110 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp110.stdout)
+            predicted_auto110 = int(m_auto110.group(1).replace(",", "")) if m_auto110 else -1
+            m_peak110 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp110.stdout)
+            predicted_peak110 = int(m_peak110.group(1).replace(",", "")) if m_peak110 else -1
+            actual_cap110 = int(float(kv_d110.get("ARENA_CAP", "-1")))
+            actual_peak110 = int(float(kv_d110.get("ARENA_PEAK", "-1")))
+
+            def g110(k, d="nan"):
+                try:
+                    return float(kv_d110.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            diff_s110, worst_s110, keys_s110, nonfin_s110 = compare_v110(kv_s110, kv_d110)
+            diff_1110, worst_1110, keys_1110, _ = compare_v110(kv_1110, kv_d110)
+            memplan_pc4_line = (
+                "KV cache, pc_all22_4bit per-channel affine 4-bit decode (v1.10.0, analytic, per sequence):" in mp110.stdout
+                and "flash_attn_decode_gala_pc4 [CAP=64, DQ=64, DKV=32, Hq=4, Hkv=2, dh=16, group=16]: "
+                    "3,072.0 B total (48.00 B/tok) = K codes 1,024 B + V codes 1,024 B + K metadata 512 B + "
+                    "V metadata 512 B; rows 4 words each; stage scratch 4,096 B (kstage+vstage, exact in-flight "
+                    "group); vs f32 GQA 16,384 B -> 5.33x smaller, vs v1.3.0 gala_i84 f32-scale 7,936 B (2.58x), "
+                    "f16-scale 6,912 B (2.25x)" in mp110.stdout
+                and "pc4 sites: 6 call site(s), 4 unique shape(s)" in mp110.stdout)
+            checks110 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s110.get("SIMD_LEVEL") == "0"
+                                and int(kv_d110.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_4": diff_s110 <= 1.0e-4,
+                "threads1_vs_4t_le_1e_9": diff_1110 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s110 or []),
+                "pc4_error_bounded": 0.0 < g110("DEC_PC4_REL_L2_SQ") <= 0.01,
+                "gala_i84_error_tiny": (g110("DEC_GALA_REL_L2_SQ") <= 1.0e-5
+                                        and g110("DEC_GALA_F16_REL_L2_SQ") <= 1.0e-5),
+                "gala_sum_matches_f32": abs(g110("DEC_GALA_SUM") - g110("DEC_F32_SUM")) <= 1.0e-3,
+                "partial_group_exact": g110("PARTIAL8_PC4_REL_L2_SQ") <= 1.0e-9,
+                "group_boundary_quantized": 1.0e-4 < g110("GROUP16_PC4_REL_L2_SQ") <= 0.01,
+                "head_dim_paths_bounded": (0.0 < g110("DH8_PC4_REL_L2_SQ") <= 0.01
+                                           and 0.0 < g110("DH12_PC4_REL_L2_SQ") <= 0.01
+                                           and 0.0 < g110("DH32_PC4_REL_L2_SQ") <= 0.01),
+                "arena_peak_matches_plan": (actual_peak110 == predicted_peak110 and predicted_peak110 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap110 == predicted_auto110 and predicted_auto110 > 0),
+                "memplan_pc4_report": memplan_pc4_line,
+            }
+            g110m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_pc4.krn"),
+                         "--emit-c", str(td / "grad_fail_pc4.c"), "--emit-only"], env=base_env)
+            gm110 = (g110m.stderr or "") + (g110m.stdout or "")
+            checks110["grad_rejects_pc4"] = (
+                g110m.returncode != 0 and "inference-only" in gm110
+                and "flash_attn_decode_gala_pc4" in gm110 and ":5:" in gm110)
+            npt110_ok = False
+            npt110_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath110 = td / "test_v110_ops.c"
+                npt110_bin = td / "test_v110_ops_nopthread"
+                pe110 = run([KERNAC, "build", str(v110_src), "--emit-c", str(cpath110), "--emit-only"], env=base_env)
+                if pe110.returncode == 0 and Path(cpath110).exists():
+                    cc110 = compiler_cmd(cc)
+                    ce110 = run(cc110 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath110), "-o", str(npt110_bin), "-lm"], env=base_env)
+                    if ce110.returncode == 0:
+                        rc_n110, kv_n110, _ = run_bin_v110(npt110_bin, {})
+                        d_n110, wk_n110, cnt_n110, nonfin_n110 = compare_v110(kv_d110, kv_n110)
+                        npt110_ok = (rc_n110 == 0 and d_n110 <= 1.0e-9 and not nonfin_n110)
+                        npt110_info = {"max_abs_diff": d_n110, "worst_key": wk_n110, "keys": cnt_n110}
+            checks110["nopthread_parity"] = npt110_ok
+            v110_ok = all(checks110.values())
+            results["v1100"] = {
+                "passed": v110_ok, "simd_level_scalar": kv_s110.get("SIMD_LEVEL"),
+                "simd_level_default": kv_d110.get("SIMD_LEVEL"),
+                "keys_checked": keys_s110, "max_abs_diff": diff_s110, "worst_key": worst_s110,
+                "threads1_max_abs_diff": diff_1110, "threads1_worst_key": worst_1110,
+                "checks": checks110,
+                "dec_pc4_rel_l2_sq": g110("DEC_PC4_REL_L2_SQ"), "dec_pc4_maxdiff": g110("DEC_PC4_MAXDIFF"),
+                "dec_gala_rel_l2_sq": g110("DEC_GALA_REL_L2_SQ"),
+                "dec_gala_f16_rel_l2_sq": g110("DEC_GALA_F16_REL_L2_SQ"),
+                "partial8_pc4_rel_l2_sq": g110("PARTIAL8_PC4_REL_L2_SQ"),
+                "group16_pc4_rel_l2_sq": g110("GROUP16_PC4_REL_L2_SQ"),
+                "dh8_pc4_rel_l2_sq": g110("DH8_PC4_REL_L2_SQ"),
+                "dh12_pc4_rel_l2_sq": g110("DH12_PC4_REL_L2_SQ"),
+                "dh32_pc4_rel_l2_sq": g110("DH32_PC4_REL_L2_SQ"),
+                "arena_peak_actual": actual_peak110, "arena_peak_predicted": predicted_peak110,
+                "arena_cap_actual": actual_cap110, "arena_cap_predicted": predicted_auto110,
+            }
+            results["v1100_nopthread"] = {"passed": npt110_ok, **npt110_info}
+            results["v1100_memplan"] = {"passed": memplan_pc4_line,
+                                     "predicted_peak": predicted_peak110,
+                                     "predicted_auto": predicted_auto110}
+            bad110 = [k for k, v in checks110.items() if not v]
+            print(f"{'PASS' if v110_ok else 'FAIL'}  test_v1100_ops.krn: {sum(checks110.values())}/{len(checks110)} checks "
+                  f"({keys_s110} keys; scalar/1T diffs {diff_s110:.2e}/{diff_1110:.2e}; "
+                  f"pc4 relL2_sq {g110('DEC_PC4_REL_L2_SQ'):.3e} vs gala_i84 {g110('DEC_GALA_REL_L2_SQ'):.3e} "
+                  f"(f16 {g110('DEC_GALA_F16_REL_L2_SQ'):.3e}); partial8 {g110('PARTIAL8_PC4_REL_L2_SQ'):.2e} "
+                  f"group16 {g110('GROUP16_PC4_REL_L2_SQ'):.3e}; dh8/12/32 {g110('DH8_PC4_REL_L2_SQ'):.3e}/"
+                  f"{g110('DH12_PC4_REL_L2_SQ'):.3e}/{g110('DH32_PC4_REL_L2_SQ'):.3e})"
+                  + (f" failed={bad110}" if bad110 else ""))
+            print(f"{'PASS' if npt110_ok else 'FAIL'}  KERNA_NO_PTHREAD v110 build parity: {npt110_info}")
+            if not v110_ok:
+                failures.append("v1.10 ops checks")
+            if not npt110_ok:
+                failures.append("v1.10 NO_PTHREAD parity")
+
+        # 23b) v1.10 PyTorch/NumPy parity
+        v110_parity_ran = False
+        v110_parity_ok = False
+        v110_parity_info = {}
+        torch_py110 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import torch"]).returncode == 0:
+                torch_py110 = cand
+                break
+        if torch_py110:
+            pj110 = td / "v110_parity.json"
+            cmd = [torch_py110, str(ROOT / "tests" / "test_v1100_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj110)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v110_parity_ran = True
+            v110_parity_ok = (r.returncode == 0 and "V110_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v110_parity_ok else 'FAIL'}  v1.10 PyTorch/NumPy parity (pc4 quantizer + decode): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v110_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.10 parity")
+            if pj110.exists():
+                try:
+                    pjd = json.loads(pj110.read_text())
+                    v110_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v110_parity_info = {}
+            results["v1100_parity"] = {"ran": True, "passed": v110_parity_ok, "python": torch_py110, **v110_parity_info}
+        if not v110_parity_ran:
+            print("SKIP: torch not available for v1.10 parity")
+            results["v1100_parity"] = {"ran": False, "passed": False, "reason": "torch not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

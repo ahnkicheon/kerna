@@ -1,0 +1,185 @@
+// Kerna v1.10.0 Neo-autotuned matmul_bf16 tile benchmark (generated layout).
+//
+// Per shape, matmul_bf16 is called REPS times with each call timed separately
+// by now_ms; the minimum per-call time is printed (the host is shared, so the
+// minimum approximates the undisturbed call).  The tile/thread choice comes
+// from the runtime table in runtime/kerna_autotune_bf16.h; running the same
+// binary with KERNA_BF16_TILE="64,4,0,4" forces the v1.9.0 fixed schedule for
+// an in-binary A/B.  harness/bench_v1100.py records both arms + the loadavg.
+// Shapes: T=256/512/1024/2048 blocks (N=K=256) and rectangular
+// (64x256x256 skinny M, 256x1024x256 wide N, 1024x256x1024 long K,
+//  512x64x512 narrow N).
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    println("BF16_HW=", bf16_hw_enabled());
+    // ---- 256 x 256 x 256 ----
+    arena {
+        let x: Tensor<f32, [256, 256]> = rand(6100, 0.5);
+        let w: Tensor<f32, [256, 256]> = rand(6101, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [256, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [256, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_256_256_256_MIN_MS=", best);
+        println("NEO_256_256_256_CHK=", chk);
+        println("NEO_256_256_256_SINK=", sink);
+    }
+    // ---- 512 x 256 x 256 ----
+    arena {
+        let x: Tensor<f32, [512, 256]> = rand(6110, 0.5);
+        let w: Tensor<f32, [256, 256]> = rand(6111, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [512, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [512, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_512_256_256_MIN_MS=", best);
+        println("NEO_512_256_256_CHK=", chk);
+        println("NEO_512_256_256_SINK=", sink);
+    }
+    // ---- 1024 x 256 x 256 ----
+    arena {
+        let x: Tensor<f32, [1024, 256]> = rand(6120, 0.5);
+        let w: Tensor<f32, [256, 256]> = rand(6121, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [1024, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [1024, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_1024_256_256_MIN_MS=", best);
+        println("NEO_1024_256_256_CHK=", chk);
+        println("NEO_1024_256_256_SINK=", sink);
+    }
+    // ---- 2048 x 256 x 256 ----
+    arena {
+        let x: Tensor<f32, [2048, 256]> = rand(6130, 0.5);
+        let w: Tensor<f32, [256, 256]> = rand(6131, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [2048, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..22 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [2048, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 21 { chk = tensor_sum(y); }
+        }
+        println("NEO_2048_256_256_MIN_MS=", best);
+        println("NEO_2048_256_256_CHK=", chk);
+        println("NEO_2048_256_256_SINK=", sink);
+    }
+    // ---- 64 x 256 x 256 ----
+    arena {
+        let x: Tensor<f32, [64, 256]> = rand(6140, 0.5);
+        let w: Tensor<f32, [256, 256]> = rand(6141, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [64, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [64, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_64_256_256_MIN_MS=", best);
+        println("NEO_64_256_256_CHK=", chk);
+        println("NEO_64_256_256_SINK=", sink);
+    }
+    // ---- 256 x 1024 x 256 ----
+    arena {
+        let x: Tensor<f32, [256, 256]> = rand(6150, 0.5);
+        let w: Tensor<f32, [256, 1024]> = rand(6151, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [256, 1024]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [256, 1024]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_256_1024_256_MIN_MS=", best);
+        println("NEO_256_1024_256_CHK=", chk);
+        println("NEO_256_1024_256_SINK=", sink);
+    }
+    // ---- 1024 x 256 x 1024 ----
+    arena {
+        let x: Tensor<f32, [1024, 1024]> = rand(6160, 0.5);
+        let w: Tensor<f32, [1024, 256]> = rand(6161, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [1024, 256]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..11 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [1024, 256]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 10 { chk = tensor_sum(y); }
+        }
+        println("NEO_1024_256_1024_MIN_MS=", best);
+        println("NEO_1024_256_1024_CHK=", chk);
+        println("NEO_1024_256_1024_SINK=", sink);
+    }
+    // ---- 512 x 64 x 512 ----
+    arena {
+        let x: Tensor<f32, [512, 512]> = rand(6170, 0.5);
+        let w: Tensor<f32, [512, 64]> = rand(6171, 0.4);
+        let mut sink: f32 = 0.0;
+        let mut chk: f32 = 0.0;
+        let mut best: f64 = 1.0e30;
+        let wu: Tensor<f32, [512, 64]> = matmul_bf16(x, w);
+        sink = sink + tensor_at(wu, 0);
+        for r in 0..40 {
+            let t0 = now_ms();
+            let y: Tensor<f32, [512, 64]> = matmul_bf16(x, w);
+            let dt = now_ms() - t0;
+            if dt < best { best = dt; }
+            sink = sink + tensor_at(y, 0);
+            if r == 39 { chk = tensor_sum(y); }
+        }
+        println("NEO_512_64_512_MIN_MS=", best);
+        println("NEO_512_64_512_CHK=", chk);
+        println("NEO_512_64_512_SINK=", sink);
+    }
+    return 0;
+}

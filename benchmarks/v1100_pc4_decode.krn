@@ -1,0 +1,358 @@
+// Kerna v1.10.0 pc_all22_4bit (flash_attn_decode_gala_pc4) KV-decode microbenchmark.
+//
+// Streaming single-token decode (batch = 1) replayed over L tokens, timed for:
+//   F32            flash_attn_decode                         (f32 cache, baseline)
+//   GALA           flash_attn_decode_gala_i84 f32 scales     (v1.3.0, pos_dims=4)
+//   GALAF16        flash_attn_decode_gala_i84 scale_f16=1    (v1.5.0 packed f16 scales)
+//   PC4_128        flash_attn_decode_gala_pc4 group=128      (pc_all22_4bit default group)
+//   PC4_16         flash_attn_decode_gala_pc4 group=16       (finer groups, more metadata)
+// Layout: GQA 4:2, dh = 16, DKV = 32, period = L, CAP = L + 8.
+// Each arm replays the whole sequence inside its own timed region, so the
+// append (quantize + group fold) cost is included.  harness/bench_v1100.py
+// records us/step, cache B/token, rel L2^2 vs the F32 arm and the loadavg.
+
+fn relsq64(a: Tensor<f32, [1, 64]>, b: Tensor<f32, [1, 64]>) -> f32 {
+    let mut sumsq: f32 = 0.0;
+    let mut refsq: f32 = 0.0;
+    for i in 0..64 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        sumsq = sumsq + dd * dd;
+        refsq = refsq + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return sumsq / refsq;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= L = 512 =================
+    arena {
+        let qa: Tensor<f32, [512, 64]> = rand(3100, 0.5);
+        let ka: Tensor<f32, [512, 32]> = rand(3101, 0.4);
+        let va: Tensor<f32, [512, 32]> = rand(3102, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        let of: Tensor<f32, [1, 64]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 511 * 64 + d)); }
+        // ---- F32 ----
+        arena {
+            let kc: Tensor<f32, [520, 32]> = zeros();
+            let vc: Tensor<f32, [520, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, kc, vc, t, 512, 0.25, 4);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("F32_L512_MS=", now_ms() - t0);
+            tensor_copy(of, o);
+            println("F32_L512_SUM=", tensor_sum(o));
+        }
+        // ---- GALA (v1.3.0 f32 scales, pos_dims=4) ----
+        arena {
+            let kg: Tensor<f32, [520, 15]> = zeros();
+            let vg: Tensor<f32, [520, 16]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 512, 0.25, 4, 4);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("GALA_L512_MS=", now_ms() - t0);
+            println("GALA_L512_SUM=", tensor_sum(o));
+            println("GALA_L512_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- GALAF16 (v1.5.0 packed f16 scales, scale_f16=1) ----
+        arena {
+            let kg: Tensor<f32, [520, 13]> = zeros();
+            let vg: Tensor<f32, [520, 14]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 512, 0.25, 4, 4, 1);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("GALAF16_L512_MS=", now_ms() - t0);
+            println("GALAF16_L512_SUM=", tensor_sum(o));
+            println("GALAF16_L512_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_128 (pc_all22_4bit default group = 128) ----
+        arena {
+            let kc: Tensor<f32, [520, 4]> = zeros();
+            let vc: Tensor<f32, [520, 4]> = zeros();
+            let kaux: Tensor<f32, [5, 32]> = zeros();
+            let vaux: Tensor<f32, [5, 32]> = zeros();
+            let kst: Tensor<f32, [128, 32]> = zeros();
+            let vst: Tensor<f32, [128, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 512, 0.25, 4, 128);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("PC4_128_L512_MS=", now_ms() - t0);
+            println("PC4_128_L512_SUM=", tensor_sum(o));
+            println("PC4_128_L512_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_16 (group = 16) ----
+        arena {
+            let kc: Tensor<f32, [520, 4]> = zeros();
+            let vc: Tensor<f32, [520, 4]> = zeros();
+            let kaux: Tensor<f32, [33, 32]> = zeros();
+            let vaux: Tensor<f32, [33, 32]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..512 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 512, 0.25, 4, 16);
+                if t == 511 { tensor_copy(o, oo); }
+            }
+            println("PC4_16_L512_MS=", now_ms() - t0);
+            println("PC4_16_L512_SUM=", tensor_sum(o));
+            println("PC4_16_L512_REL_L2_SQ=", relsq64(o, of));
+        }
+    }
+
+    // ================= L = 1024 =================
+    arena {
+        let qa: Tensor<f32, [1024, 64]> = rand(3110, 0.5);
+        let ka: Tensor<f32, [1024, 32]> = rand(3111, 0.4);
+        let va: Tensor<f32, [1024, 32]> = rand(3112, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        let of: Tensor<f32, [1, 64]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 1023 * 64 + d)); }
+        // ---- F32 ----
+        arena {
+            let kc: Tensor<f32, [1032, 32]> = zeros();
+            let vc: Tensor<f32, [1032, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, kc, vc, t, 1024, 0.25, 4);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("F32_L1024_MS=", now_ms() - t0);
+            tensor_copy(of, o);
+            println("F32_L1024_SUM=", tensor_sum(o));
+        }
+        // ---- GALA (v1.3.0 f32 scales, pos_dims=4) ----
+        arena {
+            let kg: Tensor<f32, [1032, 15]> = zeros();
+            let vg: Tensor<f32, [1032, 16]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 1024, 0.25, 4, 4);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("GALA_L1024_MS=", now_ms() - t0);
+            println("GALA_L1024_SUM=", tensor_sum(o));
+            println("GALA_L1024_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- GALAF16 (v1.5.0 packed f16 scales, scale_f16=1) ----
+        arena {
+            let kg: Tensor<f32, [1032, 13]> = zeros();
+            let vg: Tensor<f32, [1032, 14]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 1024, 0.25, 4, 4, 1);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("GALAF16_L1024_MS=", now_ms() - t0);
+            println("GALAF16_L1024_SUM=", tensor_sum(o));
+            println("GALAF16_L1024_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_128 (pc_all22_4bit default group = 128) ----
+        arena {
+            let kc: Tensor<f32, [1032, 4]> = zeros();
+            let vc: Tensor<f32, [1032, 4]> = zeros();
+            let kaux: Tensor<f32, [9, 32]> = zeros();
+            let vaux: Tensor<f32, [9, 32]> = zeros();
+            let kst: Tensor<f32, [128, 32]> = zeros();
+            let vst: Tensor<f32, [128, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 1024, 0.25, 4, 128);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("PC4_128_L1024_MS=", now_ms() - t0);
+            println("PC4_128_L1024_SUM=", tensor_sum(o));
+            println("PC4_128_L1024_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_16 (group = 16) ----
+        arena {
+            let kc: Tensor<f32, [1032, 4]> = zeros();
+            let vc: Tensor<f32, [1032, 4]> = zeros();
+            let kaux: Tensor<f32, [65, 32]> = zeros();
+            let vaux: Tensor<f32, [65, 32]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..1024 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 1024, 0.25, 4, 16);
+                if t == 1023 { tensor_copy(o, oo); }
+            }
+            println("PC4_16_L1024_MS=", now_ms() - t0);
+            println("PC4_16_L1024_SUM=", tensor_sum(o));
+            println("PC4_16_L1024_REL_L2_SQ=", relsq64(o, of));
+        }
+    }
+
+    // ================= L = 4096 =================
+    arena {
+        let qa: Tensor<f32, [4096, 64]> = rand(3120, 0.5);
+        let ka: Tensor<f32, [4096, 32]> = rand(3121, 0.4);
+        let va: Tensor<f32, [4096, 32]> = rand(3122, 0.4);
+        let qt: Tensor<f32, [1, 64]> = zeros();
+        let kt: Tensor<f32, [1, 32]> = zeros();
+        let vt: Tensor<f32, [1, 32]> = zeros();
+        let of: Tensor<f32, [1, 64]> = zeros();
+        for d in 0..64 { tensor_set(qt, d, tensor_at(qa, 4095 * 64 + d)); }
+        // ---- F32 ----
+        arena {
+            let kc: Tensor<f32, [4104, 32]> = zeros();
+            let vc: Tensor<f32, [4104, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode(qt, kt, vt, kc, vc, t, 4096, 0.25, 4);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("F32_L4096_MS=", now_ms() - t0);
+            tensor_copy(of, o);
+            println("F32_L4096_SUM=", tensor_sum(o));
+        }
+        // ---- GALA (v1.3.0 f32 scales, pos_dims=4) ----
+        arena {
+            let kg: Tensor<f32, [4104, 15]> = zeros();
+            let vg: Tensor<f32, [4104, 16]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 4096, 0.25, 4, 4);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("GALA_L4096_MS=", now_ms() - t0);
+            println("GALA_L4096_SUM=", tensor_sum(o));
+            println("GALA_L4096_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- GALAF16 (v1.5.0 packed f16 scales, scale_f16=1) ----
+        arena {
+            let kg: Tensor<f32, [4104, 13]> = zeros();
+            let vg: Tensor<f32, [4104, 14]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_i84(qt, kt, vt, kg, vg, t, 4096, 0.25, 4, 4, 1);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("GALAF16_L4096_MS=", now_ms() - t0);
+            println("GALAF16_L4096_SUM=", tensor_sum(o));
+            println("GALAF16_L4096_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_128 (pc_all22_4bit default group = 128) ----
+        arena {
+            let kc: Tensor<f32, [4104, 4]> = zeros();
+            let vc: Tensor<f32, [4104, 4]> = zeros();
+            let kaux: Tensor<f32, [33, 32]> = zeros();
+            let vaux: Tensor<f32, [33, 32]> = zeros();
+            let kst: Tensor<f32, [128, 32]> = zeros();
+            let vst: Tensor<f32, [128, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 4096, 0.25, 4, 128);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("PC4_128_L4096_MS=", now_ms() - t0);
+            println("PC4_128_L4096_SUM=", tensor_sum(o));
+            println("PC4_128_L4096_REL_L2_SQ=", relsq64(o, of));
+        }
+        // ---- PC4_16 (group = 16) ----
+        arena {
+            let kc: Tensor<f32, [4104, 4]> = zeros();
+            let vc: Tensor<f32, [4104, 4]> = zeros();
+            let kaux: Tensor<f32, [257, 32]> = zeros();
+            let vaux: Tensor<f32, [257, 32]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let o: Tensor<f32, [1, 64]> = zeros();
+            let t0 = now_ms();
+            for t in 0..4096 {
+                for d in 0..32 {
+                    tensor_set(kt, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(vt, d, tensor_at(va, t * 32 + d));
+                }
+                let oo: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(qt, kt, vt, kc, vc, kaux, vaux, kst, vst, t, 4096, 0.25, 4, 16);
+                if t == 4095 { tensor_copy(o, oo); }
+            }
+            println("PC4_16_L4096_MS=", now_ms() - t0);
+            println("PC4_16_L4096_SUM=", tensor_sum(o));
+            println("PC4_16_L4096_REL_L2_SQ=", relsq64(o, of));
+        }
+    }
+    return 0;
+}
