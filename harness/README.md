@@ -100,6 +100,14 @@ layer-skip arm would set `mutation_type: "dynamic_early_exit"`,
 `saved_flops_pct: <measured>`, `budget_flops: <spent>`, and a Net2Net expansion
 would point `parent_id` at the checkpoint arm it grew from. Append-only: never
 edit a prior line; record reversals as new lines with a reason.
+# v1.24.0 release bench: TreeWY dh x topology auto dispatch + AVX-512 f32 kernel, before (v1.23.0 runtime
+#   exported from the git tag) vs after (v1.24.0 tree), same C source compiled against both, 5 alternating
+#   paired rounds x 15 trials, 32 arms (20 main + 12 topology), 1T -> benchmarks/v1240_release_results.json
+python3 harness/bench_v124_treewy_dispatch.py --cc "$KERNAC_CC" --rounds 5 --trials 15 --target-us 12000
+
+# v1.24.0 NumPy parity: dispatcher auto/force/guard x 9 topologies x dh 8/16/32/48/64 vs float64 sequential ref
+python3 tests/test_v124_parity.py --cc "$KERNAC_CC"
+
 # v1.16.0 release bench: block-tiled gdn2_scan vs v1.14.0 baseline (same binary; 4 modes:
 #   default tiled / KERNA_GDN2_TILE=0 / KERNA_SIMD=scalar / TILE=0+scalar; dh=16/32/64 x T=64/128/256/512,
 #   KERNA_THREADS=1 and 4) -> benchmarks/v116_release_results.json

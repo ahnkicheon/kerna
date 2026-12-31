@@ -1,5 +1,5 @@
 /*
- * Kerna runtime (kerna_treewy.h) - v1.23.0
+ * Kerna runtime (kerna_treewy.h) - v1.24.0
  * TreeWY: snapshot-free tree verification of the gated delta rule (GDN).
  *
  * Clean-room pure C11 implementation of the TreeWY closed form
@@ -34,7 +34,25 @@
  * larger trees (e.g. dh=8, N=63: 63 >= 56) automatically fall back to the
  * v1.4.0 snapshot-stack gdn_verify_tree.  KERNA_TREEWY=0|off forces the
  * snapshot path, KERNA_TREEWY=1|on forces TreeWY past the guard (same-binary
- * A/B + tests), unset/auto follows the guard.
+ * A/B + tests), KERNA_TREEWY=guard|legacy restores the v1.23.0 guard-only
+ * auto rule, unset/auto follows the v1.24.0 dispatch below.
+ *
+ * v1.24.0 auto dispatch (dh x topology, bit/numeric-equivalent paths):
+ * the v1.23.0 memory guard was not latency-derived - at dh=8/16 the snapshot
+ * path's register-resident AVX-512 step kernels are 1.3-5.1x faster than
+ * TreeWY, and on chain-shaped trees (mean strict-ancestor depth ~= N/2) the
+ * O(depth*dh) ancestor walk makes TreeWY 1.1-1.4x slower while TreeStack
+ * needs 0 snapshot slots.  Auto therefore picks TreeWY only when
+ *      guard(N,dh)  &&  dh >= KERNA_TREEWY_MIN_DH (32)
+ *        &&  mean_ancestor_depth <= KERNA_TREEWY_MAX_MEAN_DEPTH (20)
+ * and the v1.4.0 snapshot-stack gdn_verify_tree otherwise.  KERNA_TREEWY=1
+ * still forces TreeWY (used for A/B and tests of the dh=8/16/chain kernels).
+ *
+ * v1.24.0 AVX-512 f32 runtime kernel (dh % 8 == 0, dh <= 64): the S0 pass
+ * (both matvecs S0 k^_t and S0 q^_t in one sweep) and the fused ancestor walk
+ * (forward substitution U_t and output read O_t share one parent->root walk)
+ * keep every accumulator in f64 (8 lanes per zmm); KERNA_SIMD=scalar keeps
+ * the scalar template.  The f64 reference kernel is unchanged.
  *
  * Every entry point is static (single-TU runtime).  The kernels are
  * instantiated twice (f32 production storage; f64 reference/high-accuracy
@@ -45,11 +63,29 @@
 #ifndef KERNA_TREEWY_H
 #define KERNA_TREEWY_H
 
+/* v1.24.0 API marker (topology dispatch + AVX-512 f32 kernel); the v1.23.0
+ * header did not define it, so harnesses can compile against both. */
+#define KERNA_TREEWY_V124 1
+
 #define KERNA_TREEWY_PATH_SNAPSHOT 0
 #define KERNA_TREEWY_PATH_TREEWY   1
 #define KERNA_TREEWY_MAX_DH 64
 
-/* ---- env mode: 0 = auto (guard), 1 = force TreeWY, 2 = force snapshot ---- */
+/* v1.24.0 latency dispatch constants (calibrated on the v1.23.0/v1.24.0 CPU
+ * medians, H=4, 11-15 trials):
+ *   - dh=8/16: the register-resident AVX-512 snapshot kernels win almost
+ *     everywhere (TreeWY/snapshot 0.75-1.6x at dh=16, 0.85-1.5x at dh=8;
+ *     only star-wide trees edge below 1.0) -> width gate dh >= 32.
+ *   - topology: with the v1.24.0 AVX-512 TreeWY kernel the measured boundary
+ *     sits between mean strict-ancestor depth 15.5 (chain32: TreeWY 0.80-0.95x
+ *     at dh=32/48/64, wins) and 23.5 (chain48: 0.96x tie at dh=48, 1.11-1.15x
+ *     at dh=32/64, loses); branching trees (mean 1-6: star/binary_d7/quad_d3)
+ *     win 0.33-0.57x at every dh>=32.  Cutoff 20 separates win from loss. */
+#define KERNA_TREEWY_MIN_DH 32
+#define KERNA_TREEWY_MAX_MEAN_DEPTH 20
+
+/* ---- env mode: 0 = auto (v1.24 guard + dh + topology), 1 = force TreeWY,
+ * 2 = force snapshot, 3 = legacy v1.23.0 guard-only auto ------------------ */
 static int g_kerna_treewy_env = -1;
 
 static int kerna_treewy_mode(void) {
@@ -59,6 +95,7 @@ static int kerna_treewy_mode(void) {
         if (e) {
             if (*e == '0' || strcmp(e, "off") == 0 || strcmp(e, "snapshot") == 0) m = 2;
             else if (strcmp(e, "1") == 0 || strcmp(e, "on") == 0 || strcmp(e, "treewy") == 0) m = 1;
+            else if (strcmp(e, "guard") == 0 || strcmp(e, "legacy") == 0) m = 3;
         }
         g_kerna_treewy_env = m;
     }
@@ -71,12 +108,72 @@ static int kerna_treewy_guard(int N, int dh) {
     return N < dh * (dh - 1);
 }
 
-/* Should this call shape take the TreeWY path? (env override + guard) */
+/* ---- v1.24.0 topology stats (O(N), from parents[] in topological order) --- */
+typedef struct {
+    int N;
+    int nroots;          /* nodes with parent < 0                       */
+    int max_depth;       /* max strict-ancestor count (root = 0)        */
+    long sum_depth;      /* sum over nodes of strict-ancestor count     */
+    double mean_depth;   /* sum_depth / N                               */
+    int valid;           /* parents[] is topological: integer [-1, t-1] */
+} KernaTreeWYTopo;
+
+static KernaTreeWYTopo kerna_treewy_topo(int N, const float *par) {
+    KernaTreeWYTopo t;
+    memset(&t, 0, sizeof(t));
+    t.N = N;
+    if (N < 1 || par == NULL) return t;
+    int dep_stack[1024];
+    int *dep = (N <= 1024) ? dep_stack : (int *)malloc(sizeof(int) * (size_t)N);
+    if (dep == NULL) return t;
+    long sum = 0;
+    int maxd = 0;
+    t.valid = 1;
+    for (int i = 0; i < N; ++i) {
+        float pf = par[i];
+        int p = (int)pf;
+        if (!(pf == (float)p) || p < -1 || p >= i) { t.valid = 0; break; }
+        if (p < 0) { dep[i] = 0; ++t.nroots; continue; }
+        int d = dep[p] + 1;
+        dep[i] = d;
+        sum += (long)d;
+        if (d > maxd) maxd = d;
+    }
+    if (dep != dep_stack) free(dep);
+    t.sum_depth = sum;
+    t.max_depth = maxd;
+    t.mean_depth = (double)sum / (double)N;
+    return t;
+}
+
+/* Shape-only gate (no parents tensor): env override + memory guard + width. */
 static int kerna_treewy_use(int N, int dh) {
     int mode = kerna_treewy_mode();
     if (mode == 1) return 1;
     if (mode == 2) return 0;
-    return kerna_treewy_guard(N, dh);
+    if (!kerna_treewy_guard(N, dh)) return 0;
+    if (mode == 3) return 1;                 /* v1.23.0 guard-only auto */
+    return dh >= KERNA_TREEWY_MIN_DH;
+}
+
+/* Topology gate: mean strict-ancestor depth <= KERNA_TREEWY_MAX_MEAN_DEPTH. */
+static int kerna_treewy_topo_ok(const KernaTreeWYTopo *tp, int dh) {
+    if (tp == NULL || !tp->valid || tp->N < 1 || dh < KERNA_TREEWY_MIN_DH) return 0;
+    return tp->sum_depth <= (long)tp->N * (long)KERNA_TREEWY_MAX_MEAN_DEPTH;
+}
+
+/* Full v1.24.0 decision given the parents tensor (parents may be NULL for a
+ * shape-only query, which skips the topology gate). */
+static int kerna_treewy_decide(int N, int dh, const float *parents) {
+    int mode = kerna_treewy_mode();
+    if (mode == 1) return 1;
+    if (mode == 2) return 0;
+    if (!kerna_treewy_guard(N, dh)) return 0;
+    if (mode == 3) return 1;
+    if (dh < KERNA_TREEWY_MIN_DH) return 0;
+    if (parents == NULL) return 1;
+    KernaTreeWYTopo tp = kerna_treewy_topo(N, parents);
+    return kerna_treewy_topo_ok(&tp, dh);
 }
 
 /* ---- exact byte accounting: snapshot-all (R16 baseline) vs TreeWY -------- */
@@ -387,6 +484,244 @@ static void KERNA_TWY_N(commit)(KERNA_TREEWY_REAL *S_out, const KERNA_TREEWY_REA
 #endif
 
 /* ========================================================================== */
+/* v1.24.0 AVX-512 f32 runtime kernel (dh % 8 == 0, dh <= 64)                 */
+/* ========================================================================== */
+/*
+ * Same node math, state layout and f64 accumulation as the f32 template
+ * above; selected at run time by kerna_simd_enabled() (KERNA_SIMD=scalar
+ * keeps the scalar template).  Every loop is written chunk-outer
+ * (c = 0..dh/8-1, one zmm of 8 doubles per chunk) so each accumulator lives
+ * in two registers and the hot loops never spill:
+ *
+ *   - S0 pass: one sweep over the dh state rows computes both matvecs
+ *     R0 = S0 k^_t and O0 = S0 q^_t (f32 state rows loaded + cvtps_pd, f64
+ *     zmm accumulators) - the per-lane summation order over i is the same as
+ *     the scalar double loop.
+ *   - Ancestor walk: the forward substitution U_t = R_t - b_t sum ratio
+ *     (k^_t.k^_i) U_i and the output read O_t += sum ratio (q^_t.k^_i) U_i
+ *     are FUSED into one parent -> root walk so khat_i and U_i are loaded
+ *     once per ancestor (both dots and both axpys); the ratio-1 self term of
+ *     node t is added right after U_t is stored (re-read as the f32-rounded
+ *     value, exactly as the scalar kernel reads it back).
+ *   - Reduction order of the dots / norms differs from the scalar loop (zmm
+ *     lanes + reduce_add), so results match the scalar template only to f64
+ *     rounding (tests: <= 1e-6 vs f64 sequential ref, typical rel L2 ~1e-7).
+ */
+#if KERNA_HAS_AVX512
+static void kerna_treewy_f32_verify_avx512(float *out, float *U, float *khat, double *g,
+                                            const KernaTensor *q, const KernaTensor *k,
+                                            const KernaTensor *v, const KernaTensor *wb,
+                                            const KernaTensor *wa, const KernaTensor *parents,
+                                            const KernaTensor *state0) {
+    kerna_treewy_f32_validate(q, k, v, wb, wa, parents, state0);
+    const int N = parents->size;
+    const int H = wb->cols;
+    const int D = q->cols;
+    const int dh = D / H;
+    const int nn = dh * dh;
+    const int nc = dh / 8;                       /* 1..8 zmm chunks */
+    const double inv_sqrt_dh = 1.0 / sqrt((double)dh);
+
+    int s0_zero = 1;
+    if (state0 != NULL) {
+        for (int i = 0; i < H * nn; ++i)
+            if (state0->d[i] != 0.0f) { s0_zero = 0; break; }
+    }
+
+    for (int t = 0; t < N; ++t) {
+        const int p = (int)parents->d[t];
+        for (int h = 0; h < H; ++h) {
+            const float *qr = q->d + (size_t)t * D + (size_t)h * dh;
+            const float *kr = k->d + (size_t)t * D + (size_t)h * dh;
+            const float *vr = v->d + (size_t)t * D + (size_t)h * dh;
+            const size_t hs = ((size_t)t * H + (size_t)h) * (size_t)dh;
+            double qa[KERNA_TREEWY_MAX_DH], ka[KERNA_TREEWY_MAX_DH];
+            double ut[KERNA_TREEWY_MAX_DH], ot[KERNA_TREEWY_MAX_DH];
+
+            /* ---- normalise q, k (per head L2 norm, q / sqrt(dh)) ---- */
+            __m512d aq = _mm512_setzero_pd(), ak = _mm512_setzero_pd();
+            for (int c = 0; c < nc; ++c) {
+                __m512d qc = _mm512_cvtps_pd(_mm256_loadu_ps(qr + 8 * c));
+                __m512d kc = _mm512_cvtps_pd(_mm256_loadu_ps(kr + 8 * c));
+                aq = _mm512_fmadd_pd(qc, qc, aq);
+                ak = _mm512_fmadd_pd(kc, kc, ak);
+            }
+            double nq = sqrt(_mm512_reduce_add_pd(aq));
+            double nk = sqrt(_mm512_reduce_add_pd(ak));
+            if (nq < (double)KERNA_GDN_L2_EPS) nq = (double)KERNA_GDN_L2_EPS;
+            if (nk < (double)KERNA_GDN_L2_EPS) nk = (double)KERNA_GDN_L2_EPS;
+            const __m512d vqs = _mm512_set1_pd(inv_sqrt_dh / nq);
+            const __m512d vks = _mm512_set1_pd(1.0 / nk);
+            for (int c = 0; c < nc; ++c) {
+                __m512d qc = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_loadu_ps(qr + 8 * c)), vqs);
+                __m512d kc = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_loadu_ps(kr + 8 * c)), vks);
+                _mm512_storeu_pd(qa + 8 * c, qc);
+                _mm512_storeu_pd(ka + 8 * c, kc);
+                _mm256_storeu_ps(khat + hs + (size_t)(8 * c), _mm512_cvtpd_ps(kc));
+            }
+            const double alpha = (double)kerna_sigmoidf(wa->d[(size_t)t * H + h]);
+            const double beta = (double)kerna_sigmoidf(wb->d[(size_t)t * H + h]);
+            const double gp = (p < 0) ? 1.0 : g[(size_t)p * H + h];
+            const double gt = gp * alpha;
+            g[(size_t)t * H + h] = gt;
+
+            /* ---- S0 pass: R0 = S0 k^, O0 = S0 q^ (chunk outer) ---- */
+            if (s0_zero) {
+                const __m512d vbeta = _mm512_set1_pd(beta);
+                for (int c = 0; c < nc; ++c) {
+                    __m512d vv = _mm512_cvtps_pd(_mm256_loadu_ps(vr + 8 * c));
+                    _mm512_storeu_pd(ut + 8 * c, _mm512_mul_pd(vbeta, vv));
+                    _mm512_storeu_pd(ot + 8 * c, _mm512_setzero_pd());
+                }
+            } else {
+                const float *Sh = state0->d + (size_t)h * nn;
+                const __m512d vbeta = _mm512_set1_pd(beta);
+                const __m512d vgt = _mm512_set1_pd(gt);
+                int c = 0;
+                for (; c + 1 < nc; c += 2) {      /* two chunks share ka[i]/qa[i] */
+                    __m512d r0a = _mm512_setzero_pd(), o0a = _mm512_setzero_pd();
+                    __m512d r0b = _mm512_setzero_pd(), o0b = _mm512_setzero_pd();
+                    const float *Sc = Sh + 8 * c;
+                    for (int i = 0; i < dh; ++i) {
+                        __m512d sva = _mm512_cvtps_pd(_mm256_loadu_ps(Sc + (size_t)i * dh));
+                        __m512d svb = _mm512_cvtps_pd(_mm256_loadu_ps(Sc + (size_t)i * dh + 8));
+                        __m512d kvi = _mm512_set1_pd(ka[i]);
+                        __m512d qvi = _mm512_set1_pd(qa[i]);
+                        r0a = _mm512_fmadd_pd(sva, kvi, r0a);
+                        o0a = _mm512_fmadd_pd(sva, qvi, o0a);
+                        r0b = _mm512_fmadd_pd(svb, kvi, r0b);
+                        o0b = _mm512_fmadd_pd(svb, qvi, o0b);
+                    }
+                    __m512d vva = _mm512_cvtps_pd(_mm256_loadu_ps(vr + 8 * c));
+                    __m512d vvb = _mm512_cvtps_pd(_mm256_loadu_ps(vr + 8 * c + 8));
+                    _mm512_storeu_pd(ut + 8 * c, _mm512_mul_pd(vbeta, _mm512_fnmadd_pd(vgt, r0a, vva)));
+                    _mm512_storeu_pd(ot + 8 * c, _mm512_mul_pd(vgt, o0a));
+                    _mm512_storeu_pd(ut + 8 * c + 8, _mm512_mul_pd(vbeta, _mm512_fnmadd_pd(vgt, r0b, vvb)));
+                    _mm512_storeu_pd(ot + 8 * c + 8, _mm512_mul_pd(vgt, o0b));
+                }
+                for (; c < nc; ++c) {
+                    __m512d r0 = _mm512_setzero_pd(), o0 = _mm512_setzero_pd();
+                    const float *Sc = Sh + 8 * c;
+                    for (int i = 0; i < dh; ++i) {
+                        __m512d sv = _mm512_cvtps_pd(_mm256_loadu_ps(Sc + (size_t)i * dh));
+                        r0 = _mm512_fmadd_pd(sv, _mm512_set1_pd(ka[i]), r0);
+                        o0 = _mm512_fmadd_pd(sv, _mm512_set1_pd(qa[i]), o0);
+                    }
+                    __m512d vv = _mm512_cvtps_pd(_mm256_loadu_ps(vr + 8 * c));
+                    _mm512_storeu_pd(ut + 8 * c, _mm512_mul_pd(vbeta, _mm512_fnmadd_pd(vgt, r0, vv)));
+                    _mm512_storeu_pd(ot + 8 * c, _mm512_mul_pd(vgt, o0));
+                }
+            }
+
+            /* ---- fused ancestor walk: U_t (forward-sub) + O_t (readout) ---- */
+            for (int i = p; i >= 0; i = (int)parents->d[i]) {
+                const double gi = g[(size_t)i * H + h];
+                const double ratio = (gi > 1.0e-300) ? (gt / gi) : 0.0;
+                const float *ki = khat + ((size_t)i * H + (size_t)h) * (size_t)dh;
+                const float *Ui = U + ((size_t)i * H + (size_t)h) * (size_t)dh;
+                __m512d dkv = _mm512_setzero_pd(), dqv = _mm512_setzero_pd();
+                for (int c = 0; c < nc; ++c) {
+                    __m512d kic = _mm512_cvtps_pd(_mm256_loadu_ps(ki + 8 * c));
+                    dkv = _mm512_fmadd_pd(kic, _mm512_loadu_pd(ka + 8 * c), dkv);
+                    dqv = _mm512_fmadd_pd(kic, _mm512_loadu_pd(qa + 8 * c), dqv);
+                }
+                const __m512d ck = _mm512_set1_pd(beta * ratio * _mm512_reduce_add_pd(dkv));
+                const __m512d cq = _mm512_set1_pd(ratio * _mm512_reduce_add_pd(dqv));
+                for (int c = 0; c < nc; ++c) {
+                    __m512d ui = _mm512_cvtps_pd(_mm256_loadu_ps(Ui + 8 * c));
+                    _mm512_storeu_pd(ut + 8 * c, _mm512_fnmadd_pd(ck, ui, _mm512_loadu_pd(ut + 8 * c)));
+                    _mm512_storeu_pd(ot + 8 * c, _mm512_fmadd_pd(cq, ui, _mm512_loadu_pd(ot + 8 * c)));
+                }
+            }
+
+            /* ---- store U_t (f32) and add node t's ratio-1 self term ---- */
+            for (int c = 0; c < nc; ++c)
+                _mm256_storeu_ps(U + hs + (size_t)(8 * c), _mm512_cvtpd_ps(_mm512_loadu_pd(ut + 8 * c)));
+            {
+                __m512d dqt = _mm512_setzero_pd();
+                for (int c = 0; c < nc; ++c) {
+                    __m512d ktf = _mm512_cvtps_pd(_mm256_loadu_ps(khat + hs + (size_t)(8 * c)));
+                    dqt = _mm512_fmadd_pd(ktf, _mm512_loadu_pd(qa + 8 * c), dqt);
+                }
+                const __m512d cs = _mm512_set1_pd(_mm512_reduce_add_pd(dqt));
+                for (int c = 0; c < nc; ++c) {
+                    __m512d us = _mm512_cvtps_pd(_mm256_loadu_ps(U + hs + (size_t)(8 * c)));
+                    _mm512_storeu_pd(ot + 8 * c, _mm512_fmadd_pd(cs, us, _mm512_loadu_pd(ot + 8 * c)));
+                }
+            }
+
+            /* ---- RMSNorm output row ---- */
+            __m512d msv = _mm512_setzero_pd();
+            for (int c = 0; c < nc; ++c) {
+                __m512d ov = _mm512_loadu_pd(ot + 8 * c);
+                msv = _mm512_fmadd_pd(ov, ov, msv);
+            }
+            double ms = _mm512_reduce_add_pd(msv) / (double)dh + (double)KERNA_RMS_EPS;
+            const __m512d v_inv = _mm512_set1_pd(1.0 / sqrt(ms));
+            float *orow = out + (size_t)t * D + (size_t)h * dh;
+            for (int c = 0; c < nc; ++c)
+                _mm256_storeu_ps(orow + 8 * c, _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_loadu_pd(ot + 8 * c), v_inv)));
+        }
+    }
+}
+
+/* v1.24.0 AVX-512 f32 commit: same S_a = g_a S0 + sum (g_a/g_i) k^_i U_i^T
+ * as the scalar commit template, zmm double accumulators (dh % 8 == 0). */
+static void kerna_treewy_f32_commit_avx512(float *S_out, const float *U, const float *khat,
+                                            const double *g, const KernaTensor *parents,
+                                            const KernaTensor *state0, int accepted_node,
+                                            int N, int H, int dh) {
+    if (N < 1 || H < 1 || dh < 1 || dh > KERNA_TREEWY_MAX_DH)
+        kerna_fatal("treewy_commit: bad shape");
+    if (accepted_node < 0 || accepted_node >= N)
+        kerna_fatal("treewy_commit: accepted node out of range");
+    const int nn = dh * dh;
+    const int nc = dh / 8;
+    int s0_zero = 1;
+    if (state0 != NULL) {
+        if (state0->rows != H || state0->cols != nn)
+            kerna_fatal("treewy_commit: state0 must be [H, dh*dh]");
+        for (int i = 0; i < H * nn; ++i)
+            if (state0->d[i] != 0.0f) { s0_zero = 0; break; }
+    }
+    for (int h = 0; h < H; ++h) {
+        float *Sh_out = S_out + (size_t)h * nn;
+        const double ga = g[(size_t)accepted_node * H + h];
+        const float *Sh0 = s0_zero ? NULL : state0->d + (size_t)h * nn;
+        double acc[KERNA_TREEWY_MAX_DH * KERNA_TREEWY_MAX_DH];
+        if (s0_zero) {
+            for (int i = 0; i < nn; ++i) acc[i] = 0.0;
+        } else {
+            const __m512d vga = _mm512_set1_pd(ga);
+            for (int i = 0; i < nn; i += 8) {
+                __m512d s0v = _mm512_cvtps_pd(_mm256_loadu_ps(Sh0 + i));
+                _mm512_storeu_pd(acc + i, _mm512_mul_pd(vga, s0v));
+            }
+        }
+        for (int i = accepted_node; i >= 0; i = (int)parents->d[i]) {
+            const double gi = g[(size_t)i * H + h];
+            const double ratio = (i == accepted_node) ? 1.0 : ((gi > 1.0e-300) ? (ga / gi) : 0.0);
+            if (ratio == 0.0) continue;
+            const float *ki = khat + ((size_t)i * H + (size_t)h) * (size_t)dh;
+            const float *Ui = U + ((size_t)i * H + (size_t)h) * (size_t)dh;
+            for (int r = 0; r < dh; ++r) {
+                const double c = ratio * (double)ki[r];
+                if (c == 0.0) continue;
+                const __m512d vc = _mm512_set1_pd(c);
+                double *Srow = acc + (size_t)r * dh;
+                for (int j = 0; j < nc; ++j) {
+                    __m512d uv = _mm512_cvtps_pd(_mm256_loadu_ps(Ui + 8 * j));
+                    _mm512_storeu_pd(Srow + 8 * j, _mm512_fmadd_pd(vc, uv, _mm512_loadu_pd(Srow + 8 * j)));
+                }
+            }
+        }
+        for (int i = 0; i < nn; i += 8)
+            _mm256_storeu_ps(Sh_out + i, _mm512_cvtpd_ps(_mm512_loadu_pd(acc + i)));
+    }
+}
+#endif /* KERNA_HAS_AVX512 */
+
+/* ========================================================================== */
 /* f32 production wrappers (state-carrying verify -> commit) and the guarded  */
 /* runtime entry point.                                                       */
 /* ========================================================================== */
@@ -402,6 +737,12 @@ static void kerna_treewy_state_verify(KernaTreeWYState *st, KernaTensor *out,
         kerna_fatal("treewy_state_verify: state shape does not match tensors");
     if (out->rows != N || out->cols != q->cols)
         kerna_fatal("treewy_state_verify: out must be [N, H*dh]");
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled() && dh >= 8 && dh <= KERNA_TREEWY_MAX_DH && (dh % 8) == 0) {
+        kerna_treewy_f32_verify_avx512(out->d, st->U, st->khat, st->g, q, k, v, wb, wa, parents, state0);
+        return;
+    }
+#endif
     kerna_treewy_f32_verify(out->d, st->U, st->khat, st->g, q, k, v, wb, wa, parents, state0);
 }
 
@@ -411,6 +752,13 @@ static void kerna_treewy_state_commit(const KernaTreeWYState *st, KernaTensor *S
                                       int accepted_node) {
     if (S_out->rows != st->H || S_out->cols != st->dh * st->dh)
         kerna_fatal("treewy_state_commit: S_out must be [H, dh*dh]");
+#if KERNA_HAS_AVX512
+    if (kerna_simd_enabled() && st->dh >= 8 && st->dh <= KERNA_TREEWY_MAX_DH && (st->dh % 8) == 0) {
+        kerna_treewy_f32_commit_avx512(S_out->d, st->U, st->khat, st->g, parents, state0,
+                                       accepted_node, st->N, st->H, st->dh);
+        return;
+    }
+#endif
     kerna_treewy_f32_commit(S_out->d, st->U, st->khat, st->g, parents, state0,
                             accepted_node, st->N, st->H, st->dh);
 }
@@ -434,9 +782,53 @@ static void kerna_treewy_state64_commit(KernaTreeWYStateF64 *st, double *S_out,
                             accepted_node, st->N, st->H, st->dh);
 }
 
-/* v1.23.0 guarded runtime entry point: same arguments as gdn_verify_tree.
+/* v1.24.0: grow-only reusable state for the guarded dispatcher (same pattern
+ * as the v1.4.0 scratch buffers in kerna.h).  kerna_gdn_verify_tree_wy no
+ * longer malloc/free's U/khat/g on every call: for N*H*dh >= ~32k floats
+ * glibc's mmap/trim path made that allocation +14-19% of the verify time
+ * (e.g. quad_d3 dh=64, binary_d6 dh=48/64).  Single-threaded, like the rest
+ * of the runtime's tree builtins.  Callers that manage their own state keep
+ * using KernaTreeWYState init/free unchanged. */
+static float *g_kerna_treewy_wy_U = NULL;
+static float *g_kerna_treewy_wy_K = NULL;
+static double *g_kerna_treewy_wy_g = NULL;
+static size_t g_kerna_treewy_wy_cap_nd = 0;
+static size_t g_kerna_treewy_wy_cap_g = 0;
+
+static void kerna_treewy_wy_state(KernaTreeWYState *st, int N, int H, int dh) {
+    size_t nd = (size_t)N * (size_t)H * (size_t)dh;
+    size_t ng = (size_t)N * (size_t)H;
+    if (nd > g_kerna_treewy_wy_cap_nd) {
+        size_t cap = g_kerna_treewy_wy_cap_nd ? g_kerna_treewy_wy_cap_nd : 1024u;
+        while (cap < nd) cap *= 2u;
+        float *pu = (float *)realloc(g_kerna_treewy_wy_U, cap * sizeof(float));
+        if (!pu) kerna_fatal("treewy: out of memory");
+        g_kerna_treewy_wy_U = pu;
+        float *pk = (float *)realloc(g_kerna_treewy_wy_K, cap * sizeof(float));
+        if (!pk) kerna_fatal("treewy: out of memory");
+        g_kerna_treewy_wy_K = pk;
+        g_kerna_treewy_wy_cap_nd = cap;
+    }
+    if (ng > g_kerna_treewy_wy_cap_g) {
+        size_t cap = g_kerna_treewy_wy_cap_g ? g_kerna_treewy_wy_cap_g : 256u;
+        while (cap < ng) cap *= 2u;
+        double *pg = (double *)realloc(g_kerna_treewy_wy_g, cap * sizeof(double));
+        if (!pg) kerna_fatal("treewy: out of memory");
+        g_kerna_treewy_wy_g = pg;
+        g_kerna_treewy_wy_cap_g = cap;
+    }
+    st->N = N; st->H = H; st->dh = dh;
+    st->U = g_kerna_treewy_wy_U;
+    st->khat = g_kerna_treewy_wy_K;
+    st->g = g_kerna_treewy_wy_g;
+}
+
+/* v1.24.0 guarded runtime entry point: same arguments as gdn_verify_tree.
  * Returns KERNA_TREEWY_PATH_TREEWY (1) if the TreeWY closed form ran, or
- * KERNA_TREEWY_PATH_SNAPSHOT (0) if the v1.4.0 snapshot-stack fallback ran. */
+ * KERNA_TREEWY_PATH_SNAPSHOT (0) if the v1.4.0 snapshot-stack fallback ran.
+ * Auto (unset/0) = memory guard && dh >= 32 && mean ancestor depth <= 20;
+ * KERNA_TREEWY=1 forces TreeWY, =0 forces snapshot, =guard restores v1.23.0
+ * guard-only auto. */
 static int kerna_gdn_verify_tree_wy(KernaCtx *ctx, KernaTensor *out,
                                     const KernaTensor *q, const KernaTensor *k,
                                     const KernaTensor *v, const KernaTensor *wb,
@@ -446,11 +838,10 @@ static int kerna_gdn_verify_tree_wy(KernaCtx *ctx, KernaTensor *out,
     int H = (wb->rows >= 1) ? wb->cols : 0;
     int dh = (H > 0) ? q->cols / H : 0;
     if (N >= 1 && H >= 1 && dh >= 1 && dh <= KERNA_TREEWY_MAX_DH
-        && kerna_treewy_use(N, dh)) {
+        && kerna_treewy_decide(N, dh, parents->d)) {
         KernaTreeWYState st;
-        kerna_treewy_state_init(&st, N, H, dh);
+        kerna_treewy_wy_state(&st, N, H, dh);
         kerna_treewy_state_verify(&st, out, q, k, v, wb, wa, parents, state0);
-        kerna_treewy_state_free(&st);
         return KERNA_TREEWY_PATH_TREEWY;
     }
     kerna_gdn_verify_tree(ctx, out, q, k, v, wb, wa, parents, state0);

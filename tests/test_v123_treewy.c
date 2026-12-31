@@ -23,10 +23,13 @@
  *   G1  boundary guard N < dh*(dh-1): truth table at dh=8/16/32/48/64 and
  *       guard_max_N == dh*(dh-1)-1.
  *   G2  guarded dispatcher kerna_gdn_verify_tree_wy returns the path the env
- *       mode demands (auto -> guard, KERNA_TREEWY=1 -> TreeWY, =0 -> snapshot)
- *       and its output matches the reference at every shape (<= 1e-6).
- *   G3  concrete guard cases: dh=8 N=63 (binary_d5) and N=85 (quad_d3) fall
- *       back at auto; dh=16 N=63 and dh=8 N=32 (chain32) take TreeWY.
+ *       mode demands at every shape x dh and its output matches the reference
+ *       (<= 1e-6).  v1.24.0 auto = guard && dh >= 32 && mean ancestor depth
+ *       <= 20 (small dh and deep chain-like trees stay on the snapshot path);
+ *       KERNA_TREEWY=1 -> TreeWY everywhere, =0 -> snapshot everywhere.
+ *   G3  concrete v1.24.0 dispatch cases: dh=16 N=63 and chain32 dh=8/64 fall
+ *       back to snapshot at auto; binary_d5 dh=32/64 and dh=8 N=63 (guard
+ *       false) take their measured paths; only force-on overrides them.
  *   M1  exact byte accounting (binary_d5, H=4, dh=64): snapshot_all 4,128,768
  *       B vs TreeWY 131,040 B (U 64,512 + khat 64,512 + g 2,016) = 31.51x;
  *       the deleted full G matrix is 63,504 B (matches R16).
@@ -473,7 +476,7 @@ static void test_guard_and_dispatch(const int *dhs, int ndh) {
           "G1 dh=16 N=63/85 and dh=32 N=85 inside guard");
 
     /* dispatcher path + output at every shape x dh */
-    int mode = kerna_treewy_mode();   /* 0 auto, 1 force treewy, 2 force snapshot */
+    int mode = kerna_treewy_mode();   /* 0 auto, 1 force treewy, 2 force snapshot, 3 legacy guard */
     int path_ok = 1;
     double worst = 0.0;
     const int H = 4;
@@ -481,7 +484,18 @@ static void test_guard_and_dispatch(const int *dhs, int ndh) {
         const Shape *sh = &g_shapes[si];
         for (int di = 0; di < ndh; ++di) {
             int dh = dhs[di];
-            int expect = (mode == 1) ? 1 : (mode == 2 ? 0 : kerna_treewy_guard(sh->N, dh));
+            /* v1.24.0 auto: memory guard && dh >= 32 && mean strict-ancestor
+               depth <= 20 (the test computes the topology itself, not via the
+               runtime helper, so the rule is pinned here). */
+            long sum_depth = 0;
+            for (int i = 0; i < sh->N; ++i) {
+                int dep = 0;
+                for (int q = sh->par[i]; q >= 0; q = sh->par[q]) ++dep;
+                sum_depth += (long)dep;
+            }
+            int auto_path = (kerna_treewy_guard(sh->N, dh) && dh >= 32
+                             && sum_depth <= (long)sh->N * 20L) ? 1 : 0;
+            int expect = (mode == 1) ? 1 : (mode == 2 ? 0 : (mode == 3 ? (kerna_treewy_guard(sh->N, dh) ? 1 : 0) : auto_path));
             Fixture fx;
             fixture_make(&fx, sh, H, dh, 0xDA7A00u + (uint32_t)(si * 53 + di), 1);
             size_t nout = (size_t)sh->N * H * dh;
@@ -507,15 +521,41 @@ static void test_guard_and_dispatch(const int *dhs, int ndh) {
     CHECK(path_ok, "G2 guarded dispatcher path matches env mode + guard at 25 shape x dh");
     CHECK(worst <= 1.0e-6, "G2 guarded dispatcher output vs f64 ref <= 1e-6");
 
-    /* concrete guard cases (path only depends on env+guard, no tensors) */
-    int auto_exp_d8_63 = (mode == 1) ? 1 : 0;      /* guard false; only force-on uses TreeWY */
-    (void)auto_exp_d8_63;
-    CHECK((mode == 1) ? kerna_treewy_use(63, 8) == 1 : (mode == 2 ? kerna_treewy_use(63, 8) == 0
-          : kerna_treewy_use(63, 8) == 0), "G3 dh=8 N=63: snapshot at auto/off, TreeWY only when forced");
-    CHECK((mode == 1) ? kerna_treewy_use(63, 16) == 1 : (mode == 2 ? kerna_treewy_use(63, 16) == 0
-          : kerna_treewy_use(63, 16) == 1), "G3 dh=16 N=63: TreeWY at auto, snapshot only when forced off");
-    CHECK((mode == 1) ? kerna_treewy_use(32, 8) == 1 : (mode == 2 ? kerna_treewy_use(32, 8) == 0
-          : kerna_treewy_use(32, 8) == 1), "G3 dh=8 N=32 (chain32): TreeWY at auto (32 < 56)");
+    /* concrete v1.24.0 dispatch cases (path only depends on env + shape + topology) */
+    CHECK((mode == 1) ? kerna_treewy_use(63, 8) == 1 : (kerna_treewy_use(63, 8) == 0),
+          "G3 dh=8 N=63: snapshot at auto/off/guard, TreeWY only when forced");
+    CHECK((mode == 1 || mode == 3) ? kerna_treewy_use(63, 16) == 1 : (kerna_treewy_use(63, 16) == 0),
+          "G3 dh=16 N=63: snapshot at v1.24 auto (width gate); TreeWY when forced or legacy guard mode");
+    CHECK((mode == 1 || mode == 3) ? kerna_treewy_use(32, 8) == 1 : (kerna_treewy_use(32, 8) == 0),
+          "G3 dh=8 N=32 (chain32): snapshot at v1.24 auto (width gate); TreeWY when forced or legacy guard mode");
+    CHECK((mode == 2) ? kerna_treewy_use(63, 32) == 0 : kerna_treewy_use(63, 32) == 1,
+          "G3 dh=32 N=63 (binary_d5): TreeWY at auto (width gate passed; topology gate lives in decide)");
+    {
+        /* topology gate: chain32 (mean depth 15.5) passes, chain48 (23.5) fails */
+        Shape ch32 = {"chain32", 32, {0}};
+        Shape ch48 = {"chain48", 48, {0}};
+        build_chain(ch32.par, 32);
+        build_chain(ch48.par, 48);
+        float pf32[MAXN], pf48[MAXN];
+        for (int i = 0; i < 32; ++i) pf32[i] = (float)ch32.par[i];
+        for (int i = 0; i < 48; ++i) pf48[i] = (float)ch48.par[i];
+        int exp_ch32 = (mode == 1) ? 1 : (mode == 3 ? 1 : (mode == 2 ? 0 : 1));
+        int exp_ch48 = (mode == 1) ? 1 : (mode == 3 ? 1 : 0);
+        CHECK(kerna_treewy_decide(32, 64, pf32) == exp_ch32,
+              "G3 chain32 dh=64: TreeWY at auto (mean depth 15.5 <= 20), snapshot when forced off");
+        CHECK(kerna_treewy_decide(48, 64, pf48) == exp_ch48,
+              "G3 chain48 dh=64: snapshot at auto (mean depth 23.5 > 20), TreeWY only when forced");
+        CHECK(kerna_treewy_decide(48, 32, pf48) == exp_ch48,
+              "G3 chain48 dh=32: snapshot at auto (topology gate)");
+        KernaTreeWYTopo tp32 = kerna_treewy_topo(32, pf32);
+        KernaTreeWYTopo tp48 = kerna_treewy_topo(48, pf48);
+        CHECK(tp32.valid && tp32.sum_depth == 496L && tp32.max_depth == 31 && tp32.mean_depth > 15.49 && tp32.mean_depth < 15.51,
+              "G3 topo stats chain32: sum 496, max 31, mean 15.5");
+        CHECK(tp48.valid && tp48.sum_depth == 1128L && tp48.max_depth == 47 && tp48.mean_depth > 23.49 && tp48.mean_depth < 23.51,
+              "G3 topo stats chain48: sum 1128, max 47, mean 23.5");
+        CHECK(kerna_treewy_topo_ok(&tp32, 64) && !kerna_treewy_topo_ok(&tp48, 64) && !kerna_treewy_topo_ok(&tp32, 16),
+              "G3 topo gate: chain32 ok at dh=64 / not at dh=16; chain48 not ok at dh=64");
+    }
 }
 
 /* ------------------------------------------------------------------ */

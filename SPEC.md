@@ -667,6 +667,27 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > + non-VNNI build), `tests/test_v121_lut_compact.c` 26/26 checks (5 env modes + NO_PTHREAD),
 > `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`.
 >
+> v1.24.0 adds Phase 34 (no new syntax/builtin): **TreeWY dh × topology auto dispatch + AVX-512 f32 kernel** — `runtime/kerna_treewy.h` gains `KernaTreeWYTopo` / `kerna_treewy_topo(N, parents)` (O(N) mean strict-ancestor depth from
+> `parents[]`; 1024-int stack array, heap fallback N>1024, `valid=0` on malformed parents), `kerna_treewy_topo_ok(topo, dh)`,
+> `kerna_treewy_decide(N, dh, parents)` and the latency dispatch **`auto = guard(N,dh) && dh >= 32 && mean_depth <= 20`** (dh=8/16
+> → the register-resident AVX-512 snapshot kernels; deep chains mean ≥ 23.5 → snapshot with 0 TreeStack slots; branching trees at
+> dh=32/48/64 → TreeWY). `kerna_treewy_use(N, dh)` is now the shape-only gate (`guard && dh >= 32`); `KERNA_TREEWY=1|on|treewy`
+> forces TreeWY, `=0|off|snapshot` forces snapshot, `=guard|legacy` restores the v1.23.0 guard-only auto. New **AVX-512 f32 verify
+> and commit kernels** (`kerna_treewy_f32_verify_avx512` / `kerna_treewy_f32_commit_avx512`, `dh % 8 == 0`, selected when
+> `KERNA_HAS_AVX512 && kerna_simd_enabled()`, `KERNA_SIMD=scalar` keeps the scalar template): chunk-outer loops with f64 zmm
+> accumulators, one-sweep S0 pass (both matvecs, 2-chunk unroll) and a **fused ancestor walk** (forward-sub `U_t` + readout `O_t`
+> share one `parent→root` walk); `kerna_gdn_verify_tree_wy` reuses a grow-only state buffer (no per-call malloc/free — that cost
+> +14–19% at quad_d3 dh=64 / binary_d6 dh=48–64). Paired before/after (same bench C compiled against the v1.23.0 runtime and the
+> v1.24.0 tree, 5 alternating rounds × 15 trials, 1T, 32 arms, shared 4-vCPU EPYC 9R45 loadavg 1m 4.17–4.92): 9/32 arms flip
+> to the faster path for ×1.80–5.30 (paired ratio 0.194–0.558), kept TreeWY arms ×1.86–2.36 (paired kernel ratio median 0.535;
+> AVX-512 vs scalar template median 2.27×, range 1.51–2.88×), unchanged snapshot arms 0.96–1.07× (noise floor), auto regret
+> ≤ 1.070× of the faster direct kernel (v1.23.0 auto worst 5.38×), commit paired median 0.94. Parity: dispatcher vs f64 ref
+> 1.952e-7, TreeWY↔snapshot 2.075e-7, AVX-512 vs scalar template bit-identical (0.0) on 5 shapes × dh 8/16/24/32/48/64 +
+> zero-state0 + commit; NumPy parity `tests/test_v124_parity.py` 45 arms × 5 env modes worst 1.998e-7, path mismatches 0/225.
+> Tests **37/37**, compile-fail **61/61**: new `tests/test_v124_treewy_dispatch.c` 25/25 checks (6 env modes + NO_PTHREAD),
+> updated `tests/test_v123_treewy.c` 34/34, `harness/bench_v124_treewy_dispatch.c` + `harness/bench_v124_treewy_dispatch.py`,
+> `benchmarks/v1240_release_results.json`, run_tests sections **[37/37]** and 37b.
+>
 > v1.23.0 adds Phase 33 (no new syntax/builtin): **TreeWY snapshot-free GDN tree verification** —
 > `runtime/kerna_treewy.h` (included last by `runtime/kerna.h`, v1.22.0 runtime / `kerna_lut_mm.h`
 > untouched), clean-room pure C11 closed form of `hf/2608.20961`: `g_t = Π a` root→t,
@@ -992,6 +1013,24 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
 | `tests/run_tests.py` verify-grad section (v1.19.0) | test infra | The 20 verify-grad fixtures build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
 
+#### v1.24.0 additions (TreeWY dh×topology auto dispatch + AVX-512 f32 kernel)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `KernaTreeWYTopo`, `kerna_treewy_topo(N, parents_f32)` (v1.24.0) | struct `{N, nroots, max_depth, sum_depth, mean_depth, valid}` | O(N) depth pass (`depth[t] = depth[parent]+1`, root 0 = strict ancestors); 1024-int stack array, malloc fallback for N > 1024; `valid=0` on non-integer / `p >= t` parents |
+| `kerna_treewy_topo_ok(&topo, dh)` (v1.24.0) | int | `valid && dh >= 32 && sum_depth <= 20·N` |
+| `kerna_treewy_use(N, dh)` (v1.24.0 semantics) | int | shape-only gate: env force/off, else `guard(N,dh) && dh >= 32` (topology lives in `decide`) |
+| `kerna_treewy_decide(N, dh, parents)` (v1.24.0) | int | full rule: mode 1 → 1, mode 2 → 0, guard false → 0, mode 3 (`guard\|legacy`) → 1, dh < 32 → 0, `parents == NULL` → 1, else `kerna_treewy_topo_ok` |
+| `kerna_treewy_mode()` (v1.24.0) | int | `KERNA_TREEWY`: unset/other = 0 auto, `1\|on\|treewy` = 1, `0\|off\|snapshot` = 2, `guard\|legacy` = 3 |
+| `KERNA_TREEWY_MIN_DH` 32, `KERNA_TREEWY_MAX_MEAN_DEPTH` 20, `KERNA_TREEWY_V124` (v1.24.0) | macros | latency dispatch constants + API marker for harnesses that compile against both v1.23.0 and v1.24.0 |
+| `kerna_treewy_f32_verify_avx512(out, U, khat, g, q, k, v, wb, wa, parents, state0)` (v1.24.0) | f32 runtime kernel | selected by `kerna_treewy_state_verify` when `KERNA_HAS_AVX512 && kerna_simd_enabled() && dh % 8 == 0`; chunk-outer f64 zmm accumulators, one-sweep S0 pass (2-chunk unroll), fused ancestor walk, f32-rounded self term; bit-identical to the scalar template on the test fixtures |
+| `kerna_treewy_f32_commit_avx512(S_out, U, khat, g, parents, state0, accepted_node, N, H, dh)` (v1.24.0) | f32 commit kernel | selected by `kerna_treewy_state_commit` on the same condition; bit-identical to the scalar commit template |
+| `kerna_gdn_verify_tree_wy` dispatcher state (v1.24.0) | grow-only static `U`/`khat`/`g` | no per-call malloc/free; single-threaded like the v1.4.0 scratch buffers |
+| `tests/test_v124_treewy_dispatch.c` (v1.24.0) | 25/25 checks (6 env modes + NO_PTHREAD) | T1 topo stats/invalid/chain2000 heap, T2 decision table + guard boundaries N=991/992 dh=32, N=4031/4032 dh=64, T4 dispatcher memcmp-identical to the reported kernel + ≤1e-6 vs f64 ref, T5 AVX vs scalar verify (incl. dh 8/16/24 + zero-state0 + odd dh 12/20), T6 AVX vs scalar commit |
+| `tests/test_v124_parity.py` (v1.24.0) | NumPy float64 parity | 9 shapes × dh 8/16/32/48/64 × 5 env modes (auto, =1, =0, =guard, SIMD=scalar), rel L2 ≤ 1e-6, pinned path expectations — worst auto 1.998e-7, path mismatches 0/225 |
+| `harness/bench_v124_treewy_dispatch.c`, `harness/bench_v124_treewy_dispatch.py`, `benchmarks/v1240_release_results.json` (v1.24.0) | paired bench | same C source built against the v1.23.0 runtime (git tag export) and v1.24.0; 5 alternating rounds × 15 trials, 32 arms (20 main + 12 topology), 20 memory rows, per-round loadavg; paired ratios + paired AVX-vs-scalar kernel + regret |
+| `run_tests.py` sections **[37/37]** / 37b (v1.24.0) | suite 37/37 | section 37 runs `test_v124_treewy_dispatch.c` in default / KERNA_TREEWY=0 / 1 / guard / KERNA_SIMD=scalar / KERNA_THREADS=1 + NO_PTHREAD; 37b runs `tests/test_v124_parity.py`. Compile-fail **61/61** unchanged. `compiler/__init__.py` = 1.24.0 |
+
 #### v1.23.0 additions (TreeWY snapshot-free GDN tree verification, `runtime/kerna_treewy.h`)
 
 | Signature (informal) | Result | Notes |
@@ -1001,7 +1040,7 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `kerna_treewy_state_commit(&st, S_out, parents, state0, accepted_node)` | void, `S_out [H, dh*dh]` | `S_a = g_a S0 + Σ_{i≼a} (g_a/g_i) k̂_i U_iᵀ` from `U`/`khat`/`g` alone (ancestor walk `a → root`, double accumulation) |
 | `kerna_treewy_state64_verify(&st64, double *out, …)` / `kerna_treewy_state64_commit(&st64, double *S_out, …)` | f64 buffers | f64 instantiation (reference / high-accuracy verification) |
 | `kerna_gdn_verify_tree_wy(ctx, out, q, k, v, wb, wa, parents, state0) -> int` | 1 = TreeWY, 0 = snapshot | guarded runtime entry point: `kerna_treewy_use(N, dh)` → TreeWY (alloc state, verify, free) else `kerna_gdn_verify_tree(...)` (v1.4.0 snapshot stack) |
-| `kerna_treewy_guard(N, dh)` / `kerna_treewy_use(N, dh)` / `kerna_treewy_mode()` | int | guard `N < dh·(dh−1)` (dh 1..64); mode from `KERNA_TREEWY`: auto (unset) = guard, `1\|on\|treewy` = force TreeWY, `0\|off\|snapshot` = force snapshot |
+| `kerna_treewy_guard(N, dh)` / `kerna_treewy_use(N, dh)` / `kerna_treewy_mode()` | int | guard `N < dh·(dh−1)` (dh 1..64); mode from `KERNA_TREEWY`: auto (unset) = guard [v1.24.0: guard && dh ≥ 32 && mean depth ≤ 20 for `kerna_treewy_decide` / the dispatcher, `kerna_treewy_use` = guard && dh ≥ 32 — see v1.24.0 additions], `1\|on\|treewy` = force TreeWY, `0\|off\|snapshot` = force snapshot, `guard\|legacy` = v1.23.0 guard-only auto |
 | `kerna_treewy_mem_accounting(N, H, dh) -> KernaTreeWYMem` / `kerna_treewy_scratch_bytes(N, H, dh, f64)` | exact bytes struct | `snapshot_all_B = N·H·dh²·4`, `U_B = khat_B = N·H·dh·ew`, `g_B = N·H·8`, `treewy_total_B`, `fullG_extra_B = H·N²·4` (deleted G), `ratio_snapshot_over_treewy`, `guard_max_N = dh·(dh−1)−1` |
 | `tests/test_v123_treewy.c` (v1.23.0) | 27/27 checks (5 env modes + NO_PTHREAD) | P1–P5 parity vs f64 sequential ref (binary_d5/quad_d3/chain32/binary_d3/forest15 × dh 8/16/32/48/64), P6 tiny-decay chain, C1/C2 commit (root/mid/leaf, both state0), G1 guard truth table, G2 dispatcher path + output, G3 concrete guard cases, M1/M2 exact bytes |
 | `harness/bench_v123_treewy.c`, `harness/bench_v123_treewy.py`, `benchmarks/v1230_release_results.json` (v1.23.0) | bench | 20 latency arms (chain32/binary_d3/binary_d5/quad_d3 × dh 8/16/32/48/64, H=4, 15 trials, median+min, loadavg per arm) + 20 memory rows (store-all snapshot, TreeWY U+khat+g, TreeStack slots) |
