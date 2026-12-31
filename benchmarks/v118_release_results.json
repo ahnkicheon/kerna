@@ -1,0 +1,955 @@
+{
+  "date_utc": "2026-12-31T11:08:04Z",
+  "kerna_version": "1.18.0",
+  "threads": 1,
+  "trials": 7,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "source": "harness/bench_v118.py",
+  "raw_file": "benchmarks/v118_gdn2_grad_wide.krn",
+  "modes": {
+    "avx": "default: AVX-512 forward (dh=16/32/64) + AVX-512 grad kernel (dh=16/32/48/64), scalar grad (dh<=64 non-multiples of 16)",
+    "scalar": "KERNA_SIMD=scalar: scalar tiled forward + scalar grad kernel (dh=16/32/64)"
+  },
+  "results": {
+    "threads_1": {
+      "arms": {
+        "D16_T32": {
+          "dh": 16,
+          "T": 32,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 128,
+          "grad_reps": 64,
+          "avx_fwd_ms_trials": [
+            0.428661,
+            0.42422,
+            0.42601,
+            0.42573,
+            0.410621,
+            0.42565,
+            0.413081
+          ],
+          "avx_fwd_us_per_call": 3.2079765625000003,
+          "scalar_fwd_ms_trials": [
+            1.990373,
+            3.491405,
+            1.901193,
+            2.011853,
+            1.990403,
+            1.967373,
+            1.941303
+          ],
+          "scalar_fwd_us_per_call": 14.8530703125,
+          "scalar_over_avx_fwd_ratios": [
+            4.643233230921404,
+            8.230175380698695,
+            4.462789605877796,
+            4.725654757710285,
+            4.847299577956314,
+            4.622043932808646,
+            4.699569818026005
+          ],
+          "scalar_over_avx_fwd_median": 4.699569818026005,
+          "avx_grad_ms_trials": [
+            1.393602,
+            1.405062,
+            1.471913,
+            1.424962,
+            1.379012,
+            1.508243,
+            1.382342
+          ],
+          "avx_grad_us_per_call": 21.5470625,
+          "scalar_grad_ms_trials": [
+            6.099699,
+            6.68219,
+            5.831658,
+            5.797868,
+            6.93074,
+            6.293859,
+            5.783889
+          ],
+          "scalar_grad_us_per_call": 90.373265625,
+          "scalar_over_avx_grad_ratios": [
+            4.376930429204321,
+            4.755797253074953,
+            3.96195834944049,
+            4.068787799253594,
+            5.025873596458914,
+            4.17297411623989,
+            4.184123031782295
+          ],
+          "scalar_over_avx_grad_median": 4.184123031782295,
+          "bwd_only_est_us": 18.3390859375,
+          "checksums": {
+            "FWD": {
+              "avx": "207.970581",
+              "scalar": "207.970581"
+            },
+            "GRAD": {
+              "avx": "64.7316971",
+              "scalar": "64.7316971"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D16_T64": {
+          "dh": 16,
+          "T": 64,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 96,
+          "grad_reps": 48,
+          "avx_fwd_ms_trials": [
+            0.609481,
+            0.63727,
+            0.653031,
+            0.61925,
+            0.605461,
+            0.614781,
+            0.625851
+          ],
+          "avx_fwd_us_per_call": 6.306885416666667,
+          "scalar_fwd_ms_trials": [
+            2.916004,
+            5.304458,
+            3.683036,
+            4.061466,
+            2.864504,
+            4.003046,
+            2.825204
+          ],
+          "scalar_fwd_us_per_call": 29.42920833333333,
+          "scalar_over_avx_fwd_ratios": [
+            4.784405092201397,
+            8.323721499521396,
+            5.6399098970799235,
+            6.558685506661284,
+            4.731112325979708,
+            6.511336557245588,
+            4.514179892658156
+          ],
+          "scalar_over_avx_fwd_median": 5.6399098970799235,
+          "avx_grad_ms_trials": [
+            2.131773,
+            2.068824,
+            2.208443,
+            3.283775,
+            2.059183,
+            2.106663,
+            2.064583
+          ],
+          "avx_grad_us_per_call": 42.89964583333333,
+          "scalar_grad_ms_trials": [
+            8.073392,
+            8.959263,
+            7.799901,
+            8.025552,
+            8.079583,
+            8.034412,
+            8.887853
+          ],
+          "scalar_grad_us_per_call": 162.4979375,
+          "scalar_over_avx_grad_ratios": [
+            3.7871724616082485,
+            4.330606663495782,
+            3.531855248245031,
+            2.444001796712625,
+            3.9236838105209686,
+            3.813809802517061,
+            4.304914358008373
+          ],
+          "scalar_over_avx_grad_median": 3.813809802517061,
+          "bwd_only_est_us": 36.592760416666664,
+          "checksums": {
+            "FWD": {
+              "avx": "-227.258362",
+              "scalar": "-227.258362"
+            },
+            "GRAD": {
+              "avx": "48.4335098",
+              "scalar": "48.4335098"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D16_T128": {
+          "dh": 16,
+          "T": 128,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 64,
+          "grad_reps": 32,
+          "avx_fwd_ms_trials": [
+            0.793111,
+            0.825541,
+            0.850201,
+            0.836092,
+            1.884143,
+            0.836821,
+            0.808921
+          ],
+          "avx_fwd_us_per_call": 12.392359375,
+          "scalar_fwd_ms_trials": [
+            3.940276,
+            6.878171,
+            3.844205,
+            3.958935,
+            4.872887,
+            3.770096,
+            3.825026
+          ],
+          "scalar_fwd_us_per_call": 58.90775,
+          "scalar_over_avx_fwd_ratios": [
+            4.968126781749339,
+            8.33171338552537,
+            4.521524909991872,
+            4.735047100079895,
+            2.586261764632515,
+            4.505259786740534,
+            4.728553220895489
+          ],
+          "scalar_over_avx_fwd_median": 4.728553220895489,
+          "avx_grad_ms_trials": [
+            2.947935,
+            2.869474,
+            2.896225,
+            2.981104,
+            2.860904,
+            2.939574,
+            2.786014
+          ],
+          "avx_grad_us_per_call": 87.0629375,
+          "scalar_grad_ms_trials": [
+            10.196435,
+            11.539777,
+            10.160445,
+            10.949037,
+            10.272735,
+            11.264667,
+            10.026455
+          ],
+          "scalar_grad_us_per_call": 313.32671875,
+          "scalar_over_avx_grad_ratios": [
+            3.4588398319501614,
+            4.021565276423484,
+            3.5081683916132205,
+            3.67281282370558,
+            3.590730412485005,
+            3.8320746475509715,
+            3.5988530567326653
+          ],
+          "scalar_over_avx_grad_median": 3.5988530567326653,
+          "bwd_only_est_us": 74.670578125,
+          "checksums": {
+            "FWD": {
+              "avx": "-84.7096252",
+              "scalar": "-84.7096252"
+            },
+            "GRAD": {
+              "avx": "32.0662766",
+              "scalar": "32.0662766"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D32_T32": {
+          "dh": 32,
+          "T": 32,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 64,
+          "grad_reps": 32,
+          "avx_fwd_ms_trials": [
+            0.42972,
+            0.366071,
+            0.38384,
+            0.369771,
+            0.365801,
+            0.380231,
+            0.363031
+          ],
+          "avx_fwd_us_per_call": 5.672359375,
+          "scalar_fwd_ms_trials": [
+            0.884642,
+            1.470562,
+            0.895142,
+            0.937601,
+            0.881402,
+            0.931911,
+            0.903121
+          ],
+          "scalar_fwd_us_per_call": 13.77190625,
+          "scalar_over_avx_fwd_ratios": [
+            2.0586474913897423,
+            4.017149678614258,
+            2.3320706544393497,
+            2.535626103723656,
+            2.4095122758002305,
+            2.450907474666716,
+            2.487724188843377
+          ],
+          "scalar_over_avx_fwd_median": 2.450907474666716,
+          "avx_grad_ms_trials": [
+            0.964862,
+            0.886971,
+            0.897352,
+            0.891541,
+            0.887451,
+            0.905561,
+            0.881791
+          ],
+          "avx_grad_us_per_call": 27.555968749999998,
+          "scalar_grad_ms_trials": [
+            3.743265,
+            4.045436,
+            3.797875,
+            3.793356,
+            3.790325,
+            3.799736,
+            4.748737
+          ],
+          "scalar_grad_us_per_call": 116.97703125,
+          "scalar_over_avx_grad_ratios": [
+            3.879585888966505,
+            4.560956333408871,
+            4.232313517995168,
+            4.2548306808099685,
+            4.2710245410732535,
+            4.196002257164343,
+            5.385331671563897
+          ],
+          "scalar_over_avx_grad_median": 4.2548306808099685,
+          "bwd_only_est_us": 21.883609375,
+          "checksums": {
+            "FWD": {
+              "avx": "60.2943916",
+              "scalar": "60.2943916"
+            },
+            "GRAD": {
+              "avx": "30.0887299",
+              "scalar": "30.0887299"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D32_T64": {
+          "dh": 32,
+          "T": 64,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 48,
+          "grad_reps": 24,
+          "avx_fwd_ms_trials": [
+            0.571431,
+            0.540671,
+            0.55883,
+            0.564661,
+            0.536621,
+            0.537381,
+            0.546311
+          ],
+          "avx_fwd_us_per_call": 11.179604166666666,
+          "scalar_fwd_ms_trials": [
+            1.301932,
+            2.295633,
+            1.381903,
+            1.398502,
+            1.387222,
+            1.317512,
+            1.368003
+          ],
+          "scalar_fwd_us_per_call": 27.123583333333332,
+          "scalar_over_avx_fwd_ratios": [
+            2.2783713169219033,
+            4.245896302927289,
+            2.4728504196267203,
+            2.4767108052442084,
+            2.585105689117645,
+            2.4517279174366045,
+            2.504073686965849
+          ],
+          "scalar_over_avx_fwd_median": 2.4767108052442084,
+          "avx_grad_ms_trials": [
+            1.372412,
+            1.392502,
+            1.408783,
+            1.396352,
+            1.794073,
+            1.404172,
+            1.397022
+          ],
+          "avx_grad_us_per_call": 57.18383333333333,
+          "scalar_grad_ms_trials": [
+            5.289358,
+            5.795509,
+            5.605678,
+            5.439458,
+            5.424108,
+            5.315958,
+            5.506338
+          ],
+          "scalar_grad_us_per_call": 220.38991666666666,
+          "scalar_over_avx_grad_ratios": [
+            3.854059859575696,
+            4.161939444252145,
+            3.979092592684608,
+            3.895477644605372,
+            3.0233485482474793,
+            3.785831080522899,
+            3.9414826681326423
+          ],
+          "scalar_over_avx_grad_median": 3.895477644605372,
+          "bwd_only_est_us": 46.00422916666667,
+          "checksums": {
+            "FWD": {
+              "avx": "72.2183685",
+              "scalar": "72.2183685"
+            },
+            "GRAD": {
+              "avx": "21.8010597",
+              "scalar": "21.8010597"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D32_T128": {
+          "dh": 32,
+          "T": 128,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 32,
+          "grad_reps": 16,
+          "avx_fwd_ms_trials": [
+            0.745631,
+            0.713891,
+            0.750051,
+            0.715051,
+            0.712841,
+            0.712452,
+            0.722361
+          ],
+          "avx_fwd_us_per_call": 22.264125,
+          "scalar_fwd_ms_trials": [
+            1.762083,
+            3.069425,
+            1.848163,
+            1.848123,
+            1.730672,
+            1.728252,
+            1.785003
+          ],
+          "scalar_fwd_us_per_call": 54.007875,
+          "scalar_over_avx_fwd_ratios": [
+            2.363210488834289,
+            4.299570942903047,
+            2.464049777948433,
+            2.584603056285496,
+            2.4278513721853825,
+            2.4257802630914083,
+            2.4710677902046205
+          ],
+          "scalar_over_avx_fwd_median": 2.464049777948433,
+          "avx_grad_ms_trials": [
+            1.922493,
+            1.911183,
+            1.935423,
+            1.911483,
+            1.958783,
+            1.929732,
+            2.891075
+          ],
+          "avx_grad_us_per_call": 119.4489375,
+          "scalar_grad_ms_trials": [
+            6.96757,
+            7.441021,
+            8.615603,
+            7.843802,
+            6.90922,
+            6.888861,
+            6.97113
+          ],
+          "scalar_grad_us_per_call": 430.55381250000005,
+          "scalar_over_avx_grad_ratios": [
+            3.624236863281167,
+            3.8934110443636216,
+            4.451534884105439,
+            4.103516484321336,
+            3.5273024117526037,
+            3.5698537413485396,
+            2.411258787821139
+          ],
+          "scalar_over_avx_grad_median": 3.624236863281167,
+          "bwd_only_est_us": 97.18481249999999,
+          "checksums": {
+            "FWD": {
+              "avx": "44.5710411",
+              "scalar": "44.5710411"
+            },
+            "GRAD": {
+              "avx": "14.8300543",
+              "scalar": "14.8300543"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D64_T32": {
+          "dh": 64,
+          "T": 32,
+          "D": 64,
+          "H": 1,
+          "fwd_reps": 64,
+          "grad_reps": 32,
+          "avx_fwd_ms_trials": [
+            0.49333,
+            0.523301,
+            0.51813,
+            0.505101,
+            0.50918,
+            0.517651,
+            0.523841
+          ],
+          "avx_fwd_us_per_call": 7.70828125,
+          "scalar_fwd_ms_trials": [
+            1.172132,
+            1.878003,
+            1.223122,
+            1.222252,
+            1.170332,
+            2.180083,
+            1.853773
+          ],
+          "scalar_fwd_us_per_call": 18.286437499999998,
+          "scalar_over_avx_fwd_ratios": [
+            2.375959297022277,
+            3.5887624904213826,
+            2.3606469418871714,
+            2.419817026693671,
+            2.2984641973368944,
+            4.211491912504758,
+            3.5388085315964193
+          ],
+          "scalar_over_avx_fwd_median": 2.419817026693671,
+          "avx_grad_ms_trials": [
+            1.244792,
+            1.278942,
+            2.241824,
+            1.202772,
+            1.201072,
+            2.210353,
+            1.206881
+          ],
+          "avx_grad_us_per_call": 37.5335,
+          "scalar_grad_ms_trials": [
+            7.807512,
+            8.266892,
+            7.924891,
+            7.924521,
+            8.711313,
+            7.690021,
+            8.269042
+          ],
+          "scalar_grad_us_per_call": 240.31315625,
+          "scalar_over_avx_grad_ratios": [
+            6.272141851811387,
+            6.463852152795045,
+            3.5350192521803674,
+            6.5885479542257395,
+            7.252948199608351,
+            3.4790918011738396,
+            6.851580230362397
+          ],
+          "scalar_over_avx_grad_median": 6.463852152795045,
+          "bwd_only_est_us": 29.825218749999998,
+          "checksums": {
+            "FWD": {
+              "avx": "82.8171997",
+              "scalar": "82.8171997"
+            },
+            "GRAD": {
+              "avx": "23.38764",
+              "scalar": "23.38764"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D64_T64": {
+          "dh": 64,
+          "T": 64,
+          "D": 64,
+          "H": 1,
+          "fwd_reps": 48,
+          "grad_reps": 24,
+          "avx_fwd_ms_trials": [
+            0.826072,
+            0.775831,
+            0.739401,
+            0.747941,
+            0.753531,
+            0.763871,
+            0.783492
+          ],
+          "avx_fwd_us_per_call": 15.404187499999999,
+          "scalar_fwd_ms_trials": [
+            1.758292,
+            2.767394,
+            1.735573,
+            1.836373,
+            1.745633,
+            1.692203,
+            2.796304
+          ],
+          "scalar_fwd_us_per_call": 35.25422916666667,
+          "scalar_over_avx_fwd_ratios": [
+            2.128497273845379,
+            3.5670062165600496,
+            2.34726893796465,
+            2.4552377794505182,
+            2.3166040945893402,
+            2.215299441921476,
+            3.5690268694511245
+          ],
+          "scalar_over_avx_fwd_median": 2.34726893796465,
+          "avx_grad_ms_trials": [
+            2.447253,
+            2.077933,
+            2.028623,
+            2.927234,
+            2.178534,
+            2.085493,
+            2.045323
+          ],
+          "avx_grad_us_per_call": 84.52595833333334,
+          "scalar_grad_ms_trials": [
+            11.280117,
+            11.931138,
+            11.611597,
+            12.493439,
+            11.310127,
+            11.137047,
+            13.598211
+          ],
+          "scalar_grad_us_per_call": 464.043625,
+          "scalar_over_avx_grad_ratios": [
+            4.609297444931113,
+            5.741829982006158,
+            5.723881174570139,
+            4.268001464864101,
+            5.1916228987016035,
+            5.340246646716149,
+            6.6484418353482555
+          ],
+          "scalar_over_avx_grad_median": 5.340246646716149,
+          "bwd_only_est_us": 69.12177083333333,
+          "checksums": {
+            "FWD": {
+              "avx": "34.1021805",
+              "scalar": "34.1021843"
+            },
+            "GRAD": {
+              "avx": "17.8538551",
+              "scalar": "17.8538551"
+            }
+          },
+          "checksum_max_rel_diff": 1.1142982469021823e-07
+        },
+        "D64_T128": {
+          "dh": 64,
+          "T": 128,
+          "D": 64,
+          "H": 1,
+          "fwd_reps": 32,
+          "grad_reps": 16,
+          "avx_fwd_ms_trials": [
+            1.063112,
+            1.085672,
+            0.981982,
+            12.781349,
+            0.990141,
+            1.020611,
+            1.000111
+          ],
+          "avx_fwd_us_per_call": 30.6869375,
+          "scalar_fwd_ms_trials": [
+            2.314244,
+            3.595506,
+            2.364934,
+            2.521664,
+            2.272083,
+            2.386143,
+            3.864165
+          ],
+          "scalar_fwd_us_per_call": 71.00259374999999,
+          "scalar_over_avx_fwd_ratios": [
+            2.176858129717283,
+            3.311779248244405,
+            2.408327240214179,
+            0.19729247671744193,
+            2.2947065114968472,
+            2.3379554012253445,
+            3.863736125290093
+          ],
+          "scalar_over_avx_fwd_median": 2.3379554012253445,
+          "avx_grad_ms_trials": [
+            2.934744,
+            2.892654,
+            3.022254,
+            3.174785,
+            2.980185,
+            2.798985,
+            2.787704
+          ],
+          "avx_grad_us_per_call": 174.2315,
+          "scalar_grad_ms_trials": [
+            14.899372,
+            15.230612,
+            16.508145,
+            15.598653,
+            15.641634,
+            16.339815,
+            18.378958
+          ],
+          "scalar_grad_us_per_call": 931.21075,
+          "scalar_over_avx_grad_ratios": [
+            5.076889841158207,
+            5.2652726527265274,
+            5.462196426905217,
+            4.913294286069766,
+            5.2485446373295614,
+            5.837764403882122,
+            6.5928656700998385
+          ],
+          "scalar_over_avx_grad_median": 5.2652726527265274,
+          "bwd_only_est_us": 143.5445625,
+          "checksums": {
+            "FWD": {
+              "avx": "-17.8656178",
+              "scalar": "-17.865612"
+            },
+            "GRAD": {
+              "avx": "11.6128492",
+              "scalar": "11.6128502"
+            }
+          },
+          "checksum_max_rel_diff": 3.2464592409884676e-07
+        }
+      },
+      "simd_levels": {
+        "avx": "512",
+        "scalar": "0"
+      }
+    }
+  },
+  "load_windows": [
+    {
+      "mode": "avx",
+      "trial": 0,
+      "before": [
+        "3.89",
+        "4.00",
+        "4.05"
+      ],
+      "after": [
+        "3.89",
+        "4.00",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 0,
+      "before": [
+        "3.89",
+        "4.00",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 1,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 1,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 2,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 2,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 3,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 3,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 4,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 4,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 5,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 5,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 6,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 6,
+      "before": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ],
+      "after": [
+        "3.97",
+        "4.02",
+        "4.05"
+      ]
+    }
+  ],
+  "notes": [
+    "same binary for both modes; mode order rotates every trial; KERNA_THREADS=1 always",
+    "us/call = min over trials of (MS * 1000 / reps); paired ratios use per-trial MS (median)",
+    "grad_us_per_call is the WHOLE @grad training-step call: loss = mse_loss(gdn2_scan(...), tgt) -> forward inside @grad + reverse sweep (the grad kernel recomputes its own forward state; there is no saved forward tape across calls), returning loss + all six adjoints",
+    "fwd_us_per_call is the standalone gdn2_scan forward call",
+    "bwd_only_est_us = grad_us - fwd_us is an ESTIMATE (the @grad call's forward is the standalone gdn2_scan call; the grad kernel adds its internal forward recompute + reverse sweep)",
+    "v1.18.0 gives dh=32 and dh=64 (and dh=48) an AVX-512 reverse-mode kernel (kerna_gdn2_grad_head{32,48,64}_avx512: W=dh/16 zmm per state row, v1.16 chunked forward recompute, same reverse-sweep equations + kerna_gdn2_sigmoid512 as the dh=16 kernel); dh=16 keeps the v1.17.0 register-resident kernel",
+    "pool arms not benchmarked: KERNA_THREADS=1; v1.16.0 already documented that the 4T pool arms were slower than 1T on this shared 4-vCPU host",
+    "host is shared (see /proc/loadavg windows); absolute us drift with neighbour load - the paired per-trial ratios are the signal"
+  ]
+}

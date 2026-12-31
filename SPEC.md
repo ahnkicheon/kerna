@@ -537,7 +537,7 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > `dwd += da·a(1−a)`; per-head L2-norm chain rule with the 1e-12 clamp branch
 > (`q` carries `1/sqrt(dh)`). **AVX-512 register-resident dh=16 reverse kernel**
 > (`kerna_gdn2_grad_head16_avx512`) + generic scalar path for every `dh <= 64`
-> (dh=32/48/64 have no AVX-512 gradient kernel — honest limit); reverse
+> (dh=32/48/64 have no AVX-512 gradient kernel in v1.17.0 — added in v1.18.0); reverse
 > scratch `T·(dh²+2dh+1)` f32 per head lives in the shared heap scratch outside
 > the arena (arena_peak unchanged); head-parallel pool when `T·H·dh² >= 200,000`
 > and `H > 1`. The obsolete `@grad` rejection (`grad_fail_gdn2.krn`) is removed.
@@ -553,6 +553,39 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > AVX vs 89.31→310.46 scalar at T=32→128); dh=32 `@grad` call ×1.07 (scalar
 > grad kernel, forward inside the call AVX ×2.4). Tests **30/30**, compile-fail
 > **60/60**, v1.17 parity 8/8 shapes + 4 FD shapes.
+>
+> v1.18.0 adds Phase 28 (no syntax change, no new builtin): **AVX-512 wide-head
+> reverse-mode kernels for `gdn2_scan` at dh=32/48/64**
+> (`kerna_gdn2_grad_head{32,48,64}_avx512`, macro
+> `KERNA_GDN2_GRAD_DEFINE_WIDE_AVX512(NAME, DH, W)`; W = dh/16 zmm per channel
+> vector, each state row a W-zmm stack row, `KERNA_GDN2_NOINLINE`). The grad
+> kernel's forward recompute now uses the v1.16 chunk precompute
+> (`kerna_gdn2_pre_avx512` + `kerna_gdn2_chunk(DH)` + readout identity
+> `o = oA + (q̂·k̂) err`) and the reverse sweep never materialises
+> `dS = carry + q̂ doᵀ`: pass 1 `derr_acc ← carryᵀk̂`, `dk̂_i ← ⟨carry_i, err⟩`,
+> `dq̂_i ← ⟨S_t,i, do⟩`, `derr = derr_acc + (q̂·k̂) do`, `dk̂_i += q̂_i (do·err)`;
+> pass 2 `dA_i = carry_i + q̂_i do − (b_i k̂_i) derr`, `da_i = ⟨dA_i, S_{t−1,i}⟩`,
+> `dbk_i = −a_i ⟨S_{t−1,i}, derr⟩`, `carry_i ← a_i dA_i`, then vector `dv/dww`,
+> `deb/dwd` and the per-head L2-norm chain rules (gates via
+> `kerna_gdn2_sigmoid512`, same 1e-12 clamp branch). dh=16 keeps its
+> register-resident kernel; non-multiples of 16 keep the scalar path; stack
+> buffers only (zero extra arena bytes; heap scratch `T·(dh²+2dh+1)` f32/head
+> unchanged). Checks: `verify-grad` on `grad_ops_v118.krn` (7 `@grad` fns:
+> dh=32 T=1/5/17, dh=48 T=4, dh=64 T=3/9, chain) max abs err **1.00e-4**
+> (tol 1e-3); kernel vs NumPy float64 **9/9 wide-head shapes** (dh=32/48/64 ×
+> T=1/2/3/5/9/17/32, AVX and scalar) worst rel L2² **2.74e-12**, max abs
+> **2.24e-7**, AVX-vs-scalar max rel **2.23e-6**; `test_v118_ops.krn` 14/14
+> checks, 73 keys (in-kernel FD dh=32 **7.82e-6**, dh=64 **8.60e-6**; dh=32
+> collapse ≤ 1.6e-12; T=256 dh=32 pool path; 1T-vs-4T **0.0**; chunk-3 **0.0**;
+> AdamW dh=32 loss **0.03459 → 8.35e-6**; `arena_peak()` 1,048,704 B == plan).
+> Bench (1T, 7 trials, loadavg 3.89–3.97, D=64): `@grad` call **dh=32 ×4.25 /
+> 3.90 / 3.62** (27.56/57.18/119.45 µs vs scalar 116.98/220.39/430.55 at
+> T=32/64/128 — v1.17.0 was scalar-only ×1.07), **dh=64 ×6.46 / 5.34 / 5.27**
+> (37.53/84.53/174.23 vs 240.31/464.04/931.21), dh=16 unchanged ×3.60–4.18.
+> Honest: 4 row-dot horizontal reductions per state row remain (transposed
+> carry = future work); gates/norms recomputed in the reverse pass; 1T only;
+> dh=48 parity-checked but not benchmarked. Tests **31/31**, compile-fail
+> **60/60**, v1.18 parity 9/9 wide-head shapes.
 >
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
@@ -844,6 +877,14 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)` | `[1, D]` | Per-head hybrid int8 GDN token step (inference-only). `q/k/v [1, D]` identical, `wb/wa [1, H]` identical, `D % H == 0`, `H <= 16`, `dh = D/H <= 64`. `modes` non-negative i32 literal with 2 bits per head (`(modes >> 2h) & 3`): **0 = dense_i8** (`ceil(dh*dh/4)+1` words: symmetric int8 state + f16 scale word, `gdn_scan_i8` math), **1 = ReBasis int8 factors rank `r`** (`ceil(dh*r/4) + ceil(r*dh/4) + 1` words, `gdn_step_rebasis_i8` math), **2 = ReBasis rank `r/2`** (`r` even ≥ 2). Mode 3 is rejected. `r` positive integer literal ≤ 64 (`r <= dh` for mode 1; `r/2 <= dh` for mode 2). `Hst [1, Wt]` where `Wt` is the sum of the per-head word counts in head order — heads packed without padding, state bytes = `4*Wt`. `pos` i32 drives `rc = min(pos, rr)` for the ReBasis heads. |
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
+
+#### v1.18.0 additions (AVX-512 wide-head reverse-mode kernels for `gdn2_scan` — dh=32/48/64)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `kerna_grad_gdn2_scan` wide-head kernel dispatch (v1.18.0) | `dq, dk, dv, deb, dww, dwd` `[T, D]` accumulated (`+=`) | Same contract and reverse-sweep equations as v1.17.0 (no new builtin, no syntax change). `kerna_gdn2_grad_head` now dispatches: dh=16 → `kerna_gdn2_grad_head16_avx512` (v1.17.0); **dh=32 → `kerna_gdn2_grad_head32_avx512` (W=2), dh=48 → `..._48_...` (W=3), dh=64 → `..._64_...` (W=4)** (v1.18.0, `KERNA_GDN2_GRAD_DEFINE_WIDE_AVX512(NAME, DH, W)`, `KERNA_GDN2_NOINLINE`); all other dh ≤ 64 → scalar. Wide kernels: W zmm per channel vector, state rows in `__m512 S[DH*W]` / `carry[DH*W]` stack buffers (L1); forward recompute via `kerna_gdn2_pre_avx512` chunks (`kerna_gdn2_chunk(DH)`: 16 for dh≤32, 8 for dh>32) + readout identity `o = oA + (q̂·k̂) err`, saving `S_t, o_t, err_t, r_t`; reverse sweep without a `dS` matrix (pass 1: `derr = carryᵀk̂ + (q̂·k̂) do`, `dk̂_i = ⟨carry_i, err⟩ + q̂_i(do·err)`, `dq̂_i = ⟨S_t,i, do⟩`; pass 2: `dA_i = carry_i + q̂_i do − (b_i k̂_i) derr`, `da_i = ⟨dA_i, S_{t−1,i}⟩`, `dbk_i = −a_i ⟨S_{t−1,i}, derr⟩`, `carry_i ← a_i dA_i`), gates via `kerna_gdn2_sigmoid512`, per-head L2-norm chain rules with the 1e-12 clamp branch, one zmm-accumulated horizontal reduce per scalar. Scratch `T·(dh²+2dh+1)` f32/head unchanged (heap, outside the arena); arena peak unchanged. |
+| `tests/grad_ops_v118.krn`, `tests/test_v118_ops.krn`, `tests/test_v118_parity.py`, `benchmarks/v118_gdn2_grad_wide.krn`, `harness/bench_v118.py` (v1.18.0) | tests / bench | `verify-grad` 7 `@grad` fns (dh=32 T=1/5/17, dh=48 T=4, dh=64 T=3/9, chain; 144 samples each) max abs err **1.002e-4** (tol 1e-3); ops 14/14 checks, 73 keys (dh=32 T=4/17, dh=48 T=3, dh=64 T=10 sums/spot values; in-kernel FD dh=32 **7.82e-6**, dh=64 **8.60e-6**; dh=32 collapse `dq/dk/dv` ≤ 4.08e-13, `(deb+dww)/dwb` 3.96e-13, `dwd/dwa` 1.61e-12; T=256 dh=32 pool path; AdamW dh=32 loss 0.03459 → 8.35e-6; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan); scalar vs AVX max rel key diff **7.85e-6**; 1T vs 4T **0.0**; `KERNA_GDN2_CHUNK=3` **0.0**; `KERNA_NO_PTHREAD` max rel 2.23e-8 (only the pre-existing `gdn_scan` scalar-grad reference path `V118_COLL_DWB_SUM`; v1.18 kernel keys 0.0); parity **9/9 wide-head shapes** (dh=32 T=1/3/5/17/32, dh=48 T=3, dh=64 T=2/9/17) worst rel L2² **2.74e-12** / max abs **2.24e-7** vs float64, AVX-vs-scalar max rel **2.23e-6**; bench 1T 7 trials loadavg 3.89–3.97, D=64, dh ∈ {16,32,64} × T ∈ {32,64,128}: dh=32 fwd 5.67/11.18/22.26 vs scalar 13.77/27.12/54.01 (×2.45–2.48), `@grad` call **27.56/57.18/119.45 vs 116.98/220.39/430.55 (×4.25/3.90/3.62)**, bwd~ est 21.88/46.00/97.18; dh=64 fwd 7.71/15.40/30.69 vs 18.29/35.25/71.00 (×2.34–2.42), `@grad` call **37.53/84.53/174.23 vs 240.31/464.04/931.21 (×6.46/5.34/5.27)**, bwd~ est 29.83/69.12/143.54; dh=16 unchanged (grad ×3.60–4.18); checksum diff 0.0 (dh16/32), 1.1e-7/3.25e-7 (dh64 T=64/128). |
+| `gdn2_scan` AVX-512 fast path note (v1.18.0) | — | The v1.14.0 row's "AVX-512 fast path at dh = 16" is the forward-only v1.14 description; since v1.16.0 the forward uses block-tiled AVX-512 for dh=16/32/48/64 (see v1.16.0 additions) and since v1.18.0 the `@grad` backward uses AVX-512 kernels for dh=16/32/48/64. |
 
 #### v1.17.0 additions (static-AD backward for `gdn2_scan` — `@grad`)
 

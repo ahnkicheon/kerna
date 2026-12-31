@@ -1,0 +1,345 @@
+// Kerna v1.18.0 microbenchmark: static-AD gdn2_scan forward+backward, wide heads.
+//
+// Arms: dh in {16,32,64} x T in {32,64,128} (D=64, H=64/dh).  dh=16 uses the
+// v1.17.0 AVX-512 register-resident grad kernel; dh=32 and dh=48/64 use the
+// v1.18.0 AVX-512 wide-head reverse kernels (kerna_gdn2_grad_head{32,48,64}_
+// avx512, W = dh/16 zmm per state row + v1.16 chunked forward recompute).
+// Each arm times
+//   - the forward gdn2_scan call alone            -> <TAG>_FWD_MS
+//   - the full compile-time @grad training call  -> <TAG>_GRAD_MS
+//     (@grad(q,k,v,eb,ww,wd) loss = mse_loss(gdn2_scan(...), tgt), returning
+//      loss + all six adjoints = forward recompute + reverse sweep)
+// over <reps> calls inside one arena-restored loop.  harness/bench_v118.py runs
+// the SAME binary in two env modes, alternating trial order and recording
+// /proc/loadavg: default (AVX-512) vs KERNA_SIMD=scalar.  <TAG>_FWD_CHK /
+// <TAG>_GRAD_CHK are cross-mode parity sums.
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d16_t32(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>, v: Tensor<f32, [32, 64]>,
+     eb: Tensor<f32, [32, 64]>, ww: Tensor<f32, [32, 64]>, wd: Tensor<f32, [32, 64]>,
+     tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d16_t64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>,
+     eb: Tensor<f32, [64, 64]>, ww: Tensor<f32, [64, 64]>, wd: Tensor<f32, [64, 64]>,
+     tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d16_t128(q: Tensor<f32, [128, 64]>, k: Tensor<f32, [128, 64]>, v: Tensor<f32, [128, 64]>,
+     eb: Tensor<f32, [128, 64]>, ww: Tensor<f32, [128, 64]>, wd: Tensor<f32, [128, 64]>,
+     tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d32_t32(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>, v: Tensor<f32, [32, 64]>,
+     eb: Tensor<f32, [32, 64]>, ww: Tensor<f32, [32, 64]>, wd: Tensor<f32, [32, 64]>,
+     tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d32_t64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>,
+     eb: Tensor<f32, [64, 64]>, ww: Tensor<f32, [64, 64]>, wd: Tensor<f32, [64, 64]>,
+     tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d32_t128(q: Tensor<f32, [128, 64]>, k: Tensor<f32, [128, 64]>, v: Tensor<f32, [128, 64]>,
+     eb: Tensor<f32, [128, 64]>, ww: Tensor<f32, [128, 64]>, wd: Tensor<f32, [128, 64]>,
+     tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d64_t32(q: Tensor<f32, [32, 64]>, k: Tensor<f32, [32, 64]>, v: Tensor<f32, [32, 64]>,
+     eb: Tensor<f32, [32, 64]>, ww: Tensor<f32, [32, 64]>, wd: Tensor<f32, [32, 64]>,
+     tgt: Tensor<f32, [32, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d64_t64(q: Tensor<f32, [64, 64]>, k: Tensor<f32, [64, 64]>, v: Tensor<f32, [64, 64]>,
+     eb: Tensor<f32, [64, 64]>, ww: Tensor<f32, [64, 64]>, wd: Tensor<f32, [64, 64]>,
+     tgt: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g118_d64_t128(q: Tensor<f32, [128, 64]>, k: Tensor<f32, [128, 64]>, v: Tensor<f32, [128, 64]>,
+     eb: Tensor<f32, [128, 64]>, ww: Tensor<f32, [128, 64]>, wd: Tensor<f32, [128, 64]>,
+     tgt: Tensor<f32, [128, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- D16_T32: dh=16 H=4 T=32 | fwd x128, grad x64 ----
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(7810, 0.4);
+        let ka: Tensor<f32, [32, 64]> = rand(7811, 0.4);
+        let va: Tensor<f32, [32, 64]> = rand(7812, 0.4);
+        let eb: Tensor<f32, [32, 64]> = rand(7813, 0.5);
+        let ww: Tensor<f32, [32, 64]> = rand(7814, 0.5);
+        let wd: Tensor<f32, [32, 64]> = rand(7815, 0.5);
+        let tgt: Tensor<f32, [32, 64]> = rand(7816, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..128 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 1) + tensor_at(o, 2047);
+        }
+        println("D16_T32_FWD_MS=", now_ms() - tf);
+        println("D16_T32_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..64 {
+            let g = g118_d16_t32_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 2046) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 1024);
+        }
+        println("D16_T32_GRAD_MS=", now_ms() - tg);
+        println("D16_T32_GRAD_CHK=", chkg);
+    }
+
+    // ---- D16_T64: dh=16 H=4 T=64 | fwd x96, grad x48 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7820, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7821, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7822, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7823, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7824, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7825, 0.5);
+        let tgt: Tensor<f32, [64, 64]> = rand(7826, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..96 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D16_T64_FWD_MS=", now_ms() - tf);
+        println("D16_T64_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..48 {
+            let g = g118_d16_t64_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 4094) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 2048);
+        }
+        println("D16_T64_GRAD_MS=", now_ms() - tg);
+        println("D16_T64_GRAD_CHK=", chkg);
+    }
+
+    // ---- D16_T128: dh=16 H=4 T=128 | fwd x64, grad x32 ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7830, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7831, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7832, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7833, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7834, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7835, 0.5);
+        let tgt: Tensor<f32, [128, 64]> = rand(7836, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..64 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 8191);
+        }
+        println("D16_T128_FWD_MS=", now_ms() - tf);
+        println("D16_T128_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..32 {
+            let g = g118_d16_t128_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 8190) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 4096);
+        }
+        println("D16_T128_GRAD_MS=", now_ms() - tg);
+        println("D16_T128_GRAD_CHK=", chkg);
+    }
+
+    // ---- D32_T32: dh=32 H=2 T=32 | fwd x64, grad x32 ----
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(7840, 0.4);
+        let ka: Tensor<f32, [32, 64]> = rand(7841, 0.4);
+        let va: Tensor<f32, [32, 64]> = rand(7842, 0.4);
+        let eb: Tensor<f32, [32, 64]> = rand(7843, 0.5);
+        let ww: Tensor<f32, [32, 64]> = rand(7844, 0.5);
+        let wd: Tensor<f32, [32, 64]> = rand(7845, 0.5);
+        let tgt: Tensor<f32, [32, 64]> = rand(7846, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..64 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 1) + tensor_at(o, 2047);
+        }
+        println("D32_T32_FWD_MS=", now_ms() - tf);
+        println("D32_T32_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..32 {
+            let g = g118_d32_t32_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 2046) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 1024);
+        }
+        println("D32_T32_GRAD_MS=", now_ms() - tg);
+        println("D32_T32_GRAD_CHK=", chkg);
+    }
+
+    // ---- D32_T64: dh=32 H=2 T=64 | fwd x48, grad x24 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7850, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7851, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7852, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7853, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7854, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7855, 0.5);
+        let tgt: Tensor<f32, [64, 64]> = rand(7856, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..48 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D32_T64_FWD_MS=", now_ms() - tf);
+        println("D32_T64_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..24 {
+            let g = g118_d32_t64_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 4094) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 2048);
+        }
+        println("D32_T64_GRAD_MS=", now_ms() - tg);
+        println("D32_T64_GRAD_CHK=", chkg);
+    }
+
+    // ---- D32_T128: dh=32 H=2 T=128 | fwd x32, grad x16 ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7860, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7861, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7862, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7863, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7864, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7865, 0.5);
+        let tgt: Tensor<f32, [128, 64]> = rand(7866, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..32 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 8191);
+        }
+        println("D32_T128_FWD_MS=", now_ms() - tf);
+        println("D32_T128_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..16 {
+            let g = g118_d32_t128_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 8190) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 4096);
+        }
+        println("D32_T128_GRAD_MS=", now_ms() - tg);
+        println("D32_T128_GRAD_CHK=", chkg);
+    }
+
+    // ---- D64_T32: dh=64 H=1 T=32 | fwd x64, grad x32 ----
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(7870, 0.4);
+        let ka: Tensor<f32, [32, 64]> = rand(7871, 0.4);
+        let va: Tensor<f32, [32, 64]> = rand(7872, 0.4);
+        let eb: Tensor<f32, [32, 64]> = rand(7873, 0.5);
+        let ww: Tensor<f32, [32, 64]> = rand(7874, 0.5);
+        let wd: Tensor<f32, [32, 64]> = rand(7875, 0.5);
+        let tgt: Tensor<f32, [32, 64]> = rand(7876, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..64 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 1) + tensor_at(o, 2047);
+        }
+        println("D64_T32_FWD_MS=", now_ms() - tf);
+        println("D64_T32_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..32 {
+            let g = g118_d64_t32_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 2046) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 1024);
+        }
+        println("D64_T32_GRAD_MS=", now_ms() - tg);
+        println("D64_T32_GRAD_CHK=", chkg);
+    }
+
+    // ---- D64_T64: dh=64 H=1 T=64 | fwd x48, grad x24 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7880, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7881, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7882, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7883, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7884, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7885, 0.5);
+        let tgt: Tensor<f32, [64, 64]> = rand(7886, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..48 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D64_T64_FWD_MS=", now_ms() - tf);
+        println("D64_T64_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..24 {
+            let g = g118_d64_t64_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 4094) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 2048);
+        }
+        println("D64_T64_GRAD_MS=", now_ms() - tg);
+        println("D64_T64_GRAD_CHK=", chkg);
+    }
+
+    // ---- D64_T128: dh=64 H=1 T=128 | fwd x32, grad x16 ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7890, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7891, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7892, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7893, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7894, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7895, 0.5);
+        let tgt: Tensor<f32, [128, 64]> = rand(7896, 0.4);
+        let mut chkf: f32 = 0.0;
+        let tf = now_ms();
+        for r in 0..32 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chkf = chkf + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 8191);
+        }
+        println("D64_T128_FWD_MS=", now_ms() - tf);
+        println("D64_T128_FWD_CHK=", chkf);
+        let mut chkg: f32 = 0.0;
+        let tg = now_ms();
+        for r in 0..16 {
+            let g = g118_d64_t128_grad(qa, ka, va, eb, ww, wd, tgt);
+            chkg = chkg + g.loss + tensor_at(g.d_q, 0) + tensor_at(g.d_v, 1027) + tensor_at(g.d_eb, 8190) + tensor_at(g.d_ww, 7) + tensor_at(g.d_wd, 4096);
+        }
+        println("D64_T128_GRAD_MS=", now_ms() - tg);
+        println("D64_T128_GRAD_CHK=", chkg);
+    }
+
+    return 0;
+}

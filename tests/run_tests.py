@@ -154,6 +154,22 @@ Covers:
      KERNA_NO_PTHREAD, and tests/test_v117_parity.py (NumPy float64 reference
      gradients + float64 finite differences + full-output kernel parity).
 
+ 31. v1.18.0 AVX-512 wide-head reverse-mode kernels for gdn2_scan (dh=32/48/64)
+     — kerna_gdn2_grad_head{32,48,64}_avx512: W = dh/16 zmm per state row, the
+     v1.16 chunked forward recompute (kerna_gdn2_pre_avx512 + readout identity)
+     saving S_t/o_t/err_t/r_t, then the same reverse sweep as dh=16 without
+     materialising dS (pass 1: carry^T khat, dkh = <carry_i, err>, dqh =
+     <S_t,i, do>; pass 2: dA_i, da_i, dbk_i, carry <- a*dA), gates via
+     kerna_gdn2_sigmoid512, zero extra arena bytes.
+     Tests: grad_ops_v118.krn finite-difference @grad verification (dh=32 T=1/
+     5/17, dh=48 T=4, dh=64 T=3/9, chain), test_v118_ops.krn (dh=32 T=4/17,
+     dh=48 T=3, dh=64 T=10, in-kernel central differences on all 6 inputs at
+     dh=32/64, broadcast collapse == gdn_scan gradient at dh=32, T=256 dh=32
+     pool path, AdamW training sanity at dh=32, arena_peak == memplan) run as
+     default / KERNA_SIMD=scalar / KERNA_THREADS=1 / KERNA_GDN2_CHUNK=3 /
+     KERNA_NO_PTHREAD, and tests/test_v118_parity.py (NumPy float64 reference
+     gradients, dh=32/48/64 x T=1/2/3/5/9/17/32, AVX and scalar modes).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -239,7 +255,8 @@ def main():
                "v1130_orbit": {}, "v1130_example": {},
                "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {},
                "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {},
-               "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {}}
+               "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {},
+               "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -372,6 +389,7 @@ def main():
             ("examples/kerna_arch_v10_hybrid_flash.krn", "v1.0 GDN_3to1_flash hybrid example (3 GDN + 1 flash_attn_rope, D=64)"),
             ("tests/grad_ops_v11.krn", "v1.1 causal + GQA flash_attn_rope (4:2 dh=16, 8:2 dh=8, MHA 4:4 nc, chain, T=256)"),
             ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
+            ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -5613,6 +5631,197 @@ def main():
         if not v117_parity_ran:
             print("SKIP: python/numpy not available for v1.17 parity")
             results["v1170_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 31) v1.18.0 AVX-512 wide-head reverse-mode kernels for gdn2_scan (dh=32/48/64)
+        print("\n== [31/31] v1.18.0: AVX-512 wide-head reverse kernels for gdn2_scan "
+              "(dh=32/48/64; chunked forward recompute; scalar/AVX parity) ==")
+        v118_src = ROOT / "tests" / "test_v118_ops.krn"
+        v118_bin = td / "test_v118_ops"
+        p = run([KERNAC, "build", str(v118_src), "-o", str(v118_bin)], env=base_env)
+        v118_ok = False
+        if p.returncode != 0:
+            failures.append("v1.18 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v118(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v118(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_d, kv_d, _ = run_bin_v118(v118_bin, {})
+            rc_sc, kv_sc, _ = run_bin_v118(v118_bin, {"KERNA_SIMD": "scalar"})
+            rc_1, kv_1, _ = run_bin_v118(v118_bin, {"KERNA_THREADS": "1"})
+            rc_c3, kv_c3, _ = run_bin_v118(v118_bin, {"KERNA_GDN2_CHUNK": "3"})
+
+            mp118 = run([KERNAC, "check", str(v118_src), "--print-mem-plan"], env=base_env)
+            m_peak118 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp118.stdout)
+            predicted_peak118 = int(m_peak118.group(1).replace(",", "")) if m_peak118 else -1
+            m_auto118 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp118.stdout)
+            predicted_auto118 = int(m_auto118.group(1).replace(",", "")) if m_auto118 else -1
+
+            def g118(kv, k, d="nan"):
+                try:
+                    return float(kv.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            d_ds, w_ds, keys_ds, nf_ds = compare_v118(kv_d, kv_sc)
+            d_1t, w_1t, _, nf_1t = compare_v118(kv_1, kv_d)
+            d_c3, w_c3, _, nf_c3 = compare_v118(kv_c3, kv_d)
+
+            actual_peak118 = int(g118(kv_d, "ARENA_PEAK", "-1"))
+            actual_cap118 = int(g118(kv_d, "ARENA_CAP", "-1"))
+            train0 = g118(kv_d, "V118_TRAIN_LOSS0")
+            trainF = g118(kv_d, "V118_TRAIN_FINAL")
+            checks118 = {
+                "runs_ok": all(rc == 0 for rc in (rc_d, rc_sc, rc_1, rc_c3)),
+                "simd_levels": (kv_sc.get("SIMD_LEVEL") == "0"
+                                and int(kv_d.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_5": d_ds <= 1.0e-5 and not (nf_ds or []),
+                "threads1_vs_4t_le_1e_9": d_1t <= 1.0e-9,
+                "chunk3_vs_default_le_1e_5": d_c3 <= 1.0e-5,
+                "all_values_finite": not (nf_ds or []),
+                "fd32_maxabs_le_1e_3": 0.0 < g118(kv_d, "V118_FD32_MAXABS") <= 1.0e-3,
+                "fd64_maxabs_le_1e_3": 0.0 < g118(kv_d, "V118_FD64_MAXABS") <= 1.0e-3,
+                "collapse_dq_dk_dv_le_1e_8": max(
+                    g118(kv_d, "V118_COLL_DQ_REL"), g118(kv_d, "V118_COLL_DK_REL"),
+                    g118(kv_d, "V118_COLL_DV_REL")) <= 1.0e-8,
+                "collapse_debww_dwd_le_1e_8": max(
+                    g118(kv_d, "V118_COLL_DEBWW_REL"), g118(kv_d, "V118_COLL_DWD_REL")) <= 1.0e-8,
+                "train_loss_drops_100x": (
+                    train0 > 0.0 and trainF > 0.0 and trainF <= train0 / 100.0
+                    and g118(kv_d, "V118_TRAIN_LOSS100") < train0),
+                "arena_peak_matches_plan": (actual_peak118 == predicted_peak118 and predicted_peak118 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap118 == predicted_auto118 and predicted_auto118 > 0),
+            }
+            npt118_ok = False
+            npt118_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath118 = td / "test_v118_ops.c"
+                npt118_bin = td / "test_v118_ops_nopthread"
+                pe118 = run([KERNAC, "build", str(v118_src), "--emit-c", str(cpath118), "--emit-only"], env=base_env)
+                if pe118.returncode == 0 and Path(cpath118).exists():
+                    cc118 = compiler_cmd(cc)
+                    ce118 = run(cc118 + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath118), "-o", str(npt118_bin), "-lm"], env=base_env)
+                    if ce118.returncode == 0:
+                        rc_n118, kv_n118, _ = run_bin_v118(npt118_bin, {})
+                        d_n118, wk_n118, cnt_n118, nonfin_n118 = compare_v118(kv_d, kv_n118)
+                        # 1e-6 (not 1e-9): with pthread compiled out the compiler re-schedules the
+                        # PRE-EXISTING gdn_scan scalar grad reference path (V118_COLL_DWB_SUM ~2.2e-8);
+                        # every v1.18 wide-head kernel key itself is bit-identical (0.0)
+                        npt118_ok = (rc_n118 == 0 and d_n118 <= 1.0e-6 and not nonfin_n118)
+                        npt118_info = {"max_abs_diff": d_n118, "worst_key": wk_n118, "keys": cnt_n118}
+            checks118["nopthread_parity"] = npt118_ok
+            v118_ok = all(checks118.values())
+            results["v1180"] = {
+                "passed": v118_ok, "keys_checked": keys_ds,
+                "max_rel_diff_scalar_vs_simd": d_ds, "worst_key_scalar": w_ds,
+                "threads1_max_rel_diff": d_1t, "chunk3_max_rel_diff": d_c3,
+                "fd32_maxabs": g118(kv_d, "V118_FD32_MAXABS"),
+                "fd32_rel": g118(kv_d, "V118_FD32_REL"),
+                "fd64_maxabs": g118(kv_d, "V118_FD64_MAXABS"),
+                "fd64_rel": g118(kv_d, "V118_FD64_REL"),
+                "collapse_rel": {
+                    "dq": g118(kv_d, "V118_COLL_DQ_REL"), "dk": g118(kv_d, "V118_COLL_DK_REL"),
+                    "dv": g118(kv_d, "V118_COLL_DV_REL"),
+                    "debww_dwb": g118(kv_d, "V118_COLL_DEBWW_REL"),
+                    "dwd_dwa": g118(kv_d, "V118_COLL_DWD_REL")},
+                "train_loss0": train0, "train_loss100": g118(kv_d, "V118_TRAIN_LOSS100"),
+                "train_loss200": g118(kv_d, "V118_TRAIN_LOSS200"),
+                "train_loss300": g118(kv_d, "V118_TRAIN_LOSS300"),
+                "train_final": trainF,
+                "arena_peak_actual": actual_peak118, "arena_peak_predicted": predicted_peak118,
+                "arena_cap_actual": actual_cap118, "arena_cap_predicted": predicted_auto118,
+                "checks": checks118,
+            }
+            results["v1180_nopthread"] = {"passed": npt118_ok, **npt118_info}
+            bad118 = [k for k, v in checks118.items() if not v]
+            print(f"{'PASS' if v118_ok else 'FAIL'}  test_v118_ops.krn: {sum(checks118.values())}/{len(checks118)} checks "
+                  f"({keys_ds} keys; scalar vs AVX max rel {d_ds:.2e} ({w_ds}); 1T vs 4T {d_1t:.2e}; chunk3 {d_c3:.2e}; "
+                  f"FD32 maxabs {g118(kv_d, 'V118_FD32_MAXABS'):.2e}; FD64 maxabs {g118(kv_d, 'V118_FD64_MAXABS'):.2e}; "
+                  f"collapse rel dq {g118(kv_d, 'V118_COLL_DQ_REL'):.2e} (deb+dww)/dwb {g118(kv_d, 'V118_COLL_DEBWW_REL'):.2e}; "
+                  f"train loss {train0:.4g} -> {trainF:.3g}; arena_peak {actual_peak118} == plan {predicted_peak118})"
+                  + (f" failed={bad118}" if bad118 else ""))
+            print(f"{'PASS' if npt118_ok else 'FAIL'}  KERNA_NO_PTHREAD v118 build parity: {npt118_info}")
+            if not v118_ok:
+                failures.append("v1.18 ops checks")
+            if not npt118_ok:
+                failures.append("v1.18 NO_PTHREAD parity")
+
+        # 31b) v1.18.0 NumPy float64 parity (wide-head AVX-512 gdn2_scan reverse kernels)
+        v118_parity_ran = False
+        v118_parity_ok = False
+        v118_parity_info = {}
+        torch_py118 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py118 = cand
+                break
+        if torch_py118:
+            pj118 = td / "v118_parity.json"
+            cmd = [torch_py118, str(ROOT / "tests" / "test_v118_parity.py"), "--kernac", KERNAC,
+                   "--threads", "1", "--json-out", str(pj118)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v118_parity_ran = True
+            v118_parity_ok = (r.returncode == 0 and "V118_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v118_parity_ok else 'FAIL'}  v1.18 NumPy float64 parity "
+                  f"(wide-head gdn2_scan gradients dh=32/48/64): {last[0] if last else 'no summary'}")
+            if not v118_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.18 parity")
+            if pj118.exists():
+                try:
+                    pjd = json.loads(pj118.read_text())
+                    rows = pjd.get("rows", [])
+                    v118_parity_info = {
+                        "rows": len(rows),
+                        "worst_rel_l2sq_avx_vs_f64": max(
+                            (x["rel_l2sq_avx_wide_vs_f64"] for x in rows), default=0.0),
+                        "worst_rel_l2sq_scalar_vs_f64": max(
+                            (x["rel_l2sq_scalar_vs_f64"] for x in rows), default=0.0),
+                        "worst_max_abs_vs_f64": max(
+                            (max(x["max_abs_avx_wide_vs_f64"], x["max_abs_scalar_vs_f64"]) for x in rows),
+                            default=0.0),
+                        "worst_avx_vs_scalar_rel": max(
+                            (x["avx_vs_scalar_max_rel"] for x in rows), default=0.0),
+                    }
+                except Exception:
+                    v118_parity_info = {}
+            results["v1180_parity"] = {"ran": True, "passed": v118_parity_ok, "python": torch_py118,
+                                       **v118_parity_info}
+        if not v118_parity_ran:
+            print("SKIP: python/numpy not available for v1.18 parity")
+            results["v1180_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures
