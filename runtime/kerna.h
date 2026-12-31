@@ -6261,6 +6261,182 @@ static void kerna_gdn_scan(KernaCtx *ctx, KernaTensor *out, const KernaTensor *q
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* v1.14.0: Gated DeltaNet-2 scan (gdn2_scan) — decoupled channel-wise gates  */
+/*                                                                           */
+/*   Clean-room C11 re-implementation of the Gated Delta Rule-2               */
+/*   (NVlabs/GatedDeltaNet-2, arXiv:2605.22791 — idea only, no code copied):  */
+/*     S_t = (I - k_t (b_t . k_t)^T) D_t S_{t-1} + k_t (w_t . v_t)^T          */
+/*                                                                           */
+/*   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]   H = head count literal */
+/*   q, k, v    : [T, H*dh]  per-head L2-normalised q/k (q then * 1/sqrt(dh)) */
+/*   eb (erase) : [T, H*dh]  channel-wise erase-gate logits  b_t in [0,1]^dh  */
+/*                           (key axis: which key coordinates are erased)     */
+/*   ww (write) : [T, H*dh]  channel-wise write-gate logits  w_t in [0,1]^dh  */
+/*                           (value axis: which value coords are committed)   */
+/*   wd (decay) : [T, H*dh]  channel-wise decay logits  a_t in [0,1]^dh       */
+/*                           (key axis: D_t = diag(a_t))                      */
+/*   out         : [T, H*dh]  per-head RMSNorm (eps 1e-6), same rule as       */
+/*                           gdn_scan                                        */
+/*                                                                           */
+/*   State S[i*dh+j] per head: row i = key coordinate, column j = value       */
+/*   coordinate.  Per step:                                                   */
+/*     A[i][j] = a_i * S[i][j]                  (row-wise channel decay)       */
+/*     pred[j] = sum_i (b_i*k_i) * A[i][j]      (channel-wise erase read)     */
+/*     err[j]  = w_j * v_j - pred[j]            (channel-wise write)          */
+/*     S[i][j] = A[i][j] + k_i * err[j]                                     */
+/*     o[j]    = sum_i q_i * S[i][j]                                        */
+/*   With eb/ww/wd constant over the channels of a head (b = w = beta,         */
+/*   a = alpha) the recurrence is algebraically identical to gdn_scan, so     */
+/*   that broadcast-logit fixture is the collapse parity check.               */
+/* ------------------------------------------------------------------------- */
+static void kerna_gdn2_head_scalar(const float *q, const float *k, const float *v,
+                                   const float *eb, const float *ww, const float *wd,
+                                   float *out, int T, int D, int H, int dh, int h) {
+    float Sb[KERNA_GDN_STACK_MAX];
+    float khat[128], qhat[128], err[128], o[128], bki[128], wv[128], aa[128];
+    int nn = dh * dh;
+    if (nn > KERNA_GDN_STACK_MAX || dh > 128) kerna_fatal("gdn2_scan: head dim too large (dh <= 64 required)");
+    memset(Sb, 0, (size_t)nn * sizeof(float));
+    const float scale = 1.0f / sqrtf((float)dh);
+    for (int t = 0; t < T; ++t) {
+        const size_t row = (size_t)t * D;
+        const float *qr = q + row + (size_t)h * dh;
+        const float *kr = k + row + (size_t)h * dh;
+        const float *vr = v + row + (size_t)h * dh;
+        const float *er = eb + row + (size_t)h * dh;
+        const float *wr = ww + row + (size_t)h * dh;
+        const float *dr = wd + row + (size_t)h * dh;
+        float nq = 0.0f, nk = 0.0f;
+        for (int i = 0; i < dh; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+        nq = sqrtf(nq); nk = sqrtf(nk);
+        if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+        if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+        float qs = scale / nq, ks = 1.0f / nk;
+        for (int i = 0; i < dh; ++i) {
+            qhat[i] = qr[i] * qs;
+            khat[i] = kr[i] * ks;
+            aa[i] = kerna_sigmoidf(dr[i]);
+            bki[i] = kerna_sigmoidf(er[i]) * khat[i];
+        }
+        for (int j = 0; j < dh; ++j) wv[j] = kerna_sigmoidf(wr[j]) * vr[j];
+        for (int i = 0; i < nn; ++i) Sb[i] *= aa[i / dh];
+        for (int j = 0; j < dh; ++j) {
+            float pj = 0.0f;
+            for (int i = 0; i < dh; ++i) pj += Sb[i * dh + j] * bki[i];
+            err[j] = wv[j] - pj;
+        }
+        for (int i = 0; i < dh; ++i) {
+            float ki = khat[i];
+            float *srow = Sb + i * dh;
+            for (int j = 0; j < dh; ++j) srow[j] += ki * err[j];
+        }
+        float ms = 0.0f;
+        for (int j = 0; j < dh; ++j) {
+            float vj = 0.0f;
+            for (int i = 0; i < dh; ++i) vj += Sb[i * dh + j] * qhat[i];
+            o[j] = vj;
+            ms += vj * vj;
+        }
+        ms = ms / (float)dh + KERNA_RMS_EPS;
+        float r = 1.0f / sqrtf(ms);
+        float *orow = out + row + (size_t)h * dh;
+        for (int j = 0; j < dh; ++j) orow[j] = o[j] * r;
+    }
+}
+
+#if KERNA_HAS_AVX512
+/* AVX-512 fast path: one zmm holds a whole dh=16 state row (and the 16-wide
+ * gate vector).  Same register-resident state as kerna_gdn_head16_avx512;
+ * the three channel-wise gates are vector sigmoids, the per-row decay and
+ * erase/write coefficients are broadcast from the stored vectors. */
+static void kerna_gdn2_head16_avx512(const float *q, const float *k, const float *v,
+                                     const float *eb, const float *ww, const float *wd,
+                                     float *out, int T, int D, int H, int h) {
+    __m512 S[16];
+    for (int i = 0; i < 16; ++i) S[i] = _mm512_setzero_ps();
+    const float scale = 0.25f; /* 1/sqrt(16) */
+    float ka[16], qa[16], ba[16], aa[16];
+    for (int t = 0; t < T; ++t) {
+        const size_t row = (size_t)t * D + (size_t)h * 16;
+        __m512 qv = _mm512_loadu_ps(q + row);
+        __m512 kv = _mm512_loadu_ps(k + row);
+        __m512 vv = _mm512_loadu_ps(v + row);
+        float nq = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(qv, qv)));
+        float nk = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(kv, kv)));
+        if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;
+        if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;
+        qv = _mm512_mul_ps(qv, _mm512_set1_ps(scale / nq));
+        kv = _mm512_mul_ps(kv, _mm512_set1_ps(1.0f / nk));
+        __m512 bv = kerna_sigmoid512(_mm512_loadu_ps(eb + row));
+        __m512 wv = kerna_sigmoid512(_mm512_loadu_ps(ww + row));
+        __m512 av = kerna_sigmoid512(_mm512_loadu_ps(wd + row));
+        _mm512_storeu_ps(ka, kv);
+        _mm512_storeu_ps(qa, qv);
+        _mm512_storeu_ps(ba, bv);
+        _mm512_storeu_ps(aa, av);
+        __m512 wvec = _mm512_mul_ps(wv, vv);
+        for (int i = 0; i < 16; ++i) S[i] = _mm512_mul_ps(S[i], _mm512_set1_ps(aa[i]));
+        __m512 pred = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i)
+            pred = _mm512_fmadd_ps(_mm512_set1_ps(ba[i] * ka[i]), S[i], pred);
+        __m512 err = _mm512_sub_ps(wvec, pred);
+        for (int i = 0; i < 16; ++i)
+            S[i] = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), err, S[i]);
+        __m512 o = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i)
+            o = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), S[i], o);
+        float ms = _mm512_reduce_add_ps(_mm512_mul_ps(o, o)) * (1.0f / 16.0f) + KERNA_RMS_EPS;
+        __m512 y = _mm512_mul_ps(o, _mm512_set1_ps(1.0f / sqrtf(ms)));
+        _mm512_storeu_ps(out + row, y);
+    }
+}
+#endif
+
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *q;
+    const KernaTensor *k;
+    const KernaTensor *v;
+    const KernaTensor *eb;
+    const KernaTensor *ww;
+    const KernaTensor *wd;
+    int T, D, H, dh;
+    int use_avx16;
+} KernaGdn2Job;
+
+static void kerna_gdn2_worker(void *argp, int tid, int nth) {
+    KernaGdn2Job *j = (KernaGdn2Job *)argp;
+    for (int h = tid; h < j->H; h += nth) {
+#if KERNA_HAS_AVX512
+        if (j->use_avx16) {
+            kerna_gdn2_head16_avx512(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d, j->wd->d,
+                                     j->out->d, j->T, j->D, j->H, h);
+            continue;
+        }
+#endif
+        kerna_gdn2_head_scalar(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d, j->wd->d,
+                               j->out->d, j->T, j->D, j->H, j->dh, h);
+    }
+}
+
+static void kerna_gdn2_scan(KernaCtx *ctx, KernaTensor *out, const KernaTensor *q, const KernaTensor *k,
+                            const KernaTensor *v, const KernaTensor *eb, const KernaTensor *ww,
+                            const KernaTensor *wd, int H) {
+    int T = q->rows, D = q->cols;
+    int dh = D / H;
+    KernaGdn2Job j;
+    j.out = out; j.q = q; j.k = k; j.v = v; j.eb = eb; j.ww = ww; j.wd = wd;
+    j.T = T; j.D = D; j.H = H; j.dh = dh;
+    j.use_avx16 = (dh == 16 && kerna_simd_enabled()) ? 1 : 0;
+    long long work = (long long)T * H * dh * dh;
+    if (ctx->pool && H > 1 && work >= 200000LL) {
+        kerna_pool_run(ctx->pool, kerna_gdn2_worker, &j);
+    } else {
+        kerna_gdn2_worker(&j, 0, 1);
+    }
+}
+
 /* ========================================================================= */
 /* v1.4.0: TreeStack-style snapshot-free GDN recursive-layer tree verify     */
 /* ========================================================================= */

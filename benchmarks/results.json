@@ -31868,5 +31868,51 @@
       "P_DH64_STEP_STATE_BIT_SAME": "0",
       "P_DH64_STEP_OUT_BIT_SAME": "0"
     }
+  },
+  "v1_14_0_release_bench": {
+    "date_utc": "2026-12-31T09:01:13Z",
+    "source": "harness/bench_v114.py",
+    "raw_file": "benchmarks/v114_release_results.json",
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "arms": {
+      "G2_D16": {
+        "kind": "gdn2",
+        "dh": 16,
+        "scalar_us_per_call": 353.08595833333334,
+        "default_us_per_call": 23.024625,
+        "speedup": 15.335144799680053,
+        "speedup_median_paired": 15.40438420631899,
+        "checksum_match_values": false
+      },
+      "GDN_D16": {
+        "kind": "gdn_scan",
+        "dh": 16,
+        "scalar_us_per_call": 110.41345833333332,
+        "default_us_per_call": 20.892125000000004,
+        "speedup": 5.2849319221157876,
+        "speedup_median_paired": 5.232448218234609,
+        "checksum_match_values": false
+      },
+      "G2_D32": {
+        "kind": "gdn2",
+        "dh": 32,
+        "scalar_us_per_call": 322.98925,
+        "default_us_per_call": 327.80925,
+        "speedup": 0.9852963270560547,
+        "speedup_median_paired": 0.9852339597051167,
+        "checksum_match_values": true
+      },
+      "G2_D64": {
+        "kind": "gdn2",
+        "dh": 64,
+        "scalar_us_per_call": 288.123,
+        "default_us_per_call": 290.688,
+        "speedup": 0.991176106340819,
+        "speedup_median_paired": 0.9751988911848178,
+        "checksum_match_values": true
+      }
+    },
+    "gdn2_over_gdn_default_median": 1.0873965673202768
   }
 }

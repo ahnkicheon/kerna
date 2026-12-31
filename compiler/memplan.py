@@ -41,6 +41,8 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
     "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
     "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
+    # v1.13/v1.14 GDN additions (tensor results only; gdn_hybrid_select_mode is a scalar i32)
+    "gdn_hybrid_i8_from_dense", "gdn2_scan",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in

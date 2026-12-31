@@ -1,0 +1,160 @@
+// v1.14.0 runtime test: Gated DeltaNet-2 scan (gdn2_scan) — decoupled
+// channel-wise erase / write / decay gates.
+//
+//   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]
+//     q, k, v    : [T, D]  per-head L2-normalised q/k (q then * 1/sqrt(dh)),
+//                          D = H*dh
+//     eb (erase) : [T, D]  channel-wise erase-gate logits  b_t in [0,1]^dh
+//                          (key axis)
+//     ww (write) : [T, D]  channel-wise write-gate logits  w_t in [0,1]^dh
+//                          (value axis)
+//     wd (decay) : [T, D]  channel-wise decay logits  a_t in [0,1]^dh
+//                          (key axis, D_t = diag(a_t))
+//     H          : positive integer literal head count
+//     out        : [T, D]  per-head RMSNorm (eps 1e-6), same rule as gdn_scan
+//
+// Sections:
+//   G2C   collapse fixture: eb/ww/wd broadcast over the channels of a head
+//         (b = w = beta, a = alpha) -> gdn2_scan == gdn_scan (T=16 D=64 H=4)
+//   G2W16 T=16 D=64 H=4 dh=16 channel-wise random gate fixture (AVX-512 path)
+//   G2W8  T=8  D=32 H=4 dh=8  channel-wise random gate fixture (scalar path)
+//   G2W32 T=8  D=64 H=2 dh=32 channel-wise random gate fixture (scalar path)
+//   G2W64 T=6  D=64 H=1 dh=64 channel-wise random gate fixture (scalar path)
+//   G2P   T=256 D=64 H=4 dh=16 channel-wise fixture large enough to enter the
+//         head-parallel pool (work = 256*4*256 = 262,144 >= 200,000)
+//
+// run_tests.py section [27/27] asserts the collapse + scalar-vs-SIMD parity
+// + 1T-vs-4T parity; tests/test_v114_parity.py recomputes every key in NumPy.
+
+fn rel_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn maxdiff_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for i in 0..1024 {
+        let mut ad = tensor_at(a, i) - tensor_at(b, i);
+        if ad < 0.0 { ad = 0.0 - ad; }
+        if ad > mx { mx = ad; }
+    }
+    return mx;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= G2C: broadcast gates collapse to gdn_scan =================
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(4101, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(4102, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(4103, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(4104, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(4105, 0.5);
+        let eb: Tensor<f32, [16, 64]> = zeros();
+        let ww: Tensor<f32, [16, 64]> = zeros();
+        let wd: Tensor<f32, [16, 64]> = zeros();
+        for t in 0..16 {
+            for h in 0..4 {
+                let bval = tensor_at(wb, t * 4 + h);
+                let aval = tensor_at(wa, t * 4 + h);
+                for i in 0..16 {
+                    tensor_set(eb, t * 64 + h * 16 + i, bval);
+                    tensor_set(ww, t * 64 + h * 16 + i, bval);
+                    tensor_set(wd, t * 64 + h * 16 + i, aval);
+                }
+            }
+        }
+        let o_scan = gdn_scan(qa, ka, va, wb, wa);
+        let o_g2 = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("G2C_COLLAPSE_REL=", rel_16x64(o_g2, o_scan));
+        println("G2C_COLLAPSE_MAXDIFF=", maxdiff_16x64(o_g2, o_scan));
+        println("G2C_SCAN_SUM=", tensor_sum(o_scan));
+        println("G2C_G2_SUM=", tensor_sum(o_g2));
+        println("G2C_G2_LAST=", tensor_at(o_g2, 1023));
+    }
+
+    // ================= G2W16: dh=16 H=4 T=16 channel-wise gates =================
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(4111, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(4112, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(4113, 0.4);
+        let eb: Tensor<f32, [16, 64]> = rand(4114, 0.5);
+        let ww: Tensor<f32, [16, 64]> = rand(4115, 0.5);
+        let wd: Tensor<f32, [16, 64]> = rand(4116, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        let wb: Tensor<f32, [16, 4]> = rand(4104, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(4105, 0.5);
+        let o_scan = gdn_scan(qa, ka, va, wb, wa);
+        println("G2W16_SUM=", tensor_sum(o));
+        println("G2W16_LAST=", tensor_at(o, 1023));
+        println("G2W16_FIRST=", tensor_at(o, 0));
+        println("G2W16_MID=", tensor_at(o, 517));
+        // channel-wise gates must NOT collapse to the scalar-gate gdn_scan
+        println("G2W16_VS_SCAN_REL=", rel_16x64(o, o_scan));
+    }
+
+    // ================= G2W8: dh=8 H=4 T=8 (scalar path) =================
+    arena {
+        let qa: Tensor<f32, [8, 32]> = rand(4121, 0.4);
+        let ka: Tensor<f32, [8, 32]> = rand(4122, 0.4);
+        let va: Tensor<f32, [8, 32]> = rand(4123, 0.4);
+        let eb: Tensor<f32, [8, 32]> = rand(4124, 0.5);
+        let ww: Tensor<f32, [8, 32]> = rand(4125, 0.5);
+        let wd: Tensor<f32, [8, 32]> = rand(4126, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("G2W8_SUM=", tensor_sum(o));
+        println("G2W8_LAST=", tensor_at(o, 255));
+        println("G2W8_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= G2W32: dh=32 H=2 T=8 (scalar path) =================
+    arena {
+        let qa: Tensor<f32, [8, 64]> = rand(4131, 0.4);
+        let ka: Tensor<f32, [8, 64]> = rand(4132, 0.4);
+        let va: Tensor<f32, [8, 64]> = rand(4133, 0.4);
+        let eb: Tensor<f32, [8, 64]> = rand(4134, 0.5);
+        let ww: Tensor<f32, [8, 64]> = rand(4135, 0.5);
+        let wd: Tensor<f32, [8, 64]> = rand(4136, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+        println("G2W32_SUM=", tensor_sum(o));
+        println("G2W32_LAST=", tensor_at(o, 511));
+        println("G2W32_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= G2W64: dh=64 H=1 T=6 (scalar path) =================
+    arena {
+        let qa: Tensor<f32, [6, 64]> = rand(4141, 0.4);
+        let ka: Tensor<f32, [6, 64]> = rand(4142, 0.4);
+        let va: Tensor<f32, [6, 64]> = rand(4143, 0.4);
+        let eb: Tensor<f32, [6, 64]> = rand(4144, 0.5);
+        let ww: Tensor<f32, [6, 64]> = rand(4145, 0.5);
+        let wd: Tensor<f32, [6, 64]> = rand(4146, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+        println("G2W64_SUM=", tensor_sum(o));
+        println("G2W64_LAST=", tensor_at(o, 383));
+        println("G2W64_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= G2P: T=256 D=64 H=4 -> parallel pool path =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4151, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4152, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4153, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(4154, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(4155, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(4156, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("G2P_SUM=", tensor_sum(o));
+        println("G2P_LAST=", tensor_at(o, 16383));
+        println("G2P_FIRST=", tensor_at(o, 0));
+        println("G2P_MID=", tensor_at(o, 8193));
+    }
+    return 0;
+}

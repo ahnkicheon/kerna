@@ -1091,6 +1091,21 @@ class Codegen:
                 f"kerna_gdn_scan(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
                 f"{self.addr(wb)}, {self.addr(wa)});")
             return tmp
+        if name == "gdn2_scan":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            eb = self.emit_expr(args[3])
+            ww = self.emit_expr(args[4])
+            wd = self.emit_expr(args[5])
+            H = self.emit_expr(args[6])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_gdn2_scan(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(eb)}, {self.addr(ww)}, {self.addr(wd)}, (int32_t)({H}));")
+            return tmp
         if name == "gram_cos_loss":
             s = self.emit_expr(args[0])
             t = self.emit_expr(args[1])

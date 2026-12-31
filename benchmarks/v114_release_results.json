@@ -1,0 +1,583 @@
+{
+  "date_utc": "2026-12-31T09:01:13Z",
+  "kerna_version": "1.14.0",
+  "threads": 1,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "source": "harness/bench_v114.py",
+  "raw_file": "benchmarks/v114_gdn2.krn",
+  "arms": {
+    "G2_D16": {
+      "reps": 24,
+      "kind": "gdn2",
+      "T": 128,
+      "D": 64,
+      "H": 4,
+      "dh": 16,
+      "scalar_ms_min": 8.474063,
+      "scalar_ms_trials": [
+        8.853973,
+        8.567162,
+        9.254624,
+        8.663873,
+        8.501132,
+        8.809733,
+        8.686723,
+        8.536663,
+        8.474063
+      ],
+      "scalar_us_per_call": 353.08595833333334,
+      "default_ms_min": 0.552591,
+      "default_ms_trials": [
+        0.566931,
+        0.552591,
+        0.571201,
+        0.585451,
+        0.578261,
+        0.569771,
+        0.582531,
+        0.554171,
+        0.592201
+      ],
+      "default_us_per_call": 23.024625,
+      "paired_ratios": [
+        15.617373190035472,
+        15.503622027865092,
+        16.202044464207873,
+        14.798630457544697,
+        14.701202398225023,
+        15.461883809460291,
+        14.912035582655687,
+        15.40438420631899,
+        14.309437167448214
+      ],
+      "speedup_median_paired": 15.40438420631899,
+      "speedup": 15.335144799680053,
+      "checksum_scalar": "40.9071922",
+      "checksum_default": "40.907196",
+      "checksum_match_values": false
+    },
+    "GDN_D16": {
+      "reps": 24,
+      "kind": "gdn_scan",
+      "T": 128,
+      "D": 64,
+      "H": 4,
+      "dh": 16,
+      "scalar_ms_min": 2.649923,
+      "scalar_ms_trials": [
+        2.756914,
+        2.649923,
+        2.782474,
+        2.797745,
+        2.789685,
+        2.930005,
+        2.708484,
+        2.671944,
+        2.751074
+      ],
+      "scalar_us_per_call": 110.41345833333332,
+      "default_ms_min": 0.501411,
+      "default_ms_trials": [
+        0.605171,
+        0.501411,
+        0.550131,
+        0.546291,
+        0.533151,
+        0.521941,
+        0.525921,
+        0.509631,
+        0.520011
+      ],
+      "default_us_per_call": 20.892125000000004,
+      "paired_ratios": [
+        4.555595030165028,
+        5.284931922115788,
+        5.057838951086196,
+        5.121345583214807,
+        5.232448218234609,
+        5.61367089383666,
+        5.149982601949723,
+        5.242899274180731,
+        5.290415010451702
+      ],
+      "speedup_median_paired": 5.232448218234609,
+      "speedup": 5.2849319221157876,
+      "checksum_scalar": "34.0652161",
+      "checksum_default": "34.0652122",
+      "checksum_match_values": false
+    },
+    "G2_D32": {
+      "reps": 8,
+      "kind": "gdn2",
+      "T": 64,
+      "D": 64,
+      "H": 2,
+      "dh": 32,
+      "scalar_ms_min": 2.583914,
+      "scalar_ms_trials": [
+        2.598124,
+        2.717534,
+        2.944425,
+        2.856354,
+        2.646644,
+        2.706654,
+        2.629094,
+        2.612204,
+        2.583914
+      ],
+      "scalar_us_per_call": 322.98925,
+      "default_ms_min": 2.622474,
+      "default_ms_trials": [
+        2.712414,
+        2.622474,
+        2.719264,
+        2.737804,
+        2.723714,
+        2.799904,
+        2.652184,
+        2.651354,
+        2.651434
+      ],
+      "default_us_per_call": 327.80925,
+      "paired_ratios": [
+        0.9578641018664555,
+        1.0362482144722884,
+        1.0828021847088036,
+        1.0433011274729673,
+        0.9717040775940499,
+        0.9666952866955437,
+        0.9912939675376972,
+        0.9852339597051167,
+        0.9745345348969652
+      ],
+      "speedup_median_paired": 0.9852339597051167,
+      "speedup": 0.9852963270560547,
+      "checksum_scalar": "-8.58146667",
+      "checksum_default": "-8.58146667",
+      "checksum_match_values": true
+    },
+    "G2_D64": {
+      "reps": 4,
+      "kind": "gdn2",
+      "T": 32,
+      "D": 64,
+      "H": 1,
+      "dh": 64,
+      "scalar_ms_min": 1.152492,
+      "scalar_ms_trials": [
+        1.160382,
+        1.163341,
+        1.180821,
+        1.152492,
+        1.217031,
+        1.197472,
+        1.224222,
+        1.174132,
+        1.166981
+      ],
+      "scalar_us_per_call": 288.123,
+      "default_ms_min": 1.162752,
+      "default_ms_trials": [
+        1.203082,
+        1.178262,
+        1.211551,
+        1.181802,
+        1.306272,
+        1.273872,
+        1.193421,
+        1.162752,
+        1.193122
+      ],
+      "default_us_per_call": 290.688,
+      "paired_ratios": [
+        0.9645078224094451,
+        0.9873364328137545,
+        0.9746358180547082,
+        0.9751988911848178,
+        0.9316826817079443,
+        0.9400253714658932,
+        1.0258089978306062,
+        1.0097871257155437,
+        0.9780902539723516
+      ],
+      "speedup_median_paired": 0.9751988911848178,
+      "speedup": 0.991176106340819,
+      "checksum_scalar": "2.26918507",
+      "checksum_default": "2.26918507",
+      "checksum_match_values": true
+    }
+  },
+  "load_windows": [
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 7,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 7,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "scalar",
+      "trial": 8,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    },
+    {
+      "bench": "v114_gdn2",
+      "mode": "default",
+      "trial": 8,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ],
+      "after": [
+        "2.16",
+        "2.34",
+        "1.35"
+      ]
+    }
+  ],
+  "notes": [
+    "same binary for both modes: KERNA_SIMD=scalar forces the C11 scalar path, default uses the v1.14.0 AVX-512 dh=16 path; trial order alternates between modes",
+    "KERNA_THREADS=1 pins the scan kernels to one thread",
+    "us/call = MS * 1000 / calls; speedup = scalar / avx512 of the same arm",
+    "G2_D32 / G2_D64 have no AVX-512 path (scalar only) -> speedup ~1.0, reported honestly",
+    "gdn2_over_gdn_default = G2_D16 MS / GDN_D16 MS in default mode (per-trial paired): the cost of channel-wise vs scalar gates when both use the AVX-512 path; scalar/gdn_scan lacks a scalar-gate AVX-512-only counterpart for other dh"
+  ],
+  "simd_level_scalar": "0",
+  "simd_level_default": "512",
+  "gdn2_over_gdn_default": {
+    "paired_ratios": [
+      0.9368112483909505,
+      1.1020719529487786,
+      1.0382999685529446,
+      1.0716834068289613,
+      1.0846101761039555,
+      1.0916387101224085,
+      1.1076397405694012,
+      1.0873965673202768,
+      1.138823986415672
+    ],
+    "median_paired": 1.0873965673202768,
+    "min_ms_ratio": 1.1020719529487786,
+    "note": "G2_D16 / GDN_D16 default-mode ms, same T/D/H (dh=16); >1 = channel-wise gates cost"
+  }
+}

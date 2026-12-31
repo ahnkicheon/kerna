@@ -195,7 +195,8 @@ def main():
                "v1110": {}, "v1110_nopthread": {}, "v1110_parity": {}, "v1110_memplan": {},
                "v1120": {}, "v1120_nopthread": {}, "v1120_parity": {}, "v1120_memplan": {},
                "v1130": {}, "v1130_nopthread": {}, "v1130_parity": {}, "v1130_memplan": {},
-               "v1130_orbit": {}, "v1130_example": {}}
+               "v1130_orbit": {}, "v1130_example": {},
+               "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -284,6 +285,10 @@ def main():
             ("shape_fail_hybrid_guard_dense.krn", "shape mismatch in gdn_hybrid_i8_dense: Hst must be [1, Wt=260] (H=4, dh=16, modes=21, min_rank=5 -> effective modes=0, r=4), got [1, 164]", 3),
             ("shape_fail_hybrid_guard_neg.krn", "gdn_step_hybrid_i8 min_rank (Orbit r >= d-1 guard) must be a non-negative integer literal", 8),
             ("shape_fail_hybrid_from_dense.krn", "shape mismatch in gdn_hybrid_i8_from_dense: dense state must be [H=2, dh*dh=256] (dh=16), got [1, 256]", 3),
+            ("shape_fail_gdn2_qkv.krn", "shape mismatch in gdn2_scan: q/k/v must have identical shapes, got [8, 64], [8, 32], [8, 64]", 8),
+            ("shape_fail_gdn2_gate.krn", "shape mismatch in gdn2_scan: channel-wise gate eb [8, 4] must have the same shape as q [8, 64]", 8),
+            ("shape_fail_gdn2_hdiv.krn", "shape mismatch in gdn2_scan: q width D=64 must be divisible by head count H=3", 8),
+            ("shape_fail_gdn2_dh.krn", "gdn2_scan: per-head dim dh=128 exceeds the runtime limit 64 (D=128, H=1)", 8),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -4669,6 +4674,244 @@ def main():
                   + (f" failed={bade}" if bade else ""))
             if not ex113_ok:
                 failures.append("v1.13 integrated example checks")
+
+        # 27) v1.14.0 Gated DeltaNet-2 scan (channel-wise erase / write / decay gates)
+        print("\n== [27/27] v1.14.0: gdn2_scan (Gated DeltaNet-2 channel-wise erase/write/decay gates) ==")
+        v114_src = ROOT / "tests" / "test_v114_ops.krn"
+        v114_bin = td / "test_v114_ops"
+        p = run([KERNAC, "build", str(v114_src), "-o", str(v114_bin)], env=base_env)
+        v114_ok = False
+        if p.returncode != 0:
+            failures.append("v1.14 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v114(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v114(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s114, _ = run_bin_v114(v114_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d114, _ = run_bin_v114(v114_bin, {})
+            rc_1, kv_1141, _ = run_bin_v114(v114_bin, {"KERNA_THREADS": "1"})
+
+            def g114(k, d="nan"):
+                try:
+                    return float(kv_d114.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            def gs114(k, d="nan"):
+                try:
+                    return float(kv_s114.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            diff_s114, worst_s114, keys_s114, nonfin_s114 = compare_v114(kv_s114, kv_d114)
+            diff_1141, worst_1141, _, _ = compare_v114(kv_1141, kv_d114)
+            fixture_keys = (
+                "G2W16_SUM", "G2W16_LAST", "G2W16_FIRST", "G2W16_MID",
+                "G2W8_SUM", "G2W8_LAST", "G2W8_FIRST",
+                "G2W32_SUM", "G2W32_LAST", "G2W32_FIRST",
+                "G2W64_SUM", "G2W64_LAST", "G2W64_FIRST",
+                "G2P_SUM", "G2P_LAST", "G2P_FIRST", "G2P_MID")
+            checks114 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s114.get("SIMD_LEVEL") == "0"
+                                and int(kv_d114.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_6": diff_s114 <= 1.0e-6,
+                "threads1_vs_4t_le_1e_9": diff_1141 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s114 or []),
+                "collapse_to_gdn_scan": (
+                    0.0 <= g114("G2C_COLLAPSE_REL") < 1.0e-9
+                    and 0.0 <= gs114("G2C_COLLAPSE_REL") < 1.0e-9
+                    and g114("G2C_COLLAPSE_MAXDIFF") < 1.0e-4
+                    and gs114("G2C_COLLAPSE_MAXDIFF") < 1.0e-4
+                    and abs(g114("G2C_G2_SUM") - g114("G2C_SCAN_SUM")) < 1.0e-2),
+                "channel_gates_differ_from_scan": g114("G2W16_VS_SCAN_REL") > 1.0e-3,
+                "fixture_keys_present": all(math.isfinite(g114(k)) for k in fixture_keys),
+            }
+            g114m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_gdn2.krn"),
+                         "--emit-c", str(td / "grad_fail_gdn2.c"), "--emit-only"], env=base_env)
+            gm114 = (g114m.stderr or "") + (g114m.stdout or "")
+            checks114["grad_rejects_gdn2_scan"] = (
+                g114m.returncode != 0 and "inference-only" in gm114
+                and "gdn2_scan is inference-only" in gm114 and ":4:" in gm114)
+            npt114_ok = False
+            npt114_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath114 = td / "test_v114_ops.c"
+                npt114_bin = td / "test_v114_ops_nopthread"
+                pe114 = run([KERNAC, "build", str(v114_src), "--emit-c", str(cpath114), "--emit-only"], env=base_env)
+                if pe114.returncode == 0 and Path(cpath114).exists():
+                    cc114 = compiler_cmd(cc)
+                    ce114 = run(cc114 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath114), "-o", str(npt114_bin), "-lm"], env=base_env)
+                    if ce114.returncode == 0:
+                        rc_n114, kv_n114, _ = run_bin_v114(npt114_bin, {})
+                        d_n114, wk_n114, cnt_n114, nonfin_n114 = compare_v114(kv_d114, kv_n114)
+                        npt114_ok = (rc_n114 == 0 and d_n114 <= 1.0e-9 and not nonfin_n114)
+                        npt114_info = {"max_abs_diff": d_n114, "worst_key": wk_n114, "keys": cnt_n114}
+            checks114["nopthread_parity"] = npt114_ok
+            v114_ok = all(checks114.values())
+            results["v1140"] = {
+                "passed": v114_ok, "keys_checked": keys_s114,
+                "max_abs_diff_scalar_vs_simd": diff_s114, "worst_key": worst_s114,
+                "threads1_max_abs_diff": diff_1141, "checks": checks114,
+                "collapse_rel": g114("G2C_COLLAPSE_REL"), "collapse_maxdiff": g114("G2C_COLLAPSE_MAXDIFF"),
+                "vs_scan_rel": g114("G2W16_VS_SCAN_REL"),
+            }
+            results["v1140_nopthread"] = {"passed": npt114_ok, **npt114_info}
+            bad114 = [k for k, v in checks114.items() if not v]
+            print(f"{'PASS' if v114_ok else 'FAIL'}  test_v114_ops.krn: {sum(checks114.values())}/{len(checks114)} checks "
+                  f"({keys_s114} keys; scalar/1T diffs {diff_s114:.2e}/{diff_1141:.2e}; collapse rel "
+                  f"{g114('G2C_COLLAPSE_REL'):.2e} maxdiff {g114('G2C_COLLAPSE_MAXDIFF'):.2e}; "
+                  f"channel-wise vs gdn_scan rel {g114('G2W16_VS_SCAN_REL'):.4f})"
+                  + (f" failed={bad114}" if bad114 else ""))
+            print(f"{'PASS' if npt114_ok else 'FAIL'}  KERNA_NO_PTHREAD v114 build parity: {npt114_info}")
+            if not v114_ok:
+                failures.append("v1.14 ops checks")
+            if not npt114_ok:
+                failures.append("v1.14 NO_PTHREAD parity")
+
+        # 27b) v1.14.0 NumPy parity
+        v114_parity_ran = False
+        v114_parity_ok = False
+        v114_parity_info = {}
+        torch_py114 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py114 = cand
+                break
+        if torch_py114:
+            pj114 = td / "v114_parity.json"
+            cmd = [torch_py114, str(ROOT / "tests" / "test_v114_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj114)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v114_parity_ran = True
+            v114_parity_ok = (r.returncode == 0 and "V114_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v114_parity_ok else 'FAIL'}  v1.14 NumPy parity (gdn2_scan channel-wise gates + collapse): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v114_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.14 parity")
+            if pj114.exists():
+                try:
+                    pjd = json.loads(pj114.read_text())
+                    v114_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v114_parity_info = {}
+            results["v1140_parity"] = {"ran": True, "passed": v114_parity_ok, "python": torch_py114,
+                                       **v114_parity_info}
+        if not v114_parity_ran:
+            print("SKIP: python/numpy not available for v1.14 parity")
+            results["v1140_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 27c) v1.14.0 integrated GDN-2 example
+        ex114_src = ROOT / "examples" / "kerna_infer_v114_gdn2.krn"
+        ex114_text = ex114_src.read_text(encoding="utf-8")
+        ex114_code = [ln for ln in ex114_text.splitlines() if not ln.lstrip().startswith("//")]
+        ex114_struct = {
+            "gdn2_scan": sum(1 for ln in ex114_code if "gdn2_scan(" in ln),
+            "gdn_scan": sum(1 for ln in ex114_code if "gdn_scan(" in ln),
+            "sample_topk_topp": sum(1 for ln in ex114_code if "sample_topk_topp(" in ln),
+        }
+        mpex114 = run([KERNAC, "check", str(ex114_src), "--print-mem-plan"], env=base_env)
+        m_peak114 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mpex114.stdout)
+        predicted_peak114 = int(m_peak114.group(1).replace(",", "")) if m_peak114 else -1
+        m_auto114 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mpex114.stdout)
+        predicted_auto114 = int(m_auto114.group(1).replace(",", "")) if m_auto114 else -1
+        ex114_bin = td / "kerna_infer_v114_gdn2"
+        pbe = run([KERNAC, "build", str(ex114_src), "-o", str(ex114_bin)], env=base_env)
+        ex114_ok = False
+        if pbe.returncode != 0:
+            failures.append("v1.14 integrated example build")
+            print(pbe.stderr)
+        else:
+            def run_ex114(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(ex114_bin)], env=env, timeout=600)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_e, ap = run_ex114({})
+            rc_es, ap_s = run_ex114({"KERNA_SIMD": "scalar"})
+            de114, wke114, cnte114, nonfine114 = compare_v114(ap_s, ap)
+
+            def ge(k, d="nan"):
+                try:
+                    return float(ap.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            checks_e114 = {
+                "build_run_ok": rc_e == 0 and rc_es == 0,
+                "structure_calls": ex114_struct == {"gdn2_scan": 2, "gdn_scan": 1, "sample_topk_topp": 1},
+                "scalar_vs_default_le_5e-5": de114 <= 5e-5 and cnte114 >= 6 and not (nonfine114 or []),
+                "collapse_rel_tiny": 0.0 <= ge("COLLAPSE_REL", "9") < 1.0e-9,
+                "gdn2_out_finite": math.isfinite(ge("GDN2_OUT_SUM")) and math.isfinite(ge("GDN2_OUT_LAST")),
+                "s0_valid": 0.0 <= ge("S0", "-1") <= 63.0,
+                "arena_peak_matches_plan": (int(ge("ARENA_PEAK_BYTES", "-1")) == predicted_peak114
+                                            and predicted_peak114 > 0),
+                "arena_cap_matches_auto_plan": (int(ge("ARENA_CAP_BYTES", "-1")) == predicted_auto114
+                                                and predicted_auto114 >= predicted_peak114),
+            }
+            ex114_ok = all(checks_e114.values())
+            results["v1140_example"] = {
+                "passed": ex114_ok, "checks": checks_e114, "structure": ex114_struct,
+                "gdn2_out_sum": ap.get("GDN2_OUT_SUM"), "collapse_rel": ap.get("COLLAPSE_REL"),
+                "s0": ap.get("S0"),
+                "arena_peak_actual": ap.get("ARENA_PEAK_BYTES"),
+                "arena_peak_predicted": predicted_peak114,
+                "arena_cap_actual": ap.get("ARENA_CAP_BYTES"),
+                "arena_cap_predicted": predicted_auto114,
+                "scalar_vs_default_max_diff": de114,
+            }
+            bade = [k for k, v in checks_e114.items() if not v]
+            print(f"{'PASS' if ex114_ok else 'FAIL'}  examples/kerna_infer_v114_gdn2.krn: GDN2_OUT_SUM={ap.get('GDN2_OUT_SUM')} "
+                  f"COLLAPSE_REL={ap.get('COLLAPSE_REL')} S0={ap.get('S0')} "
+                  f"arena_peak {ap.get('ARENA_PEAK_BYTES')} vs plan {predicted_peak114} "
+                  f"arena_cap {ap.get('ARENA_CAP_BYTES')} vs plan {predicted_auto114} "
+                  f"scalar_diff={de114:.3e}"
+                  + (f" failed={bade}" if bade else ""))
+            if not ex114_ok:
+                failures.append("v1.14 integrated example checks")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

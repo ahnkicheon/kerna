@@ -1,4 +1,4 @@
-# Kerna Language Specification (v1.13.0)
+# Kerna Language Specification (v1.14.0)
 
 Kerna is an ahead-of-time compiled, statically typed language for general-purpose
 programming and AI training. A `.krn` source is compiled by `kernac` to a
@@ -471,6 +471,21 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > parity **21/21** (max abs 3.88e-05), scalar-vs-AVX 4.17e-07, 1T-vs-4T /
 > NO_PTHREAD 0.0, `arena_peak()` 114,432 B == plan.
 >
+> v1.14.0 adds Phase 24 (no syntax change): the **Gated DeltaNet-2 scan**
+> **`gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]`** (clean-room C11 of
+> NVlabs/GatedDeltaNet-2, arXiv:2605.22791): channel-wise erase gate
+> `b_t∈[0,1]^dh` (key axis, logits `eb> [T,D]`), channel-wise write gate
+> `w_t∈[0,1]^dh` (value axis, logits `ww [T,D]`) and channel-wise decay
+> `a_t∈[0,1]^dh` (key axis, logits `wd [T,D]`): `S_t = (I − k_t(b_t⊙k_t)^T)
+> D_t S_{t−1} + k_t(w_t⊙v_t)^T`; `H` is a positive integer literal
+> (`D % H == 0`, `dh <= 64`); same per-head L2 norm, `1/sqrt(dh)` scale,
+> `H·dh²` f32 state and per-head RMSNorm (eps 1e-6) as `gdn_scan`. AVX-512
+> `dh=16` path + C11 scalar fallback; broadcast gates collapse to `gdn_scan`
+> (rel L2² 2.30e-14); inference-only (`@grad` rejected at compile time).
+> Same-binary scalar→AVX-512 paired median 15.40× (353.09 -> 23.02 µs/call,
+> T=128 D=64 H=4, 9 trials), ×1.09 over `gdn_scan` AVX-512, dh=32/64 scalar
+> only (×0.99). Tests 27/27, compile-fail 56/56, v1.14 NumPy parity 23/23.
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -761,6 +776,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)` | `[1, D]` | Per-head hybrid int8 GDN token step (inference-only). `q/k/v [1, D]` identical, `wb/wa [1, H]` identical, `D % H == 0`, `H <= 16`, `dh = D/H <= 64`. `modes` non-negative i32 literal with 2 bits per head (`(modes >> 2h) & 3`): **0 = dense_i8** (`ceil(dh*dh/4)+1` words: symmetric int8 state + f16 scale word, `gdn_scan_i8` math), **1 = ReBasis int8 factors rank `r`** (`ceil(dh*r/4) + ceil(r*dh/4) + 1` words, `gdn_step_rebasis_i8` math), **2 = ReBasis rank `r/2`** (`r` even ≥ 2). Mode 3 is rejected. `r` positive integer literal ≤ 64 (`r <= dh` for mode 1; `r/2 <= dh` for mode 2). `Hst [1, Wt]` where `Wt` is the sum of the per-head word counts in head order — heads packed without padding, state bytes = `4*Wt`. `pos` i32 drives `rc = min(pos, rr)` for the ReBasis heads. |
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
+
+#### v1.14.0 additions (Gated DeltaNet-2 scan: channel-wise erase / write / decay gates)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn2_scan(q, k, v, eb, ww, wd, H)` | `[T, D]` (`D = H*dh`) | v1.14.0 Gated DeltaNet-2 scan (inference-only, rejected inside `@grad`). `q, k, v, eb, ww, wd` are rank-2 `[T, D]` tensors with identical shapes (compile-time checked); `H` is a positive integer literal, `D % H == 0`, `dh = D/H <= 64`. Per head: L2-normalized q/k (`eps 1e-12`), `q *= 1/sqrt(dh)`; channel-wise gates `b = sigmoid(eb)`, `w = sigmoid(ww)`, `a = sigmoid(wd)`; per step (state `S[i*dh+j]`, row i = key coordinate, column j = value coordinate): `A[i][j] = a_i S[i][j]`, `pred[j] = Σ_i (b_i k_i) A[i][j]`, `err[j] = w_j v_j − pred[j]`, `S[i][j] = A[i][j] + k_i err[j]`, `o[j] = Σ_i q_i S[i][j]`; output = per-head RMSNorm (`eps 1e-6`). With `eb/ww/wd` broadcast over a head's channels (`b = w = β`, `a = α`) the recurrence equals `gdn_scan`. AVX-512 fast path at `dh = 16` (`kerna_gdn2_head16_avx512`, 16 zmm state rows, 3 vector sigmoids), C11 scalar fallback otherwise; head-parallel pool for `T*H*dh² >= 200,000`. |
+| `tests/test_v114_ops.krn`, `tests/test_v114_parity.py`, `examples/kerna_infer_v114_gdn2.krn`, `benchmarks/v114_gdn2.krn`, `harness/bench_v114.py` (v1.14.0) | tests / bench / example | 10/10 ops checks (23 keys: collapse fixture `gdn2_scan == gdn_scan` rel L2² 2.30e-14 maxdiff 8.72e-7; dh=8/16/32/64; T=256 pool path; scalar-vs-SIMD 5.44e-7; 1T-vs-4T 0.0; `KERNA_NO_PTHREAD` 0.0; `@grad` rejection; 4 shape compile-fail files); 23/23 NumPy float64 parity (max abs diff 7.49e-6); bench 9 trials (same binary scalar vs AVX-512, KERNA_THREADS=1, loadavg ~2.2): G2_D16 353.09 -> 23.02 µs/call (15.34×, paired median 15.40×), GDN_D16 110.41 -> 20.89 (5.28× / 5.23×), G2_D32 322.99 -> 327.81 (0.99×, scalar only), G2_D64 288.12 -> 290.69 (0.99×, scalar only); `gdn2`/`gdn_scan` default-mode paired median ×1.09; example arena_peak 191,296 B == plan, arena_cap 1,048,576 B == auto plan, collapse rel 3.66e-14, S0=3. |
 
 #### v1.13.0 additions (Orbit r ≥ d−1 safety guard, hybrid dense→int8 state pack, i8c AVX-512 head dims)
 

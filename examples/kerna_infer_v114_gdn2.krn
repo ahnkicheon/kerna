@@ -1,0 +1,106 @@
+// Kerna v1.14.0 integrated example: "kerna_infer_v114_gdn2" - a Gated
+// DeltaNet-2 linear-attention layer (gdn2_scan: channel-wise erase / write /
+// decay gates, NVlabs/GatedDeltaNet-2 arXiv:2605.22791 idea, clean-room C11)
+// inside a small inference pipeline:
+//
+//   stage 1  PROJECT   q, k, v and the three channel-wise gate tensors
+//                      (erase eb, write ww, decay wd) from a T0=8 token prompt
+//                      [8, 64] through 64x64 projections, 4 heads x dh=16
+//   stage 2  GDN-2     o = gdn2_scan(q, k, v, eb, ww, wd, 4)  (AVX-512 dh=16
+//                      path by default, scalar fallback with KERNA_SIMD=scalar)
+//   stage 3  COLLAPSE  the same q/k/v with eb/ww/wd broadcast over each
+//                      head's 16 channels (b = w = sigmoid(wb), a =
+//                      sigmoid(wa)) -> gdn2_scan == gdn_scan (printed rel L2^2)
+//   stage 4  RESIDUAL  LayerScale + residual + RMSNorm + 64x64 LM head ->
+//                      logits [8, 64], sample_topk_topp -> S0
+//   stage 5  ARENA     arena_peak() == --print-mem-plan "peak arena usage
+//                      (static sim)" and arena_cap() == "auto static arena"
+//
+// Weights are deterministic rand() tensors (integration / memplan demo, not a
+// trained model).  Checked by tests/run_tests.py section [27/27].
+//
+// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).
+
+fn rel_8x64(a: Tensor<f32, [8, 64]>, b: Tensor<f32, [8, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..512 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    arena {
+        // ---------------- deterministic weights (D=64, H=4, dh=16) ----------------
+        let emb: Tensor<f32, [64, 64]> = rand(6101, 0.15);
+        let wq: Tensor<f32, [64, 64]> = rand(6102, 0.2);
+        let wk: Tensor<f32, [64, 64]> = rand(6103, 0.2);
+        let wv: Tensor<f32, [64, 64]> = rand(6104, 0.2);
+        let web: Tensor<f32, [64, 64]> = rand(6105, 0.2);
+        let www: Tensor<f32, [64, 64]> = rand(6106, 0.2);
+        let wwd: Tensor<f32, [64, 64]> = rand(6107, 0.2);
+        let wbg: Tensor<f32, [64, 4]> = rand(6108, 0.2);
+        let wag: Tensor<f32, [64, 4]> = rand(6109, 0.2);
+        let wo: Tensor<f32, [64, 64]> = rand(6110, 0.2);
+        let lso: Tensor<f32, [1, 64]> = rand(6111, 0.1);
+        let whead: Tensor<f32, [64, 64]> = rand(6112, 0.15);
+
+        // ---------------- stage 1: prompt embeddings + projections ----------------
+        let ids: [i32; 8] = [5, 19, 33, 47, 11, 58, 24, 40];
+        let xoh: Tensor<f32, [8, 64]> = zeros();
+        for t in 0..8 { tensor_set(xoh, t * 64 + ids[t], 1.0); }
+        let x0 = matmul(xoh, emb);
+        let n0 = rmsnorm(x0);
+        let q0 = matmul(n0, wq);
+        let k0 = matmul(n0, wk);
+        let v0 = matmul(n0, wv);
+        let eb0 = matmul(n0, web);
+        let ww0 = matmul(n0, www);
+        let wd0 = matmul(n0, wwd);
+
+        // ---------------- stage 2: Gated DeltaNet-2 layer ----------------
+        let o0 = gdn2_scan(q0, k0, v0, eb0, ww0, wd0, 4);
+        println("GDN2_OUT_SUM=", tensor_sum(o0));
+        println("GDN2_OUT_LAST=", tensor_at(o0, 511));
+
+        // ---------------- stage 3: broadcast gates collapse to gdn_scan ----------------
+        let wb0 = matmul(n0, wbg);
+        let wa0 = matmul(n0, wag);
+        let ebB: Tensor<f32, [8, 64]> = zeros();
+        let wwB: Tensor<f32, [8, 64]> = zeros();
+        let wdB: Tensor<f32, [8, 64]> = zeros();
+        for t in 0..8 {
+            for h in 0..4 {
+                let bval = tensor_at(wb0, t * 4 + h);
+                let aval = tensor_at(wa0, t * 4 + h);
+                for i in 0..16 {
+                    tensor_set(ebB, t * 64 + h * 16 + i, bval);
+                    tensor_set(wwB, t * 64 + h * 16 + i, bval);
+                    tensor_set(wdB, t * 64 + h * 16 + i, aval);
+                }
+            }
+        }
+        let oB = gdn2_scan(q0, k0, v0, ebB, wwB, wdB, 4);
+        let oScan = gdn_scan(q0, k0, v0, wb0, wa0);
+        println("COLLAPSE_REL=", rel_8x64(oB, oScan));
+        println("COLLAPSE_SCAN_SUM=", tensor_sum(oScan));
+
+        // ---------------- stage 4: residual + RMSNorm + LM head + sample ----------------
+        let h1 = add(mul(matmul(o0, wo), lso), x0);
+        let hz = rmsnorm(h1);
+        let logits = matmul(hz, whead);
+        println("LOGITS_SUM=", tensor_sum(logits));
+        let lastrow: Tensor<f32, [1, 64]> = zeros();
+        for j in 0..64 { tensor_set(lastrow, j, tensor_at(logits, 7 * 64 + j)); }
+        let s0 = sample_topk_topp(lastrow, 8, 0.9, 0.8, 2026);
+        println("S0=", tensor_at(s0, 0));
+        println("ARENA_PEAK_BYTES=", arena_peak());
+        println("ARENA_CAP_BYTES=", arena_cap());
+    }
+    return 0;
+}

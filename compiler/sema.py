@@ -89,6 +89,8 @@ BUILTIN_NAMES = {
     "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
     # v1.13 primitives (Orbit r >= d-1 safety guard, hybrid dense -> int8 state pack)
     "gdn_hybrid_select_mode", "gdn_hybrid_i8_from_dense",
+    # v1.14 primitives (Gated DeltaNet-2 scan: channel-wise erase/write/decay gates)
+    "gdn2_scan",
 }
 
 
@@ -1092,6 +1094,50 @@ class Sema:
             if dh > 64:
                 self.error(
                     f"gdn_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            res = tensor_type((T, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        # ---- v1.14 primitives: Gated DeltaNet-2 scan (channel-wise gates) ----
+        if name == "gdn2_scan":
+            if len(args) != 7:
+                self.error(
+                    f"'gdn2_scan' expects 7 arguments (q, k, v, eb, ww, wd, H), got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "gdn2_scan")
+            k = self.infer_tensor_arg(args[1], "gdn2_scan")
+            v = self.infer_tensor_arg(args[2], "gdn2_scan")
+            eb = self.infer_tensor_arg(args[3], "gdn2_scan")
+            ww = self.infer_tensor_arg(args[4], "gdn2_scan")
+            wd = self.infer_tensor_arg(args[5], "gdn2_scan")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (eb, "eb"), (ww, "ww"), (wd, "wd")):
+                if len(ty.shape) != 2:
+                    self.error(f"gdn2_scan requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in gdn2_scan: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            T, D = q.shape
+            for ty, nm in ((eb, "eb"), (ww, "ww"), (wd, "wd")):
+                if tuple(ty.shape) != (T, D):
+                    self.error(
+                        f"shape mismatch in gdn2_scan: channel-wise gate {nm} {shape_str(ty.shape)} "
+                        f"must have the same shape as q {shape_str(q.shape)}", expr)
+            hnode = args[6]
+            if hnode.kind != "IntLit" or hnode.value < 1:
+                self.error(
+                    "gdn2_scan head count H must be a positive integer literal so the per-head "
+                    "state layout is statically known", hnode)
+            self.infer_expr(hnode, expected=I32)
+            H = int(hnode.value)
+            if D % H != 0:
+                self.error(
+                    f"shape mismatch in gdn2_scan: q width D={D} must be divisible by head count H={H}",
+                    hnode)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"gdn2_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
             res = tensor_type((T, D))
             expr.type = res
             expr.target_kind = "builtin"
