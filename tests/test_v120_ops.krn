@@ -1,0 +1,258 @@
+// v1.20.0 runtime test: ternary_matmul — ternary-weight LUT matmul (lut_mm v0.3,
+// 1.600 b/w 5-trits-per-byte packed weights + tiled mirror wt + radix-32
+// VPERMI2B AVX-512 VBMI kernel + scalar fallback + roofline auto-dispatch).
+//
+// Each case computes y = ternary_matmul(x, w) (the new builtin) and
+// z = int8_quant_eval(x, w) (the existing W8A8 reference path) on the same
+// inputs and prints the relative squared difference ||y - z||^2 / ||z||^2
+// (V120_Cn_MSD), max |y - z| (V120_Cn_MAXABS) and both sums:
+//
+//   V120_C1  T=6  K=512  N=512  exact trits        -> LUT path (512x512 rule, T<=6)
+//   V120_C2  T=5  K=513  N=512  exact trits        -> odd K (K % 5 = 3) LUT path
+//   V120_C3  T=3  K=2048 N=257  exact trits        -> N tail (Mpad 512) LUT path
+//   V120_C4  T=4  K=512  N=512  per-column scaled  -> BitNet-1.58 wscale != 1
+//            ternary (s_j = 0.0625/0.09375/0.125), plus vs f32 matmul (F32REL)
+//   V120_C5  T=4  K=512  N=512  non-ternary rand   -> int8 fallback (MSD == 0)
+//   V120_C6  T=4  K=4096 N=64   exact trits        -> dense shape rule (MSD == 0)
+//   V120_C7  T=4  K=1024 N=1024 exact trits        -> pool token-split path (LUT, work 4.2M)
+//   V120_C8  T=2  K=64   N=64   exact trits        -> tiny shape -> int8 (MSD == 0)
+//   V120_C9  T=64 K=512  N=512  exact trits        -> token gate T > KERNA_LUT_MAX_T(6)
+//            -> int8 path (MSD == 0 in the default run; KERNA_LUT_MAX_T=0 forces LUT
+//            and makes C9_MSD > 0, the runner's gate check)
+//
+// run_tests.py runs the SAME binary under default (LUT on AVX-512) /
+// KERNA_LUT_MM=0 (int8) / KERNA_SIMD=scalar / KERNA_THREADS=1 /
+// KERNA_NO_PTHREAD and asserts:
+//   * default == KERNA_THREADS=1 (pool token split bit-exact)
+//   * default vs KERNA_LUT_MM=0 and vs KERNA_SIMD=scalar within 1e-5 rel
+//     (same per-token q8 quantizer convention; the int8 path carries one
+//     extra *127 then *(1/127) float multiply -> <= 1 ulp per output)
+//   * C5/C6/C8 (int8 fallback) are 0 in the default run
+//   * ARENA_PEAK / ARENA_CAP == static memplan (heap LUT containers are
+//     outside the arena; reported by --print-mem-plan as the LUT line).
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- V120_C1: 512 x 512, T=6, exact trits (LUT path) ----
+    arena {
+        let x: Tensor<f32, [6, 512]> = rand(1201, 1.5);
+        let w: Tensor<f32, [512, 512]> = zeros();
+        let mut s: i32 = 12345;
+        for i in 0..262144 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C1_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C1_MAXABS=", max_abs(d));
+        println("V120_C1_YSUM=", tensor_sum(y));
+        println("V120_C1_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C2: odd K=513, N=512, T=5 (K % 5 = 3) ----
+    arena {
+        let x: Tensor<f32, [5, 513]> = rand(1202, 1.5);
+        let w: Tensor<f32, [513, 512]> = zeros();
+        let mut s: i32 = 23456;
+        for i in 0..262656 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C2_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C2_MAXABS=", max_abs(d));
+        println("V120_C2_YSUM=", tensor_sum(y));
+        println("V120_C2_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C3: N tail 257, K=2048, T=3 (Mpad 512) ----
+    arena {
+        let x: Tensor<f32, [3, 2048]> = rand(1203, 1.5);
+        let w: Tensor<f32, [2048, 257]> = zeros();
+        let mut s: i32 = 34567;
+        for i in 0..526336 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C3_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C3_MAXABS=", max_abs(d));
+        println("V120_C3_YSUM=", tensor_sum(y));
+        println("V120_C3_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C4: per-column scaled ternary (BitNet-1.58 wscale != 1) ----
+    arena {
+        let x: Tensor<f32, [4, 512]> = rand(1204, 1.5);
+        let w: Tensor<f32, [512, 512]> = zeros();
+        let mut s: i32 = 45678;
+        for i in 0..262144 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            let j = i % 512;
+            let c = j % 3;
+            let mut sc: f32 = 0.0625;
+            if c == 1 { sc = 0.09375; }
+            if c == 2 { sc = 0.125; }
+            tensor_set(w, i, v * sc);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C4_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C4_MAXABS=", max_abs(d));
+        println("V120_C4_YSUM=", tensor_sum(y));
+        println("V120_C4_ZSUM=", tensor_sum(z));
+        let m = matmul(x, w);
+        let dm = sub(y, m);
+        let ddm = tensor_sum(mul(dm, dm));
+        let mm = tensor_sum(mul(m, m));
+        println("V120_C4_F32REL=", ddm / (mm + 1.0e-30));
+        println("V120_C4_MSUM=", tensor_sum(m));
+    }
+
+    // ---- V120_C5: non-ternary weight -> int8 W8A8 fallback ----
+    arena {
+        let x: Tensor<f32, [4, 512]> = rand(1205, 1.5);
+        let w: Tensor<f32, [512, 512]> = rand(1206, 1.0);
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C5_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C5_MAXABS=", max_abs(d));
+        println("V120_C5_YSUM=", tensor_sum(y));
+        println("V120_C5_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C6: small shape rule N=64, K=4096 -> int8 path ----
+    arena {
+        let x: Tensor<f32, [4, 4096]> = rand(1207, 1.5);
+        let w: Tensor<f32, [4096, 64]> = zeros();
+        let mut s: i32 = 56789;
+        for i in 0..262144 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C6_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C6_MAXABS=", max_abs(d));
+        println("V120_C6_YSUM=", tensor_sum(y));
+        println("V120_C6_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C7: T=4 pool token-split path, K=1024 N=1024 (work 4.2M >= 2M) ----
+    arena {
+        let x: Tensor<f32, [4, 1024]> = rand(1208, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 67890;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C7_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C7_MAXABS=", max_abs(d));
+        println("V120_C7_YSUM=", tensor_sum(y));
+        println("V120_C7_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C8: tiny shape N=64, K=64 -> int8 path ----
+    arena {
+        let x: Tensor<f32, [2, 64]> = rand(1209, 1.5);
+        let w: Tensor<f32, [64, 64]> = zeros();
+        let mut s: i32 = 78901;
+        for i in 0..4096 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C8_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C8_MAXABS=", max_abs(d));
+        println("V120_C8_YSUM=", tensor_sum(y));
+        println("V120_C8_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V120_C9: T=64 x 512 x 512 -> token gate (T > 6) -> int8 path ----
+    arena {
+        let x: Tensor<f32, [64, 512]> = rand(1210, 1.5);
+        let w: Tensor<f32, [512, 512]> = zeros();
+        let mut s: i32 = 89012;
+        for i in 0..262144 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V120_C9_MSD=", dd / (zz + 1.0e-30));
+        println("V120_C9_MAXABS=", max_abs(d));
+        println("V120_C9_YSUM=", tensor_sum(y));
+        println("V120_C9_ZSUM=", tensor_sum(z));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

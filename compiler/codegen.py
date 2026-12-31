@@ -42,6 +42,7 @@ class Codegen:
         self.marks = []  # list[(kind, cname)], kind in {"loop", "arena"}
         self.adamw_names = set()
         self.q8_names = set()
+        self.lut_names = set()
 
     # ---- helpers ----
     def emit(self, line=""):
@@ -84,6 +85,25 @@ class Codegen:
                     idx = 0 if n.builtin == "int8_dequant" else 1
                     if len(n.args) > idx and n.args[idx].kind == "Ident":
                         names.add(n.args[idx].name)
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(node if node is not None else self.program)
+        return names
+
+    # v1.20.0: ternary_matmul weight tensors (arg 1) get kerna_lut_bind at
+    # declaration so the 1.600 b/w container is built outside hot loops.
+    def scan_lut_names(self, node=None):
+        names = set()
+
+        def walk(n):
+            if hasattr(n, "kind"):
+                if n.kind == "Call" and getattr(n, "builtin", None) == "ternary_matmul":
+                    if len(n.args) > 1 and n.args[1].kind == "Ident":
+                        names.add(n.args[1].name)
                 for v in n.__dict__.values():
                     walk(v)
             elif isinstance(n, (list, tuple)):
@@ -219,6 +239,7 @@ class Codegen:
         finfo = fn.fn_info
         self.adamw_names = self.scan_adamw_names(fn.body)
         self.q8_names = self.scan_q8_names(fn.body)
+        self.lut_names = self.scan_lut_names(fn.body)
         self.emit(self.sig_string(finfo) + " {")
         self.indent += 1
         self.tmp = 0
@@ -517,6 +538,8 @@ class Codegen:
             self.emit(f"kerna_adamw_bind(ctx, &{cname});")
         if ty.kind == "tensor" and stmt.name in self.q8_names:
             self.emit(f"kerna_q8_bind(ctx, &{cname});")
+        if ty.kind == "tensor" and stmt.name in self.lut_names:
+            self.emit(f"kerna_lut_bind(ctx, &{cname});")
 
     def emit_lvalue(self, expr):
         if expr.kind == "Ident":
@@ -1162,6 +1185,14 @@ class Codegen:
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_int8_matmul_raw(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
+            return tmp
+        if name == "ternary_matmul":
+            x = self.emit_expr(args[0])
+            w = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_lut_matmul(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
             return tmp
         if name == "int8_dequant":
             w = self.emit_expr(args[0])

@@ -1,0 +1,640 @@
+// Kerna v1.20.0 release benchmark: ternary_matmul (ternary-weight LUT matmul,
+// lut_mm v0.3, 1.600 b/w + tiled mirror wt + AVX-512 VBMI VPERMI2B) vs the
+// W8A8 int8 path (int8_quant_eval / KERNA_LUT_MM=0) and f32 matmul.
+//
+// ONE outer arena block: every arm's weight tensor lives at a distinct arena
+// address for the whole run (the v1.19.0 baseline build has only the
+// pointer-keyed INT8 slot registry, so per-arm `arena { }` blocks would reuse
+// addresses there; see README v1.20.0 notes).
+//
+// Arms (weight w [K, N] ternary {-1,0,+1} built with an LCG, x [T, K] rand):
+//   tag           T     K     N     reps(tern/i8) f32reps  note
+//   D1x4096      1     4096  1     8000          800      dense shape rule -> int8 (LUT never selected)
+//   D64x4096     1     4096  64    4000          300      dense shape rule -> int8 (LUT never selected)
+//   B256         1     256   256   16000         1500     roofline borderline (256x256)
+//   L512         1     512   512   8000          330      
+//   L1024        1     1024  1024  8000          65       
+//   L4096x1024   1     1024  4096  2000          7        
+//   L4096        1     4096  4096  500           3        
+//   L8192x2048   1     2048  8192  500           3        
+//   TS_T4        4     1024  1024  2000          16       token sweep (decides KERNA_LUT_MAX_T)
+//   TS_T6        6     1024  1024  1500          11       token sweep (decides KERNA_LUT_MAX_T)
+//   TS_T8        8     1024  1024  1500          8        token sweep (decides KERNA_LUT_MAX_T)
+//   TS_T16       16    1024  1024  800           4        token sweep (decides KERNA_LUT_MAX_T)
+//   TS_T64       64    1024  1024  200           12       token sweep (decides KERNA_LUT_MAX_T)
+//
+// Per arm the block times (now_ms around a reps-literal loop, one call each
+// iteration; the output tensor is the only arena allocation per call, restored
+// by the loop mark):
+//   <TAG>_TERN_MS   ternary_matmul(x, w)   <- auto dispatch (LUT for T<=6 and
+//                                            LUT shapes / int8 otherwise), or
+//                                            the path forced by the env lamp
+//   <TAG>_I8_MS     int8_quant_eval(x, w)  <- existing W8A8 reference path
+//   <TAG>_F32_MS    matmul(x, w)           <- dense f32 GEMM (f32reps calls;
+//                                            Kerna's M=1..64 f32 path is the
+//                                            unpacked small-M kernel -> slow;
+//                                            reference only)
+// plus checksums <TAG>_{TERN,I8,F32}_CHK (tensor_sum of one fresh call) and
+// <TAG>_WSUM (tensor_sum of the ternary weight).
+//
+// harness/bench_v120_lut.py runs this binary in 3 env modes —
+//   auto : no env var            (v1.20.0 default dispatch)
+//   lut  : KERNA_LUT_MAX_T=0     (force LUT for every LUT shape, no token gate)
+//   i8   : KERNA_LUT_MM=0        (force the int8 W8A8 path)
+// — and a 4th binary compiled against the v1.19.0 runtime header with a shim
+// (ternary_matmul -> kerna_int8_matmul, kerna_lut_bind -> kerna_q8_bind) =
+// the v1.19.0 baseline; one thread, rotating mode/build order across trials.
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    arena {
+        // ---- D1x4096: T=1 K=4096 N=1 reps=8000 f32reps=800 ----
+        let a0_x: Tensor<f32, [1, 4096]> = rand(1001, 1.5);
+        let a0_w: Tensor<f32, [4096, 1]> = zeros();
+        let mut a0_s: i32 = 12345;
+        for a0_i in 0..4096 {
+            a0_s = (a0_s * 1103 + 12345) % 104729;
+            let a0_r = a0_s % 3;
+            let mut a0_v: f32 = 0.0;
+            if a0_r == 1 { a0_v = 1.0; }
+            if a0_r == 2 { a0_v = -1.0; }
+            tensor_set(a0_w, a0_i, a0_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a0_yw = ternary_matmul(a0_x, a0_w);
+        let a0_zw = int8_quant_eval(a0_x, a0_w);
+        let a0_mw = matmul(a0_x, a0_w);
+        let a0_tt0 = now_ms();
+        for a0_k0 in 0..8000 {
+            let a0_y = ternary_matmul(a0_x, a0_w);
+        }
+        let a0_tt1 = now_ms();
+        println("D1x4096_TERN_MS=", a0_tt1 - a0_tt0);
+        let a0_ti0 = now_ms();
+        for a0_k1 in 0..8000 {
+            let a0_z = int8_quant_eval(a0_x, a0_w);
+        }
+        let a0_ti1 = now_ms();
+        println("D1x4096_I8_MS=", a0_ti1 - a0_ti0);
+        let a0_tf0 = now_ms();
+        for a0_k2 in 0..800 {
+            let a0_m = matmul(a0_x, a0_w);
+        }
+        let a0_tf1 = now_ms();
+        println("D1x4096_F32_MS=", a0_tf1 - a0_tf0);
+        let a0_yc = ternary_matmul(a0_x, a0_w);
+        let a0_zc = int8_quant_eval(a0_x, a0_w);
+        let a0_mc = matmul(a0_x, a0_w);
+        println("D1x4096_TERN_CHK=", tensor_sum(a0_yc));
+        println("D1x4096_I8_CHK=", tensor_sum(a0_zc));
+        println("D1x4096_F32_CHK=", tensor_sum(a0_mc));
+        println("D1x4096_WSUM=", tensor_sum(a0_w));
+        println("D1x4096_Y0=", tensor_at(a0_yw, 0));
+        println("D1x4096_Z0=", tensor_at(a0_zw, 0));
+        println("D1x4096_M0=", tensor_at(a0_mw, 0));
+
+        // ---- D64x4096: T=1 K=4096 N=64 reps=4000 f32reps=300 ----
+        let a1_x: Tensor<f32, [1, 4096]> = rand(1018, 1.5);
+        let a1_w: Tensor<f32, [4096, 64]> = zeros();
+        let mut a1_s: i32 = 12345;
+        for a1_i in 0..262144 {
+            a1_s = (a1_s * 1103 + 12345) % 104729;
+            let a1_r = a1_s % 3;
+            let mut a1_v: f32 = 0.0;
+            if a1_r == 1 { a1_v = 1.0; }
+            if a1_r == 2 { a1_v = -1.0; }
+            tensor_set(a1_w, a1_i, a1_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a1_yw = ternary_matmul(a1_x, a1_w);
+        let a1_zw = int8_quant_eval(a1_x, a1_w);
+        let a1_mw = matmul(a1_x, a1_w);
+        let a1_tt0 = now_ms();
+        for a1_k0 in 0..4000 {
+            let a1_y = ternary_matmul(a1_x, a1_w);
+        }
+        let a1_tt1 = now_ms();
+        println("D64x4096_TERN_MS=", a1_tt1 - a1_tt0);
+        let a1_ti0 = now_ms();
+        for a1_k1 in 0..4000 {
+            let a1_z = int8_quant_eval(a1_x, a1_w);
+        }
+        let a1_ti1 = now_ms();
+        println("D64x4096_I8_MS=", a1_ti1 - a1_ti0);
+        let a1_tf0 = now_ms();
+        for a1_k2 in 0..300 {
+            let a1_m = matmul(a1_x, a1_w);
+        }
+        let a1_tf1 = now_ms();
+        println("D64x4096_F32_MS=", a1_tf1 - a1_tf0);
+        let a1_yc = ternary_matmul(a1_x, a1_w);
+        let a1_zc = int8_quant_eval(a1_x, a1_w);
+        let a1_mc = matmul(a1_x, a1_w);
+        println("D64x4096_TERN_CHK=", tensor_sum(a1_yc));
+        println("D64x4096_I8_CHK=", tensor_sum(a1_zc));
+        println("D64x4096_F32_CHK=", tensor_sum(a1_mc));
+        println("D64x4096_WSUM=", tensor_sum(a1_w));
+        println("D64x4096_Y0=", tensor_at(a1_yw, 0));
+        println("D64x4096_Z0=", tensor_at(a1_zw, 0));
+        println("D64x4096_M0=", tensor_at(a1_mw, 0));
+
+        // ---- B256: T=1 K=256 N=256 reps=16000 f32reps=1500 ----
+        let a2_x: Tensor<f32, [1, 256]> = rand(1035, 1.5);
+        let a2_w: Tensor<f32, [256, 256]> = zeros();
+        let mut a2_s: i32 = 12345;
+        for a2_i in 0..65536 {
+            a2_s = (a2_s * 1103 + 12345) % 104729;
+            let a2_r = a2_s % 3;
+            let mut a2_v: f32 = 0.0;
+            if a2_r == 1 { a2_v = 1.0; }
+            if a2_r == 2 { a2_v = -1.0; }
+            tensor_set(a2_w, a2_i, a2_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a2_yw = ternary_matmul(a2_x, a2_w);
+        let a2_zw = int8_quant_eval(a2_x, a2_w);
+        let a2_mw = matmul(a2_x, a2_w);
+        let a2_tt0 = now_ms();
+        for a2_k0 in 0..16000 {
+            let a2_y = ternary_matmul(a2_x, a2_w);
+        }
+        let a2_tt1 = now_ms();
+        println("B256_TERN_MS=", a2_tt1 - a2_tt0);
+        let a2_ti0 = now_ms();
+        for a2_k1 in 0..16000 {
+            let a2_z = int8_quant_eval(a2_x, a2_w);
+        }
+        let a2_ti1 = now_ms();
+        println("B256_I8_MS=", a2_ti1 - a2_ti0);
+        let a2_tf0 = now_ms();
+        for a2_k2 in 0..1500 {
+            let a2_m = matmul(a2_x, a2_w);
+        }
+        let a2_tf1 = now_ms();
+        println("B256_F32_MS=", a2_tf1 - a2_tf0);
+        let a2_yc = ternary_matmul(a2_x, a2_w);
+        let a2_zc = int8_quant_eval(a2_x, a2_w);
+        let a2_mc = matmul(a2_x, a2_w);
+        println("B256_TERN_CHK=", tensor_sum(a2_yc));
+        println("B256_I8_CHK=", tensor_sum(a2_zc));
+        println("B256_F32_CHK=", tensor_sum(a2_mc));
+        println("B256_WSUM=", tensor_sum(a2_w));
+        println("B256_Y0=", tensor_at(a2_yw, 0));
+        println("B256_Z0=", tensor_at(a2_zw, 0));
+        println("B256_M0=", tensor_at(a2_mw, 0));
+
+        // ---- L512: T=1 K=512 N=512 reps=8000 f32reps=330 ----
+        let a3_x: Tensor<f32, [1, 512]> = rand(1052, 1.5);
+        let a3_w: Tensor<f32, [512, 512]> = zeros();
+        let mut a3_s: i32 = 12345;
+        for a3_i in 0..262144 {
+            a3_s = (a3_s * 1103 + 12345) % 104729;
+            let a3_r = a3_s % 3;
+            let mut a3_v: f32 = 0.0;
+            if a3_r == 1 { a3_v = 1.0; }
+            if a3_r == 2 { a3_v = -1.0; }
+            tensor_set(a3_w, a3_i, a3_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a3_yw = ternary_matmul(a3_x, a3_w);
+        let a3_zw = int8_quant_eval(a3_x, a3_w);
+        let a3_mw = matmul(a3_x, a3_w);
+        let a3_tt0 = now_ms();
+        for a3_k0 in 0..8000 {
+            let a3_y = ternary_matmul(a3_x, a3_w);
+        }
+        let a3_tt1 = now_ms();
+        println("L512_TERN_MS=", a3_tt1 - a3_tt0);
+        let a3_ti0 = now_ms();
+        for a3_k1 in 0..8000 {
+            let a3_z = int8_quant_eval(a3_x, a3_w);
+        }
+        let a3_ti1 = now_ms();
+        println("L512_I8_MS=", a3_ti1 - a3_ti0);
+        let a3_tf0 = now_ms();
+        for a3_k2 in 0..330 {
+            let a3_m = matmul(a3_x, a3_w);
+        }
+        let a3_tf1 = now_ms();
+        println("L512_F32_MS=", a3_tf1 - a3_tf0);
+        let a3_yc = ternary_matmul(a3_x, a3_w);
+        let a3_zc = int8_quant_eval(a3_x, a3_w);
+        let a3_mc = matmul(a3_x, a3_w);
+        println("L512_TERN_CHK=", tensor_sum(a3_yc));
+        println("L512_I8_CHK=", tensor_sum(a3_zc));
+        println("L512_F32_CHK=", tensor_sum(a3_mc));
+        println("L512_WSUM=", tensor_sum(a3_w));
+        println("L512_Y0=", tensor_at(a3_yw, 0));
+        println("L512_Z0=", tensor_at(a3_zw, 0));
+        println("L512_M0=", tensor_at(a3_mw, 0));
+
+        // ---- L1024: T=1 K=1024 N=1024 reps=8000 f32reps=65 ----
+        let a4_x: Tensor<f32, [1, 1024]> = rand(1069, 1.5);
+        let a4_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a4_s: i32 = 12345;
+        for a4_i in 0..1048576 {
+            a4_s = (a4_s * 1103 + 12345) % 104729;
+            let a4_r = a4_s % 3;
+            let mut a4_v: f32 = 0.0;
+            if a4_r == 1 { a4_v = 1.0; }
+            if a4_r == 2 { a4_v = -1.0; }
+            tensor_set(a4_w, a4_i, a4_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a4_yw = ternary_matmul(a4_x, a4_w);
+        let a4_zw = int8_quant_eval(a4_x, a4_w);
+        let a4_mw = matmul(a4_x, a4_w);
+        let a4_tt0 = now_ms();
+        for a4_k0 in 0..8000 {
+            let a4_y = ternary_matmul(a4_x, a4_w);
+        }
+        let a4_tt1 = now_ms();
+        println("L1024_TERN_MS=", a4_tt1 - a4_tt0);
+        let a4_ti0 = now_ms();
+        for a4_k1 in 0..8000 {
+            let a4_z = int8_quant_eval(a4_x, a4_w);
+        }
+        let a4_ti1 = now_ms();
+        println("L1024_I8_MS=", a4_ti1 - a4_ti0);
+        let a4_tf0 = now_ms();
+        for a4_k2 in 0..65 {
+            let a4_m = matmul(a4_x, a4_w);
+        }
+        let a4_tf1 = now_ms();
+        println("L1024_F32_MS=", a4_tf1 - a4_tf0);
+        let a4_yc = ternary_matmul(a4_x, a4_w);
+        let a4_zc = int8_quant_eval(a4_x, a4_w);
+        let a4_mc = matmul(a4_x, a4_w);
+        println("L1024_TERN_CHK=", tensor_sum(a4_yc));
+        println("L1024_I8_CHK=", tensor_sum(a4_zc));
+        println("L1024_F32_CHK=", tensor_sum(a4_mc));
+        println("L1024_WSUM=", tensor_sum(a4_w));
+        println("L1024_Y0=", tensor_at(a4_yw, 0));
+        println("L1024_Z0=", tensor_at(a4_zw, 0));
+        println("L1024_M0=", tensor_at(a4_mw, 0));
+
+        // ---- L4096x1024: T=1 K=1024 N=4096 reps=2000 f32reps=7 ----
+        let a5_x: Tensor<f32, [1, 1024]> = rand(1086, 1.5);
+        let a5_w: Tensor<f32, [1024, 4096]> = zeros();
+        let mut a5_s: i32 = 12345;
+        for a5_i in 0..4194304 {
+            a5_s = (a5_s * 1103 + 12345) % 104729;
+            let a5_r = a5_s % 3;
+            let mut a5_v: f32 = 0.0;
+            if a5_r == 1 { a5_v = 1.0; }
+            if a5_r == 2 { a5_v = -1.0; }
+            tensor_set(a5_w, a5_i, a5_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a5_yw = ternary_matmul(a5_x, a5_w);
+        let a5_zw = int8_quant_eval(a5_x, a5_w);
+        let a5_mw = matmul(a5_x, a5_w);
+        let a5_tt0 = now_ms();
+        for a5_k0 in 0..2000 {
+            let a5_y = ternary_matmul(a5_x, a5_w);
+        }
+        let a5_tt1 = now_ms();
+        println("L4096x1024_TERN_MS=", a5_tt1 - a5_tt0);
+        let a5_ti0 = now_ms();
+        for a5_k1 in 0..2000 {
+            let a5_z = int8_quant_eval(a5_x, a5_w);
+        }
+        let a5_ti1 = now_ms();
+        println("L4096x1024_I8_MS=", a5_ti1 - a5_ti0);
+        let a5_tf0 = now_ms();
+        for a5_k2 in 0..7 {
+            let a5_m = matmul(a5_x, a5_w);
+        }
+        let a5_tf1 = now_ms();
+        println("L4096x1024_F32_MS=", a5_tf1 - a5_tf0);
+        let a5_yc = ternary_matmul(a5_x, a5_w);
+        let a5_zc = int8_quant_eval(a5_x, a5_w);
+        let a5_mc = matmul(a5_x, a5_w);
+        println("L4096x1024_TERN_CHK=", tensor_sum(a5_yc));
+        println("L4096x1024_I8_CHK=", tensor_sum(a5_zc));
+        println("L4096x1024_F32_CHK=", tensor_sum(a5_mc));
+        println("L4096x1024_WSUM=", tensor_sum(a5_w));
+        println("L4096x1024_Y0=", tensor_at(a5_yw, 0));
+        println("L4096x1024_Z0=", tensor_at(a5_zw, 0));
+        println("L4096x1024_M0=", tensor_at(a5_mw, 0));
+
+        // ---- L4096: T=1 K=4096 N=4096 reps=500 f32reps=3 ----
+        let a6_x: Tensor<f32, [1, 4096]> = rand(1103, 1.5);
+        let a6_w: Tensor<f32, [4096, 4096]> = zeros();
+        let mut a6_s: i32 = 12345;
+        for a6_i in 0..16777216 {
+            a6_s = (a6_s * 1103 + 12345) % 104729;
+            let a6_r = a6_s % 3;
+            let mut a6_v: f32 = 0.0;
+            if a6_r == 1 { a6_v = 1.0; }
+            if a6_r == 2 { a6_v = -1.0; }
+            tensor_set(a6_w, a6_i, a6_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a6_yw = ternary_matmul(a6_x, a6_w);
+        let a6_zw = int8_quant_eval(a6_x, a6_w);
+        let a6_mw = matmul(a6_x, a6_w);
+        let a6_tt0 = now_ms();
+        for a6_k0 in 0..500 {
+            let a6_y = ternary_matmul(a6_x, a6_w);
+        }
+        let a6_tt1 = now_ms();
+        println("L4096_TERN_MS=", a6_tt1 - a6_tt0);
+        let a6_ti0 = now_ms();
+        for a6_k1 in 0..500 {
+            let a6_z = int8_quant_eval(a6_x, a6_w);
+        }
+        let a6_ti1 = now_ms();
+        println("L4096_I8_MS=", a6_ti1 - a6_ti0);
+        let a6_tf0 = now_ms();
+        for a6_k2 in 0..3 {
+            let a6_m = matmul(a6_x, a6_w);
+        }
+        let a6_tf1 = now_ms();
+        println("L4096_F32_MS=", a6_tf1 - a6_tf0);
+        let a6_yc = ternary_matmul(a6_x, a6_w);
+        let a6_zc = int8_quant_eval(a6_x, a6_w);
+        let a6_mc = matmul(a6_x, a6_w);
+        println("L4096_TERN_CHK=", tensor_sum(a6_yc));
+        println("L4096_I8_CHK=", tensor_sum(a6_zc));
+        println("L4096_F32_CHK=", tensor_sum(a6_mc));
+        println("L4096_WSUM=", tensor_sum(a6_w));
+        println("L4096_Y0=", tensor_at(a6_yw, 0));
+        println("L4096_Z0=", tensor_at(a6_zw, 0));
+        println("L4096_M0=", tensor_at(a6_mw, 0));
+
+        // ---- L8192x2048: T=1 K=2048 N=8192 reps=500 f32reps=3 ----
+        let a7_x: Tensor<f32, [1, 2048]> = rand(1120, 1.5);
+        let a7_w: Tensor<f32, [2048, 8192]> = zeros();
+        let mut a7_s: i32 = 12345;
+        for a7_i in 0..16777216 {
+            a7_s = (a7_s * 1103 + 12345) % 104729;
+            let a7_r = a7_s % 3;
+            let mut a7_v: f32 = 0.0;
+            if a7_r == 1 { a7_v = 1.0; }
+            if a7_r == 2 { a7_v = -1.0; }
+            tensor_set(a7_w, a7_i, a7_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a7_yw = ternary_matmul(a7_x, a7_w);
+        let a7_zw = int8_quant_eval(a7_x, a7_w);
+        let a7_mw = matmul(a7_x, a7_w);
+        let a7_tt0 = now_ms();
+        for a7_k0 in 0..500 {
+            let a7_y = ternary_matmul(a7_x, a7_w);
+        }
+        let a7_tt1 = now_ms();
+        println("L8192x2048_TERN_MS=", a7_tt1 - a7_tt0);
+        let a7_ti0 = now_ms();
+        for a7_k1 in 0..500 {
+            let a7_z = int8_quant_eval(a7_x, a7_w);
+        }
+        let a7_ti1 = now_ms();
+        println("L8192x2048_I8_MS=", a7_ti1 - a7_ti0);
+        let a7_tf0 = now_ms();
+        for a7_k2 in 0..3 {
+            let a7_m = matmul(a7_x, a7_w);
+        }
+        let a7_tf1 = now_ms();
+        println("L8192x2048_F32_MS=", a7_tf1 - a7_tf0);
+        let a7_yc = ternary_matmul(a7_x, a7_w);
+        let a7_zc = int8_quant_eval(a7_x, a7_w);
+        let a7_mc = matmul(a7_x, a7_w);
+        println("L8192x2048_TERN_CHK=", tensor_sum(a7_yc));
+        println("L8192x2048_I8_CHK=", tensor_sum(a7_zc));
+        println("L8192x2048_F32_CHK=", tensor_sum(a7_mc));
+        println("L8192x2048_WSUM=", tensor_sum(a7_w));
+        println("L8192x2048_Y0=", tensor_at(a7_yw, 0));
+        println("L8192x2048_Z0=", tensor_at(a7_zw, 0));
+        println("L8192x2048_M0=", tensor_at(a7_mw, 0));
+
+        // ---- TS_T4: T=4 K=1024 N=1024 reps=2000 f32reps=16 ----
+        let a8_x: Tensor<f32, [4, 1024]> = rand(1140, 1.5);
+        let a8_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a8_s: i32 = 12345;
+        for a8_i in 0..1048576 {
+            a8_s = (a8_s * 1103 + 12345) % 104729;
+            let a8_r = a8_s % 3;
+            let mut a8_v: f32 = 0.0;
+            if a8_r == 1 { a8_v = 1.0; }
+            if a8_r == 2 { a8_v = -1.0; }
+            tensor_set(a8_w, a8_i, a8_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a8_yw = ternary_matmul(a8_x, a8_w);
+        let a8_zw = int8_quant_eval(a8_x, a8_w);
+        let a8_mw = matmul(a8_x, a8_w);
+        let a8_tt0 = now_ms();
+        for a8_k0 in 0..2000 {
+            let a8_y = ternary_matmul(a8_x, a8_w);
+        }
+        let a8_tt1 = now_ms();
+        println("TS_T4_TERN_MS=", a8_tt1 - a8_tt0);
+        let a8_ti0 = now_ms();
+        for a8_k1 in 0..2000 {
+            let a8_z = int8_quant_eval(a8_x, a8_w);
+        }
+        let a8_ti1 = now_ms();
+        println("TS_T4_I8_MS=", a8_ti1 - a8_ti0);
+        let a8_tf0 = now_ms();
+        for a8_k2 in 0..16 {
+            let a8_m = matmul(a8_x, a8_w);
+        }
+        let a8_tf1 = now_ms();
+        println("TS_T4_F32_MS=", a8_tf1 - a8_tf0);
+        let a8_yc = ternary_matmul(a8_x, a8_w);
+        let a8_zc = int8_quant_eval(a8_x, a8_w);
+        let a8_mc = matmul(a8_x, a8_w);
+        println("TS_T4_TERN_CHK=", tensor_sum(a8_yc));
+        println("TS_T4_I8_CHK=", tensor_sum(a8_zc));
+        println("TS_T4_F32_CHK=", tensor_sum(a8_mc));
+        println("TS_T4_WSUM=", tensor_sum(a8_w));
+        println("TS_T4_Y0=", tensor_at(a8_yw, 0));
+        println("TS_T4_Z0=", tensor_at(a8_zw, 0));
+        println("TS_T4_M0=", tensor_at(a8_mw, 0));
+
+        // ---- TS_T6: T=6 K=1024 N=1024 reps=1500 f32reps=11 ----
+        let a9_x: Tensor<f32, [6, 1024]> = rand(1159, 1.5);
+        let a9_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a9_s: i32 = 12345;
+        for a9_i in 0..1048576 {
+            a9_s = (a9_s * 1103 + 12345) % 104729;
+            let a9_r = a9_s % 3;
+            let mut a9_v: f32 = 0.0;
+            if a9_r == 1 { a9_v = 1.0; }
+            if a9_r == 2 { a9_v = -1.0; }
+            tensor_set(a9_w, a9_i, a9_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a9_yw = ternary_matmul(a9_x, a9_w);
+        let a9_zw = int8_quant_eval(a9_x, a9_w);
+        let a9_mw = matmul(a9_x, a9_w);
+        let a9_tt0 = now_ms();
+        for a9_k0 in 0..1500 {
+            let a9_y = ternary_matmul(a9_x, a9_w);
+        }
+        let a9_tt1 = now_ms();
+        println("TS_T6_TERN_MS=", a9_tt1 - a9_tt0);
+        let a9_ti0 = now_ms();
+        for a9_k1 in 0..1500 {
+            let a9_z = int8_quant_eval(a9_x, a9_w);
+        }
+        let a9_ti1 = now_ms();
+        println("TS_T6_I8_MS=", a9_ti1 - a9_ti0);
+        let a9_tf0 = now_ms();
+        for a9_k2 in 0..11 {
+            let a9_m = matmul(a9_x, a9_w);
+        }
+        let a9_tf1 = now_ms();
+        println("TS_T6_F32_MS=", a9_tf1 - a9_tf0);
+        let a9_yc = ternary_matmul(a9_x, a9_w);
+        let a9_zc = int8_quant_eval(a9_x, a9_w);
+        let a9_mc = matmul(a9_x, a9_w);
+        println("TS_T6_TERN_CHK=", tensor_sum(a9_yc));
+        println("TS_T6_I8_CHK=", tensor_sum(a9_zc));
+        println("TS_T6_F32_CHK=", tensor_sum(a9_mc));
+        println("TS_T6_WSUM=", tensor_sum(a9_w));
+        println("TS_T6_Y0=", tensor_at(a9_yw, 0));
+        println("TS_T6_Z0=", tensor_at(a9_zw, 0));
+        println("TS_T6_M0=", tensor_at(a9_mw, 0));
+
+        // ---- TS_T8: T=8 K=1024 N=1024 reps=1500 f32reps=8 ----
+        let a10_x: Tensor<f32, [8, 1024]> = rand(1178, 1.5);
+        let a10_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a10_s: i32 = 12345;
+        for a10_i in 0..1048576 {
+            a10_s = (a10_s * 1103 + 12345) % 104729;
+            let a10_r = a10_s % 3;
+            let mut a10_v: f32 = 0.0;
+            if a10_r == 1 { a10_v = 1.0; }
+            if a10_r == 2 { a10_v = -1.0; }
+            tensor_set(a10_w, a10_i, a10_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a10_yw = ternary_matmul(a10_x, a10_w);
+        let a10_zw = int8_quant_eval(a10_x, a10_w);
+        let a10_mw = matmul(a10_x, a10_w);
+        let a10_tt0 = now_ms();
+        for a10_k0 in 0..1500 {
+            let a10_y = ternary_matmul(a10_x, a10_w);
+        }
+        let a10_tt1 = now_ms();
+        println("TS_T8_TERN_MS=", a10_tt1 - a10_tt0);
+        let a10_ti0 = now_ms();
+        for a10_k1 in 0..1500 {
+            let a10_z = int8_quant_eval(a10_x, a10_w);
+        }
+        let a10_ti1 = now_ms();
+        println("TS_T8_I8_MS=", a10_ti1 - a10_ti0);
+        let a10_tf0 = now_ms();
+        for a10_k2 in 0..8 {
+            let a10_m = matmul(a10_x, a10_w);
+        }
+        let a10_tf1 = now_ms();
+        println("TS_T8_F32_MS=", a10_tf1 - a10_tf0);
+        let a10_yc = ternary_matmul(a10_x, a10_w);
+        let a10_zc = int8_quant_eval(a10_x, a10_w);
+        let a10_mc = matmul(a10_x, a10_w);
+        println("TS_T8_TERN_CHK=", tensor_sum(a10_yc));
+        println("TS_T8_I8_CHK=", tensor_sum(a10_zc));
+        println("TS_T8_F32_CHK=", tensor_sum(a10_mc));
+        println("TS_T8_WSUM=", tensor_sum(a10_w));
+        println("TS_T8_Y0=", tensor_at(a10_yw, 0));
+        println("TS_T8_Z0=", tensor_at(a10_zw, 0));
+        println("TS_T8_M0=", tensor_at(a10_mw, 0));
+
+        // ---- TS_T16: T=16 K=1024 N=1024 reps=800 f32reps=4 ----
+        let a11_x: Tensor<f32, [16, 1024]> = rand(1203, 1.5);
+        let a11_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a11_s: i32 = 12345;
+        for a11_i in 0..1048576 {
+            a11_s = (a11_s * 1103 + 12345) % 104729;
+            let a11_r = a11_s % 3;
+            let mut a11_v: f32 = 0.0;
+            if a11_r == 1 { a11_v = 1.0; }
+            if a11_r == 2 { a11_v = -1.0; }
+            tensor_set(a11_w, a11_i, a11_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a11_yw = ternary_matmul(a11_x, a11_w);
+        let a11_zw = int8_quant_eval(a11_x, a11_w);
+        let a11_mw = matmul(a11_x, a11_w);
+        let a11_tt0 = now_ms();
+        for a11_k0 in 0..800 {
+            let a11_y = ternary_matmul(a11_x, a11_w);
+        }
+        let a11_tt1 = now_ms();
+        println("TS_T16_TERN_MS=", a11_tt1 - a11_tt0);
+        let a11_ti0 = now_ms();
+        for a11_k1 in 0..800 {
+            let a11_z = int8_quant_eval(a11_x, a11_w);
+        }
+        let a11_ti1 = now_ms();
+        println("TS_T16_I8_MS=", a11_ti1 - a11_ti0);
+        let a11_tf0 = now_ms();
+        for a11_k2 in 0..4 {
+            let a11_m = matmul(a11_x, a11_w);
+        }
+        let a11_tf1 = now_ms();
+        println("TS_T16_F32_MS=", a11_tf1 - a11_tf0);
+        let a11_yc = ternary_matmul(a11_x, a11_w);
+        let a11_zc = int8_quant_eval(a11_x, a11_w);
+        let a11_mc = matmul(a11_x, a11_w);
+        println("TS_T16_TERN_CHK=", tensor_sum(a11_yc));
+        println("TS_T16_I8_CHK=", tensor_sum(a11_zc));
+        println("TS_T16_F32_CHK=", tensor_sum(a11_mc));
+        println("TS_T16_WSUM=", tensor_sum(a11_w));
+        println("TS_T16_Y0=", tensor_at(a11_yw, 0));
+        println("TS_T16_Z0=", tensor_at(a11_zw, 0));
+        println("TS_T16_M0=", tensor_at(a11_mw, 0));
+
+        // ---- TS_T64: T=64 K=1024 N=1024 reps=200 f32reps=12 ----
+        let a12_x: Tensor<f32, [64, 1024]> = rand(1268, 1.5);
+        let a12_w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut a12_s: i32 = 12345;
+        for a12_i in 0..1048576 {
+            a12_s = (a12_s * 1103 + 12345) % 104729;
+            let a12_r = a12_s % 3;
+            let mut a12_v: f32 = 0.0;
+            if a12_r == 1 { a12_v = 1.0; }
+            if a12_r == 2 { a12_v = -1.0; }
+            tensor_set(a12_w, a12_i, a12_v);
+        }
+        // warm-up calls (build the weight container after the fill once)
+        let a12_yw = ternary_matmul(a12_x, a12_w);
+        let a12_zw = int8_quant_eval(a12_x, a12_w);
+        let a12_mw = matmul(a12_x, a12_w);
+        let a12_tt0 = now_ms();
+        for a12_k0 in 0..200 {
+            let a12_y = ternary_matmul(a12_x, a12_w);
+        }
+        let a12_tt1 = now_ms();
+        println("TS_T64_TERN_MS=", a12_tt1 - a12_tt0);
+        let a12_ti0 = now_ms();
+        for a12_k1 in 0..200 {
+            let a12_z = int8_quant_eval(a12_x, a12_w);
+        }
+        let a12_ti1 = now_ms();
+        println("TS_T64_I8_MS=", a12_ti1 - a12_ti0);
+        let a12_tf0 = now_ms();
+        for a12_k2 in 0..12 {
+            let a12_m = matmul(a12_x, a12_w);
+        }
+        let a12_tf1 = now_ms();
+        println("TS_T64_F32_MS=", a12_tf1 - a12_tf0);
+        let a12_yc = ternary_matmul(a12_x, a12_w);
+        let a12_zc = int8_quant_eval(a12_x, a12_w);
+        let a12_mc = matmul(a12_x, a12_w);
+        println("TS_T64_TERN_CHK=", tensor_sum(a12_yc));
+        println("TS_T64_I8_CHK=", tensor_sum(a12_zc));
+        println("TS_T64_F32_CHK=", tensor_sum(a12_mc));
+        println("TS_T64_WSUM=", tensor_sum(a12_w));
+        println("TS_T64_Y0=", tensor_at(a12_yw, 0));
+        println("TS_T64_Z0=", tensor_at(a12_zw, 0));
+        println("TS_T64_M0=", tensor_at(a12_mw, 0));
+
+    }
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

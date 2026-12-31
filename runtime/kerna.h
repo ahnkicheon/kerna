@@ -83,6 +83,13 @@
 #else
 #define KERNA_HAS_AVX512_BF16 0
 #endif
+/* v1.20.0: ternary-weight LUT matmul (lut_mm v0.3, clean-room port of
+ * projects/kerna-lut-lab/): 1.600 b/w 5-trits-per-byte packed weights +
+ * tiled mirror wt + radix-32 VPERMI2B AVX-512 VBMI kernel (VPERMI2W BW and
+ * scalar fallbacks) + roofline auto-dispatch.  Every entry point in the
+ * included header is static (single-TU runtime).  Included unconditionally:
+ * the AVX-512 sections are gated on the compiler's __AVX512* macros inside. */
+#include "kerna_lut_mm.h"
 
 #define KERNA_MAX_THREADS 32
 #define KERNA_RMS_EPS 1.0e-6f
@@ -449,6 +456,7 @@ static void kerna_v9_cleanup_all(void);
 static void kerna_v14_cleanup_all(void);
 static void kerna_v17_cleanup_all(void);
 static void kerna_v19_cleanup_all(void);
+static void kerna_lut_cleanup_all(void);
 
 static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_pool_destroy(ctx->pool);
@@ -464,6 +472,7 @@ static void kerna_ctx_free(KernaCtx *ctx) {
     kerna_v14_cleanup_all();
     kerna_v17_cleanup_all();
     kerna_v19_cleanup_all();
+    kerna_lut_cleanup_all();
 }
 
 typedef struct {
@@ -5413,6 +5422,7 @@ typedef struct {
     int32_t *vbias;       /* [ceil(N/32)*32] : -128 * sum_k w[j][k] (u8 bias correction) */
     int Kp;               /* K padded up to a multiple of 4 */
     int vpack_ready;
+    uint64_t fp;          /* v1.20.0: sampled content fingerprint (stale-slot guard) */
 } KernaQ8Slot;
 
 typedef struct {
@@ -5465,16 +5475,32 @@ static inline uint32_t kerna_load_u32(const uint8_t *p) {
     return v;
 }
 
-static KernaQ8Slot *kerna_q8_get(const KernaTensor *w) {
-    for (int i = 0; i < g_kerna_q8.count; ++i) {
-        if (g_kerna_q8.slots[i].src == w->d) return &g_kerna_q8.slots[i];
+/* v1.20.0: sampled content fingerprint of a weight tensor: (K, N, 4 float bit
+ * patterns).  The INT8 / LUT slot registries are keyed by w->d; a Kerna
+ * `arena { }` block restores the bump pointer, so a later tensor can reuse the
+ * same address (or a tensor can be filled after its declaration-time bind).
+ * The fingerprint detects that stale-slot case and forces a rebuild in place
+ * (O(1) per lookup). */
+static uint64_t kerna_weight_fp(const KernaTensor *w) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = (h ^ (uint64_t)(uint32_t)w->rows) * 0x100000001B3ULL;
+    h = (h ^ (uint64_t)(uint32_t)w->cols) * 0x100000001B3ULL;
+    const int sz = w->size;
+    const int idx[4] = { 0, sz / 3, sz / 2, sz - 1 };
+    for (int i = 0; i < 4; ++i) {
+        uint32_t b;
+        memcpy(&b, &w->d[idx[i]], 4);
+        h = (h ^ (uint64_t)b) * 0x100000001B3ULL;
     }
-    if (g_kerna_q8.count >= 256) kerna_fatal("too many INT8-quantized tensors (max 256)");
-    KernaQ8Slot *s = &g_kerna_q8.slots[g_kerna_q8.count++];
+    return h;
+}
+
+static KernaQ8Slot *kerna_q8_build_slot(KernaQ8Slot *s, const KernaTensor *w, uint64_t fp) {
     int K = w->rows, N = w->cols;
     s->src = w->d;
     s->rows = K;
     s->cols = N;
+    s->fp = fp;
     s->qt = (int8_t *)malloc((size_t)K * (size_t)N);
     s->scale = (float *)malloc((size_t)N * sizeof(float));
     if (!s->qt || !s->scale) kerna_fatal("could not allocate INT8 weight buffer");
@@ -5501,6 +5527,24 @@ static KernaQ8Slot *kerna_q8_get(const KernaTensor *w) {
         }
     }
     return s;
+}
+
+static KernaQ8Slot *kerna_q8_get(const KernaTensor *w) {
+    const uint64_t fp = kerna_weight_fp(w);
+    for (int i = 0; i < g_kerna_q8.count; ++i) {
+        if (g_kerna_q8.slots[i].src == w->d) {
+            if (g_kerna_q8.slots[i].fp == fp) return &g_kerna_q8.slots[i];
+            /* stale (arena address reuse / weight changed after bind): rebuild */
+            KernaQ8Slot *s = &g_kerna_q8.slots[i];
+            free(s->qt); free(s->scale); free(s->vpack); free(s->vbias);
+            memset(s, 0, sizeof(*s));
+            return kerna_q8_build_slot(s, w, fp);
+        }
+    }
+    if (g_kerna_q8.count >= 256) kerna_fatal("too many INT8-quantized tensors (max 256)");
+    KernaQ8Slot *s = &g_kerna_q8.slots[g_kerna_q8.count++];
+    memset(s, 0, sizeof(*s));
+    return kerna_q8_build_slot(s, w, fp);
 }
 
 static void kerna_q8_bind(KernaCtx *ctx, const KernaTensor *w) {
@@ -5991,6 +6035,259 @@ static void kerna_int8_matmul(KernaCtx *ctx, KernaTensor *out, const KernaTensor
  * against torch._int_mm. */
 static void kerna_int8_matmul_raw(KernaCtx *ctx, KernaTensor *out, const KernaTensor *x, const KernaTensor *w) {
     kerna_int8_matmul_impl(ctx, out, x, w, 1);
+}
+
+/* ------------------------------------------------------------------------- */
+/* v1.20.0: ternary-weight LUT matmul — lut_mm v0.3 (VPERMI2B, 1.600 b/w)     */
+/* ------------------------------------------------------------------------- */
+/* out[M, N] = x[M, K] · w[K, N]      with w ternary {-1,0,+1} (× per-column scale)
+ *   y[t][j] = (float)(sum_k trit[j][k] * q_t[k]) * sx_t * wscale[j]
+ * q_t, sx_t = per-token absmax int8 quantization (== kerna_q8_round convention).
+ *
+ * The weight container (5 trits / byte = 1.600 b/w, plus the tiled mirror
+ * `wt` the VBMI kernel streams linearly) is malloc'd outside the arena (same
+ * pattern as KernaQ8Slot.qt/vpack) and cached per weight tensor, keyed by
+ * w->d; it is freed in kerna_ctx_free via kerna_lut_cleanup_all().
+ *
+ * Falls back to the existing kerna_int8_matmul (W8A8) when:
+ *   - the weight is not ternary (per-column |w - trit*scale| > 1e-4*scale),
+ *   - the shape is small (lut_mm_auto_pick(N, K) == LUT_MM_PATH_DENSE:
+ *     the per-block LUT table build dominates; the roofline picks dense for
+ *     e.g. 1x4096 / 64x4096 and LUT from 256x256 up),
+ *   - the call has more than KERNA_LUT_MAX_T tokens (default 6): the W8A8 VNNI
+ *     int8 kernel blocks 8 rows per weight pass (~950-990 Gop/s) while the LUT
+ *     kernel is single-token (~560-680 Gop/s) -> measured crossover T=7..8;
+ *     KERNA_LUT_MAX_T=0 lifts the gate (always LUT when the shape rule allows),
+ *     and the gate is not applied without AVX-512 VNNI compiled in,
+ *   - KERNA_SIMD=scalar (the lamp must bypass every SIMD kernel),
+ *   - KERNA_LUT_MM=0 / off (same-binary A/B lamp),
+ *   - the compiler/host has no AVX-512 F+BW (the scalar LUT path is never the
+ *     default; KERNA_LUT_MM=1 does not override the hardware/compiler gate).
+ *
+ * Threading: the LUT kernel itself is single-threaded; kerna_lut_worker splits
+ * the M token rows across the pool, each thread owning its own lut_mm_ws_t
+ * (g_kerna_lut_ws[tid]: Tbuf 8 KiB + acc Mpad*4 + qx T*Kpad + sx T). */
+
+#define KERNA_LUT_MM_MAX_SLOTS 256
+
+typedef struct {
+    const float *src;      /* w->d key (same registry pattern as KernaQ8Slot)     */
+    int K, N;              /* weight [K, N]: K inner dim, N output cols            */
+    int ready;             /* 1 = L built, 0 = fallback to int8 path               */
+    uint64_t fp;           /* sampled content fingerprint (stale-slot guard)       */
+    lut_mat_t L;           /* M = N rows (trits of output channel j at row j)      */
+    float *wscale;         /* [N] per-output-channel scale (NULL = 1.0f)           */
+    size_t packed_bytes;   /* L.nblocks * L.Mpad (+ wt when tiled)                 */
+} KernaLutSlot;
+
+static KernaLutSlot g_kerna_lut[KERNA_LUT_MM_MAX_SLOTS];
+static int g_kerna_lut_count = 0;
+static lut_mm_ws_t g_kerna_lut_ws[KERNA_MAX_THREADS];   /* per-thread scratch */
+static int g_kerna_lut_ws_ready = 0;
+static int g_kerna_lut_env = -1;
+
+static int kerna_lut_enabled(void) {
+    if (g_kerna_lut_env < 0) {
+        const char *e = getenv("KERNA_LUT_MM");
+        int on = 1;
+        if (e && (*e == '0' || strcmp(e, "off") == 0)) on = 0;
+        g_kerna_lut_env = on;
+    }
+    if (!g_kerna_lut_env) return 0;
+    if (!kerna_simd_enabled()) return 0;   /* KERNA_SIMD=scalar -> int8 path */
+#if KERNA_HAS_AVX512
+    return lut_mm_have_avx512bw();
+#else
+    return 0;
+#endif
+}
+
+/* v1.20.0 token-count gate (measured crossover on the porting host, shared
+ * 4-vCPU EPYC 9R45): the VNNI W8A8 int8 kernel blocks 8 output rows per
+ * weight pass (KERNA_Q8_MR), so its weight traffic is amortised over 8 tokens
+ * (~930-975 Gop/s at T = 8/16/32) while the LUT kernel is single-token
+ * (constant ~550-670 Gop/s, time linear in T).  Measured ternary_matmul e2e
+ * (this host, min of 3, K=1024/4096 shapes):
+ *   T=1   LUT 2.3-3.4x faster   T=2  2.1-2.9x   T=4  2.1-2.8x   T=6  2.0-2.8x
+ *   T=8   int8 1.4-1.7x faster  T=16 int8 1.3-1.7x  T=32 int8 1.4-1.6x faster
+ * (non-multiple-of-8 T like 12 pays a partial block: int8 ~520 Gop/s -> tie).
+ * Default: LUT only for M <= 6 tokens; KERNA_LUT_MAX_T=N overrides (0 = no
+ * token limit, i.e. always LUT when the shape rule and lamp allow).  The gate
+ * is only applied when the fast AVX-512 VNNI int8 path is the alternative;
+ * without VNNI compiled in there is no token limit. */
+static int kerna_lut_max_t(void) {
+    const char *e = getenv("KERNA_LUT_MAX_T");
+    if (e && *e) {
+        int v = atoi(e);
+        return v < 0 ? 0 : v;
+    }
+    return 6;
+}
+
+/* 1 = this call shape (M tokens x K x N) goes through the LUT kernel. */
+static int kerna_lut_use(int M, int N, int K) {
+    if (!kerna_lut_enabled()) return 0;
+    lut_mm_path_t p = lut_mm_auto_pick(N, K);
+    if (p == LUT_MM_PATH_DENSE || p == LUT_MM_PATH_SCALAR) return 0;
+#if KERNA_HAS_AVX512_VNNI
+    int mt = kerna_lut_max_t();
+    if (mt > 0 && M > mt) return 0;   /* W8A8 VNNI int8 path is faster for T > 6 */
+#endif
+    (void)M;
+    return 1;
+}
+
+static void kerna_lut_cleanup_all(void) {
+    for (int i = 0; i < g_kerna_lut_count; ++i) {
+        lut_mat_free(&g_kerna_lut[i].L);
+        free(g_kerna_lut[i].wscale);
+        g_kerna_lut[i].wscale = NULL;
+        g_kerna_lut[i].ready = 0;
+        g_kerna_lut[i].src = NULL;
+        g_kerna_lut[i].fp = 0;
+    }
+    g_kerna_lut_count = 0;
+    if (g_kerna_lut_ws_ready) {
+        for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_free(&g_kerna_lut_ws[t]);
+        g_kerna_lut_ws_ready = 0;
+    }
+}
+
+/* ternary rounding of a value in [-1, 1]: half away from zero -> -1/0/+1 */
+static int8_t kerna_lut_q8_round_haz_unit(float v) {
+    if (v >= 0.5f) return 1;
+    if (v <= -0.5f) return -1;
+    return 0;
+}
+
+/* Sampled content fingerprint (v1.20.0 kerna_weight_fp): the LUT registry is
+ * also keyed by w->d, so the same stale-slot guard applies. */
+static uint64_t kerna_lut_fp(const KernaTensor *w) { return kerna_weight_fp(w); }
+
+/* Build the packed ternary container into an (empty or freed) slot.
+ * w is K×N row-major f32. Column j is ternary up to scale  s_j = max_k |w[k][j]|:
+ *   trit[j][k] = clamp(round_half_away(w[k][j] / s_j), -1, 1)
+ * and the column is accepted only if every |w[k][j] / s_j| rounds into {-1,0,1}
+ * *and* reconstructs: |w[k][j] - trit*s_j| <= 1e-4*s_j   (exact for BitNet-1.58
+ * checkpoints; anything else -> slot->ready = 0 -> existing int8 path).      */
+static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp) {
+    const int K = w->rows, N = w->cols;
+    s->src = w->d; s->K = K; s->N = N; s->ready = 0; s->fp = fp; s->packed_bytes = 0;
+    int8_t *trits = (int8_t *)malloc((size_t)N * (size_t)K);
+    s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
+    if (!trits || !s->wscale) kerna_fatal("could not allocate LUT matmul weight buffer");
+    int ok = 1;
+    for (int j = 0; j < N && ok; ++j) {
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float a = w->d[(size_t)k * (size_t)N + j];
+            uint32_t b; memcpy(&b, &a, 4); b &= 0x7FFFFFFFu; memcpy(&a, &b, 4);
+            if (a > amax) amax = a;
+        }
+        const float sc = (amax > 0.0f) ? amax : 1.0f;       /* all-zero column: scale 1 */
+        const float inv = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
+        s->wscale[j] = sc;
+        for (int k = 0; k < K; ++k) {
+            const float v = w->d[(size_t)k * (size_t)N + j] * inv;   /* in [-1, 1] */
+            const int8_t t = kerna_lut_q8_round_haz_unit(v);         /* -1 / 0 / +1 */
+            trits[(size_t)j * (size_t)K + k] = t;
+            const float rec = (float)t * sc;
+            const float err = w->d[(size_t)k * (size_t)N + j] - rec;
+            if (err > 1e-4f * sc || err < -1e-4f * sc) { ok = 0; break; }
+        }
+    }
+    if (ok && lut_mat_build_tiled(&s->L, trits, N, K) == 0) {
+        s->ready = 1;
+        s->packed_bytes = (size_t)s->L.nblocks * (size_t)s->L.Mpad
+                        * (s->L.wt ? 2u : 1u);
+    }
+    free(trits);
+    return s;
+}
+
+static KernaLutSlot *kerna_lut_get(const KernaTensor *w) {
+    const uint64_t fp = kerna_lut_fp(w);
+    for (int i = 0; i < g_kerna_lut_count; ++i) {
+        if (g_kerna_lut[i].src == w->d) {
+            if (g_kerna_lut[i].fp == fp) return &g_kerna_lut[i];
+            /* stale: the arena reused this address for a different tensor */
+            lut_mat_free(&g_kerna_lut[i].L);
+            free(g_kerna_lut[i].wscale);
+            g_kerna_lut[i].wscale = NULL;
+            return kerna_lut_build_slot(&g_kerna_lut[i], w, fp);
+        }
+    }
+    if (g_kerna_lut_count >= KERNA_LUT_MM_MAX_SLOTS)
+        kerna_fatal("too many LUT matmul weight tensors (max 256)");
+    KernaLutSlot *s = &g_kerna_lut[g_kerna_lut_count++];
+    memset(s, 0, sizeof(*s));
+    return kerna_lut_build_slot(s, w, fp);
+}
+
+/* v1.20.0: called at the weight tensor's declaration by generated code
+ * (the kerna_q8_bind pattern) so the 1.600 b/w container is built outside
+ * hot loops.  No-op when the runtime lamp / shape rule routes to int8. */
+static void kerna_lut_bind(KernaCtx *ctx, const KernaTensor *w) {
+    (void)ctx;
+    if (!kerna_lut_enabled()) return;
+    if (lut_mm_auto_pick(w->cols, w->rows) == LUT_MM_PATH_DENSE) return;
+    /* the token gate is per call; the container is still built at declaration
+     * (it is reused by decode calls T <= KERNA_LUT_MAX_T on the same weight) */
+    (void)kerna_lut_get(w);
+}
+
+/* Job for the pool: token slice [r0, r1) of x -> rows of out (derived from
+ * (tid, nth) with kerna_split_range, like KernaInt8Job). */
+typedef struct {
+    KernaTensor *out;
+    const KernaTensor *x;
+    const KernaLutSlot *s;
+} KernaLutJob;
+
+static void kerna_lut_worker(void *argp, int tid, int nth) {
+    KernaLutJob *jb = (KernaLutJob *)argp;
+    const int M = jb->out->rows;
+    int r0, r1;
+    kerna_split_range(M, tid, nth, &r0, &r1);
+    if (r1 <= r0) return;
+    int wt = (tid >= 0 && tid < KERNA_MAX_THREADS) ? tid : 0;
+    lut_mm_ws_t *ws = &g_kerna_lut_ws[wt];
+    const int K = jb->s->K, N = jb->s->N;
+    /* e2e: per-token absmax quantize -> LUT matmul -> dequant, all in ws */
+    if (lut_mm_e2e_lut_f32(&jb->s->L, r1 - r0, K,
+                           jb->x->d + (size_t)r0 * (size_t)K,
+                           jb->s->wscale,
+                           jb->out->d + (size_t)r0 * (size_t)N,
+                           ws) != 0)
+        kerna_fatal("could not reserve LUT matmul workspace");
+}
+
+static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
+                             const KernaTensor *x, const KernaTensor *w) {
+    if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
+        kerna_fatal("ternary_matmul: shape mismatch");
+    const int M = x->rows, N = w->cols, K = x->cols;
+    /* Runtime lamp + shape rule + token gate (kerna_lut_use): tiny shapes /
+     * too many tokens / non-VBMI / KERNA_SIMD=scalar / KERNA_LUT_MM=0 stay on
+     * the existing W8A8 int8 path. */
+    if (!kerna_lut_use(M, N, K)) {
+        kerna_int8_matmul(ctx, out, x, w);
+        return;
+    }
+    KernaLutSlot *s = kerna_lut_get(w);
+    if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
+
+    if (!g_kerna_lut_ws_ready) {
+        for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
+        g_kerna_lut_ws_ready = 1;
+    }
+    const long long work = (long long)M * (long long)N * (long long)K;
+    KernaLutJob jb = { out, x, s };
+    if (ctx->pool && M > 1 && work >= kerna_par_min_work()) {
+        kerna_pool_run(ctx->pool, kerna_lut_worker, &jb);
+    } else {
+        kerna_lut_worker(&jb, 0, 1);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -10930,7 +11227,7 @@ static void kerna_rb8_jacobi_avx512(const double *Gin, int m, double *wout,
 
 /* Householder complement for 8 lanes: w [m][8] double -> Qf [m*r][8] float
  * (r = m - 1), columns of Q span w^perp (Q = H[:,1:], H = I - 2 vv vv^T). */
-static void kerna_rb8_householder_avx512(const double *w, int m, float *Qf, double *vv, double *tmpv)
+static void kerna_rb8_householder_avx512(const double *w, int m, float *Qf, double *vv, float *tmpv)
 {
 #pragma clang fp reassociate(off)
 

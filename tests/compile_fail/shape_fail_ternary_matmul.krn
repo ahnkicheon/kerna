@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [8, 16]> = rand(1, 0.1);
+    let w: Tensor<f32, [12, 4]> = rand(2, 0.1);
+    let y = ternary_matmul(x, w);
+    return 0;
+}

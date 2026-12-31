@@ -1,0 +1,1865 @@
+/* ------------------------------------------------------------------------- */
+/* Kerna v1.20.0: runtime/kerna_lut_mm.h                                        */
+/*                                                                           */
+/* Single-header static port of projects/kerna-lut-lab/ lut_mm v0.3          */
+/* (clean-room C11, zero external code, zero external dependencies):         */
+/*   5-trits-per-byte (1.600 b/w) balanced-ternary weights + mirror LUT      */
+/*   radix-32 VPERMI2B AVX-512 VBMI kernel (VPERMI2W BW fallback, scalar     */
+/*   fallback) + tiled mirror `wt` + per-token absmax int8 quantizer +       */
+/*   roofline auto-dispatch.  Every entry point is static (Kerna runtime is  */
+/*   one translation unit).  Included by runtime/kerna.h after the system    */
+/*   includes / immintrin.h.                                                 */
+/* ------------------------------------------------------------------------- */
+#ifndef KERNA_LUT_MM_H
+#define KERNA_LUT_MM_H
+
+/* ====================== lut_mm.h (API) ====================== */
+/* lut_mm.h — clean-room C11 prototype of a 5-trits-per-byte (1.600 b/w)
+ * balanced-ternary matmul with mirror-symmetry lookup in AVX-512 (F+BW),
+ * plus VPDPBUSD (AVX-512 VNNI) unsigned-bias baselines and a scalar oracle.
+ *
+ * Zero external dependencies.  No code copied from any external project.
+ *
+ * Packing (5 trits per byte):
+ *     byte v = sum_{t=0..4} w[t] * 3^(4-t)      w[t] in {-1, 0, +1}
+ *     v in [-121, +121]                         (3^5 - 1) / 2 = 121
+ *     8 bits / 5 weights = 1.600 bits/weight    99.06 % of log2(3) = 1.58496
+ *
+ * Mirror symmetry:  T[-v] = -T[v], so only |v| in [0,121] (122 <= 128
+ * entries, int16) is tabulated; 128 int16 = 4 ZMM registers, looked up with
+ * AVX-512BW VPERMI2W/VPERMT2W (vpermt2w family), then re-signed with VPSIGNW.
+ */
+
+
+
+#define LUT_TRITS_PER_BYTE   5
+#define LUT_BYTE_MIN        (-121)
+#define LUT_BYTE_MAX        (121)
+#define LUT_TABLE_ENTRIES    122   /* |v| = 0..121                        */
+#define LUT_TABLE_STRIDE     128   /* padded to 128 int16 = 4 ZMM words   */
+#define LUT_BITS_PER_WEIGHT  1.600
+/* Rows are padded to a multiple of 256 so the 64/128/256-row blocked
+ * kernels can always read whole 64-row chunks without bounds checks. */
+#define LUT_M_ALIGN          256
+
+/* ------------------------------------------------------------------ */
+/* Weight containers                                                   */
+/* ------------------------------------------------------------------ */
+
+/* 5-trits-per-byte block-major packed matrix (the "lut_mm" format). */
+typedef struct {
+    int M, K;        /* logical shape                                  */
+    int Mpad;        /* round_up(M, LUT_M_ALIGN)                       */
+    int Kpad;        /* round_up(K, 5)                                 */
+    int nblocks;     /* Kpad / 5                                       */
+    int8_t *w;       /* nblocks * Mpad signed packed bytes, block-major:
+                      *   w[(size_t)b * Mpad + m] = byte for row m,
+                      *   columns 5b .. 5b+4.  Padding rows/cols = 0.    */
+    /* v0.3 optional tiled mirror of `w` (same bytes, permutation only).
+     * Group b0 of LUT_V3_G=32 blocks -> [row tile r0 (trows rows)][g < gc]
+     * [trows rows]: offset = b0*Mpad + r0*gc + g*trows + row.  The r256
+     * VBMI kernel traverses exactly this order, so with `wt` the packed
+     * stream is a linear read (~128 GB/s on the test host) instead of a
+     * 4 KB-strided 256-byte-burst pattern (~62 GB/s).  NULL unless built
+     * by lut_mat_build_tiled() / lut_mat_make_tiled().  `wt_trows` is the
+     * row-tile height (64 * R) the layout was built for. */
+    int8_t *wt;
+    int wt_trows;
+} lut_mat_t;
+
+/* Dense int8 ternary matrix, row-major, K padded to a multiple of 64,
+ * with precomputed row sums (for the unsigned-bias VPDPBUSD trick). */
+typedef struct {
+    int M, K, Kpad;
+    int8_t *w;       /* M * Kpad signed trits (-1/0/+1), 64B aligned    */
+    int32_t *rowsum; /* rowsum[m] = sum_k w[m,k]                       */
+} dense_mat_t;
+
+/* 2-bit packed ternary matrix (4 trits/byte) for the "I2" baseline.
+ * Row-major layout (BitNet I2_S style): each row is nblocks contiguous
+ * bytes, byte b holds columns 4b..4b+3 of that row.
+ * 2-bit code per weight (low bits first, weight j at bits [2j+1:2j]):
+ *   0 -> 0,  1 -> +1,  2 -> -1,  3 -> unused (decoded as 0). */
+typedef struct {
+    int M, K, Kpad, nblocks; /* Kpad = round_up(K,4); nblocks = Kpad / 4 */
+    uint8_t *w;      /* M * nblocks bytes, row-major                   */
+} i2_mat_t;
+
+/* ------------------------------------------------------------------ */
+/* Packing helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Decode a signed packed byte in [-121,121] into 5 trits (w[0] is the
+ * most significant, coefficient 3^4 = 81).  Returns 0 on success, -1 if
+ * the byte is outside the valid balanced-ternary range. */
+static int    lut_decode_byte(int8_t b, int8_t out5[5]);
+
+/* Encode 5 trits in {-1,0,+1} into the signed packed byte [-121,121]. */
+static int8_t lut_encode_trits(const int8_t w5[5]);
+
+/* Build / free the packed matrix from row-major trits (M x K, {-1,0,+1}).
+ * Returns 0 on success, -1 on invalid input. */
+static int  lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K);
+/* v0.3: same as lut_mat_build + builds the tiled mirror `wt` (one extra
+ * nb*Mpad-byte copy) for the auto row-block R(M) of the VBMI kernels.
+ * lut_mm_vbmi* then streams `wt` linearly (bit-exact same math).  The
+ * non-VBMI kernels and lut_mm_ref keep using `w`. */
+static int  lut_mat_build_tiled(lut_mat_t *m, const int8_t *trits, int M, int K);
+/* Build (or rebuild) the tiled mirror on an existing container.
+ * Returns 0 on success, -1 on allocation failure. */
+static int  lut_mat_make_tiled(lut_mat_t *m);
+static int  lut_mm_auto_row_block(int M);   /* 1/2/4 = 64/128/256-row tiles */
+static void lut_mat_free(lut_mat_t *m);
+static void lut_mat_unpack(const lut_mat_t *m, int8_t *trits_out /* M*K row-major */);
+
+static int  dense_mat_build(dense_mat_t *m, const int8_t *trits, int M, int K);
+static void dense_mat_free(dense_mat_t *m);
+
+static int  i2_mat_build(i2_mat_t *m, const int8_t *trits, int M, int K);
+static void i2_mat_free(i2_mat_t *m);
+static void i2_decode_to_dense(const i2_mat_t *src, dense_mat_t *dst /* same trits */);
+
+/* One-time init of the balanced-ternary digit table (idempotent). */
+static void lut_mm_init(void);
+
+/* ------------------------------------------------------------------ */
+/* Kernels:  y[m] = sum_k W[m,k] * x[k],   x int8[K], y int32[M]       */
+/* ------------------------------------------------------------------ */
+
+/* Portable scalar oracle: decodes packed bytes, int64 accumulation. */
+static void lut_mm_ref(const lut_mat_t *W, const int8_t *x, int32_t *y);
+
+/* Scalar mirror-LUT algorithm (same math as the AVX-512 kernel, no SIMD). */
+static void lut_mm_lut_scalar(const lut_mat_t *W, const int8_t *x, int32_t *y);
+
+/* Plain C trit loop over unpacked row-major trits (compiler may
+ * auto-vectorize; reported as the "naive C loop" baseline). */
+static void lut_mm_naive_trits(const int8_t *trits, int M, int K,
+                        const int8_t *x, int32_t *y);
+
+/* AVX-512 F+BW mirror-LUT kernel (VPERMI2W word-table path);
+ * `lut_mm_avx512` is the row-block auto entry point of the word kernel. */
+static void lut_mm_avx512(const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_avx512_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_avx512_r128(const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_avx512_r256(const lut_mat_t *W, const int8_t *x, int32_t *y);
+
+/* Explicit alias names for the VPERMI2W (int16 word-table) kernel path. */
+#define lut_mm_vpermi2w_r64  lut_mm_avx512_r64
+#define lut_mm_vpermi2w_r128 lut_mm_avx512_r128
+#define lut_mm_vpermi2w_r256 lut_mm_avx512_r256
+
+/* AVX-512 VBMI byte-table kernel (VPERMI2B): 128-entry signed-byte tables.
+ * v0.3 (default): radix-32 split  T = 32*Q + R  (Q in [-20,20], R in [-16,15]),
+ *  6-block int8 accumulation, one combined int16 accumulator per chunk.
+ * v0.2 legacy (explicit names): radix-16 split T = 16*Q + R, 3-block int8
+ *  accumulation, separate int16 Q/R accumulators.
+ * One VPERMI2B covers all 128 table entries for 64 rows at once (no range
+ * compare/blend), so the lookup needs 2 permutes per 64 rows instead of
+ * 4 permutes + 2 compares + 2 blends per 64 rows in the VPERMI2W kernel.
+ * Falls back to the VPERMI2W kernel when compiled without AVX512VBMI. */
+static void lut_mm_vbmi(const lut_mat_t *W, const int8_t *x, int32_t *y); /* v0.3 auto */
+static void lut_mm_vbmi_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y); /* v0.3 base, r64 */
+static void lut_mm_vbmi_r128(const lut_mat_t *W, const int8_t *x, int32_t *y); /* v0.3 base, r128 */
+static void lut_mm_vbmi_r256(const lut_mat_t *W, const int8_t *x, int32_t *y); /* v0.3 base, r256 */
+
+/* v0.2 legacy radix-16 VBMI kernels (kept for before/after comparison). */
+static void lut_mm_vbmi16(const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi16_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi16_r128(const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi16_r256(const lut_mat_t *W, const int8_t *x, int32_t *y);
+
+/* v0.3 hot-loop variants (r256 row tile, radix-32 split): block-loop unroll
+ * 2x / 4x / 6x and software prefetch (next row tile into L2 / block-ahead). */
+static void lut_mm_vbmi_u2_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_u4_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_u6_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_pf_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_u4pf_r256 (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_pfblk_r256(const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_pf_r128   (const lut_mat_t *W, const int8_t *x, int32_t *y);
+static void lut_mm_vbmi_pf_r64    (const lut_mat_t *W, const int8_t *x, int32_t *y);
+
+/* VPDPBUSD unsigned-bias baseline on dense int8 trits:
+ *   sum w*x = sum w*(x+128) - 128 * sum w   (x+128 computed exactly in u8). */
+static void vpdpbusd_dense(const dense_mat_t *W, const int8_t *x, int32_t *y);
+
+/* "I2" baseline: 2-bit packed weights decoded to `scratch` then the dense
+ * VPDPBUSD kernel runs (decode cost is included in every call). */
+static void vpdpbusd_i2(const i2_mat_t *W2, dense_mat_t *scratch,
+                 const int8_t *x, int32_t *y);
+
+/* Runtime feature probes (compiled-in + CPU support). */
+static int lut_mm_have_avx512bw(void);
+static int lut_mm_have_avx512vnni(void);
+static int lut_mm_have_avx512vbmi(void);
+
+/* ------------------------------------------------------------------ */
+/* v0.3: fused INT8 activation quantizer, workspace, E2E f32 pipeline  */
+/* ------------------------------------------------------------------ */
+
+/* Reusable scratch block for zero-per-call-allocation kernels (v0.3).
+ * Call lut_mm_ws_init() once, lut_mm_ws_free() at the end.  A workspace is
+ * NOT thread-safe; give each thread its own. */
+typedef struct {
+    int8_t  *Tbuf; size_t Tcap;   /* LUT table buffer  (8192 B for G=32)  */
+    int16_t *x16;  size_t xcap;   /* Kpad int16 activation widen          */
+    int32_t *acc;  size_t acap;   /* Mpad int32 accumulator               */
+    uint8_t *xu;   size_t ucap;   /* Kpad uint8 biased activation (dense) */
+    int8_t  *qx;   size_t qcap;   /* T * Kpad quantized tokens            */
+    float   *sx;   size_t scap;   /* T per-token scales                   */
+} lut_mm_ws_t;
+
+static void lut_mm_ws_init(lut_mm_ws_t *ws);
+static void lut_mm_ws_free(lut_mm_ws_t *ws);
+/* Grow the workspace for a weight matrix M x K and T tokens (idempotent).
+ * Kpad used inside is round_up(K, 64).  Returns 0 on success. */
+static int  lut_mm_ws_reserve(lut_mm_ws_t *ws, int M, int K, int T);
+
+/* Workspace-based kernels: same math as the allocating entry points, but
+ * all scratch comes from `ws` (no malloc per call).  ws == NULL falls back
+ * to the allocating path. */
+static void lut_mm_vbmi_ws  (const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws);
+static void lut_mm_vbmi16_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws);
+static void lut_mm_avx512_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws);
+static void vpdpbusd_dense_ws(const dense_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws);
+static void lut_mm_auto_ws  (const lut_mat_t *L, const dense_mat_t *D,
+                      const int8_t *x, int32_t *y, lut_mm_ws_t *ws);
+
+/* Per-token absmax activation quantizer (W8A8, Kerna q8 convention):
+ *   amax = max_k |x[k]|;  scale = amax / 127.0f;  inv = scale > 0 ? 1/scale : 0
+ *   q[k] = clamp(round_half_away_from_zero(x[k] * inv), -127, 127)
+ *   q[K..Kpad) = 0.
+ * `x` must be finite.  The AVX-512F path is bit-identical to the scalar
+ * reference `lut_mm_quant_row_scalar` (RNE-free: half away from zero, like
+ * Kerna's kerna_q8_round).  `scale` receives amax/127 (0 for an all-zero
+ * row).  Kpad >= K (e.g. round_up(K, 64)). */
+static void lut_mm_quant_f32_to_i8   (const float *x, int K, int8_t *q, int Kpad, float *scale);
+static void lut_mm_quant_rows_f32_to_i8(const float *X, int T, int K, int8_t *q, int Kpad, float *scale);
+static void lut_mm_quant_row_scalar  (const float *x, int K, int8_t *q, int Kpad, float *scale);
+
+/* Dequantize: out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f)
+ * (same float op order in the scalar and AVX-512 paths -> bit-exact). */
+static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
+                               float sx, float *out);
+
+/* Fused end-to-end f32 pipeline (v0.3):
+ *   X is T tokens of f32 activations, row-major [T][K];  Y is [T][M] f32.
+ *   Y[t][m] = ((float)(sum_k W[m,k] * q_t[k]) * sx_t) * wscale[m]
+ *   where q_t, sx_t = lut_mm_quant_f32_to_i8(X[t]).
+ * L (packed ternary) and D (dense trits) both non-NULL -> roofline
+ * lut_mm_auto_pick(M,K) per call shape; L only -> LUT path (VBMI, or
+ * VPERMI2W without VBMI); D only -> dense VPDPBUSD.  wscale may be NULL.
+ * `ws` must be reserved by lut_mm_ws_reserve(ws, M, K, T) (the function
+ * reserves lazily, so ws_init is enough).  Returns 0 on success. */
+static int lut_mm_e2e_f32(const lut_mat_t *L, const dense_mat_t *D, int T, int K,
+                   const float *X, const float *wscale, float *Y, lut_mm_ws_t *ws);
+static int lut_mm_e2e_lut_f32  (const lut_mat_t *L, int T, int K, const float *X,
+                         const float *wscale, float *Y, lut_mm_ws_t *ws);
+static int lut_mm_e2e_dense_f32(const dense_mat_t *D, int T, int K, const float *X,
+                         const float *wscale, float *Y, lut_mm_ws_t *ws);
+
+/* ------------------------------------------------------------------ */
+/* Roofline auto-dispatch (lut_mm v0.2)                                */
+/* ------------------------------------------------------------------ */
+/* Chooses between the dense VPDPBUSD fast path (small M: the per-block
+ * LUT table build dominates) and the LUT kernel (large M: 5x less weight
+ * traffic) from a small calibrated roofline model:
+ *
+ *   LUT   t ≈ nb * build_ns + nb * chunks_processed * chunk_ns + flush
+ *   dense t ≈ max(2*M*K / peak_gops,  M*Kpad / bw_tier) + fixed
+ *
+ * The model constants are measured once on this host and written into
+ * lut_mm.c; `lut_mm_auto_predict` exposes the prediction for tests and
+ * for the benchmark report. `lut_mm_auto` needs both containers (L and
+ * D) built from the same trits; pass D == NULL to force the LUT path or
+ * L == NULL to force the dense path. */
+typedef enum {
+    LUT_MM_PATH_SCALAR   = 0,  /* no AVX-512 path available            */
+    LUT_MM_PATH_DENSE    = 1,  /* VPDPBUSD dense int8 (VNNI)           */
+    LUT_MM_PATH_LUT_BW   = 2,  /* VPERMI2W int16 mirror-LUT (BW)       */
+    LUT_MM_PATH_LUT_VBMI = 3   /* VPERMI2B byte-table LUT (VBMI)       */
+} lut_mm_path_t;
+
+/* Pure roofline decision for shape M x K (no data / container needed). */
+static lut_mm_path_t lut_mm_auto_pick(int M, int K);
+
+/* Predicted time in ns for the LUT (best available) and dense paths.
+ * Returns 1 when the prediction is available (AVX-512 compiled in). */
+static int lut_mm_auto_predict(int M, int K, double *lut_ns, double *dense_ns);
+
+/* Auto-dispatched matmul: runs the path chosen by lut_mm_auto_pick. */
+static void lut_mm_auto(const lut_mat_t *L, const dense_mat_t *D,
+                 const int8_t *x, int32_t *y);
+
+
+
+/* ====================== lut_mm.c (impl) ====================== */
+/* lut_mm.c — clean-room implementation (see lut_mm.h for the format). */
+
+
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) || defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Balanced-ternary digit tables: g_digits[t][v] = t-th trit of v       */
+/* (v = sum_t g_digits[t][v] * 3^(4-t)), zero for v >= 122.             */
+/* ------------------------------------------------------------------ */
+static int16_t g_digits[5][LUT_TABLE_STRIDE] __attribute__((aligned(64)));
+static int g_digits_ready = 0;
+/* v0.3 hierarchical table-build constant vectors (32 int16 lanes each):
+ *   u-code 0..26 = (d0+1)*9 + (d1+1)*3 + (d2+1)  -> digits d0,d1,d2
+ *   w-code 0..8  = (d3+1)*3 + (d4+1)             -> digits d3,d4
+ *   g_idxu[g][i] / g_idxw[g][i] = codes of v = 32*g + i
+ * so T_v = T_u[ucode] + T_w[wcode] can be assembled with two VPERMW
+ * instead of five multiplies + adds per 32-entry group. */
+static int16_t g_u32[3][32] __attribute__((aligned(64)));
+static int16_t g_w32[2][32] __attribute__((aligned(64)));
+static int16_t g_idxu[4][32] __attribute__((aligned(64)));
+static int16_t g_idxw[4][32] __attribute__((aligned(64)));
+
+static void lut_mm_init(void)
+{
+    if (g_digits_ready) return;
+    memset(g_digits, 0, sizeof(g_digits));
+    for (int v = 0; v <= LUT_BYTE_MAX; v++) {
+        int rem = v;
+        for (int t = 4; t >= 0; t--) {
+            int r = rem % 3; /* rem >= 0 here */
+            int d = (r == 0) ? 0 : (r == 1 ? 1 : -1);
+            g_digits[t][v] = (int16_t)d;
+            rem = (rem - d) / 3;
+        }
+    }
+    memset(g_u32, 0, sizeof(g_u32));
+    memset(g_w32, 0, sizeof(g_w32));
+    memset(g_idxu, 0, sizeof(g_idxu));
+    memset(g_idxw, 0, sizeof(g_idxw));
+    for (int c = 0; c < 27; c++) {
+        g_u32[0][c] = (int16_t)(c / 9 - 1);
+        g_u32[1][c] = (int16_t)((c % 9) / 3 - 1);
+        g_u32[2][c] = (int16_t)(c % 3 - 1);
+    }
+    for (int c = 0; c < 9; c++) {
+        g_w32[0][c] = (int16_t)(c / 3 - 1);
+        g_w32[1][c] = (int16_t)(c % 3 - 1);
+    }
+    /* v = 122..127 are padding: g_digits is zero there -> codes (13,4) -> 0. */
+    for (int v = 0; v < LUT_TABLE_STRIDE; v++) {
+        const int u = ((int)g_digits[0][v] + 1) * 9 + ((int)g_digits[1][v] + 1) * 3
+                    + ((int)g_digits[2][v] + 1);
+        const int w = ((int)g_digits[3][v] + 1) * 3 + ((int)g_digits[4][v] + 1);
+        g_idxu[v >> 5][v & 31] = (int16_t)u;
+        g_idxw[v >> 5][v & 31] = (int16_t)w;
+    }
+    g_digits_ready = 1;
+}
+
+static void *aligned_alloc64(size_t bytes)
+{
+    void *p = NULL;
+    size_t sz = (bytes + 63u) & ~(size_t)63u;
+    if (sz == 0) sz = 64;
+    if (posix_memalign(&p, 64, sz) != 0) return NULL;
+    return p;
+}
+
+/* ------------------------------------------------------------------ */
+/* v0.3 workspace + local scratch resolution                           */
+/* ------------------------------------------------------------------ */
+/* One table group: 32 blocks x 256 B (Q0,Q1,R0,R1 = 4 ZMM) = 8 KiB.    */
+#define LUT_TBUF_BYTES 8192u
+
+typedef struct {
+    int8_t  *Tbuf;
+    int16_t *x16;
+    int32_t *acc;
+} lut_local_scratch;
+
+static void lut_mm_ws_init(lut_mm_ws_t *ws)
+{
+    if (ws) memset(ws, 0, sizeof(*ws));
+}
+
+static void lut_mm_ws_free(lut_mm_ws_t *ws)
+{
+    if (!ws) return;
+    free(ws->Tbuf); free(ws->x16); free(ws->acc);
+    free(ws->xu); free(ws->qx); free(ws->sx);
+    memset(ws, 0, sizeof(*ws));
+}
+
+/* Ensure ws->X has at least `need` bytes (grow only; contents undefined). */
+static int ws_need(void **buf, size_t *cap, size_t need)
+{
+    if (*cap >= need && *buf) return 0;
+    free(*buf);
+    *buf = aligned_alloc64(need);
+    *cap = *buf ? need : 0;
+    return *buf ? 0 : -1;
+}
+
+static int lut_mm_ws_reserve(lut_mm_ws_t *ws, int M, int K, int T)
+{
+    if (!ws || M <= 0 || K <= 0 || T <= 0) return -1;
+    const size_t Mpad = (size_t)((M + LUT_M_ALIGN - 1) / LUT_M_ALIGN * LUT_M_ALIGN);
+    const size_t Kpad64 = (size_t)((K + 63) / 64 * 64);
+    if (ws_need((void **)&ws->Tbuf, &ws->Tcap, LUT_TBUF_BYTES) != 0) return -1;
+    if (ws_need((void **)&ws->x16,  &ws->xcap, Kpad64 * sizeof(int16_t)) != 0) return -1;
+    if (ws_need((void **)&ws->acc,  &ws->acap, Mpad * sizeof(int32_t)) != 0) return -1;
+    if (ws_need((void **)&ws->xu,   &ws->ucap, Kpad64) != 0) return -1;
+    if (ws_need((void **)&ws->qx,   &ws->qcap, (size_t)T * Kpad64) != 0) return -1;
+    if (ws_need((void **)&ws->sx,   &ws->scap, (size_t)T * sizeof(float)) != 0) return -1;
+    return 0;
+}
+
+/* Resolve the three kernel scratch buffers from `ws` (used as-is when big
+ * enough) or from fresh aligned allocations when ws == NULL / too small.
+ * In the allocating case the buffers are freed by lut_local_scratch_put. */
+static int lut_local_scratch_get(lut_local_scratch *s, const lut_mat_t *W, lut_mm_ws_t *ws)
+{
+    const size_t need_t = LUT_TBUF_BYTES;
+    const size_t need_x = (size_t)W->Kpad * sizeof(int16_t);
+    const size_t need_a = (size_t)W->Mpad * sizeof(int32_t);
+    s->Tbuf = NULL; s->x16 = NULL; s->acc = NULL;
+    if (ws) {
+        if (ws->Tcap < need_t && ws_need((void **)&ws->Tbuf, &ws->Tcap, need_t) != 0) return -1;
+        if (ws->xcap < need_x && ws_need((void **)&ws->x16, &ws->xcap, need_x) != 0) return -1;
+        if (ws->acap < need_a && ws_need((void **)&ws->acc, &ws->acap, need_a) != 0) return -1;
+        s->Tbuf = ws->Tbuf; s->x16 = ws->x16; s->acc = ws->acc;
+        return (s->Tbuf && s->x16 && s->acc) ? 0 : -1;
+    }
+    s->Tbuf = (int8_t *)aligned_alloc64(need_t);
+    s->x16  = (int16_t *)aligned_alloc64(need_x);
+    s->acc  = (int32_t *)aligned_alloc64(need_a);
+    if (!s->Tbuf || !s->x16 || !s->acc) {
+        free(s->Tbuf); free(s->x16); free(s->acc);
+        s->Tbuf = NULL; s->x16 = NULL; s->acc = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void lut_local_scratch_put(lut_local_scratch *s, lut_mm_ws_t *ws)
+{
+    if (!ws) { free(s->Tbuf); free(s->x16); free(s->acc); }
+    s->Tbuf = NULL; s->x16 = NULL; s->acc = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Packing / decoding                                                  */
+/* ------------------------------------------------------------------ */
+
+static int lut_decode_byte(int8_t b, int8_t out5[5])
+{
+    int v = (int)b;
+    if (v < LUT_BYTE_MIN || v > LUT_BYTE_MAX) return -1;
+    for (int t = 4; t >= 0; t--) {
+        int r = v % 3;
+        if (r < 0) r += 3;
+        int d = (r == 0) ? 0 : (r == 1 ? 1 : -1);
+        out5[t] = (int8_t)d;
+        v = (v - d) / 3;
+    }
+    return 0;
+}
+
+static int8_t lut_encode_trits(const int8_t w5[5])
+{
+    static const int p3[5] = {81, 27, 9, 3, 1};
+    int v = 0;
+    for (int t = 0; t < 5; t++) v += (int)w5[t] * p3[t];
+    return (int8_t)v;
+}
+
+static int lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K)
+{
+    if (!m || !trits || M <= 0 || K <= 0) return -1;
+    int Mpad = (M + LUT_M_ALIGN - 1) / LUT_M_ALIGN * LUT_M_ALIGN;
+    int Kpad = ((K + LUT_TRITS_PER_BYTE - 1) / LUT_TRITS_PER_BYTE) * LUT_TRITS_PER_BYTE;
+    int nb = Kpad / LUT_TRITS_PER_BYTE;
+
+    m->M = M; m->K = K; m->Mpad = Mpad; m->Kpad = Kpad; m->nblocks = nb;
+    m->wt = NULL; m->wt_trows = 0;
+    m->w = (int8_t *)aligned_alloc64((size_t)nb * (size_t)Mpad);
+    if (!m->w) return -1;
+    memset(m->w, 0, (size_t)nb * (size_t)Mpad);
+
+    for (int r = 0; r < M; r++) {
+        const int8_t *row = trits + (size_t)r * (size_t)K;
+        for (int k = 0; k < K; k++) {
+            if (row[k] < -1 || row[k] > 1) { free(m->w); m->w = NULL; return -1; }
+        }
+        for (int b = 0; b < nb; b++) {
+            int8_t w5[5] = {0, 0, 0, 0, 0};
+            for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
+                int k = b * LUT_TRITS_PER_BYTE + t;
+                if (k < K) w5[t] = row[k];
+            }
+            m->w[(size_t)b * (size_t)Mpad + (size_t)r] = lut_encode_trits(w5);
+        }
+    }
+    return 0;
+}
+
+static int lut_mm_auto_row_block(int M)
+{
+    return (M <= 128) ? 1 : (M <= 512 ? 2 : 4);
+}
+
+/* Permute the block-major packed bytes into the tiled order the VBMI
+ * kernels traverse: group b0 of 32 blocks -> row tile r0 (trows rows) ->
+ * block g < gc -> trows bytes.  Pure copy, same bytes (bit-exact). */
+static int lut_mat_make_tiled(lut_mat_t *m)
+{
+    if (!m || !m->w) return -1;
+    const int Mpad = m->Mpad, nb = m->nblocks;
+    const int G = 32;
+    const int R = lut_mm_auto_row_block(m->M);
+    const int trows = 64 * R;
+    free(m->wt);
+    m->wt = (int8_t *)aligned_alloc64((size_t)nb * (size_t)Mpad);
+    if (!m->wt) { m->wt_trows = 0; return -1; }
+    m->wt_trows = trows;
+    for (int b0 = 0; b0 < nb; b0 += G) {
+        const int gc = (nb - b0 < G) ? (nb - b0) : G;
+        int8_t *dst = m->wt + (size_t)b0 * (size_t)Mpad;
+        for (int r0 = 0; r0 < Mpad; r0 += trows) {
+            const int nr = (r0 + trows <= Mpad) ? trows : (Mpad - r0);
+            for (int g = 0; g < gc; g++) {
+                memcpy(dst, m->w + (size_t)(b0 + g) * (size_t)Mpad + r0, (size_t)nr);
+                dst += nr;
+            }
+        }
+    }
+    return 0;
+}
+
+static int lut_mat_build_tiled(lut_mat_t *m, const int8_t *trits, int M, int K)
+{
+    if (lut_mat_build(m, trits, M, K) != 0) return -1;
+    if (lut_mat_make_tiled(m) != 0) { lut_mat_free(m); return -1; }
+    return 0;
+}
+
+static void lut_mat_free(lut_mat_t *m)
+{
+    if (!m) return;
+    free(m->w);
+    free(m->wt);
+    m->w = NULL;
+    m->wt = NULL;
+    m->wt_trows = 0;
+    m->M = m->K = m->Mpad = m->Kpad = m->nblocks = 0;
+}
+
+static void lut_mat_unpack(const lut_mat_t *m, int8_t *trits_out)
+{
+    for (int r = 0; r < m->M; r++) {
+        int8_t *row = trits_out + (size_t)r * (size_t)m->K;
+        for (int b = 0; b < m->nblocks; b++) {
+            int8_t w5[5];
+            lut_decode_byte(m->w[(size_t)b * (size_t)m->Mpad + (size_t)r], w5);
+            for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
+                int k = b * LUT_TRITS_PER_BYTE + t;
+                if (k < m->K) row[k] = w5[t];
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Dense int8 and 2-bit packed containers (baselines)                  */
+/* ------------------------------------------------------------------ */
+
+static int dense_mat_build(dense_mat_t *m, const int8_t *trits, int M, int K)
+{
+    if (!m || !trits || M <= 0 || K <= 0) return -1;
+    int Kpad = (K + 63) / 64 * 64;
+    m->M = M; m->K = K; m->Kpad = Kpad;
+    m->w = (int8_t *)aligned_alloc64((size_t)M * (size_t)Kpad);
+    m->rowsum = (int32_t *)aligned_alloc64((size_t)M * sizeof(int32_t));
+    if (!m->w || !m->rowsum) { free(m->w); free(m->rowsum); m->w = NULL; m->rowsum = NULL; return -1; }
+    memset(m->w, 0, (size_t)M * (size_t)Kpad);
+    for (int r = 0; r < M; r++) {
+        const int8_t *src = trits + (size_t)r * (size_t)K;
+        int8_t *dst = m->w + (size_t)r * (size_t)Kpad;
+        int32_t s = 0;
+        for (int k = 0; k < K; k++) { dst[k] = src[k]; s += src[k]; }
+        m->rowsum[r] = s;
+    }
+    return 0;
+}
+
+static void dense_mat_free(dense_mat_t *m)
+{
+    if (!m) return;
+    free(m->w); free(m->rowsum);
+    m->w = NULL; m->rowsum = NULL;
+    m->M = m->K = m->Kpad = 0;
+}
+
+static int i2_mat_build(i2_mat_t *m, const int8_t *trits, int M, int K)
+{
+    if (!m || !trits || M <= 0 || K <= 0) return -1;
+    int Kpad = (K + 3) / 4 * 4;
+    int nb = Kpad / 4;
+    m->M = M; m->K = K; m->Kpad = Kpad; m->nblocks = nb;
+    m->w = (uint8_t *)aligned_alloc64((size_t)M * (size_t)nb);
+    if (!m->w) return -1;
+    memset(m->w, 0, (size_t)M * (size_t)nb);
+    for (int r = 0; r < M; r++) {
+        const int8_t *row = trits + (size_t)r * (size_t)K;
+        uint8_t *dst = m->w + (size_t)r * (size_t)nb;
+        for (int b = 0; b < nb; b++) {
+            unsigned byte = 0;
+            for (int j = 0; j < 4; j++) {
+                int k = b * 4 + j;
+                int tr = (k < K) ? row[k] : 0;
+                unsigned c = (tr > 0) ? 1u : (tr < 0 ? 2u : 0u);
+                byte |= c << (2 * j);
+            }
+            dst[b] = (uint8_t)byte;
+        }
+    }
+    return 0;
+}
+
+static void i2_mat_free(i2_mat_t *m)
+{
+    if (!m) return;
+    free(m->w); m->w = NULL;
+    m->M = m->K = m->Kpad = m->nblocks = 0;
+}
+
+/* 256-entry decode LUT: one packed byte -> 4 int8 trits (as bytes). */
+static uint32_t g_i2_lut[256] __attribute__((aligned(64)));
+static int g_i2_lut_ready = 0;
+
+static void i2_lut_init(void)
+{
+    if (g_i2_lut_ready) return;
+    for (int byte = 0; byte < 256; byte++) {
+        uint32_t v = 0;
+        for (int j = 0; j < 4; j++) {
+            unsigned c = ((unsigned)byte >> (2 * j)) & 3u;
+            uint8_t t = (uint8_t)(c == 1u ? 1 : (c == 2u ? 0xFF : 0));
+            v |= (uint32_t)t << (8 * j);
+        }
+        g_i2_lut[byte] = v;
+    }
+    g_i2_lut_ready = 1;
+}
+
+static void i2_decode_to_dense(const i2_mat_t *src, dense_mat_t *dst)
+{
+    i2_lut_init();
+    const int M = src->M, nb = src->nblocks, Kpad = dst->Kpad;
+    for (int r = 0; r < M; r++) {
+        const uint8_t *in = src->w + (size_t)r * (size_t)nb;
+        uint8_t *out = (uint8_t *)(dst->w + (size_t)r * (size_t)Kpad);
+        for (int b = 0; b < nb; b++) {
+            uint32_t v = g_i2_lut[in[b]];
+            memcpy(out + 4 * (size_t)b, &v, 4);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Portable scalar oracle and scalar LUT                               */
+/* ------------------------------------------------------------------ */
+
+static void lut_mm_ref(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;
+    for (int r = 0; r < M; r++) {
+        int64_t acc = 0;
+        for (int b = 0; b < nb; b++) {
+            int8_t w5[5];
+            lut_decode_byte(W->w[(size_t)b * (size_t)Mpad + (size_t)r], w5);
+            int base = b * LUT_TRITS_PER_BYTE;
+            for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
+                int k = base + t;
+                if (k < K) acc += (int64_t)w5[t] * (int64_t)x[k];
+            }
+        }
+        y[r] = (int32_t)acc;
+    }
+}
+
+static void lut_mm_naive_trits(const int8_t *trits, int M, int K,
+                        const int8_t *x, int32_t *y)
+{
+    for (int r = 0; r < M; r++) {
+        const int8_t *row = trits + (size_t)r * (size_t)K;
+        int32_t s = 0;
+        for (int k = 0; k < K; k++) s += (int32_t)row[k] * (int32_t)x[k];
+        y[r] = s;
+    }
+}
+
+static void lut_mm_lut_scalar(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{
+    lut_mm_init();
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;
+    int16_t T[LUT_TABLE_STRIDE];
+    for (int r = 0; r < M; r++) y[r] = 0;
+
+    for (int b = 0; b < nb; b++) {
+        int16_t xb[5] = {0, 0, 0, 0, 0};
+        for (int t = 0; t < 5; t++) {
+            int k = b * 5 + t;
+            if (k < K) xb[t] = (int16_t)x[k];
+        }
+        /* Build the mirror table: T[v] = sum_t d_t(v) * x_t, for v=0..121.
+         * T[0] = 0 (all-zero weights) and T[122..127] = 0. */
+        for (int v = 0; v < LUT_TABLE_STRIDE; v++) {
+            int32_t s = 0;
+            for (int t = 0; t < 5; t++) s += (int32_t)g_digits[t][v] * (int32_t)xb[t];
+            T[v] = (int16_t)s;
+        }
+        const int8_t *wp = W->w + (size_t)b * (size_t)Mpad;
+        for (int r = 0; r < M; r++) {
+            int v = (int)wp[r];
+            int s = (v < 0) ? -(int)T[-v] : (int)T[v];
+            y[r] += s;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* AVX-512 F+BW mirror-LUT kernel                                      */
+/* ------------------------------------------------------------------ */
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+
+/* Build the 128-entry int16 mirror table for one 5-activation block:
+ *   Tout[v] = sum_{t=0..4} g_digits[t][v] * xb[t],   v = 0..127
+ * (122 real entries + 6 zero pad). 4 ZMM words = 128 int16. */
+static inline __attribute__((always_inline))
+static void lut_build_table(const int16_t *xb, int16_t *Tout)
+{
+    const __m512i x0 = _mm512_set1_epi16(xb[0]);
+    const __m512i x1 = _mm512_set1_epi16(xb[1]);
+    const __m512i x2 = _mm512_set1_epi16(xb[2]);
+    const __m512i x3 = _mm512_set1_epi16(xb[3]);
+    const __m512i x4 = _mm512_set1_epi16(xb[4]);
+    for (int g = 0; g < 4; g++) {
+        const int off = g * 32;
+        __m512i t = _mm512_mullo_epi16(_mm512_load_si512(g_digits[0] + off), x0);
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[1] + off), x1));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[2] + off), x2));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[3] + off), x3));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[4] + off), x4));
+        _mm512_store_si512(Tout + off, t);
+    }
+}
+
+/* One 64-row chunk through one block's table:
+ *   byte v -> sign-extend to int16 (VPMOVSXBW), |v| (VPABSW), lookup
+ *   T[|v|] across 128 entries via two VPERMI2W (entries 0..63 and
+ *   64..127) + mask blend (VPCMPUW + VPBLENDMW), then re-apply sign(v)
+ *   with a masked negate (VPMOVW2M + masked VPSUBW; T[0] = 0 so v == 0
+ *   contributes 0).  AVX-512 has no 512-bit VPSIGNW EVEX form, hence
+ *   the mask-subtract.  Accumulates 64 int16 partials (32 rows/ZMM). */
+static inline __attribute__((always_inline))
+static void lut_step64(const int8_t *wp, __m512i t0, __m512i t1, __m512i t2, __m512i t3,
+                __m512i c64, __m512i zero, __m512i *acc_lo, __m512i *acc_hi)
+{
+    const __m512i wa = _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(wp)));
+    const __m512i wb = _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(wp + 32)));
+    const __m512i ia = _mm512_abs_epi16(wa);
+    const __m512i ib = _mm512_abs_epi16(wb);
+
+    __m512i la = _mm512_permutex2var_epi16(t0, ia, t1); /* entries 0..63   */
+    __m512i ha = _mm512_permutex2var_epi16(t2, ia, t3); /* entries 64..127 */
+    __m512i lb = _mm512_permutex2var_epi16(t0, ib, t1);
+    __m512i hb = _mm512_permutex2var_epi16(t2, ib, t3);
+
+    const __mmask32 ka = _mm512_cmplt_epu16_mask(ia, c64);
+    const __mmask32 kb = _mm512_cmplt_epu16_mask(ib, c64);
+    __m512i va = _mm512_mask_blend_epi16(ka, ha, la);
+    __m512i vb = _mm512_mask_blend_epi16(kb, hb, lb);
+
+    /* sign(v) * T[|v|]: negate where the signed word is negative. */
+    const __mmask32 na = _mm512_movepi16_mask(wa);
+    const __mmask32 nb = _mm512_movepi16_mask(wb);
+    va = _mm512_mask_sub_epi16(va, na, zero, va);
+    vb = _mm512_mask_sub_epi16(vb, nb, zero, vb);
+
+    *acc_lo = _mm512_add_epi16(*acc_lo, va);
+    *acc_hi = _mm512_add_epi16(*acc_hi, vb);
+}
+
+/* Flush 64 int16 per-row partials into the int32 accumulator buffer. */
+static inline __attribute__((always_inline))
+static void lut_flush64(__m512i lo, __m512i hi, int32_t *dst)
+{
+    const __m512i a0 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(lo));
+    const __m512i a1 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(lo, 1));
+    const __m512i a2 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(hi));
+    const __m512i a3 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(hi, 1));
+    _mm512_store_si512(dst +  0, _mm512_add_epi32(_mm512_load_si512(dst +  0), a0));
+    _mm512_store_si512(dst + 16, _mm512_add_epi32(_mm512_load_si512(dst + 16), a1));
+    _mm512_store_si512(dst + 32, _mm512_add_epi32(_mm512_load_si512(dst + 32), a2));
+    _mm512_store_si512(dst + 48, _mm512_add_epi32(_mm512_load_si512(dst + 48), a3));
+}
+
+/* G blocks are grouped so their tables are built once into a small L1
+ * buffer, and per-row int16 partials are summed over G blocks in int16
+ * before being widened to int32.
+ *   int16 safety: |T[v]| <= 5 * 128 = 640;  G * 640 = 20480 < 32767.    */
+#define LUT_G 32
+
+#define DEFINE_LUT_KERNEL(SUFFIX, R)                                            \
+static void lut_mm_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x, int32_t *y, \
+                                   lut_mm_ws_t *ws)                             \
+{                                                                               \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
+    lut_local_scratch sc;                                                       \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
+    int16_t *x16 = sc.x16;                                                      \
+    int32_t *acc = sc.acc;                                                      \
+    int16_t *Tbuf = (int16_t *)sc.Tbuf;                                         \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
+    memset(acc, 0, (size_t)Mpad * 4u);                                          \
+    const __m512i c64 = _mm512_set1_epi16(64);                                  \
+    const __m512i zero = _mm512_setzero_si512();                                \
+    /* Only touch row chunks that contain at least one real row. */             \
+    const int nchunks = (M + 63) / 64;                                          \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
+    for (int b0 = 0; b0 < nb; b0 += LUT_G) {                                    \
+        const int gc = (nb - b0 < LUT_G) ? (nb - b0) : LUT_G;                   \
+        for (int g = 0; g < gc; g++)                                            \
+            lut_build_table(x16 + 5 * (size_t)(b0 + g),                         \
+                            Tbuf + (size_t)g * LUT_TABLE_STRIDE);               \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
+            __m512i lo[R], hi[R];                                               \
+            for (int j = 0; j < (R); j++) {                                     \
+                lo[j] = _mm512_setzero_si512();                                 \
+                hi[j] = _mm512_setzero_si512();                                 \
+            }                                                                   \
+            const int8_t *wp = W->w + (size_t)b0 * (size_t)Mpad + r0;           \
+            for (int g = 0; g < gc; g++) {                                      \
+                const int16_t *T = Tbuf + (size_t)g * LUT_TABLE_STRIDE;         \
+                const __m512i t0 = _mm512_load_si512(T + 0);                    \
+                const __m512i t1 = _mm512_load_si512(T + 32);                   \
+                const __m512i t2 = _mm512_load_si512(T + 64);                   \
+                const __m512i t3 = _mm512_load_si512(T + 96);                   \
+                const int8_t *base = wp + (size_t)g * (size_t)Mpad;             \
+                for (int j = 0; j < (R); j++)                                   \
+                    lut_step64(base + (size_t)j * 64u, t0, t1, t2, t3, c64,     \
+                               zero, &lo[j], &hi[j]);                           \
+            }                                                                   \
+            for (int j = 0; j < (R); j++)                                       \
+                lut_flush64(lo[j], hi[j], acc + r0 + 64 * j);                   \
+        }                                                                       \
+    }                                                                           \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
+    lut_local_scratch_put(&sc, ws);                                             \
+}
+
+DEFINE_LUT_KERNEL(r64, 1)
+DEFINE_LUT_KERNEL(r128, 2)
+DEFINE_LUT_KERNEL(r256, 4)
+
+static void lut_mm_avx512_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_kernel_r64 (W, x, y, NULL); }
+static void lut_mm_avx512_r128(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_kernel_r128(W, x, y, NULL); }
+static void lut_mm_avx512_r256(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_kernel_r256(W, x, y, NULL); }
+
+static void lut_mm_avx512_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{
+    lut_mm_init();
+    if (W->M <= 128)      lut_mm_kernel_r64 (W, x, y, ws);
+    else if (W->M <= 512) lut_mm_kernel_r128(W, x, y, ws);
+    else                  lut_mm_kernel_r256(W, x, y, ws);
+}
+
+static void lut_mm_avx512(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{
+    lut_mm_init();
+    /* Row-block choice from the measured r64/r128/r256 sweep (RESULTS.md):
+     * small M must not pay for padded 256-row chunks; large M wins with
+     * 256-row blocking (one table load serves four 64-row chunks). */
+    if (W->M <= 128)      lut_mm_kernel_r64 (W, x, y, NULL);
+    else if (W->M <= 512) lut_mm_kernel_r128(W, x, y, NULL);
+    else                  lut_mm_kernel_r256(W, x, y, NULL);
+}
+
+#else /* !(AVX512F && AVX512BW) */
+
+static void lut_mm_avx512(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_ref(W, x, y); }
+static void lut_mm_avx512_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_ref(W, x, y); }
+static void lut_mm_avx512_r128(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_ref(W, x, y); }
+static void lut_mm_avx512_r256(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_ref(W, x, y); }
+static void lut_mm_avx512_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ (void)ws; lut_mm_ref(W, x, y); }
+
+#endif /* AVX512F && AVX512BW */
+
+/* ------------------------------------------------------------------ */
+/* AVX-512 VBMI byte-table mirror-LUT kernel (VPERMI2B)  — v0.2        */
+/* ------------------------------------------------------------------ */
+/* T[v] = sum_t d_t(v) * x_t is an int16 in [-640, 640].  Split it into
+ *   Q[v] = (T[v] + 8) >> 4     (arithmetic)  in [-40, 40]
+ *   R[v] = T[v] - 16*Q[v]                     in [-8, 7]
+ * so T = 16*Q + R exactly and BOTH parts fit a signed byte, meaning the
+ * sign flip (-Q, -R) is exact in byte lanes.
+ * VPERMI2B selects from 128 bytes (two ZMM) in ONE instruction using the
+ * low 7 bits of each index byte; |v| in [0,121] therefore addresses the
+ * whole table with no range compare / blend.  Per 64 rows: 2 VPERMI2B
+ * (was 4 VPERMI2W + 2 VPCMP + 2 VPBLENDMW per 64 rows). */
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
+
+#define LUT_G_B 32   /* Q table 128 B + R table 128 B per block -> 8 KiB Tbuf */
+
+static inline __attribute__((always_inline))
+static void lut_build_byte_tables(const int16_t *xb, int8_t *Qout, int8_t *Rout)
+{
+    const __m512i x0 = _mm512_set1_epi16(xb[0]);
+    const __m512i x1 = _mm512_set1_epi16(xb[1]);
+    const __m512i x2 = _mm512_set1_epi16(xb[2]);
+    const __m512i x3 = _mm512_set1_epi16(xb[3]);
+    const __m512i x4 = _mm512_set1_epi16(xb[4]);
+    const __m512i eight = _mm512_set1_epi16(8);
+    __m256i qh[4], rh[4];
+    for (int g = 0; g < 4; g++) {
+        const int off = g * 32;
+        __m512i t = _mm512_mullo_epi16(_mm512_load_si512(g_digits[0] + off), x0);
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[1] + off), x1));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[2] + off), x2));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[3] + off), x3));
+        t = _mm512_add_epi16(t, _mm512_mullo_epi16(_mm512_load_si512(g_digits[4] + off), x4));
+        const __m512i q = _mm512_srai_epi16(_mm512_add_epi16(t, eight), 4);
+        const __m512i r = _mm512_sub_epi16(t, _mm512_slli_epi16(q, 4));
+        qh[g] = _mm512_cvtepi16_epi8(q);   /* VPMOVWB: 32 int16 -> 32 int8 */
+        rh[g] = _mm512_cvtepi16_epi8(r);
+    }
+    const __m512i q0 = _mm512_inserti64x4(_mm512_castsi256_si512(qh[0]), qh[1], 1);
+    const __m512i q1 = _mm512_inserti64x4(_mm512_castsi256_si512(qh[2]), qh[3], 1);
+    const __m512i r0 = _mm512_inserti64x4(_mm512_castsi256_si512(rh[0]), rh[1], 1);
+    const __m512i r1 = _mm512_inserti64x4(_mm512_castsi256_si512(rh[2]), rh[3], 1);
+    _mm512_store_si512(Qout +  0, q0);
+    _mm512_store_si512(Qout + 64, q1);
+    _mm512_store_si512(Rout +  0, r0);
+    _mm512_store_si512(Rout + 64, r1);
+}
+
+/* One 64-row chunk through one block's Q/R byte tables.  The signed
+ * per-row Q and R bytes (each in [-40,40] resp. [-8,7]) are accumulated
+ * in int8 lanes for LUT_ACC_BLOCKS blocks before widening: |3*40| = 120
+ * and |3*8| = 24 both stay inside int8, so the byte adds are exact. */
+#define LUT_ACC_BLOCKS 3
+
+static inline __attribute__((always_inline))
+static void lut_step64_b(const int8_t *wp,
+                  __m512i tq0, __m512i tq1, __m512i tr0, __m512i tr1,
+                  __m512i zero,
+                  __m512i *bq, __m512i *br)
+{
+    const __m512i w = _mm512_load_si512((const void *)wp);
+    const __m512i idx = _mm512_abs_epi8(w);               /* |v| in [0,121]    */
+    __m512i q = _mm512_permutex2var_epi8(tq0, idx, tq1);  /* 128-entry Q table */
+    __m512i r = _mm512_permutex2var_epi8(tr0, idx, tr1);  /* 128-entry R table */
+    const __mmask64 neg = _mm512_movepi8_mask(w);         /* sign bit of v     */
+    q = _mm512_mask_sub_epi8(q, neg, zero, q);            /* -Q where v < 0    */
+    r = _mm512_mask_sub_epi8(r, neg, zero, r);
+    *bq = _mm512_add_epi8(*bq, q);
+    *br = _mm512_add_epi8(*br, r);
+}
+
+/* Widen the int8 partial sums (64 rows) to int16 and add to the Q/R
+ * accumulators (one group of LUT_ACC_BLOCKS blocks per call). */
+static inline __attribute__((always_inline))
+static void lut_acc_bytes64(__m512i bq, __m512i br,
+                     __m512i *qlo, __m512i *qhi, __m512i *rlo, __m512i *rhi)
+{
+    const __m512i ql = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(bq));
+    const __m512i qh = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(bq, 1));
+    const __m512i rl = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(br));
+    const __m512i rh = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(br, 1));
+    *qlo = _mm512_add_epi16(*qlo, ql);
+    *qhi = _mm512_add_epi16(*qhi, qh);
+    *rlo = _mm512_add_epi16(*rlo, rl);
+    *rhi = _mm512_add_epi16(*rhi, rh);
+}
+
+/* Flush 64 int16 Q/R partials: acc += 16*Q + R (int32). */
+static inline __attribute__((always_inline))
+static void lut_flush64_b(__m512i qlo, __m512i qhi, __m512i rlo, __m512i rhi, int32_t *dst)
+{
+    const __m512i q0 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(qlo));
+    const __m512i q1 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(qlo, 1));
+    const __m512i q2 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(qhi));
+    const __m512i q3 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(qhi, 1));
+    const __m512i r0 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(rlo));
+    const __m512i r1 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(rlo, 1));
+    const __m512i r2 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(rhi));
+    const __m512i r3 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(rhi, 1));
+    _mm512_store_si512(dst +  0, _mm512_add_epi32(_mm512_load_si512(dst +  0),
+                          _mm512_add_epi32(_mm512_slli_epi32(q0, 4), r0)));
+    _mm512_store_si512(dst + 16, _mm512_add_epi32(_mm512_load_si512(dst + 16),
+                          _mm512_add_epi32(_mm512_slli_epi32(q1, 4), r1)));
+    _mm512_store_si512(dst + 32, _mm512_add_epi32(_mm512_load_si512(dst + 32),
+                          _mm512_add_epi32(_mm512_slli_epi32(q2, 4), r2)));
+    _mm512_store_si512(dst + 48, _mm512_add_epi32(_mm512_load_si512(dst + 48),
+                          _mm512_add_epi32(_mm512_slli_epi32(q3, 4), r3)));
+}
+
+/* int16 safety (radix-16, v0.2): |Q| <= 40 and |R| <= 8 per block, so over
+ * G = 32 blocks |sum Q| <= 1280 and |sum R| <= 256 (int16 max 32767). */
+#define DEFINE_LUT_VBMI16_KERNEL(SUFFIX, R)                                      \
+static void lut_mm_vbmi16_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x,   \
+                                          int32_t *y, lut_mm_ws_t *ws)           \
+{                                                                               \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
+    lut_local_scratch sc;                                                       \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
+    int16_t *x16 = sc.x16;                                                      \
+    int32_t *acc = sc.acc;                                                      \
+    int8_t  *Tbuf = sc.Tbuf;                                                    \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
+    memset(acc, 0, (size_t)Mpad * 4u);                                          \
+    const __m512i zero = _mm512_setzero_si512();                                \
+    const int nchunks = (M + 63) / 64;                                          \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
+    for (int b0 = 0; b0 < nb; b0 += LUT_G_B) {                                  \
+        const int gc = (nb - b0 < LUT_G_B) ? (nb - b0) : LUT_G_B;               \
+        for (int g = 0; g < gc; g++)                                            \
+            lut_build_byte_tables(x16 + 5 * (size_t)(b0 + g),                   \
+                                  Tbuf + (size_t)g * 256u,                      \
+                                  Tbuf + (size_t)g * 256u + 128u);              \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
+            __m512i qlo[R], qhi[R], rlo[R], rhi[R];                             \
+            for (int j = 0; j < (R); j++) {                                     \
+                qlo[j] = _mm512_setzero_si512();                                \
+                qhi[j] = _mm512_setzero_si512();                                \
+                rlo[j] = _mm512_setzero_si512();                                \
+                rhi[j] = _mm512_setzero_si512();                                \
+            }                                                                   \
+            const int8_t *wp = W->w + (size_t)b0 * (size_t)Mpad + r0;           \
+            for (int g0 = 0; g0 < gc; g0 += LUT_ACC_BLOCKS) {                   \
+                const int ge = (g0 + LUT_ACC_BLOCKS < gc)                       \
+                             ? (g0 + LUT_ACC_BLOCKS) : gc;                      \
+                __m512i bq[R], br[R];                                           \
+                for (int j = 0; j < (R); j++) { bq[j] = zero; br[j] = zero; }    \
+                for (int g = g0; g < ge; g++) {                                 \
+                    const int8_t *T = Tbuf + (size_t)g * 256u;                  \
+                    const __m512i tq0 = _mm512_load_si512(T +   0);             \
+                    const __m512i tq1 = _mm512_load_si512(T +  64);             \
+                    const __m512i tr0 = _mm512_load_si512(T + 128);             \
+                    const __m512i tr1 = _mm512_load_si512(T + 192);             \
+                    const int8_t *base = wp + (size_t)g * (size_t)Mpad;         \
+                    for (int j = 0; j < (R); j++)                               \
+                        lut_step64_b(base + (size_t)j * 64u, tq0, tq1, tr0, tr1,\
+                                     zero, &bq[j], &br[j]);                     \
+                }                                                               \
+                for (int j = 0; j < (R); j++)                                   \
+                    lut_acc_bytes64(bq[j], br[j], &qlo[j], &qhi[j],             \
+                                    &rlo[j], &rhi[j]);                          \
+            }                                                                   \
+            for (int j = 0; j < (R); j++)                                       \
+                lut_flush64_b(qlo[j], qhi[j], rlo[j], rhi[j], acc + r0 + 64 * j); \
+        }                                                                       \
+    }                                                                           \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
+    lut_local_scratch_put(&sc, ws);                                             \
+}
+
+DEFINE_LUT_VBMI16_KERNEL(r64, 1)
+DEFINE_LUT_VBMI16_KERNEL(r128, 2)
+DEFINE_LUT_VBMI16_KERNEL(r256, 4)
+
+static void lut_mm_vbmi16_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi16_kernel_r64 (W, x, y, NULL); }
+static void lut_mm_vbmi16_r128(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi16_kernel_r128(W, x, y, NULL); }
+static void lut_mm_vbmi16_r256(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi16_kernel_r256(W, x, y, NULL); }
+
+static void lut_mm_vbmi16(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi16_ws(W, x, y, NULL); }
+
+static void lut_mm_vbmi16_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{
+    lut_mm_init();
+    /* Same row-block rule as the VPERMI2W kernel (RESULTS.md sweep). */
+    if (W->M <= 128)      lut_mm_vbmi16_kernel_r64 (W, x, y, ws);
+    else if (W->M <= 512) lut_mm_vbmi16_kernel_r128(W, x, y, ws);
+    else                  lut_mm_vbmi16_kernel_r256(W, x, y, ws);
+}
+
+/* ==================================================================== */
+/* v0.3 radix-32 VBMI kernel (VPERMI2B)                                 */
+/* ==================================================================== */
+/* T[v] = sum_t d_t(v) * x_t is int16 in [-640, 640].  Split it as
+ *   Q[v] = (T[v] + 16) >> 5      (arithmetic)   in [-20, 20]
+ *   R[v] = T[v] - 32*Q[v]                       in [-16, 15]     T = 32Q + R
+ * Both fit signed bytes, so the sign flip is exact in byte lanes, AND the
+ * int8 lane accumulation can run for 6 blocks before widening
+ * (|6*20| = 120 <= 127, |6*(-16)| = 96, |6*15| = 90): v0.2's radix-16
+ * split (Q in [-40,40]) only allowed 3 blocks.  After the int8 widen the
+ * Q/R int16 parts are folded immediately into ONE int16 accumulator per
+ * 64-row chunk (T16 = (Q16 << 5) + R16); |sum T| <= 32*640 = 20480 < 32767
+ * over a 32-block group.  That halves the persistent accumulator registers
+ * (2 ZMM per chunk instead of 4), which removes the 3 spills the v0.2 r256
+ * kernel had, and cuts the widen work from 10 uops / 3 blocks to
+ * 12 uops / 6 blocks per chunk. */
+#define LUT_V3_G          32
+#define LUT_V3_ACC        6
+#define LUT_PF_NONE       0
+#define LUT_PF_TILE       1   /* prefetch same block/chunk of next row tile (T1 -> L2) */
+#define LUT_PF_BLOCK      2   /* prefetch block g+PFD at same r0 (T0)                  */
+
+/* Loop-invariant vectors of the hierarchical build (8 permute indices +
+ * masks), loaded once per 32-block group instead of once per block. */
+typedef struct {
+    __m512i iu[4], iw[4];
+    __m512i mask31, sixteen;
+} lut_build32_consts;
+
+static inline __attribute__((always_inline))
+static void lut_build32_consts_load(lut_build32_consts *c)
+{
+    for (int g = 0; g < 4; g++) {
+        c->iu[g] = _mm512_load_si512(g_idxu[g]);
+        c->iw[g] = _mm512_load_si512(g_idxw[g]);
+    }
+    c->mask31  = _mm512_set1_epi16(31);
+    c->sixteen = _mm512_set1_epi16(16);
+}
+
+static inline __attribute__((always_inline))
+static void lut_build_byte_tables32(const int16_t *xb, int8_t *Qout, int8_t *Rout,
+                             const lut_build32_consts *bc)
+{
+    /* Hierarchical build: T_v = T_u[u-code(d0,d1,d2)] + T_w[w-code(d3,d4)].
+     * T_u (+16 folded in) and T_w are 1-ZMM 32-lane tables; each 32-entry
+     * group of T is 2 VPERMW + 1 add instead of 5 multiply-adds. */
+    const __m512i x0 = _mm512_set1_epi16(xb[0]);
+    const __m512i x1 = _mm512_set1_epi16(xb[1]);
+    const __m512i x2 = _mm512_set1_epi16(xb[2]);
+    const __m512i x3 = _mm512_set1_epi16(xb[3]);
+    const __m512i x4 = _mm512_set1_epi16(xb[4]);
+    __m512i tu = bc->sixteen;
+    tu = _mm512_add_epi16(tu, _mm512_mullo_epi16(_mm512_load_si512(g_u32[0]), x0));
+    tu = _mm512_add_epi16(tu, _mm512_mullo_epi16(_mm512_load_si512(g_u32[1]), x1));
+    tu = _mm512_add_epi16(tu, _mm512_mullo_epi16(_mm512_load_si512(g_u32[2]), x2));
+    __m512i tw = _mm512_mullo_epi16(_mm512_load_si512(g_w32[0]), x3);
+    tw = _mm512_add_epi16(tw, _mm512_mullo_epi16(_mm512_load_si512(g_w32[1]), x4));
+#pragma GCC unroll 4
+    for (int g = 0; g < 4; g++) {
+        const int off = g * 32;
+        /* tp = T + 16 = 32*Q + (R + 16), R+16 in [0,31] */
+        const __m512i tp = _mm512_add_epi16(_mm512_permutexvar_epi16(bc->iu[g], tu),
+                                            _mm512_permutexvar_epi16(bc->iw[g], tw));
+        const __m512i q = _mm512_srai_epi16(tp, 5);
+        const __m512i r = _mm512_sub_epi16(_mm512_and_si512(tp, bc->mask31), bc->sixteen);
+        /* VPMOVWB to memory: one instruction each (no separate store). */
+        _mm512_mask_cvtepi16_storeu_epi8(Qout + off, (__mmask32)0xFFFFFFFFu, q);
+        _mm512_mask_cvtepi16_storeu_epi8(Rout + off, (__mmask32)0xFFFFFFFFu, r);
+    }
+}
+
+/* Widen one chunk's int8 Q/R byte sums (6 blocks) and fold into the single
+ * int16 accumulator: t16 += (q16 << 5) + r16. */
+static inline __attribute__((always_inline))
+static void lut_acc_b32(__m512i bq, __m512i br, __m512i *tlo, __m512i *thi)
+{
+    const __m512i ql = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(bq));
+    const __m512i qh = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(bq, 1));
+    const __m512i rl = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(br));
+    const __m512i rh = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(br, 1));
+    *tlo = _mm512_add_epi16(*tlo, _mm512_add_epi16(_mm512_slli_epi16(ql, 5), rl));
+    *thi = _mm512_add_epi16(*thi, _mm512_add_epi16(_mm512_slli_epi16(qh, 5), rh));
+}
+
+/* Flush 64 int16 T partials into the int32 accumulator: acc += T16. */
+static inline __attribute__((always_inline))
+static void lut_flush_t16(__m512i tlo, __m512i thi, int32_t *dst)
+{
+    const __m512i a0 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(tlo));
+    const __m512i a1 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(tlo, 1));
+    const __m512i a2 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(thi));
+    const __m512i a3 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(thi, 1));
+    _mm512_store_si512(dst +  0, _mm512_add_epi32(_mm512_load_si512(dst +  0), a0));
+    _mm512_store_si512(dst + 16, _mm512_add_epi32(_mm512_load_si512(dst + 16), a1));
+    _mm512_store_si512(dst + 32, _mm512_add_epi32(_mm512_load_si512(dst + 32), a2));
+    _mm512_store_si512(dst + 48, _mm512_add_epi32(_mm512_load_si512(dst + 48), a3));
+}
+
+/* Kernel template:
+ *   R    row-tile size in 64-row chunks (1 = 64 rows, 4 = 256 rows)
+ *   ACC  blocks accumulated in int8 lanes before widening (<= 6 for radix 32)
+ *   U    block-loop unroll factor
+ *   PF   prefetch mode (LUT_PF_NONE / LUT_PF_TILE / LUT_PF_BLOCK(dist PFD))
+ */
+#define DEFINE_LUT_VBMI3_KERNEL(SUFFIX, R, ACC, U, PF, PFD)                     \
+static void lut_mm_vbmi3_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x,   \
+                                         int32_t *y, lut_mm_ws_t *ws)           \
+{                                                                               \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
+    lut_local_scratch sc;                                                       \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
+    int16_t *x16 = sc.x16;                                                      \
+    int32_t *acc = sc.acc;                                                      \
+    int8_t  *Tbuf = sc.Tbuf;                                                    \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
+    memset(acc, 0, (size_t)Mpad * 4u);                                          \
+    const __m512i zero = _mm512_setzero_si512();                                \
+    const int nchunks = (M + 63) / 64;                                          \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
+    for (int b0 = 0; b0 < nb; b0 += LUT_V3_G) {                                 \
+        const int gc = (nb - b0 < LUT_V3_G) ? (nb - b0) : LUT_V3_G;             \
+        { lut_build32_consts bc; lut_build32_consts_load(&bc);                  \
+          for (int g = 0; g < gc; g++)                                          \
+              lut_build_byte_tables32(x16 + 5 * (size_t)(b0 + g),               \
+                                      Tbuf + (size_t)g * 256u,                  \
+                                      Tbuf + (size_t)g * 256u + 128u, &bc); }   \
+        /* Tiled mirror `wt` (when present and built for this row block) is   \
+         * a pure permutation of `w`: group b0 -> [row tile r0][g < gc]      \
+         * [64*R rows], so the traversal below is a linear stream.           \
+         * Prefetch variants always use the block-major `w`. */               \
+        const int tiled = ((PF) == LUT_PF_NONE && W->wt != NULL                  \
+                           && W->wt_trows == 64 * (R));                          \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
+            __m512i tlo[R], thi[R];                                             \
+            for (int j = 0; j < (R); j++) { tlo[j] = zero; thi[j] = zero; }     \
+            const int8_t *wp = tiled                                           \
+                ? (W->wt + (size_t)b0 * (size_t)Mpad + (size_t)r0 * (size_t)gc)\
+                : (W->w + (size_t)b0 * (size_t)Mpad + r0);                      \
+            const size_t wstride = tiled ? (size_t)(64 * (R))                   \
+                                         : (size_t)Mpad;                        \
+            const int next_tile = (r0 + 64 * (R) < rlimit);                     \
+            const int64_t pf_add = (PF) == LUT_PF_TILE                          \
+                ? (next_tile ? (int64_t)(64 * (R))                              \
+                             : (int64_t)LUT_V3_G * (int64_t)Mpad - r0)          \
+                : 0;                                                            \
+            const int pf_ok = (PF) == LUT_PF_TILE                               \
+                ? (next_tile || (b0 + LUT_V3_G < nb)) : 1;                      \
+            for (int g0 = 0; g0 < gc; g0 += (ACC)) {                            \
+                const int ge = (g0 + (ACC) < gc) ? (g0 + (ACC)) : gc;           \
+                __m512i bq[R], br[R];                                           \
+                for (int j = 0; j < (R); j++) { bq[j] = zero; br[j] = zero; }   \
+                int g = g0;                                                     \
+                for (; g + (U) <= ge; g += (U)) {                               \
+                    for (int u = 0; u < (U); u++) {                             \
+                        const int gg = g + u;                                   \
+                        const int8_t *T = Tbuf + (size_t)gg * 256u;             \
+                        const __m512i tq0 = _mm512_load_si512(T +   0);         \
+                        const __m512i tq1 = _mm512_load_si512(T +  64);         \
+                        const __m512i tr0 = _mm512_load_si512(T + 128);         \
+                        const __m512i tr1 = _mm512_load_si512(T + 192);         \
+                        const int8_t *base = wp + (size_t)gg * wstride;         \
+                        for (int j = 0; j < (R); j++) {                         \
+                            lut_step64_b(base + (size_t)j * 64u, tq0, tq1,      \
+                                         tr0, tr1, zero, &bq[j], &br[j]);   \
+                            if ((PF) == LUT_PF_TILE) {                          \
+                                if (pf_ok)                                      \
+                                    _mm_prefetch((const char *)(base +          \
+                                        (size_t)j * 64u + pf_add),              \
+                                        _MM_HINT_T1);                           \
+                            } else if ((PF) == LUT_PF_BLOCK) {                  \
+                                if (b0 + gg + (PFD) < nb)                       \
+                                    _mm_prefetch((const char *)(base +          \
+                                        (size_t)j * 64u +                            \
+                                        (int64_t)(PFD) * (int64_t)Mpad),        \
+                                        _MM_HINT_T0);                           \
+                            }                                                   \
+                        }                                                       \
+                    }                                                           \
+                }                                                               \
+                for (; g < ge; g++) {                                           \
+                    const int8_t *T = Tbuf + (size_t)g * 256u;                  \
+                    const __m512i tq0 = _mm512_load_si512(T +   0);             \
+                    const __m512i tq1 = _mm512_load_si512(T +  64);             \
+                    const __m512i tr0 = _mm512_load_si512(T + 128);             \
+                    const __m512i tr1 = _mm512_load_si512(T + 192);             \
+                    const int8_t *base = wp + (size_t)g * wstride;              \
+                    for (int j = 0; j < (R); j++)                               \
+                        lut_step64_b(base + (size_t)j * 64u, tq0, tq1, tr0, tr1,\
+                                     zero, &bq[j], &br[j]);                     \
+                }                                                               \
+                for (int j = 0; j < (R); j++)                                   \
+                    lut_acc_b32(bq[j], br[j], &tlo[j], &thi[j]);                \
+            }                                                                   \
+            for (int j = 0; j < (R); j++)                                       \
+                lut_flush_t16(tlo[j], thi[j], acc + r0 + 64 * j);               \
+        }                                                                       \
+    }                                                                           \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
+    lut_local_scratch_put(&sc, ws);                                             \
+}
+
+DEFINE_LUT_VBMI3_KERNEL(r64,        1, 6, 1, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(r128,       2, 6, 1, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(r256,       4, 6, 1, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(u2_r256,    4, 6, 2, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(u4_r256,    4, 4, 4, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(u6_r256,    4, 6, 6, LUT_PF_NONE,  0)
+DEFINE_LUT_VBMI3_KERNEL(pf_r256,    4, 6, 2, LUT_PF_TILE,  0)
+DEFINE_LUT_VBMI3_KERNEL(u4pf_r256,  4, 4, 4, LUT_PF_TILE,  0)
+DEFINE_LUT_VBMI3_KERNEL(pfblk_r256, 4, 6, 2, LUT_PF_BLOCK, 8)
+DEFINE_LUT_VBMI3_KERNEL(pf_r128,    2, 6, 2, LUT_PF_TILE,  0)
+DEFINE_LUT_VBMI3_KERNEL(pf_r64,     1, 6, 2, LUT_PF_TILE,  0)
+
+/* L2-aware threshold: the packed stream read by one call is nb*nchunks*64
+ * bytes (each byte is read exactly once); above the 1 MiB L2 it comes from
+ * L3/DRAM every call. */
+#define LUT_L2_BYTES (1048576u)
+
+/* Auto: row block by M; tiled mirror when present (linear stream); without
+ * a tiled mirror and with the packed stream > 1 MiB L2, the software-
+ * prefetch variant of the r256 kernel is used instead. */
+static void lut_mm_vbmi3_auto_impl(const lut_mat_t *W, const int8_t *x,
+                                   int32_t *y, lut_mm_ws_t *ws)
+{
+    const int M = W->M;
+    const int R = lut_mm_auto_row_block(M);
+    const int tiled_ok = (W->wt != NULL && W->wt_trows == 64 * R);
+    const size_t nchunks = (size_t)((M + 63) / 64);
+    const size_t stream = (size_t)W->nblocks * nchunks * 64u;
+    const int spill = stream > (size_t)LUT_L2_BYTES;
+    lut_mm_init();
+    if (R == 1)      lut_mm_vbmi3_kernel_r64 (W, x, y, ws);
+    else if (R == 2) lut_mm_vbmi3_kernel_r128(W, x, y, ws);
+    else if (tiled_ok || !spill) {
+        /* L1/L2-resident small stream (M*K <= ~1 MiB packed): the fully
+         * unrolled 6-block loop measures ~2-3 % faster than U=1 there;
+         * larger streams prefer the compact U=1 loop. */
+        if (stream <= (512u * 1024u)) lut_mm_vbmi3_kernel_u6_r256(W, x, y, ws);
+        else                          lut_mm_vbmi3_kernel_r256   (W, x, y, ws);
+    } else          lut_mm_vbmi3_kernel_pf_r256(W, x, y, ws);
+}
+
+static void lut_mm_vbmi_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_r64 (W, x, y, NULL); }
+static void lut_mm_vbmi_r128(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_r128(W, x, y, NULL); }
+static void lut_mm_vbmi_r256(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_r256(W, x, y, NULL); }
+static void lut_mm_vbmi_u2_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_u2_r256   (W, x, y, NULL); }
+static void lut_mm_vbmi_u4_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_u4_r256   (W, x, y, NULL); }
+static void lut_mm_vbmi_u6_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_u6_r256   (W, x, y, NULL); }
+static void lut_mm_vbmi_pf_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_pf_r256   (W, x, y, NULL); }
+static void lut_mm_vbmi_u4pf_r256 (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_u4pf_r256 (W, x, y, NULL); }
+static void lut_mm_vbmi_pfblk_r256(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_pfblk_r256(W, x, y, NULL); }
+static void lut_mm_vbmi_pf_r128   (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_pf_r128   (W, x, y, NULL); }
+static void lut_mm_vbmi_pf_r64    (const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_init(); lut_mm_vbmi3_kernel_pf_r64    (W, x, y, NULL); }
+
+static void lut_mm_vbmi(const lut_mat_t *W, const int8_t *x, int32_t *y)
+{ lut_mm_vbmi3_auto_impl(W, x, y, NULL); }
+
+static void lut_mm_vbmi_ws(const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ lut_mm_vbmi3_auto_impl(W, x, y, ws); }
+
+#else /* !(AVX512F && AVX512BW && AVX512VBMI) */
+
+static void lut_mm_vbmi16_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r64 (W, x, y); }
+static void lut_mm_vbmi16_r128(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r128(W, x, y); }
+static void lut_mm_vbmi16_r256(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r256(W, x, y); }
+static void lut_mm_vbmi16     (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512     (W, x, y); }
+static void lut_mm_vbmi16_ws  (const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ lut_mm_avx512_ws(W, x, y, ws); }
+static void lut_mm_vbmi_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r64 (W, x, y); }
+static void lut_mm_vbmi_r128(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r128(W, x, y); }
+static void lut_mm_vbmi_r256(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512_r256(W, x, y); }
+static void lut_mm_vbmi_u2_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_u4_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_u6_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_pf_r256   (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_u4pf_r256 (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_pfblk_r256(const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_pf_r128   (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi_pf_r64    (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512(W, x, y); }
+static void lut_mm_vbmi     (const lut_mat_t *W, const int8_t *x, int32_t *y) { lut_mm_avx512     (W, x, y); }
+static void lut_mm_vbmi_ws  (const lut_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ lut_mm_avx512_ws(W, x, y, ws); }
+
+#endif /* AVX512F && AVX512BW && AVX512VBMI */
+
+/* ------------------------------------------------------------------ */
+/* VPDPBUSD unsigned-bias baseline (AVX-512 VNNI)                      */
+/* ------------------------------------------------------------------ */
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+
+static void vpdpbusd_dense_impl(const dense_mat_t *W, const int8_t *x, int32_t *y,
+                                lut_mm_ws_t *ws)
+{
+    const int M = W->M, K = W->K, Kpad = W->Kpad;
+    uint8_t *xu;
+    if (ws) {
+        if ((ws->ucap < (size_t)Kpad || !ws->xu) &&
+            ws_need((void **)&ws->xu, &ws->ucap, (size_t)Kpad) != 0) return;
+        xu = ws->xu;
+    } else {
+        xu = (uint8_t *)aligned_alloc64((size_t)Kpad);
+        if (!xu) return;
+    }
+    /* Exact unsigned bias: -128 + 128 = 0 ... +127 + 128 = 255 (u8 range). */
+    for (int i = 0; i < K; i++) xu[i] = (uint8_t)((int)x[i] + 128);
+    for (int i = K; i < Kpad; i++) xu[i] = 0;
+    for (int r = 0; r < M; r++) {
+        const int8_t *wrow = W->w + (size_t)r * (size_t)Kpad;
+        __m512i acc = _mm512_setzero_si512();
+        for (int k = 0; k < Kpad; k += 64) {
+            const __m512i a = _mm512_load_si512(xu + k);
+            const __m512i b = _mm512_load_si512(wrow + k);
+            acc = _mm512_dpbusd_epi32(acc, a, b);
+        }
+        const int32_t s = _mm512_reduce_add_epi32(acc);
+        y[r] = s - 128 * W->rowsum[r];
+    }
+    if (!ws) free(xu);
+}
+
+static void vpdpbusd_dense(const dense_mat_t *W, const int8_t *x, int32_t *y)
+{ vpdpbusd_dense_impl(W, x, y, NULL); }
+
+static void vpdpbusd_dense_ws(const dense_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ vpdpbusd_dense_impl(W, x, y, ws); }
+
+static void vpdpbusd_i2(const i2_mat_t *W2, dense_mat_t *scratch,
+                 const int8_t *x, int32_t *y)
+{
+    i2_decode_to_dense(W2, scratch);
+    vpdpbusd_dense(scratch, x, y);
+}
+
+#else
+
+static void vpdpbusd_dense(const dense_mat_t *W, const int8_t *x, int32_t *y)
+{
+    const int M = W->M, K = W->K, Kpad = W->Kpad;
+    (void)Kpad;
+    for (int r = 0; r < M; r++) {
+        const int8_t *wrow = W->w + (size_t)r * (size_t)Kpad;
+        int32_t s = 0;
+        for (int k = 0; k < K; k++) s += (int32_t)wrow[k] * (int32_t)x[k];
+        y[r] = s;
+    }
+}
+
+static void vpdpbusd_dense_ws(const dense_mat_t *W, const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{ (void)ws; vpdpbusd_dense(W, x, y); }
+
+static void vpdpbusd_i2(const i2_mat_t *W2, dense_mat_t *scratch,
+                 const int8_t *x, int32_t *y)
+{
+    i2_decode_to_dense(W2, scratch);
+    vpdpbusd_dense(scratch, x, y);
+}
+
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Runtime probes (CPUID leaf 7 + XCR0 OS state; independent of any    */
+/* compiler builtin, which returned 0 for every feature on this host).  */
+/* ------------------------------------------------------------------ */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <cpuid.h>
+
+static int os_zmm_enabled(void)
+{
+    unsigned eax = 0, edx = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    /* XMM (bit1) | YMM (bit2) | opmask (bit5) | ZMM_hi256 (bit6) | Hi16_ZMM (bit7) */
+    return (eax & 0xE6u) == 0xE6u;
+}
+
+static int cpuid_leaf7_has(int reg, int bit)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    unsigned v = (reg == 0) ? a : (reg == 1 ? b : (reg == 2 ? c : d));
+    return (int)((v >> bit) & 1u);
+}
+#endif
+
+/* Feature probes are cached: CPUID is a serializing instruction (a few
+ * hundred ns, more under a VM), which would dominate a dispatcher call. */
+static int lut_mm_have_avx512bw(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    /* CPUID.(EAX=7,ECX=0):EBX.bit16 = AVX512F, EBX.bit30 = AVX512BW */
+    cached = (cpuid_leaf7_has(1, 16) && cpuid_leaf7_has(1, 30)) ? os_zmm_enabled() : 0;
+#else
+    cached = 0;
+#endif
+    return cached;
+}
+
+static int lut_mm_have_avx512vnni(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    /* CPUID.(EAX=7,ECX=0):ECX.bit11 = AVX512VNNI */
+    cached = cpuid_leaf7_has(2, 11) ? os_zmm_enabled() : 0;
+#else
+    cached = 0;
+#endif
+    return cached;
+}
+
+static int lut_mm_have_avx512vbmi(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    /* CPUID.(EAX=7,ECX=0):ECX.bit1 = AVX512VBMI */
+    cached = cpuid_leaf7_has(2, 1) ? os_zmm_enabled() : 0;
+#else
+    cached = 0;
+#endif
+    return cached;
+}
+
+/* ------------------------------------------------------------------ */
+/* Roofline auto-dispatch                                              */
+/* ------------------------------------------------------------------ */
+/* Cost-model constants fitted against the measured min-of-9 ns of
+ * `bench` on this host (AMD EPYC 9R45, 4 vCPU; fit residuals <= ~10 %,
+ * see RESULTS.md).  The LUT is modelled as
+ *
+ *   t_lut = nb * build
+ *         + nb * chunks_proc * chunk(tier)
+ *         + (nb/G) * chunks_proc * flush + fixed
+ *
+ * where `tier` is L2-resident (packed stream <= 1 MiB) or spilled, and
+ * the dense VPDPBUSD path as
+ *
+ *   t_dense = max(2*M*K / peak_gops,  M*Kpad / bw(tier)) + fixed
+ *
+ * with an L2-bandwidth tier when the dense matrix fits in 1 MiB L2 and a
+ * DRAM/L3 tier above it.  Numbers are exposed by lut_mm_auto_predict(). */
+typedef struct {
+    double build_ns_per_block; /* mirror table build per 5-column block        */
+    double chunk_ns_l2;        /* 64-row chunk per block, packed <= 1 MiB      */
+    double chunk_ns_spill;     /* 64-row chunk per block, packed > 1 MiB       */
+    double flush_ns_per_chunk; /* int16->int32 flush, per 64-row chunk per G   */
+    double fixed_ns;           /* alloc / x16 widen / setup per call            */
+} lut_cost_t;
+
+/* VPERMI2B byte-table kernel v0.3 (radix-32, acc 6, combined int16 T) on a
+ * tiled packed matrix (linear stream).  Fitted to this host's min-of-15
+ * A/B numbers (see RESULTS.md v0.3 fit table): build 3.1 ns/block,
+ * stream 0.84 ns/chunk-block inside L2 / 0.90 ns spilled, fixed 60 ns. */
+static const lut_cost_t k_cost_vbmi = { 3.10, 0.84, 0.90, 0.06, 60.0 };
+/* VPERMI2W word-table kernel (fallback when VBMI is unavailable; approx). */
+static const lut_cost_t k_cost_bw   = { 3.50, 1.30, 1.55, 0.06, 40.0 };
+
+static const double k_dense_peak_gops    = 380.0;   /* VPDPBUSD compute peak (L2-fit) */
+static const double k_dense_bw_l2_gbps   = 190.0;   /* dense <= 512 KiB               */
+static const double k_dense_bw_mid_gbps  = 150.0;   /* dense <= 1.5 MiB (L2 edge)     */
+static const double k_dense_bw_l3_gbps   = 105.0;   /* dense <= 6 MiB                 */
+static const double k_dense_bw_dram_gbps =  88.0;   /* dense > 6 MiB                  */
+static const double k_dense_fixed_ns     =  70.0;   /* xu build + reduce + alloc      */
+static const double k_lut_packed_l2_bytes = 1048576.0; /* packed stream <= L2     */
+
+static int cost_model_usable(void)
+{
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    return lut_mm_have_avx512bw();
+#else
+    return 0;
+#endif
+}
+
+static int vbmi_usable(void)
+{
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    return lut_mm_have_avx512vbmi();
+#else
+    return 0;
+#endif
+}
+
+static int vnni_usable(void)
+{
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+    return lut_mm_have_avx512vnni();
+#else
+    return 0;
+#endif
+}
+
+static void predict_with(const lut_cost_t *cp, int M, int K,
+                         double *lut_ns, double *dense_ns)
+{
+    const int nb = (K + LUT_TRITS_PER_BYTE - 1) / LUT_TRITS_PER_BYTE;
+    const int nchunks = (M + 63) / 64;
+    const int Kpad = (K + 63) / 64 * 64;
+    /* Row-block R chosen by the LUT auto entry (matches its rule). */
+    const int R = (M <= 128) ? 1 : (M <= 512 ? 2 : 4);
+    const int chunks_proc = ((nchunks + R - 1) / R) * R;
+    const int G = 32; /* both kernels flush per 32 blocks (LUT_G / LUT_G_B) */
+    const double packed_stream = (double)nb * (double)chunks_proc * 64.0;
+    const double chunk_ns = (packed_stream <= k_lut_packed_l2_bytes)
+                          ? cp->chunk_ns_l2 : cp->chunk_ns_spill;
+    const double build  = (double)nb * cp->build_ns_per_block;
+    const double stream = (double)nb * (double)chunks_proc * chunk_ns;
+    const double flush  = (double)((nb + G - 1) / G) * (double)chunks_proc * cp->flush_ns_per_chunk;
+    *lut_ns = build + stream + flush + cp->fixed_ns;
+
+    const double ops   = 2.0 * (double)M * (double)K;
+    const double bytes = (double)M * (double)Kpad;
+    const double bw = (bytes <= 524288.0)   ? k_dense_bw_l2_gbps
+                    : (bytes <= 1572864.0)  ? k_dense_bw_mid_gbps
+                    : (bytes <= 6291456.0)  ? k_dense_bw_l3_gbps
+                    :                         k_dense_bw_dram_gbps;
+    const double tc    = ops / k_dense_peak_gops;
+    const double tm    = bytes / bw;
+    *dense_ns = ((tc > tm) ? tc : tm) + k_dense_fixed_ns;
+}
+
+static int lut_mm_auto_predict(int M, int K, double *lut_ns, double *dense_ns)
+{
+    if (M <= 0 || K <= 0) return 0;
+    if (!cost_model_usable()) return 0;
+    const lut_cost_t *cp = vbmi_usable() ? &k_cost_vbmi : &k_cost_bw;
+    predict_with(cp, M, K, lut_ns, dense_ns);
+    return 1;
+}
+
+static lut_mm_path_t lut_mm_auto_pick(int M, int K)
+{
+    if (M <= 0 || K <= 0) return LUT_MM_PATH_SCALAR;
+    const int have_vbmi = vbmi_usable();
+    const int have_lut = cost_model_usable(); /* vpermi2w needs F+BW */
+    const int have_dense = vnni_usable();
+    if (!have_lut && !have_dense) return LUT_MM_PATH_SCALAR;
+    if (!have_dense) return have_vbmi ? LUT_MM_PATH_LUT_VBMI : LUT_MM_PATH_LUT_BW;
+    if (!have_lut) return LUT_MM_PATH_DENSE;
+    const lut_cost_t *cp = have_vbmi ? &k_cost_vbmi : &k_cost_bw;
+    double lut_ns, dense_ns;
+    predict_with(cp, M, K, &lut_ns, &dense_ns);
+    if (lut_ns < dense_ns)
+        return have_vbmi ? LUT_MM_PATH_LUT_VBMI : LUT_MM_PATH_LUT_BW;
+    return LUT_MM_PATH_DENSE;
+}
+
+static void lut_mm_auto(const lut_mat_t *L, const dense_mat_t *D,
+                 const int8_t *x, int32_t *y)
+{
+    if (!L && !D) return;
+    if (!L || !D) {
+        /* Only one container supplied: force that path. */
+        if (L) {
+            if (vbmi_usable()) lut_mm_vbmi(L, x, y);
+            else lut_mm_avx512(L, x, y);
+        } else {
+            vpdpbusd_dense(D, x, y);
+        }
+        return;
+    }
+    switch (lut_mm_auto_pick(L->M, L->K)) {
+        case LUT_MM_PATH_DENSE:    vpdpbusd_dense(D, x, y); break;
+        case LUT_MM_PATH_LUT_VBMI: lut_mm_vbmi(L, x, y);    break;
+        case LUT_MM_PATH_LUT_BW:   lut_mm_avx512(L, x, y);  break;
+        default:
+            if (vbmi_usable()) lut_mm_vbmi(L, x, y);
+            else lut_mm_avx512(L, x, y);
+            break;
+    }
+}
+
+static void lut_mm_auto_ws(const lut_mat_t *L, const dense_mat_t *D,
+                    const int8_t *x, int32_t *y, lut_mm_ws_t *ws)
+{
+    if (!L && !D) return;
+    if (!L || !D) {
+        if (L) {
+            if (vbmi_usable()) lut_mm_vbmi_ws(L, x, y, ws);
+            else lut_mm_avx512_ws(L, x, y, ws);
+        } else {
+            vpdpbusd_dense_ws(D, x, y, ws);
+        }
+        return;
+    }
+    switch (lut_mm_auto_pick(L->M, L->K)) {
+        case LUT_MM_PATH_DENSE:    vpdpbusd_dense_ws(D, x, y, ws); break;
+        case LUT_MM_PATH_LUT_VBMI: lut_mm_vbmi_ws(L, x, y, ws);    break;
+        case LUT_MM_PATH_LUT_BW:   lut_mm_avx512_ws(L, x, y, ws);  break;
+        default:
+            if (vbmi_usable()) lut_mm_vbmi_ws(L, x, y, ws);
+            else lut_mm_avx512_ws(L, x, y, ws);
+            break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* v0.3: fused INT8 activation quantizer + E2E f32 pipeline            */
+/* ------------------------------------------------------------------ */
+/* Round half away from zero + clamp to [-127, 127]: the same convention
+ * as Kerna's kerna_q8_round (runtime/kerna.h), so the lab's e2e numbers
+ * match what Kerna's int8 path would pay for activations. */
+static int8_t lut_q8_round_haz(float v)
+{
+    if (v >= 127.0f) return 127;
+    if (v <= -127.0f) return -127;
+    return (int8_t)(v >= 0.0f ? (int)(v + 0.5f) : (int)(v - 0.5f));
+}
+
+static float lut_f32_abs(float a)
+{
+    uint32_t b;
+    memcpy(&b, &a, 4);
+    b &= 0x7FFFFFFFu;
+    memcpy(&a, &b, 4);
+    return a;
+}
+
+static void lut_mm_quant_row_scalar(const float *x, int K, int8_t *q, int Kpad, float *scale)
+{
+    float amax = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float a = lut_f32_abs(x[k]);
+        if (a > amax) amax = a;
+    }
+    const float sc = amax / 127.0f;
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    for (int k = 0; k < K; k++) q[k] = lut_q8_round_haz(x[k] * inv);
+    for (int k = K; k < Kpad; k++) q[k] = 0;
+    *scale = sc;
+}
+
+static void lut_mm_quant_f32_to_i8(const float *x, int K, int8_t *q, int Kpad, float *scale)
+{
+#if defined(__AVX512F__)
+    if (lut_mm_have_avx512bw()) {
+        const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+        __m512 vmax = _mm512_setzero_ps();
+        int k = 0;
+        for (; k + 16 <= K; k += 16) {
+            const __m512 v = _mm512_loadu_ps(x + k);
+            const __m512i a = _mm512_and_si512(_mm512_castps_si512(v), absmask);
+            vmax = _mm512_max_ps(vmax, _mm512_castsi512_ps(a));
+        }
+        float amax = _mm512_reduce_max_ps(vmax);
+        for (; k < K; k++) {
+            float a = lut_f32_abs(x[k]);
+            if (a > amax) amax = a;
+        }
+        const float sc = amax / 127.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        const __m512 vinv = _mm512_set1_ps(inv);
+        const __m512i halfbits = _mm512_set1_epi32(0x3F000000);   /* 0.5f */
+        const __m512i signmask = _mm512_set1_epi32((int)0x80000000u);
+        const __m512i vlo = _mm512_set1_epi32(-127);
+        const __m512i vhi = _mm512_set1_epi32(127);
+        k = 0;
+        for (; k + 16 <= K; k += 16) {
+            const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + k), vinv);
+            /* round half away from zero: add copysign(0.5, v), truncate. */
+            const __m512i sv = _mm512_castps_si512(v);
+            const __m512i h = _mm512_or_si512(_mm512_and_si512(sv, signmask), halfbits);
+            __m512i n = _mm512_cvttps_epi32(_mm512_add_ps(v, _mm512_castsi512_ps(h)));
+            n = _mm512_max_epi32(n, vlo);
+            n = _mm512_min_epi32(n, vhi);
+            _mm_storeu_si128((__m128i *)(q + k), _mm512_cvtepi32_epi8(n));
+        }
+        for (; k < K; k++) q[k] = lut_q8_round_haz(x[k] * inv);
+        for (int i = K; i < Kpad; i++) q[i] = 0;
+        *scale = sc;
+        return;
+    }
+#endif
+    lut_mm_quant_row_scalar(x, K, q, Kpad, scale);
+}
+
+static void lut_mm_quant_rows_f32_to_i8(const float *X, int T, int K, int8_t *q,
+                                 int Kpad, float *scale)
+{
+    for (int t = 0; t < T; t++)
+        lut_mm_quant_f32_to_i8(X + (size_t)t * (size_t)K, K,
+                               q + (size_t)t * (size_t)Kpad, Kpad, scale + t);
+}
+
+static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
+                               float sx, float *out)
+{
+#if defined(__AVX512F__)
+    if (lut_mm_have_avx512bw()) {
+        const __m512 vsx = _mm512_set1_ps(sx);
+        const __m512 vone = _mm512_set1_ps(1.0f);
+        int m = 0;
+        for (; m + 16 <= M; m += 16) {
+            __m512 f = _mm512_cvtepi32_ps(_mm512_loadu_si512((const void *)(y + m)));
+            f = _mm512_mul_ps(f, vsx);
+            f = _mm512_mul_ps(f, wscale ? _mm512_loadu_ps(wscale + m) : vone);
+            _mm512_storeu_ps(out + m, f);
+        }
+        for (; m < M; m++)
+            out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f);
+        return;
+    }
+#endif
+    for (int m = 0; m < M; m++)
+        out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f);
+}
+
+static int lut_mm_e2e_f32(const lut_mat_t *L, const dense_mat_t *D, int T, int K,
+                   const float *X, const float *wscale, float *Y, lut_mm_ws_t *ws)
+{
+    if (!ws || !X || !Y || T <= 0 || K <= 0 || (!L && !D)) return -1;
+    const int M = L ? L->M : D->M;
+    if ((L && (L->K != K || L->M != M)) || (D && (D->K != K || D->M != M))) return -1;
+    if (lut_mm_ws_reserve(ws, M, K, T) != 0) return -1;
+    const int Kpad = (K + 63) / 64 * 64;
+    /* 1) per-token absmax f32 -> int8 quantization */
+    lut_mm_quant_rows_f32_to_i8(X, T, K, ws->qx, Kpad, ws->sx);
+    lut_mm_init();
+    /* 2) path decision (shape only, once for all T tokens) */
+    int path;   /* 0 = dense VPDPBUSD, 1 = VBMI LUT (auto rows), 2 = VPERMI2W LUT */
+    if (L && D) {
+        const lut_mm_path_t p = lut_mm_auto_pick(M, K);
+        path = (p == LUT_MM_PATH_DENSE) ? 0
+             : (p == LUT_MM_PATH_LUT_VBMI) ? 1 : 2;
+    } else if (D) {
+        path = 0;
+    } else {
+        path = vbmi_usable() ? 1 : 2;
+    }
+    /* 3) matmul + 4) dequantize to f32, per token */
+    for (int t = 0; t < T; t++) {
+        const int8_t *qt = ws->qx + (size_t)t * (size_t)Kpad;
+        int32_t *acc = ws->acc;
+        if (path == 0)      vpdpbusd_dense_ws(D, qt, acc, ws);
+        else if (path == 1) lut_mm_vbmi_ws(L, qt, acc, ws);
+        else                lut_mm_avx512_ws(L, qt, acc, ws);
+        lut_mm_dequant_i32_to_f32(acc, M, wscale, ws->sx[t],
+                                  Y + (size_t)t * (size_t)M);
+    }
+    return 0;
+}
+
+static int lut_mm_e2e_lut_f32(const lut_mat_t *L, int T, int K, const float *X,
+                       const float *wscale, float *Y, lut_mm_ws_t *ws)
+{ return lut_mm_e2e_f32(L, NULL, T, K, X, wscale, Y, ws); }
+
+static int lut_mm_e2e_dense_f32(const dense_mat_t *D, int T, int K, const float *X,
+                         const float *wscale, float *Y, lut_mm_ws_t *ws)
+{ return lut_mm_e2e_f32(NULL, D, T, K, X, wscale, Y, ws); }
+
+
+#endif /* KERNA_LUT_MM_H */

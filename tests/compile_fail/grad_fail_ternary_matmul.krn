@@ -1,0 +1,10 @@
+// Expected to FAIL at compile time: ternary_matmul is inference-only
+// (no @grad rule) even inside a @grad function.
+@grad(x, w)
+fn g(x: Tensor<f32, [4, 8]>, w: Tensor<f32, [8, 8]>) -> Tensor<f32, [1]> {
+    let o = ternary_matmul(x, w);
+    return mse_loss(o, x);
+}
+fn main() -> i32 {
+    return 0;
+}

@@ -44,6 +44,8 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
     # v1.13/v1.14 GDN additions (tensor results only; gdn_hybrid_select_mode is a scalar i32)
     "gdn_hybrid_i8_from_dense", "gdn2_scan",
+    # v1.20 ternary-weight LUT matmul
+    "ternary_matmul",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -117,6 +119,8 @@ class MemPlan:
         self.adam_params = 0
         self.q8_heap = 0
         self.q8_tensors = 0
+        self.lut_heap = 0
+        self.lut_tensors = 0
         self.engram_table_bytes = 0
         self.engram_entries = 0
         self.engram_tables = 0
@@ -127,6 +131,8 @@ class MemPlan:
         self._q8_names = set()
         self._q8_names |= self._scan_names("int8_quant_eval", 1)
         self._q8_names |= self._scan_names("int8_dequant", 0)
+        # v1.20.0: ternary_matmul weight tensors (arg 1) -> LUT packed container
+        self._lut_names = self._scan_names("ternary_matmul", 1)
         for item in program.items:
             if item.kind == "FnDecl":
                 self.fn_decls[item.name] = item
@@ -287,6 +293,15 @@ class MemPlan:
                     rows, cols = tdims(ty.shape)
                     self.q8_heap += rows * cols + cols * 4
                     self.q8_tensors += 1
+                if st.name in self._lut_names:
+                    # v1.20.0 ternary LUT container: w[K, N] -> 5 trits/byte
+                    # block-major (ceil(K/5) * round_up(N,256)) + the tiled
+                    # mirror wt (same bytes again) + N f32 column scales.
+                    rows, cols = tdims(ty.shape)
+                    nb = (rows + 4) // 5
+                    mpad = (cols + 255) // 256 * 256
+                    self.lut_heap += nb * mpad * 2 + cols * 4
+                    self.lut_tensors += 1
             return
         if k == "Assign":
             t1, p1 = self.expr_alloc(st.target)
@@ -1335,7 +1350,7 @@ class MemPlan:
         for name, info in self.grad_info.items():
             if largest is None or info["total"] > largest[1]["total"]:
                 largest = (name, info)
-        total_heap = self.adam_heap + self.q8_heap
+        total_heap = self.adam_heap + self.q8_heap + self.lut_heap
         est_rss = BASELINE_RSS_BYTES + peak_arena + total_heap
         return {
             "persistent_bytes": self.persistent_bytes,
@@ -1347,6 +1362,8 @@ class MemPlan:
             "adam_params": self.adam_params,
             "q8_heap": self.q8_heap,
             "q8_tensors": self.q8_tensors,
+            "lut_heap": self.lut_heap,
+            "lut_tensors": self.lut_tensors,
             "gdn_call_sites": gdn_sites,
             "gdn_shapes": gdn_shapes,
             "gdn_state_bytes": sum(s["state_bytes"] for s in gdn_shapes),
@@ -1408,6 +1425,12 @@ def format_mem_plan(plan, filename, grad_info_all=None):
         f"  INT8 packed weights (malloc)    : {plan['q8_heap']:,} B "
         f"(int8 + per-channel f32 scales, {plan['q8_tensors']} quantized tensor(s))"
     )
+    if plan.get("lut_tensors", 0):
+        lines.append(
+            f"  LUT ternary packed weights (malloc, v1.20.0) : {plan['lut_heap']:,} B "
+            f"(5 trits/byte 1.600 b/w + tiled mirror wt + per-channel f32 scales, "
+            f"{plan['lut_tensors']} ternary tensor(s); built once per tensor on first use)"
+        )
     if (plan.get("gdn_shapes") or plan.get("flash_decode_shapes") or plan.get("flash_decode_i8_shapes")
             or plan.get("flash_decode_gala_shapes")):
         lines.append("  KV cache / linear-attn state (analytic, per sequence, f32):")

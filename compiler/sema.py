@@ -93,6 +93,8 @@ BUILTIN_NAMES = {
     "gdn2_scan",
     # v1.15 primitives (KVarN tile variance-normalized asymmetric K4/V2 KV decode)
     "flash_attn_decode_kvarn",
+    # v1.20 primitives (ternary-weight 1.600 b/w LUT matmul, lut_mm v0.3)
+    "ternary_matmul",
 }
 
 
@@ -878,8 +880,8 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type, expr.c_type = ids, table, gate
             return res
-        if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw"):
-            if name in ("int8_quant_eval", "int8_gemm_raw"):
+        if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw", "ternary_matmul"):
+            if name in ("int8_quant_eval", "int8_gemm_raw", "ternary_matmul"):
                 self.expect_args(expr, 2, name)
                 a = self.infer_tensor_arg(args[0], name)
                 b = self.infer_tensor_arg(args[1], name)

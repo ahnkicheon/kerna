@@ -624,6 +624,28 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > row-major+mirror forward (1.07–1.14× slower) measured and rejected. Tests
 > **32/32**, compile-fail **60/60**, v1.19 kvhash 29/29.
 >
+> v1.20.0 adds Phase 30: the compiler builtin **`ternary_matmul(x, w)`** — a clean-room
+> port of `projects/kerna-lut-lab/` `lut_mm` v0.3 into `runtime/kerna_lut_mm.h`
+> (single-header static port: 5-trits-per-byte = 1.600 b/w packed ternary weights,
+> tiled mirror `wt`, radix-32 `VPERMI2B` AVX-512 VBMI kernel, VPERMI2W and scalar
+> fallbacks, per-token absmax int8 quantizer, roofline `lut_mm_auto_pick`) wired as
+> `kerna_lut_matmul` / `kerna_lut_bind` in `runtime/kerna.h`. Dispatch: LUT only when
+> the lamp is on (`KERNA_LUT_MM`, `0|off` disables), `KERNA_SIMD=scalar` is off,
+> AVX-512 F+BW is compiled in, the shape rule picks LUT, and the call has at most
+> `KERNA_LUT_MAX_T` tokens (default **6**, `0` = no limit); everything else is the
+> existing W8A8 `kerna_int8_matmul` path. Paired A/B (same binary `KERNA_LUT_MM=0` and
+> the v1.19.0 runtime baseline, 1T, 7 trials, loadavg 1.08–1.23): decode T=1
+> **×1.42 (512²), ×2.29 (1024²), ×3.36 (4096×1024), ×3.30 (4096²), ×3.34 (8192×2048)**
+> (563–678 vs 192–298 Gop/s); T=4/6 LUT ×2.07/×2.04; at T=8/16/64 the gate keeps
+> int8 (×1.68–1.72 faster than forced LUT); dense-shape rule D1x4096 / D64x4096 → int8
+> (×0.96–1.01); 256² borderline tie (×1.09); weight bytes 1.602 b/w (w only) /
+> 3.203 b/w (with tiled `wt`) vs int8 1 B/w vs f32 4 B/w — memory win, NOT a claim over
+> f32 GEMM. Also fixes a stale-slot bug in the pointer-keyed INT8 slot registry
+> (v0.4–v1.19): `KernaQ8Slot` and `KernaLutSlot` now carry a sampled content
+> fingerprint (`kerna_weight_fp`) and rebuild in place when it differs. Tests
+> **33/33**, compile-fail **61/61**, `test_v120_ops.krn` 40 keys / 19 checks,
+> `tests/test_v120_lut_mm.c` 50/50 checks (5 env modes + NO_PTHREAD).
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -799,6 +821,7 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `rope(x)` / `rope(x, period: i32)` | same shape | rotary position embedding, interleaved pairs (2p, 2p+1), base 10000; rank-2 `[positions, dim]` with even `dim`; position = `row % period` (default `period = rows`, enables `[B*H*T, d]` head-batched layout); differentiable |
 | `engram_lookup(ids, table, gate)` | `[T, dim]` | deterministic 4-head n-gram hash lookup: head h uses the last h+1 tokens ending at t (1/2/3/4-gram, splitmix64 over raw f32 bit patterns, missing positions padded with `0x7FC00000`); `out[t,:] = sigmoid(gate[:]) * mean_h table[hash(t,h) % rows, :]`; `ids:[T]` (rank-1 token ids stored as f32), `table:[rows,dim]`, `gate:[dim]`; differentiable for `table` and `gate` (`ids` is non-differentiable) |
 | `int8_quant_eval(x, w)` | `[M, N]` | inference-only W8A8 matmul: symmetric per-output-channel INT8 weight quantization (cached once per weight tensor in a heap registry) + dynamic per-row INT8 activation quantization, int8 x int8 -> int32 accumulation, FP32 rescale; `x:[M,K]`, `w:[K,N]`; not allowed inside `@grad` |
+| `ternary_matmul(x, w)` (v1.20.0) | `[M, N]` | inference-only ternary-weight **LUT matmul** (`lut_mm` v0.3 port, 1.600 b/w = 5 trits/byte packed weights + tiled mirror `wt` + radix-32 `VPERMI2B` AVX-512 VBMI kernel; VPERMI2W / scalar fallbacks): `x:[M,K]` f32, `w:[K,N]` f32 ternary `{-1,0,+1}` optionally times a per-output-column scale (column `j`: `s_j = max_k |w[k][j]|`, trit = round-half-away(`w/s_j`); accepted only if `|w − trit·s_j| ≤ 1e-4·s_j`, all-zero column → scale 1). Per-token absmax int8 activation quantization with the `kerna_q8_round` convention, exact int32 accumulation, dequant `((float)acc · sx) · s_j`. The packed container is malloc'd outside the arena and built once per weight tensor (`kerna_lut_bind` at declaration), cached by `w->d` + sampled content fingerprint. Falls back to `kerna_int8_matmul` (W8A8, bit-exact `int8_quant_eval`) when the weight is not ternary, the roofline `lut_mm_auto_pick(N, K)` is DENSE (tiny shapes e.g. `w[4096,64]`; 256×256 borderline), the call has more than `KERNA_LUT_MAX_T` tokens (default 6, `0` = no limit), `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, or no AVX-512 F+BW. Rank-2 shape check `[M,K] @ [K,N] → [M,N]` (same diagnostic as `int8_quant_eval`); inference-only (not allowed inside `@grad`) |
 | `int8_dequant(w)` | `[K, N]` | returns the dequantized f32 view of the INT8-quantized weight (for accuracy-drift checks) |
 | `tensor_set(t, idx: i32, v: f32)` | void | in-place flat-index write into a tensor (general-purpose; used for data construction) |
 | `i2f(x: i32)` | f32 | integer -> float conversion |
@@ -923,6 +946,20 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `kerna_kv_block_hash(const int32_t *tokens, int n, int lookahead_tokens) -> uint64_t` (v1.19.0, pure C11) | 64-bit deterministic block key | Block `tokens[0..n-1]` + speculative lookahead window `tokens[n..n+lookahead-1]`; window length and window tokens domain-separated (FNV-1a seed → `kerna_splitmix64` per slot with position + window marker). Caller provides `n + lookahead_tokens` tokens; negative n/lookahead clamp to 0. lookahead=0 vs 1 keys differ at every block boundary (no cross-convention aliasing; hit rate 0% explicitly). |
 | `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
 | `tests/run_tests.py` verify-grad section (v1.19.0) | test infra | The 20 verify-grad fixtures build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
+
+#### v1.20.0 additions (ternary-weight 1.600 b/w LUT matmul `ternary_matmul`)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `ternary_matmul(x, w)` (v1.20.0, compiler builtin → `kerna_lut_matmul`) | `[M, N]` | `x:[M,K]` f32, `w:[K,N]` ternary `{-1,0,+1}` (× per-column f32 scale). LUT path when `kerna_lut_use(M,N,K)` is true (lamp on, `KERNA_SIMD` on, AVX-512 F+BW, `lut_mm_auto_pick(N,K)` = LUT, `M ≤ KERNA_LUT_MAX_T` (default 6; `0` = no limit)), else W8A8 `kerna_int8_matmul` (bit-exact `int8_quant_eval`). Inference-only. |
+| `runtime/kerna_lut_mm.h` (v1.20.0, static single-header) | `lut_mm` v0.3 API (all `static`) | 5 trits/byte pack/decode (`LUT_BYTE_MIN/MAX` ±121), `lut_mat_build` / `lut_mat_build_tiled` (`w` block-major + tiled mirror `wt` for the linear-stream VBMI traversal), `lut_mm_vbmi[_r64|_r128|_r256]` radix-32 VPERMI2B kernels (+ v0.2 radix-16 `lut_mm_vbmi16*`), `lut_mm_avx512*` VPERMI2W, scalar mirror-LUT `lut_mm_lut_scalar`, `lut_mm_ref` int64 oracle, dense VPDPBUSD / I2 baselines, `lut_mm_quant_f32_to_i8` (SIMD == scalar bit-exact, `kerna_q8_round` convention), `lut_mm_e2e_{lut,dense,}_f32`, `lut_mm_auto_pick` / `lut_mm_auto_predict` / `lut_mm_auto[_ws]`, `lut_mm_ws_{init,reserve,free}`. |
+| `KernaLutSlot`, `kerna_lut_get`, `kerna_lut_bind`, `kerna_lut_worker`, `kerna_lut_matmul`, `kerna_lut_use`, `kerna_lut_cleanup_all` (v1.20.0) | runtime internals | Registry keyed by `w->d` + sampled content fingerprint (`kerna_weight_fp`: K, N, 4 float bit patterns) — a stale slot (arena address reuse / tensor filled after bind) is rebuilt in place. Heap: `ceil(K/5)·round_up(N,256)` bytes ×2 (`w` + `wt`) + `4N` scales per tensor, outside the arena, freed in `kerna_ctx_free`. Pool splits the M token rows; per-thread `lut_mm_ws_t[KERNA_MAX_THREADS]`. Lamps `KERNA_LUT_MM=0\|off`, `KERNA_LUT_MAX_T=N`. `KernaQ8Slot` gains the same fingerprint. |
+| `compiler/{sema,codegen,autodiff,memplan}.py` (v1.20.0) | compiler | `ternary_matmul` in `BUILTIN_NAMES`; rank-2 check `[M,K] @ [K,N] → [M,N]` with the `int8_quant_eval` diagnostic text; codegen `kerna_lut_matmul(ctx, &tmp, x, w)` + `kerna_lut_bind(ctx, &w)` at the weight declaration; inference-only message; `TENSOR_RESULT_BUILTINS` entry and `--print-mem-plan` line `LUT ternary packed weights (malloc, v1.20.0)` (`lut_heap` = Σ `ceil(K/5)·round_up(N,256)·2 + 4N`; upper bound — dense-rule shapes build nothing). |
+| `tests/test_v120_ops.krn` (v1.20.0) | 40 keys, 19/19 checks | C1 T=6 512², C2 odd K=513, C3 N tail 257·K=2048, C4 per-column scaled ternary (+ vs f32 `matmul`), C5 non-ternary → int8, C6 `w[4096,64]` dense rule, C7 T=4 K=N=1024 pool (work 4.2M), C8 64² tiny, C9 T=64 token gate. Default / `KERNA_LUT_MM=0` / `off` / `KERNA_SIMD=scalar` / `KERNA_THREADS=1` / `KERNA_LUT_MAX_T=0` / `KERNA_NO_PTHREAD`: LUT vs int8 max rel **7.63e-6** (`V120_C3_MAXABS`), MSD ≤ 2.4e-15, 1T vs 4T **0.0**, int8 fallback cases exact **0**, C9 = 0 by default and 1.97e-15 with `KERNA_LUT_MAX_T=0`, `arena_peak()` 4,292,608 B == plan, `arena_cap()` 4,560,896 B == auto plan. |
+| `tests/test_v120_lut_mm.c` (v1.20.0) | 50/50 checks (43 with the lamp off) | pure-C11: pack/decode bijection (243), scalar mirror-LUT/kernel sweep (15 shapes, odd M/K tails, edge activations) vs int64 oracle — VBMI r64/r128/r256, v0.2 radix-16, VPERMI2W, workspace, auto all exact int32; tiled `wt` permutation + unpack round-trip; quantizer SIMD == scalar bit-exact (ties, padding, range); e2e f32 pipeline bit-exact (LUT/dense/auto/wscale, invalid-arg reject); roofline rule (1×4096, 64×4096 → DENSE; 512²+ → LUT); slot path (512² T=6, odd K, N tail, scaled ternary, non-ternary → int8, dense rule, zero col/row, pool T=4 K=N=1024, stale-slot rebuild, token gate T=64 + `KERNA_LUT_MAX_T=0`); env lamps. 5 env modes + `-DKERNA_NO_PTHREAD`. |
+| `benchmarks/v120_lut.krn`, `harness/bench_v120_lut.py` (v1.20.0) | bench | 8 decode T=1 arms (D1x4096, D64x4096, B256, L512, L1024, L4096x1024, L4096, L8192x2048) + token sweep TS_T4/T6/T8/T16/T64 (K=N=1024). Same `.krn` built against the v1.20.0 runtime (env modes `auto`, `lut`=`KERNA_LUT_MAX_T=0`, `i8`=`KERNA_LUT_MM=0`) and the v1.19.0 runtime header (shim `ternary_matmul → kerna_int8_matmul`, bind calls stripped); 1T, 7 trials, rotating mode order, loadavg 1.08–1.23. Decode `i8/auto` **×1.42 / ×2.29 / ×3.36 / ×3.30 / ×3.34** (512²…8192×2048; LUT 563–678 Gop/s vs int8 192–298); T=4/6 ×2.07/×2.04; T=8/16/64 auto = int8 (forced LUT ×0.59–0.60 of int8); D1x4096/D64x4096 ×0.96–1.01 (dense rule), B256 ×1.09; checksums 0 for int8 fallback and v1.19 baseline, ≤1.17e-5 rel for LUT. |
+| `tests/compile_fail/{shape_fail_ternary_matmul,grad_fail_ternary_matmul}.krn` (v1.20.0) | compile-fail | `shape mismatch in ternary_matmul: [8, 16] @ [12, 4] requires inner dimensions 16 == 12` at `:4:`; `ternary_matmul` rejected as inference-only inside `@grad` at `:5:`. Compile-fail list **61/61**; suite section **[33/33]**. |
+| portability (v1.20.0) | runtime | `kerna_rb8_householder_avx512` unused `tmpv` parameter is `float *` (was `double *` receiving `ws->vt` `float[64·8]`): the runtime compiles under clang 22 (zig 0.17.1) again as well as zig 0.15.2. |
 
 #### v1.18.0 additions (AVX-512 wide-head reverse-mode kernels for `gdn2_scan` — dh=32/48/64)
 
@@ -1320,7 +1357,10 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - **INT8 W8A8 (v0.4.0, AVX-512 VNNI):** when compiled with `__AVX512VNNI__`, the
   first `int8_quant_eval` / `int8_gemm_raw` on a weight matrix builds and caches a
   VNNI packed layout (`[ceil(N/32)][Kp/4][32 cols x 4 k]`, K padded to a multiple
-  of 4) plus a per-column bias `vbias[j] = -128 * sum_k w[j,k]`. Activations are
+  of 4) plus a per-column bias `vbias[j] = -128 * sum_k w[j,k]` (v1.20.0: the slot — and the
+  LUT ternary slot — also stores a sampled content fingerprint `kerna_weight_fp`, so a
+  weight tensor at a reused `arena { }` address or filled after its declaration-time
+  bind rebuilds the slot in place instead of reusing stale weights). Activations are
   quantized per row to unsigned `u8 = s8 + 128` (`sx = amax/127`, round-half-away,
   clamp to +-127, vectorized with AVX-512) and an 8x32 `_mm512_dpbusd_epi32`
   microkernel accumulates int32 starting from `vbias`, so

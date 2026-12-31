@@ -188,6 +188,29 @@ Covers:
      boundary divergence: MTP/EAGLE prefix-cache hit rate can never silently
      drop to 0% via cross-convention key reuse).
 
+ 33. v1.20.0 ternary-weight 1.600 b/w LUT matmul — compiler builtin
+     ternary_matmul(x [M,K], w [K,N]) -> [M,N] (w ternary {-1,0,+1}, optional
+     per-output-column scale: BitNet-1.58).  Runtime: runtime/kerna_lut_mm.h
+     (single-header static port of projects/kerna-lut-lab/ lut_mm v0.3: 5 trits
+     per byte packed weights + tiled mirror wt + radix-32 VPERMI2B AVX-512 VBMI
+     kernel with VPERMI2W/scalar fallbacks + per-token absmax int8 quantizer +
+     roofline lut_mm_auto_pick shape rule), wired as kerna_lut_matmul /
+     kerna_lut_bind in runtime/kerna.h with KERNA_LUT_MM=0|off,
+     KERNA_SIMD=scalar and a measured token gate (KERNA_LUT_MAX_T, default 6:
+     the VNNI W8A8 kernel blocks 8 rows per weight pass, ~930 Gop/s, and wins
+     for T >= 7) fallbacks to the W8A8 kerna_int8_matmul path.
+     Also: KernaQ8Slot/KernaLutSlot registries now carry a sampled content
+     fingerprint so a weight tensor re-allocated at the same arena address
+     (arena { } restore) rebuilds its slot instead of reusing stale data.
+     Tests: tests/test_v120_ops.krn (8 cases: 512x512, odd K=513, N tail 257
+     with K=2048, per-column scaled ternary, non-ternary fallback, dense-rule
+     small shape, T=64 pool path, tiny shape; default / KERNA_LUT_MM=0 /
+     KERNA_SIMD=scalar / KERNA_THREADS=1 / KERNA_NO_PTHREAD),
+     tests/test_v120_lut_mm.c (pure C11: pack/decode, 15-shape kernel sweep vs
+     int64 oracle, tiled wt permutation, quantizer bit-exactness, e2e f32
+     pipeline, roofline rule, kerna_lut_matmul slot path incl. stale-slot
+     rebuild, env lamps), shape_fail_ternary_matmul.krn + grad_fail_ternary_matmul.krn.
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -275,7 +298,8 @@ def main():
                "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {},
                "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {},
                "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {},
-               "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {}}
+               "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
+               "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -372,6 +396,7 @@ def main():
             ("shape_fail_kvarn_stage.krn", "shape mismatch in flash_attn_decode_kvarn: kstage must be [tile=16, DKV=32]", 11),
             ("shape_fail_kvarn_bits.krn", "flash_attn_decode_kvarn k_bits must be the integer literal 2, 4 or 8", 11),
             ("shape_fail_kvarn_tile.krn", "flash_attn_decode_kvarn tile=32 exceeds the cache capacity CAP=16", 11),
+            ("shape_fail_ternary_matmul.krn", "shape mismatch in ternary_matmul: [8, 16] @ [12, 4] requires inner dimensions 16 == 12", 4),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -6006,6 +6031,227 @@ def main():
                 failures.append("v1.19 NO_PTHREAD parity")
             if not kvhash_ok:
                 failures.append("v1.19 kv_block_hash")
+
+        # 33) v1.20.0 ternary-weight LUT matmul (lut_mm v0.3)
+        print("\n== [33/33] v1.20.0: ternary_matmul — ternary-weight 1.600 b/w LUT matmul "
+              "(AVX-512 VBMI VPERMI2B + tiled wt + int8 fallback) ==")
+        v120_src = ROOT / "tests" / "test_v120_ops.krn"
+        v120_bin = td / "test_v120_ops"
+        p = run([KERNAC, "build", str(v120_src), "-o", str(v120_bin)], env=base_env)
+        v120_ok = False
+        if p.returncode != 0:
+            failures.append("v1.20 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v120(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v120(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_d, kv_d, _ = run_bin_v120(v120_bin, {})
+            rc_m, kv_m, _ = run_bin_v120(v120_bin, {"KERNA_LUT_MM": "0"})
+            rc_off, kv_off, _ = run_bin_v120(v120_bin, {"KERNA_LUT_MM": "off"})
+            rc_sc, kv_sc, _ = run_bin_v120(v120_bin, {"KERNA_SIMD": "scalar"})
+            rc_1, kv_1, _ = run_bin_v120(v120_bin, {"KERNA_THREADS": "1"})
+            rc_f, kv_f, _ = run_bin_v120(v120_bin, {"KERNA_LUT_MAX_T": "0"})
+
+            mp120 = run([KERNAC, "check", str(v120_src), "--print-mem-plan"], env=base_env)
+            m_peak120 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp120.stdout)
+            predicted_peak120 = int(m_peak120.group(1).replace(",", "")) if m_peak120 else -1
+            m_auto120 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp120.stdout)
+            predicted_auto120 = int(m_auto120.group(1).replace(",", "")) if m_auto120 else -1
+            memplan_lut_line = ("LUT ternary packed weights (malloc, v1.20.0)" in mp120.stdout)
+
+            def g120(kv, k, d="nan"):
+                try:
+                    return float(kv.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            d_dsc, w_dsc, keys_dsc, nf_dsc = compare_v120(kv_d, kv_sc)
+            d_dm, w_dm, _, nf_dm = compare_v120(kv_d, kv_m)
+            d_off, w_off, _, nf_off = compare_v120(kv_d, kv_off)
+            d_1t, w_1t, _, nf_1t = compare_v120(kv_1, kv_d)
+            d_ft, w_ft, _, nf_ft = compare_v120(kv_f, kv_d)
+
+            actual_peak120 = int(g120(kv_d, "ARENA_PEAK", "-1"))
+            actual_cap120 = int(g120(kv_d, "ARENA_CAP", "-1"))
+            simd_512 = kv_d.get("SIMD_LEVEL") == "512"
+            c_cases = ["V120_C%d_MSD" % i for i in range(1, 10)]
+            def all_msd_zero(kv):
+                return all(abs(g120(kv, k)) == 0.0 for k in c_cases)
+            checks120 = {
+                "runs_ok": all(rc == 0 for rc in (rc_d, rc_m, rc_off, rc_sc, rc_1, rc_f)),
+                "simd_levels": (kv_sc.get("SIMD_LEVEL") == "0"
+                                and int(kv_d.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "threads1_vs_4t_le_1e_9": d_1t <= 1.0e-9,
+                "lut_vs_int8_lamp_le_1e_5": d_dm <= 1.0e-5 and not (nf_dm or []),
+                "lut_vs_scalar_le_1e_5": d_dsc <= 1.0e-5 and not (nf_dsc or []),
+                "off_lamp_le_1e_5": d_off <= 1.0e-5 and not (nf_off or []),
+                "max_t_lamp_le_1e_5": d_ft <= 1.0e-5 and not (nf_ft or []),
+                # token gate: T=64 (C9) is the int8 path by default (exact 0) and the LUT path
+                # (nonzero ~1e-15) once KERNA_LUT_MAX_T=0 lifts the gate
+                "token_gate_default_exact": (g120(kv_d, "V120_C9_MSD") == 0.0
+                                             and g120(kv_d, "V120_C9_MAXABS") == 0.0),
+                "token_gate_lifted_lut": (not simd_512) or (
+                    0.0 < g120(kv_f, "V120_C9_MSD") <= 1.0e-10),
+                "all_values_finite": not (nf_dsc or []),
+                # default run: LUT path active on AVX-512 -> C1..C4/C7 differ from int8 by <= 1 ulp but not 0
+                "lut_path_active_nonzero": (not simd_512) or (
+                    all(0.0 < g120(kv_d, "V120_C%d_MSD" % i) <= 1.0e-10 for i in (1, 2, 3, 4, 7))),
+                # int8 fallback cases (C5 non-ternary, C6 dense rule, C8 tiny) are exact 0 in default run
+                "int8_fallback_exact": (all(g120(kv_d, "V120_C%d_MSD" % i) == 0.0 for i in (5, 6, 8))
+                                        and all(g120(kv_d, "V120_C%d_MAXABS" % i) == 0.0 for i in (5, 6, 8))),
+                # KERNA_LUT_MM=0 / off / scalar runs: ternary_matmul == int8_quant_eval exactly
+                "lamp_runs_exact": all_msd_zero(kv_m) and all_msd_zero(kv_off) and all_msd_zero(kv_sc),
+                "arena_peak_matches_plan": (actual_peak120 == predicted_peak120 and predicted_peak120 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap120 == predicted_auto120 and predicted_auto120 > 0),
+                "memplan_lut_report": memplan_lut_line,
+            }
+            npt120_ok = False
+            npt120_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath120 = td / "test_v120_ops.c"
+                npt120_bin = td / "test_v120_ops_nopthread"
+                pe120 = run([KERNAC, "build", str(v120_src), "--emit-c", str(cpath120), "--emit-only"], env=base_env)
+                if pe120.returncode == 0 and Path(cpath120).exists():
+                    ce120 = run(compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math", "-pthread",
+                                                    "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                                    str(cpath120), "-o", str(npt120_bin), "-lm"], env=base_env)
+                    if ce120.returncode == 0:
+                        rc_n120, kv_n120, _ = run_bin_v120(npt120_bin, {})
+                        d_n120, wk_n120, cnt_n120, nonfin_n120 = compare_v120(kv_d, kv_n120)
+                        npt120_ok = (rc_n120 == 0 and d_n120 <= 1.0e-5 and not nonfin_n120)
+                        npt120_info = {"max_abs_diff": d_n120, "worst_key": wk_n120, "keys": cnt_n120}
+                    else:
+                        print(ce120.stderr[-1500:])
+            checks120["nopthread_parity"] = npt120_ok
+
+            # grad_fail: ternary_matmul is inference-only inside @grad
+            g120f = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_ternary_matmul.krn"),
+                         "--emit-c", str(td / "grad_fail_ternary.c"), "--emit-only"], env=base_env)
+            gm120 = (g120f.stderr or "") + (g120f.stdout or "")
+            gradfail120_ok = (g120f.returncode != 0 and "inference-only" in gm120
+                              and "ternary_matmul" in gm120 and ":5:" in gm120)
+            checks120["grad_rejects_ternary_matmul"] = gradfail120_ok
+
+            # pure-C11 test: tests/test_v120_lut_mm.c in 5 env modes + a NO_PTHREAD build
+            lutc_ok = False
+            lutc_info = {}
+            if cc is not None:
+                lc_bin = td / "test_v120_lut_mm"
+                lc_src = ROOT / "tests" / "test_v120_lut_mm.c"
+                lc_cmd = compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                             "-pthread", "-w", "-I", str(ROOT / "runtime"), str(lc_src),
+                                             "-o", str(lc_bin), "-lm"]
+                lcc = run(lc_cmd, env=base_env)
+                if lcc.returncode == 0:
+                    modes = [("default", {}), ("lut_mm_0", {"KERNA_LUT_MM": "0"}),
+                             ("simd_scalar", {"KERNA_SIMD": "scalar"}), ("threads_1", {"KERNA_THREADS": "1"}),
+                             ("lut_mm_off", {"KERNA_LUT_MM": "off"})]
+                    mode_results = {}
+                    mok = True
+                    for mname, menv in modes:
+                        e = dict(base_env)
+                        e.update(menv)
+                        r = run([str(lc_bin)], env=e, timeout=600)
+                        kvl = {}
+                        for ln in r.stdout.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kvl[k.strip()] = v.strip()
+                        ok_m = (r.returncode == 0 and "V120_LUT_TESTS_PASS" in r.stdout
+                                and int(kvl.get("V120_LUT_FAILS", "-1")) == 0
+                                and int(kvl.get("V120_LUT_TESTS", "0")) > 0)
+                        mode_results[mname] = {"passed": ok_m, "tests": int(kvl.get("V120_LUT_TESTS", "0")),
+                                               "fails": int(kvl.get("V120_LUT_FAILS", "-1"))}
+                        if not ok_m:
+                            mok = False
+                            print(r.stdout[-1500:])
+                    lcn_bin = td / "test_v120_lut_mm_nopthread"
+                    lcn_cmd = compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                  "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                  str(lc_src), "-o", str(lcn_bin), "-lm"]
+                    lcnc = run(lcn_cmd, env=base_env)
+                    npt_ok = False
+                    npt_tests = 0
+                    if lcnc.returncode == 0:
+                        rn = run([str(lcn_bin)], env=base_env, timeout=600)
+                        kvn = {}
+                        for ln in rn.stdout.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kvn[k.strip()] = v.strip()
+                        npt_ok = (rn.returncode == 0 and "V120_LUT_TESTS_PASS" in rn.stdout
+                                  and int(kvn.get("V120_LUT_FAILS", "-1")) == 0)
+                        npt_tests = int(kvn.get("V120_LUT_TESTS", "0"))
+                    else:
+                        print(lcnc.stderr[-1500:])
+                    lutc_ok = mok and npt_ok
+                    lutc_info = {"modes": mode_results, "nopthread": {"passed": npt_ok, "tests": npt_tests}}
+                else:
+                    print(lcc.stderr[-1500:])
+            checks120["lut_mm_c_test_all_modes"] = lutc_ok
+
+            v120_ok = all(checks120.values())
+            results["v1200"] = {
+                "passed": v120_ok, "keys_checked": keys_dsc,
+                "max_rel_diff_scalar_vs_lut": d_dsc, "worst_key_scalar": w_dsc,
+                "max_rel_diff_lut_mm_0_vs_lut": d_dm, "worst_key_lut_mm_0": w_dm,
+                "max_rel_diff_off_vs_lut": d_off,
+                "max_rel_diff_max_t0_vs_lut": d_ft, "worst_key_max_t0": w_ft,
+                "threads1_max_rel_diff": d_1t,
+                "arena_peak_actual": actual_peak120, "arena_peak_predicted": predicted_peak120,
+                "arena_cap_actual": actual_cap120, "arena_cap_predicted": predicted_auto120,
+                "checks": checks120,
+            }
+            results["v1200_nopthread"] = {"passed": npt120_ok, **npt120_info}
+            results["v1200_lut_c"] = {"passed": lutc_ok, **lutc_info}
+            results["v1200_grad_fail"] = {"passed": gradfail120_ok}
+            bad120 = [k for k, v in checks120.items() if not v]
+            print(f"{'PASS' if v120_ok else 'FAIL'}  test_v120_ops.krn: {sum(checks120.values())}/{len(checks120)} checks "
+                  f"({keys_dsc} keys; LUT vs int8 lamp max rel {d_dm:.2e} ({w_dm}); LUT vs scalar {d_dsc:.2e}; 1T vs 4T {d_1t:.2e}; "
+                  f"max_t0 {d_ft:.2e}; arena_peak {actual_peak120} == plan {predicted_peak120})"
+                  + (f" failed={bad120}" if bad120 else ""))
+            print(f"{'PASS' if npt120_ok else 'FAIL'}  KERNA_NO_PTHREAD v120 build parity: {npt120_info}")
+            print(f"{'PASS' if lutc_ok else 'FAIL'}  test_v120_lut_mm.c (C11 port test, 5 env modes + NO_PTHREAD): "
+                  f"tests={lutc_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+                  f"fails={lutc_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+                  f"modes_ok={all(m['passed'] for m in lutc_info.get('modes', {}).values()) if lutc_info.get('modes') else False} "
+                  f"nopthread={lutc_info.get('nopthread', {})}")
+            print(f"{'PASS' if gradfail120_ok else 'FAIL'}  @grad rejects ternary_matmul (inference-only)")
+            if not v120_ok:
+                failures.append("v1.20 ops checks")
+            if not npt120_ok:
+                failures.append("v1.20 NO_PTHREAD parity")
+            if not lutc_ok:
+                failures.append("v1.20 lut_mm C test")
+            if not gradfail120_ok:
+                failures.append("v1.20 grad_fail ternary_matmul")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures
