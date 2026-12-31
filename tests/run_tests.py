@@ -170,6 +170,24 @@ Covers:
      KERNA_NO_PTHREAD, and tests/test_v118_parity.py (NumPy float64 reference
      gradients, dh=32/48/64 x T=1/2/3/5/9/17/32, AVX and scalar modes).
 
+ 32. v1.19.0 transposed-carry (column-major state) wide-head gdn2_scan backward
+     — kerna_gdn2_grad_head{32,48,64}_avx512 now keep the state column-major
+     (W zmm over i blocks per column): a single fused column-major forward
+     recompute (pred/oa via paired kerna_red2_512 reductions, err/o per column,
+     S_t columns stored to the unchanged Sstore scratch) and a column-major
+     reverse sweep where dqh/dkh/da/dbk are vector accumulations over columns
+     (4*dh row horizontal reduces per token -> dh/2 paired reductions), plus a
+     vectorised per-channel epilogue (deb/dwd/dk chain rule).  Zero extra arena
+     bytes; the v1.18.0 row-major baseline is 1.33-1.45x slower on the paired
+     median (harness/bench_v119.py).
+     Tests: tests/test_v119_ops.krn (fresh T tails dh=32 T=2/7, dh=48 T=5,
+     dh=64 T=6, T=1 Sprev==NULL branch, T=256 dh=32 pool path; default /
+     KERNA_SIMD=scalar / KERNA_THREADS=1 / KERNA_GDN2_CHUNK=3 / KERNA_NO_PTHREAD
+     parity, arena_peak == memplan) and tests/test_v119_kvhash.c (pure C11
+     kerna_kv_block_hash(tokens, n, lookahead_tokens) lookahead=0 vs 1 block-
+     boundary divergence: MTP/EAGLE prefix-cache hit rate can never silently
+     drop to 0% via cross-convention key reuse).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -256,7 +274,8 @@ def main():
                "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {},
                "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {},
                "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {},
-               "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {}}
+               "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {},
+               "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -391,10 +410,17 @@ def main():
             ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
             ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
         ]
-        for rel, label in grad_targets:
+        from concurrent.futures import ThreadPoolExecutor
+        nwrk = max(1, min(int(args.threads), len(grad_targets)))
+        # When the fixtures build concurrently, each verifier runs single-threaded
+        # (its pthread pool spin-waits, so nwrk x --threads threads would thrash).
+        vg_threads = str(args.threads) if nwrk == 1 else "1"
+
+        def _verify_one(item):
+            rel, label = item
             outbin = td / ("verify_" + Path(rel).stem)
             r = run([KERNAC, "verify-grad", str(ROOT / rel), "-o", str(outbin),
-                     "--threads", str(args.threads)], env=base_env)
+                     "--threads", vg_threads], env=base_env)
             lines = [ln for ln in r.stdout.splitlines() if ln.startswith("VERIFY_GRAD")]
             max_errs = []
             all_pass = (r.returncode == 0 and "ALL_GRAD_CHECKS_PASSED" in r.stdout)
@@ -405,6 +431,14 @@ def main():
                 if "PASS" not in ln:
                     all_pass = False
             overall_max = max(max_errs) if max_errs else None
+            return rel, label, all_pass, lines, overall_max, r.stderr
+
+        # The verify-grad fixtures are independent builds in their own output
+        # paths, so build/run them concurrently (bounded by --threads) and report
+        # in the original order.
+        with ThreadPoolExecutor(max_workers=nwrk) as _ex:
+            vg_out = list(_ex.map(_verify_one, grad_targets))
+        for rel, label, all_pass, lines, overall_max, vg_err in vg_out:
             results["grad_verify"].append({
                 "file": rel, "label": label, "passed": all_pass,
                 "functions": len(lines), "max_abs_err": overall_max,
@@ -414,7 +448,7 @@ def main():
             for ln in lines:
                 print("   " + ln)
             if not all_pass:
-                print(r.stderr)
+                print(vg_err)
                 failures.append(f"grad verify {rel}")
 
         # 4) v0.2 primitives + static memory plan + arch_v2 example
@@ -5822,6 +5856,156 @@ def main():
         if not v118_parity_ran:
             print("SKIP: python/numpy not available for v1.18 parity")
             results["v1180_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 32) v1.19.0 transposed-carry wide-head gdn2_scan backward + kv_block_hash guard
+        print("\n== [32/32] v1.19.0: transposed-carry wide-head gdn2_scan backward (dh=32/48/64) + "
+              "kerna_kv_block_hash lookahead guard ==")
+        v119_src = ROOT / "tests" / "test_v119_ops.krn"
+        v119_bin = td / "test_v119_ops"
+        p = run([KERNAC, "build", str(v119_src), "-o", str(v119_bin)], env=base_env)
+        v119_ok = False
+        if p.returncode != 0:
+            failures.append("v1.19 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v119(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v119(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_d, kv_d, _ = run_bin_v119(v119_bin, {})
+            rc_sc, kv_sc, _ = run_bin_v119(v119_bin, {"KERNA_SIMD": "scalar"})
+            rc_1, kv_1, _ = run_bin_v119(v119_bin, {"KERNA_THREADS": "1"})
+            rc_c3, kv_c3, _ = run_bin_v119(v119_bin, {"KERNA_GDN2_CHUNK": "3"})
+
+            mp119 = run([KERNAC, "check", str(v119_src), "--print-mem-plan"], env=base_env)
+            m_peak119 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp119.stdout)
+            predicted_peak119 = int(m_peak119.group(1).replace(",", "")) if m_peak119 else -1
+            m_auto119 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp119.stdout)
+            predicted_auto119 = int(m_auto119.group(1).replace(",", "")) if m_auto119 else -1
+
+            def g119(kv, k, d="nan"):
+                try:
+                    return float(kv.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            d_ds, w_ds, keys_ds, nf_ds = compare_v119(kv_d, kv_sc)
+            d_1t, w_1t, _, nf_1t = compare_v119(kv_1, kv_d)
+            d_c3, w_c3, _, nf_c3 = compare_v119(kv_c3, kv_d)
+
+            actual_peak119 = int(g119(kv_d, "ARENA_PEAK", "-1"))
+            actual_cap119 = int(g119(kv_d, "ARENA_CAP", "-1"))
+            checks119 = {
+                "runs_ok": all(rc == 0 for rc in (rc_d, rc_sc, rc_1, rc_c3)),
+                "simd_levels": (kv_sc.get("SIMD_LEVEL") == "0"
+                                and int(kv_d.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_5": d_ds <= 1.0e-5 and not (nf_ds or []),
+                "threads1_vs_4t_le_1e_9": d_1t <= 1.0e-9,
+                "chunk3_vs_default_le_1e_5": d_c3 <= 1.0e-5,
+                "all_values_finite": not (nf_ds or []),
+                "arena_peak_matches_plan": (actual_peak119 == predicted_peak119 and predicted_peak119 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap119 == predicted_auto119 and predicted_auto119 > 0),
+            }
+            npt119_ok = False
+            npt119_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath119 = td / "test_v119_ops.c"
+                npt119_bin = td / "test_v119_ops_nopthread"
+                pe119 = run([KERNAC, "build", str(v119_src), "--emit-c", str(cpath119), "--emit-only"], env=base_env)
+                if pe119.returncode == 0 and Path(cpath119).exists():
+                    cc119 = compiler_cmd(cc)
+                    ce119 = run(cc119 + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath119), "-o", str(npt119_bin), "-lm"], env=base_env)
+                    if ce119.returncode == 0:
+                        rc_n119, kv_n119, _ = run_bin_v119(npt119_bin, {})
+                        d_n119, wk_n119, cnt_n119, nonfin_n119 = compare_v119(kv_d, kv_n119)
+                        npt119_ok = (rc_n119 == 0 and d_n119 <= 1.0e-5 and not nonfin_n119)
+                        npt119_info = {"max_abs_diff": d_n119, "worst_key": wk_n119, "keys": cnt_n119}
+            checks119["nopthread_parity"] = npt119_ok
+
+            # kv_block_hash C11 regression test (MTP/EAGLE lookahead guard)
+            kvhash_ok = False
+            kvhash_info = {}
+            if cc is not None:
+                kh_bin = td / "test_v119_kvhash"
+                kh_c = run(compiler_cmd(cc) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                               "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                               str(ROOT / "tests" / "test_v119_kvhash.c"), "-o", str(kh_bin), "-lm"], env=base_env)
+                if kh_c.returncode == 0:
+                    kh_r = run([str(kh_bin)], env=base_env, timeout=300)
+                    kvk = {}
+                    for ln in kh_r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvk[k.strip()] = v.strip()
+                    kvhash_info = {
+                        "tests": int(kvk.get("KVHASH_TESTS", "0") or 0),
+                        "fails": int(kvk.get("KVHASH_FAILS", "-1") or -1),
+                        "diverge_blocks": int(kvk.get("KVHASH_DIVERGE_BLOCKS", "-1") or -1),
+                        "hits_match": int(kvk.get("KVHASH_HITS_MATCH", "-1") or -1),
+                        "hits_mismatch": int(kvk.get("KVHASH_HITS_MISMATCH", "-1") or -1),
+                        "hits_spec": int(kvk.get("KVHASH_HITS_SPEC", "-1") or -1),
+                    }
+                    kvhash_ok = (kh_r.returncode == 0 and "KVHASH_TESTS_PASS" in kh_r.stdout
+                                 and kvhash_info["fails"] == 0 and kvhash_info["tests"] > 0)
+                else:
+                    print(kh_c.stderr[-1500:])
+            checks119["kv_block_hash_tests"] = kvhash_ok
+
+            v119_ok = all(checks119.values())
+            results["v1190"] = {
+                "passed": v119_ok, "keys_checked": keys_ds,
+                "max_rel_diff_scalar_vs_simd": d_ds, "worst_key_scalar": w_ds,
+                "threads1_max_rel_diff": d_1t, "chunk3_max_rel_diff": d_c3,
+                "arena_peak_actual": actual_peak119, "arena_peak_predicted": predicted_peak119,
+                "arena_cap_actual": actual_cap119, "arena_cap_predicted": predicted_auto119,
+                "checks": checks119,
+            }
+            results["v1190_nopthread"] = {"passed": npt119_ok, **npt119_info}
+            results["v1190_kvhash"] = {"passed": kvhash_ok, **kvhash_info}
+            bad119 = [k for k, v in checks119.items() if not v]
+            print(f"{'PASS' if v119_ok else 'FAIL'}  test_v119_ops.krn: {sum(checks119.values())}/{len(checks119)} checks "
+                  f"({keys_ds} keys; scalar vs AVX max rel {d_ds:.2e} ({w_ds}); 1T vs 4T {d_1t:.2e}; chunk3 {d_c3:.2e}; "
+                  f"arena_peak {actual_peak119} == plan {predicted_peak119})"
+                  + (f" failed={bad119}" if bad119 else ""))
+            print(f"{'PASS' if npt119_ok else 'FAIL'}  KERNA_NO_PTHREAD v119 build parity: {npt119_info}")
+            print(f"{'PASS' if kvhash_ok else 'FAIL'}  test_v119_kvhash.c kerna_kv_block_hash lookahead guard: "
+                  f"{kvhash_info.get('tests', 0)} checks, {kvhash_info.get('fails', -1)} fails, "
+                  f"diverge blocks {kvhash_info.get('diverge_blocks', -1)}/4, "
+                  f"L0 cache hits: match {kvhash_info.get('hits_match', -1)} mismatch {kvhash_info.get('hits_mismatch', -1)}, "
+                  f"L1 spec hits {kvhash_info.get('hits_spec', -1)}")
+            if not v119_ok:
+                failures.append("v1.19 ops checks")
+            if not npt119_ok:
+                failures.append("v1.19 NO_PTHREAD parity")
+            if not kvhash_ok:
+                failures.append("v1.19 kv_block_hash")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

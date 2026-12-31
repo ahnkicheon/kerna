@@ -1,0 +1,196 @@
+// v1.19.0 runtime test: transposed-carry (column-major state) wide-head
+// gdn2_scan reverse kernels (kerna_gdn2_grad_head{32,48,64}_avx512) at fresh
+// T values not present in the v1.18 grid, plus the zero-extra-arena check.
+//
+//   V119_W32_T2   T=2   D=64 H=2 dh=32  W=2, Sprev path
+//   V119_W32_T7   T=7   D=64 H=2 dh=32  W=2, chunk-tail length
+//   V119_W48_T5   T=5   D=48 H=1 dh=48  W=3
+//   V119_W64_T6   T=6   D=64 H=1 dh=64  W=4
+//   V119_W64_T1   T=1   D=64 H=1 dh=64  W=4, Sprev == NULL branch
+//   V119_POOL     T=256 D=64 H=2 dh=32  gradient pool path (work 524,288 >= 200k)
+//
+// run_tests.py runs the SAME binary under default (AVX-512) / KERNA_SIMD=scalar
+// / KERNA_THREADS=1 / KERNA_GDN2_CHUNK=3 / KERNA_NO_PTHREAD and asserts
+// scalar-vs-AVX parity (<= 1e-5), 1T-vs-4T parity (<= 1e-9) and
+// ARENA_PEAK / ARENA_CAP == static memplan (unchanged from v1.18.0).
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_w32_t2(q: Tensor<f32, [2, 64]>, k: Tensor<f32, [2, 64]>, v: Tensor<f32, [2, 64]>,
+               eb: Tensor<f32, [2, 64]>, ww: Tensor<f32, [2, 64]>, wd: Tensor<f32, [2, 64]>,
+               tgt: Tensor<f32, [2, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_w32_t7(q: Tensor<f32, [7, 64]>, k: Tensor<f32, [7, 64]>, v: Tensor<f32, [7, 64]>,
+               eb: Tensor<f32, [7, 64]>, ww: Tensor<f32, [7, 64]>, wd: Tensor<f32, [7, 64]>,
+               tgt: Tensor<f32, [7, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_w48_t5(q: Tensor<f32, [5, 48]>, k: Tensor<f32, [5, 48]>, v: Tensor<f32, [5, 48]>,
+               eb: Tensor<f32, [5, 48]>, ww: Tensor<f32, [5, 48]>, wd: Tensor<f32, [5, 48]>,
+               tgt: Tensor<f32, [5, 48]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_w64_t6(q: Tensor<f32, [6, 64]>, k: Tensor<f32, [6, 64]>, v: Tensor<f32, [6, 64]>,
+               eb: Tensor<f32, [6, 64]>, ww: Tensor<f32, [6, 64]>, wd: Tensor<f32, [6, 64]>,
+               tgt: Tensor<f32, [6, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_w64_t1(q: Tensor<f32, [1, 64]>, k: Tensor<f32, [1, 64]>, v: Tensor<f32, [1, 64]>,
+               eb: Tensor<f32, [1, 64]>, ww: Tensor<f32, [1, 64]>, wd: Tensor<f32, [1, 64]>,
+               tgt: Tensor<f32, [1, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g119_pool(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 64]>, v: Tensor<f32, [256, 64]>,
+             eb: Tensor<f32, [256, 64]>, ww: Tensor<f32, [256, 64]>, wd: Tensor<f32, [256, 64]>,
+             tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- V119_W32_T2: T=2 D=64 H=2 dh=32 ----
+    arena {
+        let q: Tensor<f32, [2, 64]> = rand(9111, 0.4);
+        let k: Tensor<f32, [2, 64]> = rand(9112, 0.4);
+        let v: Tensor<f32, [2, 64]> = rand(9113, 0.4);
+        let eb: Tensor<f32, [2, 64]> = rand(9114, 1.1);
+        let ww: Tensor<f32, [2, 64]> = rand(9115, 1.1);
+        let wd: Tensor<f32, [2, 64]> = rand(9116, 1.1);
+        let tgt: Tensor<f32, [2, 64]> = rand(9117, 0.4);
+        let g = g119_w32_t2_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_W32_T2_LOSS=", g.loss);
+        println("V119_W32_T2_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_W32_T2_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_W32_T2_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_W32_T2_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_W32_T2_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_W32_T2_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V119_W32_T2_DQ_AT=", tensor_at(g.d_q, 1));
+        println("V119_W32_T2_DWD_AT=", tensor_at(g.d_wd, 127));
+    }
+    // ---- V119_W32_T7: T=7 D=64 H=2 dh=32 ----
+    arena {
+        let q: Tensor<f32, [7, 64]> = rand(9121, 0.4);
+        let k: Tensor<f32, [7, 64]> = rand(9122, 0.4);
+        let v: Tensor<f32, [7, 64]> = rand(9123, 0.4);
+        let eb: Tensor<f32, [7, 64]> = rand(9124, 1.1);
+        let ww: Tensor<f32, [7, 64]> = rand(9125, 1.1);
+        let wd: Tensor<f32, [7, 64]> = rand(9126, 1.1);
+        let tgt: Tensor<f32, [7, 64]> = rand(9127, 0.4);
+        let g = g119_w32_t7_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_W32_T7_LOSS=", g.loss);
+        println("V119_W32_T7_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_W32_T7_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_W32_T7_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_W32_T7_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_W32_T7_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_W32_T7_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V119_W32_T7_DK_AT=", tensor_at(g.d_k, 350));
+        println("V119_W32_T7_DEB_AT=", tensor_at(g.d_eb, 441));
+    }
+    // ---- V119_W48_T5: T=5 D=48 H=1 dh=48 ----
+    arena {
+        let q: Tensor<f32, [5, 48]> = rand(9131, 0.4);
+        let k: Tensor<f32, [5, 48]> = rand(9132, 0.4);
+        let v: Tensor<f32, [5, 48]> = rand(9133, 0.4);
+        let eb: Tensor<f32, [5, 48]> = rand(9134, 1.1);
+        let ww: Tensor<f32, [5, 48]> = rand(9135, 1.1);
+        let wd: Tensor<f32, [5, 48]> = rand(9136, 1.1);
+        let tgt: Tensor<f32, [5, 48]> = rand(9137, 0.4);
+        let g = g119_w48_t5_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_W48_T5_LOSS=", g.loss);
+        println("V119_W48_T5_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_W48_T5_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_W48_T5_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_W48_T5_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_W48_T5_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_W48_T5_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V119_W48_T5_DV_AT=", tensor_at(g.d_v, 100));
+        println("V119_W48_T5_DWW_AT=", tensor_at(g.d_ww, 230));
+    }
+    // ---- V119_W64_T6: T=6 D=64 H=1 dh=64 ----
+    arena {
+        let q: Tensor<f32, [6, 64]> = rand(9141, 0.4);
+        let k: Tensor<f32, [6, 64]> = rand(9142, 0.4);
+        let v: Tensor<f32, [6, 64]> = rand(9143, 0.4);
+        let eb: Tensor<f32, [6, 64]> = rand(9144, 1.1);
+        let ww: Tensor<f32, [6, 64]> = rand(9145, 1.1);
+        let wd: Tensor<f32, [6, 64]> = rand(9146, 1.1);
+        let tgt: Tensor<f32, [6, 64]> = rand(9147, 0.4);
+        let g = g119_w64_t6_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_W64_T6_LOSS=", g.loss);
+        println("V119_W64_T6_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_W64_T6_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_W64_T6_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_W64_T6_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_W64_T6_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_W64_T6_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V119_W64_T6_DQ_AT=", tensor_at(g.d_q, 300));
+        println("V119_W64_T6_DWD_AT=", tensor_at(g.d_wd, 33));
+    }
+    // ---- V119_W64_T1: T=1 D=64 H=1 dh=64 (Sprev == NULL) ----
+    arena {
+        let q: Tensor<f32, [1, 64]> = rand(9151, 0.4);
+        let k: Tensor<f32, [1, 64]> = rand(9152, 0.4);
+        let v: Tensor<f32, [1, 64]> = rand(9153, 0.4);
+        let eb: Tensor<f32, [1, 64]> = rand(9154, 1.1);
+        let ww: Tensor<f32, [1, 64]> = rand(9155, 1.1);
+        let wd: Tensor<f32, [1, 64]> = rand(9156, 1.1);
+        let tgt: Tensor<f32, [1, 64]> = rand(9157, 0.4);
+        let g = g119_w64_t1_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_W64_T1_LOSS=", g.loss);
+        println("V119_W64_T1_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_W64_T1_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_W64_T1_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_W64_T1_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_W64_T1_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_W64_T1_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V119_W64_T1_DV_AT=", tensor_at(g.d_v, 40));
+        println("V119_W64_T1_DWW_AT=", tensor_at(g.d_ww, 7));
+    }
+    // ---- V119_POOL: T=256 D=64 H=2 dh=32 gradient pool path ----
+    arena {
+        let q: Tensor<f32, [256, 64]> = rand(9161, 0.4);
+        let k: Tensor<f32, [256, 64]> = rand(9162, 0.4);
+        let v: Tensor<f32, [256, 64]> = rand(9163, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(9164, 1.1);
+        let ww: Tensor<f32, [256, 64]> = rand(9165, 1.1);
+        let wd: Tensor<f32, [256, 64]> = rand(9166, 1.1);
+        let tgt: Tensor<f32, [256, 64]> = rand(9167, 0.4);
+        let g = g119_pool_grad(q, k, v, eb, ww, wd, tgt);
+        println("V119_POOL_LOSS=", g.loss);
+        println("V119_POOL_DQ_SUM=", tensor_sum(g.d_q));
+        println("V119_POOL_DK_SUM=", tensor_sum(g.d_k));
+        println("V119_POOL_DV_SUM=", tensor_sum(g.d_v));
+        println("V119_POOL_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V119_POOL_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V119_POOL_DWD_SUM=", tensor_sum(g.d_wd));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

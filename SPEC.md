@@ -587,6 +587,43 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > dh=48 parity-checked but not benchmarked. Tests **31/31**, compile-fail
 > **60/60**, v1.18 parity 9/9 wide-head shapes.
 >
+> v1.19.0 adds Phase 29 (no syntax change, no new builtin): the dh=32/48/64
+> `gdn2_scan` reverse kernels are rebuilt **transposed (column-major state)**
+> (`KERNA_GDN2_GRAD_DEFINE_WIDE_AVX512(NAME, DH, W)` →
+> `kerna_gdn2_grad_head{32,48,64}_avx512`): a state column is W = dh/16 zmm
+> over i blocks, the internal forward recompute is a **single fused
+> column-major pass** (`A_j = a⊙S_{t−1,j}`, `pred_j = ⟨b·k̂, A_j⟩`,
+> `oa_j = ⟨q̂, A_j⟩` via paired `kerna_red2_512`, `err_j`, `o_j = oa_j + (q̂·k̂) err_j`,
+> `S_t[:,j] = A_j + err_j k̂` → unchanged `Sstore` scratch, layout unchanged),
+> and the reverse sweep accumulates over columns: pass DA
+> (`dq̂ = Σ_j do_j S_t,j`, `dk̂ = Σ_j err_j carry_j + q̂ (do·err)`,
+> `derr_j = ⟨k̂, carry_j⟩ + (q̂·k̂) do_j` with `dh/2` paired `kerna_red2_512` per
+> token instead of `4·dh` horizontal row reduces), pass B (`dS = carry + q̂⊗do`,
+> `da = Σ_j dS⊙S_{t−1,j} − (b·k̂)⊙⟨S_{t−1}, derr⟩`,
+> `dbk = −a⊙⟨S_{t−1}, derr⟩`, `carry = a⊙dS − (a·b·k̂)⊗derr`), then a vectorised
+> per-channel epilogue (`dk̂ += dbk·b + q̂ do_err`, `deb += dbk·k̂ b(1−b)`,
+> `dwd += da a(1−a)`, dq/dk L2-norm chain rule). Also new: pure-C11
+> **`kerna_kv_block_hash(tokens, n, lookahead_tokens)`** — MTP/EAGLE
+> `lookahead_tokens=1` speculative KV block-hash guard: the block is
+> `tokens[0..n-1]`, the lookahead window `tokens[n..n+lookahead-1]`, and both
+> the window length and the window tokens are domain-separated into the
+> 64-bit key (FNV-1a seed → `kerna_splitmix64` per slot), so a lookahead=0
+> prefix cache and a lookahead=1 query never share a key at a block boundary
+> (hit rate 0% explicitly instead of silent wrong-key reuse). Checks:
+> v1.18 NumPy float64 parity re-run **9/9** (worst rel L2² **3.84e-12**, max
+> abs **2.02e-7**); `test_v118_ops.krn` 14/14 (FD dh=32 **7.83e-6**, dh=64
+> **8.61e-6**; AdamW 0.03459 → 8.35e-6); new `test_v119_ops.krn` 54 keys
+> (scalar-vs-AVX **3.11e-6**, 1T / chunk-3 / NO_PTHREAD **0.0**; `arena_peak()`
+> 1,048,704 B == plan); `tests/test_v119_kvhash.c` **29/29**. Paired A/B vs the
+> v1.18.0 runtime (same `.krn` built twice, 1T, 15 trials, clean-pair median,
+> loadavg 1.37): `@grad` call **dh=32 ×1.32 / 1.29 / 1.27**, **dh=48 ×1.29 /
+> 1.27 / 1.21**, **dh=64 ×1.23 / 1.22 / 1.18** (T=32/64/128); `bwd~` est
+> ×1.18–1.40; kernel-only ×1.33–1.45; dh=16 unchanged (×0.99–1.03). Honest:
+> `derr_j` keeps one paired horizontal reduce per column pair; gates/norms
+> recomputed; 1T only; fused single-loop backward (1.02–1.10× slower) and
+> row-major+mirror forward (1.07–1.14× slower) measured and rejected. Tests
+> **32/32**, compile-fail **60/60**, v1.19 kvhash 29/29.
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -877,6 +914,15 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)` | `[1, D]` | Per-head hybrid int8 GDN token step (inference-only). `q/k/v [1, D]` identical, `wb/wa [1, H]` identical, `D % H == 0`, `H <= 16`, `dh = D/H <= 64`. `modes` non-negative i32 literal with 2 bits per head (`(modes >> 2h) & 3`): **0 = dense_i8** (`ceil(dh*dh/4)+1` words: symmetric int8 state + f16 scale word, `gdn_scan_i8` math), **1 = ReBasis int8 factors rank `r`** (`ceil(dh*r/4) + ceil(r*dh/4) + 1` words, `gdn_step_rebasis_i8` math), **2 = ReBasis rank `r/2`** (`r` even ≥ 2). Mode 3 is rejected. `r` positive integer literal ≤ 64 (`r <= dh` for mode 1; `r/2 <= dh` for mode 2). `Hst [1, Wt]` where `Wt` is the sum of the per-head word counts in head order — heads packed without padding, state bytes = `4*Wt`. `pos` i32 drives `rc = min(pos, rr)` for the ReBasis heads. |
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
+
+#### v1.19.0 additions (transposed-carry wide-head `gdn2_scan` backward + `kerna_kv_block_hash`)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `kerna_gdn2_grad_head{32,48,64}_avx512` (v1.19.0, column-major rewrite of the v1.18.0 kernels) | `dq, dk, dv, deb, dww, dwd` `[T, D]` accumulated (`+=`) | Same contract / dispatch as v1.18.0 (dh=16 → v1.17.0 kernel, dh=32/48/64 → wide kernels, other dh ≤ 64 → scalar). State stored **column-major**: a state column is W=dh/16 zmm over i blocks (`carry[DH*W]` stack); fused single-pass column-major forward recompute (per column: `A_j`, `pred_j`, `oa_j` via paired `kerna_red2_512`, `err_j`, `o_j`, `S_t[:,j]` → unchanged `Sstore` heap scratch `T·(dh²+2dh+1)` f32/head); column-major reverse sweep (pass DA: `dq̂`, `dk̂`, `derr_j = ⟨k̂, carry_j⟩ + (q̂·k̂) do_j` with dh/2 paired reductions per token; pass B: `dS`, `da`, `dbk`, `carry`); vectorised per-channel epilogue. Zero extra arena bytes. |
+| `kerna_kv_block_hash(const int32_t *tokens, int n, int lookahead_tokens) -> uint64_t` (v1.19.0, pure C11) | 64-bit deterministic block key | Block `tokens[0..n-1]` + speculative lookahead window `tokens[n..n+lookahead-1]`; window length and window tokens domain-separated (FNV-1a seed → `kerna_splitmix64` per slot with position + window marker). Caller provides `n + lookahead_tokens` tokens; negative n/lookahead clamp to 0. lookahead=0 vs 1 keys differ at every block boundary (no cross-convention aliasing; hit rate 0% explicitly). |
+| `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
+| `tests/run_tests.py` verify-grad section (v1.19.0) | test infra | The 20 verify-grad fixtures build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
 
 #### v1.18.0 additions (AVX-512 wide-head reverse-mode kernels for `gdn2_scan` — dh=32/48/64)
 
