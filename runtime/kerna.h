@@ -6054,15 +6054,27 @@ static void kerna_int8_matmul_raw(KernaCtx *ctx, KernaTensor *out, const KernaTe
  *   - the shape is small (lut_mm_auto_pick(N, K) == LUT_MM_PATH_DENSE:
  *     the per-block LUT table build dominates; the roofline picks dense for
  *     e.g. 1x4096 / 64x4096 and LUT from 256x256 up),
- *   - the call has more than KERNA_LUT_MAX_T tokens (default 6): the W8A8 VNNI
- *     int8 kernel blocks 8 rows per weight pass (~950-990 Gop/s) while the LUT
- *     kernel is single-token (~560-680 Gop/s) -> measured crossover T=7..8;
- *     KERNA_LUT_MAX_T=0 lifts the gate (always LUT when the shape rule allows),
- *     and the gate is not applied without AVX-512 VNNI compiled in,
+ *   - the call is above the measured token gate (v1.21.0 default: T <= 7 on
+ *     1 thread, T <= 4*nth when the pool splits the call across nth threads
+ *     -> 2T: 8, 4T: 16): the W8A8 VNNI int8 kernel blocks 8 rows per weight
+ *     pass (~950-990 Gop/s) while the LUT kernel is single-token (~560-680
+ *     Gop/s) and scales with the token split; the int8 edge tile (T%8 rows)
+ *     is one row at a time, so T=7 and small multi-thread T still favour LUT,
+ *     and when fewer 8-row blocks than threads exist a ragged last block
+ *     (T%8 >= 5) on its own thread also goes LUT (kerna_lut_use);
+ *     KERNA_LUT_MAX_T=N forces a fixed limit for every thread count (0 lifts
+ *     the gate) and suppresses the ragged clause; the gate is not applied
+ *     without AVX-512 VNNI compiled in,
  *   - KERNA_SIMD=scalar (the lamp must bypass every SIMD kernel),
  *   - KERNA_LUT_MM=0 / off (same-binary A/B lamp),
  *   - the compiler/host has no AVX-512 F+BW (the scalar LUT path is never the
  *     default; KERNA_LUT_MM=1 does not override the hardware/compiler gate).
+ *
+ * v1.21.0 KERNA_LUT_COMPACT=1 (or on/true): the tiled mirror `wt` is not
+ * built (lut_mat_make_tiled returns with wt = NULL); the container is the
+ * 1.600 b/w block-major `w` only (half the heap) and the VBMI kernels read
+ * it with the natural Mpad block stride (pf_r256 prefetch when the stream
+ * exceeds L2).  Read at container build time.  Default keeps the mirror.
  *
  * Threading: the LUT kernel itself is single-threaded; kerna_lut_worker splits
  * the M token rows across the pool, each thread owning its own lut_mm_ws_t
@@ -6102,36 +6114,41 @@ static int kerna_lut_enabled(void) {
 #endif
 }
 
-/* v1.20.0 token-count gate (measured crossover on the porting host, shared
- * 4-vCPU EPYC 9R45): the VNNI W8A8 int8 kernel blocks 8 output rows per
- * weight pass (KERNA_Q8_MR), so its weight traffic is amortised over 8 tokens
- * (~930-975 Gop/s at T = 8/16/32) while the LUT kernel is single-token
- * (constant ~550-670 Gop/s, time linear in T).  Measured ternary_matmul e2e
- * (this host, min of 3, K=1024/4096 shapes):
- *   T=1   LUT 2.3-3.4x faster   T=2  2.1-2.9x   T=4  2.1-2.8x   T=6  2.0-2.8x
- *   T=8   int8 1.4-1.7x faster  T=16 int8 1.3-1.7x  T=32 int8 1.4-1.6x faster
- * (non-multiple-of-8 T like 12 pays a partial block: int8 ~520 Gop/s -> tie).
- * Default: LUT only for M <= 6 tokens; KERNA_LUT_MAX_T=N overrides (0 = no
- * token limit, i.e. always LUT when the shape rule and lamp allow).  The gate
- * is only applied when the fast AVX-512 VNNI int8 path is the alternative;
- * without VNNI compiled in there is no token limit. */
-static int kerna_lut_max_t(void) {
-    const char *e = getenv("KERNA_LUT_MAX_T");
-    if (e && *e) {
-        int v = atoi(e);
-        return v < 0 ? 0 : v;
-    }
-    return 6;
-}
-
-/* 1 = this call shape (M tokens x K x N) goes through the LUT kernel. */
-static int kerna_lut_use(int M, int N, int K) {
+/* 1 = this call shape (M tokens x K x N) goes through the LUT kernel.
+ * nth = pool threads that run this call (kerna_lut_matmul passes ctx->threads
+ * when the pool splits the call, 1 otherwise) -> thread-aware token gate.
+ *
+ * Default gate (measured, README v1.21.0 boundary tables):
+ *   - LUT if M <= max(7, 4*nth)   (1T 7, 2T 8, 4T 16)
+ *   - plus the ragged int8 edge tile: the W8A8 VNNI kernel handles the M%8
+ *     rows of its last 8-row block one row at a time.  When there are fewer
+ *     8-row blocks than threads, that edge tile runs on its own thread and is
+ *     NOT hidden behind a full block -> LUT wins for M%8 >= 5
+ *     (4T measured T=21: 1.05x, T=22: 1.31x, T=23: 1.53x over int8).
+ * KERNA_LUT_MAX_T=N overrides with a fixed token limit for every thread count
+ * (0 = no limit) and suppresses the ragged clause.  Only applied when the
+ * AVX-512 VNNI int8 path is the alternative. */
+static int kerna_lut_use(int M, int N, int K, int nth) {
     if (!kerna_lut_enabled()) return 0;
     lut_mm_path_t p = lut_mm_auto_pick(N, K);
     if (p == LUT_MM_PATH_DENSE || p == LUT_MM_PATH_SCALAR) return 0;
 #if KERNA_HAS_AVX512_VNNI
-    int mt = kerna_lut_max_t();
-    if (mt > 0 && M > mt) return 0;   /* W8A8 VNNI int8 path is faster for T > 6 */
+    if (nth < 1) nth = 1;
+    const char *e = getenv("KERNA_LUT_MAX_T");
+    if (e && *e) {
+        int mt = atoi(e);
+        if (mt < 0) mt = 0;
+        if (mt > 0 && M > mt) return 0;
+    } else {
+        const int mt = (4 * nth > 7) ? 4 * nth : 7;
+        if (M > mt) {
+            const int nrb = (M + KERNA_Q8_MR - 1) / KERNA_Q8_MR;
+            const int rem = M % KERNA_Q8_MR;
+            if (!(rem >= 5 && nrb < nth)) return 0;
+        }
+    }
+#else
+    (void)nth;
 #endif
     (void)M;
     return 1;
@@ -6268,9 +6285,12 @@ static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
         kerna_fatal("ternary_matmul: shape mismatch");
     const int M = x->rows, N = w->cols, K = x->cols;
     /* Runtime lamp + shape rule + token gate (kerna_lut_use): tiny shapes /
-     * too many tokens / non-VBMI / KERNA_SIMD=scalar / KERNA_LUT_MM=0 stay on
-     * the existing W8A8 int8 path. */
-    if (!kerna_lut_use(M, N, K)) {
+     * tokens above the gate / non-VBMI / KERNA_SIMD=scalar / KERNA_LUT_MM=0
+     * stay on the existing W8A8 int8 path.  The gate sees the effective pool
+     * width: nth = ctx->threads only when the pool actually splits the call. */
+    const long long work = (long long)M * (long long)N * (long long)K;
+    const int pooled = (ctx->pool != NULL && M > 1 && work >= kerna_par_min_work());
+    if (!kerna_lut_use(M, N, K, pooled ? ctx->threads : 1)) {
         kerna_int8_matmul(ctx, out, x, w);
         return;
     }
@@ -6281,9 +6301,8 @@ static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
         for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
         g_kerna_lut_ws_ready = 1;
     }
-    const long long work = (long long)M * (long long)N * (long long)K;
     KernaLutJob jb = { out, x, s };
-    if (ctx->pool && M > 1 && work >= kerna_par_min_work()) {
+    if (pooled) {
         kerna_pool_run(ctx->pool, kerna_lut_worker, &jb);
     } else {
         kerna_lut_worker(&jb, 0, 1);

@@ -29,8 +29,11 @@
  *         - pool path (T=4 x 1024 x 1024, work 4.2M >= 2M) == single-thread ref
  *         - stale-slot guard: arena restored, a different weight lands on the
  *           same address -> container is rebuilt (no stale reuse)
- *         - token gate: T=64 > KERNA_LUT_MAX_T (6) -> int8 path; with
- *           KERNA_LUT_MAX_T=0 the same call takes the LUT path (bit-exact LUT ref)
+ *         - token gate: T=64 above the default gate -> int8 path; with
+ *           KERNA_LUT_MAX_T=0 the same call takes the LUT path (bit-exact LUT ref).
+ *           v1.21.0: the gate is thread-aware (default T <= max(7, 4*nth)); the
+ *           helper passes the ctx thread count, so every expectation below
+ *           holds for 1T / 4T runs alike (T=6 and T=4 stay LUT, T=64 int8).
  *   T9  env lamps: KERNA_LUT_MM=0 / KERNA_SIMD=scalar -> int8 path (checked via
  *       the expected-path selection in T8) and lamp state consistency
  *
@@ -159,8 +162,10 @@ static int buf_equal_exact(const float *a, const float *b, int n) {
 }
 
 /* which path does kerna_lut_matmul take for T tokens and weight [K, N]?
- * (exactly the runtime decision: lamp + shape rule + token gate) */
-static int slot_path_lut(int N, int K, int T) { return kerna_lut_use(T, N, K); }
+ * (exactly the runtime decision: lamp + shape rule + thread-aware token gate;
+ * v1.21.0: g_threads = the ctx thread count, set in main) */
+static int g_threads = 1;
+static int slot_path_lut(int N, int K, int T) { return kerna_lut_use(T, N, K, g_threads); }
 
 /* ------------------------------------------------------------------ */
 /* T1: pack / decode bijection                                         */
@@ -663,7 +668,7 @@ static void test_slot(KernaCtx *ctx) {
 
         kerna_lut_matmul(ctx, &y, &x, &w);
         if (kerna_lut_enabled()) {
-            CHECK(slot_path_lut(N, K, T) == 0, "T8j token gate: T=64 > KERNA_LUT_MAX_T(6) -> not LUT");
+            CHECK(slot_path_lut(N, K, T) == 0, "T8j token gate: T=64 > default token gate -> not LUT");
             CHECK(buf_equal_exact(y.d, refi, T * N) && !buf_equal_exact(y.d, refl, T * N),
                   "T8j token gate result == int8 reference (and differs from the LUT reference)");
         }
@@ -695,6 +700,7 @@ static void test_lamps(void) {
 int main(void) {
     KernaCtx ctx;
     kerna_ctx_init(&ctx, 64u << 20);
+    g_threads = ctx.threads;
     test_pack_decode();
     test_kernels();
     test_quantizer();

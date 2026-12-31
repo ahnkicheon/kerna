@@ -19,7 +19,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 
 | What | Verified result | Baseline / shape · caveat |
 |---|---|---|
-| Test suite (v1.20.0) | **33/33** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **61/61**; v1.16 full-output parity **18/18 shapes**; v1.17 gradient parity **8/8 shapes** + float64 finite differences **4 shapes / 5 rows**; v1.18 wide-head parity re-run **9/9 shapes** (dh=32/48/64, worst rel L2² **3.84e-12**); v1.19 ops 54 keys + `kerna_kv_block_hash` **29/29** checks; v1.20 ops **40 keys / 19 checks** + `test_v120_lut_mm.c` **50/50** checks (5 env modes + NO_PTHREAD) | includes finite-difference gradient checks (`grad_ops_v117` + `grad_ops_v118`: 20 fixtures / 70 `@grad` fns); verify-grad fixtures build concurrently (bounded by `--threads`); PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
+| Test suite (v1.21.0) | **34/34** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **61/61**; v1.16 full-output parity **18/18 shapes**; v1.17 gradient parity **8/8 shapes** + float64 finite differences **4 shapes / 5 rows**; v1.18 wide-head parity re-run **9/9 shapes** (dh=32/48/64, worst rel L2² **3.84e-12**); v1.19 ops 54 keys + `kerna_kv_block_hash` **29/29** checks; v1.20 ops **40 keys / 19 checks** + `test_v120_lut_mm.c` **50/50** checks (5 env modes + NO_PTHREAD); v1.21 ops **13/13** checks (`test_v121_ops.krn`, 7 env modes + non-VNNI build) + `test_v121_lut_compact.c` **26/26** checks (5 env modes + NO_PTHREAD) | includes finite-difference gradient checks (`grad_ops_v117` + `grad_ops_v118`: 20 fixtures / 70 `@grad` fns); verify-grad fixtures build concurrently (bounded by `--threads`); PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
 | PyTorch numerical parity | max loss diff **4.84e-08**, max gradient-sum diff **5.96e-08** | v0.1.0 MLP, identical seed/init, 20 AdamW steps |
 | Cold start & footprint | cold start **0.95 ms** vs 1305 ms (`import torch`); peak RSS **14.3 MB** vs ~299 MB (PyTorch Eager); `mlp_b32` **0.5328 ms/step = 1.94×** PyTorch Eager | v0.1.0, 4 threads, CPU; small/medium f32 models only |
 | Dense f32 GEMM (AVX-512) | GEMM 512: 0.4138 ms / **648.7 GFLOP/s (2.24×)**; 1024: 2.8305 ms / **758.7 GFLOP/s (2.42×)** | vs PyTorch 2.16.0+cpu MKL/oneDNN, v0.4.0, interleaved 9 trials min, shared host loadavg 4.46→6.01 |
@@ -33,6 +33,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 | AVX-512 wide-head `gdn2_scan` backward (v1.18.0) | **AVX-512 reverse kernels for dh=32/48/64** (`kerna_gdn2_grad_head{32,48,64}_avx512`, W = dh/16 zmm per state row, v1.16 chunked forward recompute, no dS matrix): paired-median `@grad` call **dh=32 ×4.25 / 3.90 / 3.62** (T=32/64/128; 27.56/57.18/119.45 vs scalar 116.98/220.39/430.55 µs) and **dh=64 ×6.46 / 5.34 / 5.27** (37.53/84.53/174.23 vs 240.31/464.04/931.21 µs); kernel vs NumPy float64 **9/9 shapes** worst rel L2² **2.74e-12** / max abs **2.24e-7**; in-kernel FD dh=32 **7.82e-6**, dh=64 **8.60e-6**; collapse dh=32 ≤ **2.7e-13–1.6e-12**; AdamW dh=32 loss **0.03459 → 8.35e-6** | 1T, 7 trials, loadavg 3.89–3.97, shared 4-vCPU host; dh=16 unchanged (×3.60–4.18); **dh=48 also vectorized** (verified dh=48 T=3 parity, not benchmarked); reverse sweep still pays 4 row-dot reductions per state row (transposed-carry layout = future work); arena peak unchanged (1,048,704 B == plan) |
 | Transposed-carry wide-head `gdn2_scan` backward (v1.19.0) | `kerna_gdn2_grad_head{32,48,64}_avx512` now **column-major** (state column = W zmm over i blocks): fused single-pass column-major forward recompute + reverse sweep where `dq̂/dk̂/da/dbk` are vector accumulations over columns (**4·dh row horizontal reduces per token → dh/2 paired `kerna_red2_512`**); paired-median clean-pair `@grad` call **dh=32 ×1.32 / 1.29 / 1.27** (T=32/64/128; 20.95/43.58/92.74 vs 26.92/55.10/115.32 µs), **dh=48 ×1.29 / 1.27 / 1.21**, **dh=64 ×1.23 / 1.22 / 1.18** (30.45/62.31/149.77 vs 37.16/77.32/172.10 µs); `bwd~` est **×1.18–1.40**; kernel-only microbench **×1.33–1.45**; v1.18 NumPy parity re-run **9/9** (worst rel L2² **3.84e-12**); `kerna_kv_block_hash` lookahead guard **29/29** | 1T, 15 trials (clean-pair filter), loadavg 1.37, shared 4-vCPU host; `@grad` call ratio includes the unchanged standalone forward (`fwd` clean ratio 0.989–1.017 = control); dh=16 unchanged (clean ×0.99–1.03); zero extra arena bytes; rejected: fused single-loop backward (1.02–1.10× slower) and row-major+mirror forward (1.07–1.14× slower) |
 | Ternary 1.600 b/w LUT matmul (v1.20.0) | `ternary_matmul(x, w)` = `lut_mm` v0.3 port (AVX-512 VBMI `VPERMI2B` radix-32, tiled `wt`, 1.600 b/w ternary weights; W8A8 int8 fallback): decode T=1 vs the same-binary W8A8 int8 path / v1.19.0 baseline **×1.42 (512²), ×2.29 (1024²), ×3.36 (4096×1024), ×3.30 (4096²), ×3.34 (8192×2048)** (563–678 vs 192–298 Gop/s); token gate T ≤ 6 (LUT ×2.07/×2.04 at T=4/6; int8 ×1.68–1.72 faster at T=8/16/64); small-shape dense rule (D1x4096 / D64x4096 = int8) and 256² borderline tie (×1.09) | paired A/B, 1T, 7 trials, loadavg 1.08–1.23; weights: LUT 1.602 b/w (w only) / 3.203 b/w (with tiled `wt`) vs int8 1 B/w vs f32 4 B/w; **not** a claim over f32 GEMM (memory win; T=1 f32 `matmul` is the unpacked small-M path); ternary weights only; 33/33 tests |
+| LUT compact mode & thread-aware gate (v1.21.0) | **`KERNA_LUT_COMPACT=1`** skips the tiled mirror `wt`: container **1.6016 b/w** (4096²: 3,358,720 B + 16,384 B scales = **3,375,104 B**, **4.98× smaller than dense int8** 16,793,600 B; 2.49× for tiled; RSS delta 3,300 KB vs 6,584 KB), output bit-identical, speed cost only **0.4–3.5 %** vs tiled on this host (S4096 ×1.024, S8192x2048 ×1.033, S16384x512 ×1.035). **Thread-aware token gate** `T ≤ max(7, 4·nth)` + ragged int8 edge clause: boundaries 1T **7**, 2T **8**, 4T **16** (+ 4T T=21–23); LUT scales **~3.6× at 4T** (1024² T=16: 33.8 vs int8 37.9 µs; T=8 17.3 vs 38.0 ×2.2) while int8 only parallelises once its 8-row blocks fill the pool; `auto` on all 19 boundary T at 1T/2T/4T: worst **1.051×** of the best forced path (2T T=17), 1T max 1.006, 4T max 1.030 (values <1 are separate-run noise) | paired A/B same binary 4 env modes × 1/2/4 threads, 7 trials, shared 4-vCPU EPYC 9R14 host loadavg 1m 1.33–3.73 (1T/2T parts under 3.4–4.8); decode LUT vs int8: 1024² ×1.56, 4096×1024 ×1.83, 4096² ×2.35, 8192×2048 ×2.28, 16384×512 ×1.27 (new), 4096×256 tie leaning int8 ×0.98 (roofline picks LUT → auto +2…+8 % borderline); prefill T=64 int8 ×1.49–1.54; **not** comparable in absolute µs to the v1.20.0 9R45 table (host ~2× slower); default stays tiled (compact is the memory opt-in); 34/34 tests |
 
 | KVarN tile-norm KV decode (v1.15.0) | `flash_attn_decode_kvarn`: at dh=16 the K4/V2 preset **loses to pc4** (rel L2² **0.0989 vs 0.00345** at 48.0 B/tok = same bytes); K4/V4 `rotate=0` **beats pc4** (0.00243 vs 0.00345, 56.0 vs 48.0 B/tok); bytes win only at larger dh (dh=64 tile=128: 114.0 vs 136.0 B/tok = **1.19× smaller**, still V2-bound accuracy); latency **1.31–2.67× slower than pc4**, 2.26–5.17× slower than f32 | honest verdict **keep as option (conditional)**; GQA 4:2, paired median of 7 trials, loadavg 3.46; K8V2 == K4V2 (V2 is the bottleneck), Hadamard widens RTN min/max range on i.i.d. fixtures |
 
@@ -72,11 +73,13 @@ KERNA_THREADS=4 ./build/mlp_train                          # 200 AdamW steps, st
 # static memory plan without running anything (prints the arena peak)
 ./kernac check examples/kerna_infer_v115_kvarn.krn --print-mem-plan   # v1.15.0 KVarN KV example → peak arena 31,488 B
 
-# full test suite (33 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
+# full test suite (34 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
 python3 tests/run_tests.py --threads 4
 ```
 
-**Latest — v1.20.0 (Phase 30):** **ternary-weight 1.600 b/w LUT matmul** — new inference-only builtin **`ternary_matmul(x [M,K], w [K,N])`** porting `projects/kerna-lut-lab/` `lut_mm` v0.3 into `runtime/kerna_lut_mm.h` (5 trits/byte packed weights + tiled mirror `wt` + radix-32 `VPERMI2B` AVX-512 VBMI kernel with VPERMI2W/scalar fallbacks, per-token absmax int8 quantizer, roofline `lut_mm_auto_pick`), wired as `kerna_lut_matmul`/`kerna_lut_bind` with `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, the dense-shape rule and a measured **token gate `KERNA_LUT_MAX_T` (default 6)** falling back to the W8A8 `kerna_int8_matmul` path. Paired A/B (same binary `KERNA_LUT_MM=0` + v1.19.0 runtime baseline, 1T, 7 trials, loadavg 1.08–1.23): decode T=1 **×1.42 (512²), ×2.29 (1024²), ×3.36 (4096×1024), ×3.30 (4096²), ×3.34 (8192×2048)** (563–678 vs 192–298 Gop/s); T=4/6 LUT ×2.07/×2.04, at T=8/16/64 the gate keeps the int8 path (×1.68–1.72 faster than forced LUT); D1x4096/D64x4096 dense rule → int8 (×0.96–1.01); weight bytes 1.602 b/w (w only) / 3.203 b/w (with `wt`) vs int8 1 B/w vs f32 4 B/w. Also: `KernaQ8Slot`/`KernaLutSlot` sampled content fingerprint (an `arena { }`-address-reuse stale-slot bug in the v0.4–v1.19 INT8 registry), memplan LUT heap line, `tests/test_v120_ops.krn` (40 keys, 19/19 checks), `tests/test_v120_lut_mm.c` (50/50 checks), `benchmarks/v120_lut.krn` + `harness/bench_v120_lut.py`. **33/33 tests**. Details: [v1.20.0 results](#v1200-results) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+**Latest — v1.21.0 (Phase 31):** **`KERNA_LUT_COMPACT=1`** (no tiled mirror `wt` → block-major **1.6016 b/w** container, **4.98× smaller than dense int8**, RSS delta 3.30 vs 6.58 MB at 4096², bit-identical output, **0.4–3.5 %** slower than tiled here) + **thread-aware token gate** (`kerna_lut_use(M,N,K,nth)`: default `T ≤ max(7, 4·nth)` → 1T **7**, 2T **8**, 4T **16**, plus ragged int8 edge clause `T%8 ≥ 5` with fewer 8-row blocks than threads → 4T T=21–23; `KERNA_LUT_MAX_T=N` fixed override, `0` = no gate, gate only against the VNNI int8 path). Boundary & scaling (K=N=1024, 1024×1024 matrix, 7 trials, same binary 4 env modes × 1/2/4 threads, shared EPYC 9R14 host loadavg 1m 1.33–3.73): 1T LUT wins T≤7 (T=7 55.5 vs 70.8 µs ×1.27) and int8 wins T≥8 (×1.25–1.71); 2T boundary 8; 4T boundary 16 (LUT 17.3 µs at T=8 vs int8 38.0 = ×2.2; LUT 4-thread scaling **~3.6×**, int8 needs ≥3–4 of its 8-row blocks); `auto` on all 19 boundary T at each thread count: worst 1.051× of the best forced path (2T T=17), 1T max 1.006, 4T max 1.030 (sub-1 = separate-run noise). Decode LUT vs int8: ×1.56 (1024²), ×1.83 (4096×1024), ×2.35 (4096²), ×2.28 (8192×2048), ×1.27 (16384×512, new), 4096×256 tie leaning int8 ×0.98 (borderline roofline mispick, auto +2–8 %); prefill T=64 int8 ×1.49–1.54. New `tests/test_v121_ops.krn` (13 checks), `tests/test_v121_lut_compact.c` (26/26), `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`, run_tests section **[34/34]**. **34/34 tests**. Details: [v1.21.0 results](#v1210--phase-31-kerna_lut_compact1-1600-bw-no-mirror-lut-mode-thread-aware-token-gate-1t-7--2t-8--4t-16--ragged-int8-edge-clause-t-boundary--1t2t4t-scaling-16384512--4096256-shapes-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+
+**v1.20.0 (Phase 30):** **ternary-weight 1.600 b/w LUT matmul** — new inference-only builtin **`ternary_matmul(x [M,K], w [K,N])`** porting `projects/kerna-lut-lab/` `lut_mm` v0.3 into `runtime/kerna_lut_mm.h` (5 trits/byte packed weights + tiled mirror `wt` + radix-32 `VPERMI2B` AVX-512 VBMI kernel with VPERMI2W/scalar fallbacks, per-token absmax int8 quantizer, roofline `lut_mm_auto_pick`), wired as `kerna_lut_matmul`/`kerna_lut_bind` with `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, the dense-shape rule and a measured **token gate `KERNA_LUT_MAX_T` (default 6)** falling back to the W8A8 `kerna_int8_matmul` path. Paired A/B (same binary `KERNA_LUT_MM=0` + v1.19.0 runtime baseline, 1T, 7 trials, loadavg 1.08–1.23): decode T=1 **×1.42 (512²), ×2.29 (1024²), ×3.36 (4096×1024), ×3.30 (4096²), ×3.34 (8192×2048)** (563–678 vs 192–298 Gop/s); T=4/6 LUT ×2.07/×2.04, at T=8/16/64 the gate keeps the int8 path (×1.68–1.72 faster than forced LUT); D1x4096/D64x4096 dense rule → int8 (×0.96–1.01); weight bytes 1.602 b/w (w only) / 3.203 b/w (with `wt`) vs int8 1 B/w vs f32 4 B/w. Also: `KernaQ8Slot`/`KernaLutSlot` sampled content fingerprint (an `arena { }`-address-reuse stale-slot bug in the v0.4–v1.19 INT8 registry), memplan LUT heap line, `tests/test_v120_ops.krn` (40 keys, 19/19 checks), `tests/test_v120_lut_mm.c` (50/50 checks), `benchmarks/v120_lut.krn` + `harness/bench_v120_lut.py`. **33/33 tests**. Details: [v1.20.0 results](#v1200-results) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
 
 **v1.19.0 (Phase 29):** **transposed-carry (column-major state) wide-head `gdn2_scan` backward** + **`kerna_kv_block_hash` speculative lookahead guard**. `kerna_gdn2_grad_head{32,48,64}_avx512` now keep a state **column** as W zmm over i blocks (`Sc[j]`): the internal forward recompute is a **single fused column-major pass** (per column: `A_j = a⊙S_{t−1,j}`, `pred_j = ⟨b·k̂, A_j⟩` / `oa_j = ⟨q̂, A_j⟩` via paired `kerna_red2_512`, `err_j`, `o_j = oa_j + (q̂·k̂) err_j`, `S_t[:,j] = A_j + err_j k̂`, stored to the unchanged `Sstore` scratch) and the reverse sweep is column-major: `dq̂ = Σ_j do_j S_t,j`, `dk̂ = Σ_j err_j carry_j + q̂ (do·err)`, `dS = carry + q̂⊗do`, `da = Σ_j dS⊙S_{t−1,j} − (b·k̂)⟨S_{t−1}, derr⟩`, `dbk = −a⊙⟨S_{t−1}, derr⟩`, `carry = a⊙dS − (a·b·k̂)⊗derr`, `derr_j = ⟨k̂, carry_j⟩ + (q̂·k̂) do_j` — **4·dh row horizontal reduces per token become dh/2 paired reductions**, and the per-channel epilogue (deb/dwd/dk chain rule) is vectorised over i; zero extra arena bytes, scratch layout unchanged. Paired A/B vs the v1.18.0 runtime (same `.krn` built twice, 1T, 15 trials, clean-pair median, loadavg 1.37): `@grad` call **dh=32 ×1.32 / 1.29 / 1.27**, **dh=48 ×1.29 / 1.27 / 1.21**, **dh=64 ×1.23 / 1.22 / 1.18** (T=32/64/128; 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 µs); `bwd~` est **×1.18–1.40**; kernel-only microbench **×1.33–1.45**; dh=16 unchanged (control ×0.99–1.03), fwd control clean ×0.989–1.017. Accuracy unchanged: v1.18 NumPy float64 parity re-run **9/9** (worst rel L2² **3.84e-12** / max abs **2.02e-7**, AVX-vs-scalar **2.86e-6**); `test_v118_ops` 14/14 (FD dh=32 **7.83e-6**, dh=64 **8.61e-6**; AdamW **0.03459 → 8.35e-6**; `arena_peak` 1,048,704 B == plan); new `test_v119_ops.krn` (dh=32 T=2/7, dh=48 T=5, dh=64 T=6, T=1, T=256 pool; 54 keys, scalar-vs-AVX max rel **3.11e-6**, 1T **0.0**, chunk-3 **0.0**, NO_PTHREAD **0.0**). New pure-C11 **`kerna_kv_block_hash(tokens, n, lookahead_tokens)`**: MTP/EAGLE `lookahead_tokens=1` speculative KV block-hash guard — the window length and the window tokens are domain-separated into the key, so a lookahead=0 cache and a lookahead=1 query never share a key at a block boundary (hit rate 0%, never a silent wrong-key hit; matching conventions hit 4/4); `tests/test_v119_kvhash.c` **29/29** checks. **32/32 tests**. Details: [v1.19.0 results](#v1190--phase-29-transposed-carry-column-major-wide-head-gdn2_scan-backward--kerna_kv_block_hash-lookahead-guard-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
 
@@ -123,6 +126,7 @@ python3 tests/run_tests.py --threads 4
 | **v1.18.0** | AVX-512 wide-head reverse-mode kernels for `gdn2_scan` at dh=32/48/64 (`kerna_gdn2_grad_head{32,48,64}_avx512`: W=dh/16 zmm per state row, v1.16 chunked forward recompute + readout identity, reverse sweep without materialising dS, gates via `kerna_gdn2_sigmoid512`, zero extra arena bytes); `grad_ops_v118.krn`, `test_v118_ops.krn`, `test_v118_parity.py`, `benchmarks/v118_gdn2_grad_wide.krn` + `harness/bench_v118.py`; 31/31 tests & tag `v1.18.0` | `verify-grad` 7 fns max abs **1.00e-4**; kernel vs NumPy f64 **9/9 shapes** rel L2² ≤ **2.74e-12** / max abs ≤ **2.24e-7** (AVX-vs-scalar ≤2.23e-6); FD dh32 **7.82e-6** / dh64 **8.60e-6**; collapse dh32 ≤ **1.6e-12**; AdamW dh32 **0.03459 → 8.35e-6**; 1T vs 4T **0.0**; `arena_peak` 1,048,704 B == plan; bench loadavg 3.89–3.97: `@grad` call **dh32 ×4.25/3.90/3.62**, **dh64 ×6.46/5.34/5.27** (T=32/64/128), dh16 ×3.60–4.18 |
 | **v1.19.0** | Transposed-carry (column-major state) wide-head `gdn2_scan` backward: fused single-pass column-major forward recompute; column-major reverse sweep with paired `kerna_red2_512` reductions (`dh/2` reduces/token instead of `4·dh`); vectorised per-channel epilogue; zero extra arena bytes. `kerna_kv_block_hash(tokens, n, lookahead_tokens)` MTP/EAGLE speculative lookahead guard (`tests/test_v119_kvhash.c`); `test_v119_ops.krn`, `benchmarks/v119_gdn2_grad_wide.krn` + `harness/bench_v119.py`; 32/32 tests & tag `v1.19.0` | Paired A/B vs the v1.18.0 runtime (same .krn built twice, 1T, 15 trials, clean-pair median, loadavg 1.37): `@grad` call **dh32 ×1.32/1.29/1.27**, **dh48 ×1.29/1.27/1.21**, **dh64 ×1.23/1.22/1.18** (T=32/64/128); `bwd~` est ×1.18–1.40; kernel-only ×1.33–1.45; dh16 unchanged ×0.99–1.03; v1.18 parity re-run 9/9 worst rel L2² 3.84e-12; kvhash 29/29 |
 | **v1.20.0** | Ternary-weight 1.600 b/w LUT matmul builtin `ternary_matmul(x, w)` (`runtime/kerna_lut_mm.h` = single-header static port of lut_mm v0.3: 5 trits/byte + tiled mirror `wt` + radix-32 `VPERMI2B` AVX-512 VBMI + VPERMI2W/scalar fallbacks + per-token absmax int8 quantizer + roofline `lut_mm_auto_pick`); `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, dense-shape rule and measured token gate `KERNA_LUT_MAX_T=6` → W8A8 int8 fallback; `KernaQ8Slot`/`KernaLutSlot` content fingerprint (stale arena-address slot rebuild); memplan LUT heap line; `tests/test_v120_ops.krn`, `tests/test_v120_lut_mm.c`, `benchmarks/v120_lut.krn` + `harness/bench_v120_lut.py`; 33/33 tests & tag `v1.20.0` | Decode T=1 paired A/B vs int8/v1.19.0: **×1.42 / ×2.29 / ×3.36 / ×3.30 / ×3.34** (512², 1024², 4096×1024, 4096², 8192×2048; 563–678 Gop/s vs 192–298); T=4/6 ×2.07/×2.04; T=8/16/64 gate → int8 (×1.68–1.72 faster than forced LUT); checksums 0 (int8 fallback) / ≤1.2e-5 rel (LUT); C11 test 50/50; LUT 1.602 b/w w-only / 3.203 b/w with `wt` vs int8 1 B/w vs f32 4 B/w |
+| **v1.21.0** | `KERNA_LUT_COMPACT=1` (no tiled mirror `wt` → block-major `w` only, 1.600 b/w; `lut_mat_make_tiled` early return, `lut_mm_compact()` read at build time) + thread-aware token gate `kerna_lut_use(M,N,K,nth)`: default `M ≤ max(7, 4·nth)` (1T 7, 2T 8, 4T 16) + ragged int8 edge clause (`M%8 ≥ 5` and fewer 8-row blocks than threads → LUT; 4T T=21–23), `KERNA_LUT_MAX_T=N` fixed override, `KERNA_LUT_COMPACT` docs; tests `test_v121_ops.krn` + `test_v121_lut_compact.c`, run_tests **[34/34]** (+ non-VNNI `-mno-avx512vnni` rebuild check), `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`, `benchmarks/v1210_release_results.json`; GitHub comparison: NITRO transposed243 (no license, concept only) → next candidate tiled-only single layout, llama.cpp #35395 PTQ1_0 table-free AVX2/AVX-512VNNI decode (MIT) → next candidate for non-VBMI hosts; 34/34 tests & tag `v1.21.0` | Compact container **1.6016 b/w**: 4096² 3,358,720 B + 16,384 scales = 3,375,104 B vs tiled 6,733,824 → **4.98× vs int8** (RSS delta 3,300 vs 6,584 KB), bit-identical, **0.4–3.5 %** slower than tiled on this host; gate boundaries 1T 7 / 2T 8 / 4T 16 (+4T T=21–23 ragged clause), `auto` on all 19 boundary T at 1/2/4T: worst 1.051× of best forced (2T T=17), 1T max 1.006, 4T max 1.030; LUT 4T scaling ~3.6× (T=8 17.3 vs int8 38.0 µs ×2.2); decode LUT/int8 ×1.56 1024², ×1.83 4096×1024, ×2.35 4096², ×2.28 8192×2048, ×1.27 16384×512, 4096×256 ×0.98 tie; prefill T=64 int8 ×1.49–1.54; loadavg 1m 1.33–3.73 (1T/2T parts 3.4–4.8) |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -2228,6 +2232,223 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 ---
 
 <a id="v1200-results"></a>
+
+## v1.21.0 — Phase 31: `KERNA_LUT_COMPACT=1` (1.600 b/w no-mirror LUT mode), thread-aware token gate (1T 7 / 2T 8 / 4T 16 + ragged int8 edge clause), T-boundary & 1T/2T/4T scaling, 16384×512 / 4096×256 shapes (CPU S0-tiny)
+
+**What it is.** Follow-up of v1.20.0's `ternary_matmul` (1.600 b/w ternary-weight
+LUT matmul, `runtime/kerna_lut_mm.h` + `runtime/kerna.h` v1.20.0 section). Three
+changes — no new builtin, no API break, existing tests untouched:
+
+1. **`KERNA_LUT_COMPACT=1`** (`on`/`true` also accepted; read at container build
+   time): `lut_mat_make_tiled()` returns with `wt = NULL` instead of building the
+   tiled mirror, so the heap container is the **block-major `w` only** and the
+   VBMI kernels read it with the natural `Mpad` block stride (stream ≤ L2:
+   `u6_r256`/`r256`; above the 1 MiB L2 gate: `pf_r256` software prefetch).
+   Exact slot accounting (`harness/memprobe_v121.c`): 4096² → `packed_bytes`
+   **3,358,720 B (1.6016 b/w)** + 16,384 B scales = **3,375,104 B** vs
+   **6,733,824 B** tiled (`w`+`wt`, 3.203 b/w) vs int8 W8A8 **16,793,600 B** →
+   **4.98× smaller than dense int8** (2.49× for tiled); RSS delta across the
+   container build 3,300 KB vs 6,584 KB. Output is **bit-identical** to the
+   tiled path (checksum rel diff 0.0 over 4 env modes × 1/2/4 threads).
+2. **Thread-aware token gate** (`kerna_lut_use(M, N, K, nth)`): default
+   `M ≤ max(7, 4·nth)` → 1T **7**, 2T **8**, 4T **16**, plus the ragged int8
+   edge clause (`M % 8 ≥ 5` and fewer 8-row blocks than threads → LUT).
+   `KERNA_LUT_MAX_T=N` still forces a fixed limit for every thread count (and
+   suppresses the clause), `0` = no gate; the gate is applied only when the
+   AVX-512 VNNI int8 path is the alternative (verified with a `-mno-avx512vnni`
+   rebuild: T=7..22 all LUT, no token limit). `kerna_lut_matmul` passes
+   `nth = ctx->threads` only when the pool actually splits the call (`M > 1` and
+   work ≥ `KERNA_PAR_MIN_WORK`), otherwise 1.
+3. **Benchmarks / calibration / GitHub scan:** new shapes 16384×512 and
+   4096×256, prefill arm (T=64 on 1024×4096), roofline `lut_mm_auto_predict`
+   check, memory probe, and a license-checked same-kind kernel comparison
+   (below).
+
+### What changed in v1.21.0
+
+| Change (v1.21.0) | What it does | Verified |
+|---|---|---|
+| `runtime/kerna_lut_mm.h` | `lut_mm_compact()` (env `KERNA_LUT_COMPACT=1\|on\|true`, read at build time) + early return in `lut_mat_make_tiled()` → `wt = NULL`, `wt_trows = 0`; `lut_mat_build_tiled` then builds the 1.600 b/w container only. All VBMI kernels already handled `wt == NULL` (block-major `w`, `Mpad` stride) | `test_v121_lut_compact.c` C1 (6 shapes: compact == int64 oracle, compact == tiled), C2 (1024×8192, stream 1.68 MB → `pf_r256` with `wt` NULL, == oracle, == tiled) |
+| `runtime/kerna.h` | `kerna_lut_use(M, N, K, nth)` thread-aware default gate + ragged clause; `kerna_lut_matmul` pooled/nth detection; `KERNA_LUT_MAX_T` override semantics; docs | C4 (nth 1/2/4 boundaries, ragged clause, `KERNA_LUT_MAX_T=6/0`), C5 (real call: 1T T=7 LUT / T=8 int8; 4T T=16 LUT / T=17 int8 / T=22 LUT — each bit-exact vs its scalar reference), `test_v121_ops.krn` 13/13 |
+| tests | `tests/test_v121_ops.krn` (T=7/8/16/17/22 × 1024², 7 env modes), `tests/test_v121_lut_compact.c` (26 checks default / 12 lamp-off / 25 `KERNA_THREADS=1` / 25 `NO_PTHREAD`), `run_tests.py` section **[34/34]**, non-VNNI `-mno-avx512vnni` build check | suite 34/34, compile-fail 61/61 unchanged |
+| bench | `benchmarks/v121_lut.krn` (26 arms, generated by the arm table in the harness), `harness/bench_v121_lut.py` (4 env modes × 1/2/4 threads, 7 trials, rotating order, loadavg per run, `--part/--merge` for a neighbour-loaded host, fastest-wall filter), `harness/memprobe_v121.c`, `benchmarks/v1210_release_results.json` (+ `v1_21_0_release_bench` in `results.json`) | below |
+| version | `compiler/__init__.py` `1.21.0`; README/SPEC | — |
+
+### Speed — `KERNA_LUT_COMPACT=1` vs tiled (T=1 decode shapes, same binary `KERNA_LUT_MAX_T=0` vs `+ KERNA_LUT_COMPACT=1`), 7 trials
+
+Host: AMD EPYC 9R14 (4 vCPU, 4 GB), shared. Absolute µs are **not comparable to
+the v1.20.0 table** (that run was on an EPYC 9R45: LUT 678 Gop/s at 4096² vs
+320 Gop/s here, ~2× slower per call) — ratios are the signal. loadavg 1m
+1.33–3.73 (mean 2.90) over the 84 accepted runs; the 1T/2T parts were taken
+under neighbour load 3.4–4.8 (min of 7 trials), the 4T part at 1.3–1.8.
+
+| arm | K | N | lut µs (tiled) | lutc µs (compact) | compact/tiled | LUT Gop/s | compact container B | tiled container B | int8 B | int8/compact |
+|---|---|---|---|---|---|---|---|---|---|---|
+| S512 | 512 | 512 | 2.60 | 2.62 | 1.006 | 201 | 54,784 | 107,520 | 264,192 | 4.82 |
+| S4096x1024 | 1024 | 4096 | 27.58 | 27.68 | 1.004 | 304 | 856,064 | 1,695,744 | 4,210,688 | 4.92 |
+| S4096 | 4096 | 4096 | 105.00 | 107.56 | 1.024 | 320 | 3,375,104 | 6,733,824 | 16,793,600 | 4.98 |
+| S8192x2048 | 2048 | 8192 | 103.43 | 106.82 | 1.033 | 324 | 3,391,488 | 6,750,208 | 16,809,984 | 4.96 |
+| S16384x512 | 16384 | 512 | 75.27 | 77.93 | 1.035 | 223 | 1,679,872 | 3,357,696 | 8,390,656 | 4.99 |
+| S4096x256 | 4096 | 256 | 12.74 | 12.70 | 0.997 | 165 | 210,944 | 420,864 | 1,049,600 | 4.98 |
+
+* container bytes = `slot->packed_bytes + 4N` scales (exact, runtime slot);
+  compact `packed_bytes` = `nb·Mpad` (measured bits/weight **1.6016** for
+  K=1024/4096/256 and **1.6001** for 16384×512). RSS delta from
+  `/proc/self/status` across the container build: 1024² 212 vs 420 KB, 4096²
+  **3,300 vs 6,584 KB**, 16384×512 1,644 vs 3,284 KB, 4096×256 208 vs 416 KB,
+  2048×8192 3,316 vs 6,600 KB (tiled).
+* compact (1.602 b/w) costs only **0.4–3.5 %** on this host (1T: ×1.006 / 1.004 /
+  1.024 / 1.033 / 1.035 / 0.997; 2T ≤1.036, 4T ≤1.026). The lab's 9R45 probe
+  estimated ~25 % at 4096² from its 128 vs 62 GB/s stream numbers; on this
+  slower-clock VM the VBMI kernel is not bandwidth-bound, so the strided read is
+  nearly free. **Default stays tiled** (never slower); `KERNA_LUT_COMPACT=1` is
+  the memory opt-in (4.98× vs int8).
+
+### Boundary — T = 1,2,4,6,7,8,9,12,16 (+17–24, 64, 128) at 1T / 2T / 4T, K=N=1024, µs/call
+
+`lut` = `KERNA_LUT_MAX_T=0` (tiled), `i8` = `KERNA_LUT_MM=0`, `auto` = v1.21.0
+default dispatch (no env), `auto/best` = auto µs ÷ min(lut, lutc, i8) µs.
+
+| T | 1T lut | 1T int8 | 1T auto | 2T lut | 2T int8 | 2T auto | 4T lut | 4T int8 | 4T auto |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8.03 | 12.56 | 8.02 | 7.98 | 13.01 | 8.00 | 7.99 | 12.66 | 8.00 |
+| 2 | 15.96 | 22.36 | 15.99 | 8.41 | 22.70 | 8.45 | 8.78 | 23.70 | 8.57 |
+| 4 | 31.67 | 41.77 | 31.85 | 16.48 | 42.10 | 16.44 | 8.74 | 43.88 | 8.75 |
+| 6 | 47.73 | 61.08 | 47.60 | 24.67 | 63.00 | 24.53 | 17.17 | 63.21 | 16.73 |
+| 7 | 55.54 | 70.75 | 55.73 | 31.83 | 72.43 | 31.91 | 16.99 | 73.42 | 17.13 |
+| 8 | 63.48 | 37.17 | 37.36 | 32.63 | 38.31 | 32.71 | 17.25 | 38.00 | 17.25 |
+| 9 | 71.38 | 47.43 | 46.88 | 39.78 | 38.10 | 37.42 | 24.74 | 39.07 | 24.30 |
+| 12 | 95.43 | 76.49 | 73.97 | 48.86 | 43.09 | 39.63 | 25.98 | 42.11 | 25.83 |
+| 16 | 126.83 | 75.17 | 74.46 | 65.22 | 38.66 | 38.68 | 33.82 | 37.88 | 33.60 |
+| 17 | 134.74 | 84.79 | 83.93 | 71.81 | 75.89 | 75.50 | 40.24 | 38.39 | 38.21 |
+| 18 | 143.03 | 94.16 | 93.13 | 73.27 | 74.73 | 75.76 | 41.73 | 37.86 | 37.77 |
+| 19 | 150.90 | 103.97 | 101.87 | 79.17 | 74.64 | 74.87 | 41.97 | 37.74 | 38.38 |
+| 20 | 158.35 | 113.50 | 111.19 | 81.09 | 74.63 | 74.86 | 43.07 | 42.40 | 39.96 |
+| 21 | 166.89 | 123.27 | 120.18 | 87.19 | 74.54 | 74.66 | 48.42 | 51.82 | 49.22 |
+| 22 | 174.56 | 133.24 | 129.48 | 90.40 | 74.86 | 74.95 | 49.83 | 61.77 | 50.05 |
+| 23 | 182.82 | 142.27 | 138.59 | 96.61 | 75.10 | 75.07 | 50.06 | 72.09 | 50.45 |
+| 24 | 191.41 | 112.20 | 111.72 | 97.56 | 75.03 | 74.62 | 50.62 | 38.09 | 39.22 |
+| 64 | 512.04 | 300.85 | 299.86 | 259.70 | 151.60 | 151.88 | 134.20 | 75.64 | 77.19 |
+| 128 | 688.24 | 405.57 | 405.21 | 350.19 | 204.66 | 203.42 | 177.68 | 102.79 | 105.33 |
+
+* **1T boundary = 7 (was 6):** LUT wins T ≤ 7 (T=7 **55.5 vs 70.8 = ×1.27**);
+  int8 wins T ≥ 8 (×1.25–1.71). The v1.20.0 default 6 misrouted T=7 by ×1.27 →
+  default is `max(7, 4·nth)`. `auto/best` 0.967–1.006 (the 0.967 at T=12 is
+  run-to-run noise: the int8 path measured 73.97 in its auto run vs 76.49
+  forced).
+* **2T boundary = 8:** LUT wins T ≤ 8 (T=8 32.6 vs 38.3 = ×1.17); int8 wins
+  T=9–16 (×1.04–1.69) and T ≥ 19 (×1.06–1.71); ragged T=17/18 LUT wins by
+  ×1.05/×1.02 (auto keeps int8 → 1.03–1.05 of best).
+* **4T boundary = 16 (+ ragged clause):** the LUT token split scales **~3.6×**
+  (T=8 17.25 vs 63.48 µs 1T; T=16 33.82 vs 126.83) while the int8 kernel only
+  gets parallel once its 8-row blocks (`KERNA_Q8_MR`) fill the pool, and its
+  partial last block (`T % 8` rows) runs **one row at a time**
+  (`kerna_int8_ukernel_vnni` edge tile, weights re-read per row): at 4T int8
+  T=17–20 is 37.7–42.4 µs (bfull blocks) and T=21–23 blows up 51.8 → 61.8 →
+  72.1 µs, while LUT is ~50 µs. LUT wins T ≤ 16 (T=8 ×2.20, T=12 ×1.62,
+  T=16 ×1.12); int8 wins T=17–20 and T=24+ (×1.02–1.77); the ragged clause
+  returns T=21–23 to LUT (**×1.07 / ×1.24 / ×1.44**). `auto/best` 0.942–1.030
+  (max T=24) across all 19 T.
+* **Prefill arm** P64_4096x1024 (T=64, K=1024, N=4096): int8 wins ×1.49 (1T
+  1212 vs 1805 µs), ×1.50 (2T 610 vs 917), ×1.54 (4T 303 vs 468); `auto` = int8
+  (auto/best 0.994–1.007). The gate holds for prefill.
+* **Decode shapes, LUT vs int8 (T=1, 1T):** 512² ×1.07 (2.60 vs 2.77), 1024²
+  **×1.56** (8.03 vs 12.56), 4096×1024 ×1.83 (27.58 vs 50.36), 4096² **×2.35**
+  (105.0 vs 246.9), 8192×2048 ×2.28 (103.4 vs 235.9), **16384×512 ×1.27**
+  (75.3 vs 95.7), **4096×256 tie leaning int8 ×0.98** (12.74 vs 12.44; 2T/4T
+  int8 ×1.08 faster).
+
+### Roofline calibration check (`lut_mm_auto_predict`)
+
+| shape (output rows M = N, inner K) | pred LUT µs | pred dense µs | pick | measured LUT µs | measured int8 µs | winner |
+|---|---|---|---|---|---|---|
+| 1024² | 3.46 | 7.06 | LUT (3) | 8.03 | 12.56 | LUT ✓ |
+| 4096² | 49.93 | 190.72 | LUT (3) | 105.00 | 246.94 | LUT ✓ |
+| 16384×512 | 33.86 | 95.40 | LUT (3) | 75.27 | 95.70 | LUT ✓ |
+| 4096×256 | 5.36 | 7.06 | LUT (3) | 12.74 | 12.44 | int8 ×0.98 ✗ borderline |
+| 2048×8192 | 48.66 | 190.72 | LUT (3) | 103.43 | 235.90 | LUT ✓ |
+
+* The model constants were fitted on the 9R45 host; on this 9R14 VM it
+  under-predicts absolute times by 1.0–2.4× (LUT 2.1–2.4×, dense 1.0–1.8×) but
+  keeps the LUT/dense ordering on 4 of 5 shapes. **4096×256 is a new borderline
+  shape**: predicted LUT 5.36 < dense 7.06 is too optimistic — measured both
+  ~12.5 µs (int8 2 % faster at 1T, 7–8 % at 2T/4T) → `auto` +2…+8 % off the
+  best forced path there. Added to the tie list next to 256×256 (×1.09 in
+  v1.20.0); recorded as a calibration follow-up, not changed.
+* **Non-VNNI host:** this host has AVX-512 VNNI; a `-mno-avx512vnni` rebuild of
+  the `test_v121_ops.krn` C source confirmed the gate is **not applied** when
+  VNNI is not compiled in (T=7..22 all take the LUT path, MSD > 0). The
+  `lut_mm_auto_pick` rule returns LUT unconditionally without VNNI
+  (`have_dense = 0`); the dense-vs-LUT roofline on such a host is untested
+  (next candidate).
+
+### GitHub same-kind kernel scan (license checked)
+
+* **royvanrijn/NITRO — "TQ1 transposed243"** (GitHub, Aug 2026; repository has
+  **no license file** → concept reference only, no code used or copied):
+  accelerates llama.cpp's `TQ1_0` ternary GEMV (1.6875 b/w, 54 B / 256 weights,
+  5 trits per byte) by a **load-time lossless repack into a same-size tiled
+  execution layout** (output rows transposed: `[code position][rows]`,
+  AVX-512BW `VPERMW` over 128 rows; NEON 32 rows), keeping the resident block at
+  exactly 54 bytes. Reported geomean 2.11× (1T) / 1.25× (8T) on Ryzen 9 9950X3D
+  vs stock llama.cpp TQ1 (4096² 337→134 µs at 1T), and the tiled view is the
+  *only* stored layout — no second copy. **Principle Kerna does not have:**
+  our `wt` mirror doubles the container (3.2 b/w) and `KERNA_LUT_COMPACT=1`
+  recovers 1.6 b/w only by giving up the linear stream. **Next candidate:**
+  tiled-only single layout for `lut_mat_t` (store the tiled order in `w`
+  itself; have `lut_mm_ref` / VPERMI2W / unpack / compact read it with an
+  index helper) → 1.602 b/w **and** linear-stream speed together.
+* **ggml-org/llama.cpp PR #35395** (open, 2026-12-21; llama.cpp is MIT): x86
+  AVX2 + AVX-512/VNNI `ggml_vec_dot_ptq1_0_q8_0` for the `PTQ1_0` ternary type
+  (#29672, ~1.75 bpw) — base-3 trits decoded **in SIMD registers without a
+  lookup table** (AVX2 3.85→42.66 tok/s pp128, 2.52→23.84 tok/s tg32 on a 1.88B
+  model, i7-5820K; the AVX-512/VNNI path is compile-tested only in the PR).
+  **Principle:** table-free base-3 decode + VNNI needs no VBMI and no mirror
+  table → candidate for hosts with AVX-512 VNNI/F but **no VBMI**, where our
+  fallback today is the VPERMI2W word-table mirror kernel. Not adopted now
+  (this host has VBMI; a new kernel would need its own validation) — recorded
+  as the non-VBMI fallback candidate.
+* Also noted, nothing to adopt beyond the current design: llama.cpp `TQ1_0`
+  #8151 (2024, MIT; offset-the-sum trick), Microsoft BitNet (MIT) TL1/TL2 LUT
+  kernels and T-MAC (MIT) group-LUT approach — our radix-32 `VPERMI2B`
+  byte-table + mirror symmetry is in the same family.
+
+### Honest notes and limits on v1.21.0
+
+* **Compact trades the linear stream for the `Mpad`-strided read**: only
+  0.4–3.5 % here, but the lab's 9R45 probe measured the mirror worth ~25 % at
+  4096² (128 vs 62 GB/s) — on a fast, bandwidth-bound host compact may cost
+  more. Default stays tiled for that reason.
+* **The boundary is ragged** because the int8 VNNI edge tile (last 8-row block,
+  `mr < 8`) runs one row at a time. The gate follows the measured tables
+  (1T 7, 2T 8, 4T 16; 4T T=21–23). Remaining ragged spots: 2T T=17/18 (LUT
+  faster by 2–5 %, auto keeps int8) and any host whose edge rows are much
+  cheaper. **Root fix (next candidate):** zero-pad the edge tile to 8 rows (one
+  weight pass) → monotone crossover, likely 1T gate 4; it would flip the
+  v1.20.0 expectations that T=5/6 take LUT, so it is a deliberate next-version
+  change.
+* The gate only applies when the AVX-512 VNNI int8 path is the alternative
+  (compile-time `KERNA_HAS_AVX512_VNNI`); other hosts run LUT whenever the shape
+  rule allows (`-mno-avx512vnni` rebuild: no token limit).
+* Absolute µs on this EPYC 9R14 VM are ~2× slower than the v1.20.0 table
+  (9R45); cross-version speedups are not comparable. 1T/2T parts were recorded
+  under neighbour load (loadavg 3.4–4.8, min of 7 trials), the 4T part at
+  1.3–1.8; per-run loadavg windows and per-trial samples are in
+  `benchmarks/v1210_release_results.json`.
+* 4096×256 is borderline (roofline picks LUT, int8 2–8 % faster measured) —
+  `auto` can be up to 8 % off the best forced path there.
+* 2T T=12 `auto/best` 0.920 is measurement noise between the separate auto and
+  i8 runs (both take the int8 path).
+* memplan's `LUT ternary packed weights (malloc, v1.20.0)` line still counts
+  the tiled container (`×2`); with `KERNA_LUT_COMPACT=1` the runtime heap is
+  half the line's packed part. The compiler-side estimate is unchanged (upper
+  bound).
+* RSS delta is whole-process (allocator noise included; the build's temporary
+  trits buffer is freed before the reading where large enough to `munmap`);
+  exact container bytes come from `slot->packed_bytes`.
+* No compiler/builtin change in v1.21.0; `@grad` still rejects `ternary_matmul`;
+  ternary weights only; inference-only.
+
 ## v1.20.0 — Phase 30: ternary-weight 1.600 b/w LUT matmul (`ternary_matmul`, `lut_mm` v0.3 port) (CPU S0-tiny)
 
 **What it is.** A clean-room port of the verified standalone `lut_mm` v0.3
@@ -6437,7 +6658,11 @@ kerna/
 
 **AI로 생성된 실험적 언어입니다. 피드백 · 버그 제보 · 벤치마크 검증 · PR을 대환영합니다!**
 
-- **최신 v1.20.0 (Phase 30):** **삼진 가중치 1.600 b/w LUT 행렬곱 내장함수 `ternary_matmul(x [M,K], w [K,N])`** — `projects/kerna-lut-lab/`의 `lut_mm` v0.3를 `runtime/kerna_lut_mm.h`(단일 헤더 static 포트: 5-trit/byte 압축 가중치 + 타일 미러 `wt` + radix-32 `VPERMI2B` AVX-512 VBMI 커널, VPERMI2W·스칼라 폴백, 토큰별 absmax int8 양자화, 루프라인 `lut_mm_auto_pick`)로 이식해 `kerna_lut_matmul`/`kerna_lut_bind`로 연결. `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, 소형 형상 규칙, 그리고 실측 **토큰 게이트 `KERNA_LUT_MAX_T`(기본 6)** 로 W8A8 `kerna_int8_matmul` 경로로 폴백.
+- **최신 v1.21.0 (Phase 31):** **`KERNA_LUT_COMPACT=1`**(타일 미러 `wt` 생략 → 블록메이저 `w`만, **1.6016 b/w** 컨테이너) + **스레드 인식 토큰 게이트** (`kerna_lut_use(M,N,K,nth)`: 기본 `T ≤ max(7, 4·nth)` → 1T **7**, 2T **8**, 4T **16**, + ragged int8 엣지 조항 `T%8 ≥ 5`이고 8행 블록 수 < 스레드 수면 LUT(4T T=21~23); `KERNA_LUT_MAX_T=N` 고정 덮어쓰기, `0`=게이트 없음, VNNI int8 경로가 대안일 때만 적용 — `-mno-avx512vnni` 재빌드로 게이트 미적용 확인).
+  **메모리 실측**: 4096² `packed_bytes` 3,358,720 B(1.6016 b/w) + 스케일 16,384 B = **3,375,104 B** vs 타일 6,733,824 B vs int8 16,793,600 B → **int8 대비 4.98×↓**(타일 2.49×); RSS 델타 3,300 vs 6,584 KB, 1024² 212 vs 420 KB, 16384×512 1,644 vs 3,284 KB. 출력은 타일 경로와 **비트동일**(체크섬 rel diff 0.0). 속도 비용은 이 호스트에서 **0.4~3.5%**(S4096 ×1.024, S8192x2048 ×1.033, S16384x512 ×1.035) — 9R45 랩 추정(~25%)보다 훨씬 작음(이 VM은 대역폭보다 계산 병목) → 기본은 타일 유지, COMPACT는 메모리 옵션.
+  **경계·스케일링**(K=N=1024, 같은 바이너리 4모드 × 1/2/4T, 7회, 공유 EPYC 9R14 loadavg 1m 1.33~3.73, 1T/2T 구간은 3.4~4.8): 1T LUT 우세 T≤7(T=7 55.5 vs 70.8 µs ×1.27), int8 우세 T≥8(×1.25~1.71); 2T 경계 8; 4T 경계 16(LUT T=8 17.3 vs int8 38.0 µs ×2.2, 4T 스케일 약 3.6×; int8은 8행 블록이 스레드를 채워야 병렬화). `auto`는 19개 경계 T × 1/2/4T 전부에서 최선 강제 경로의 최대 **1.051배**(2T T=17; 1T 최대 1.006, 4T 최대 1.030; 1 미만은 별도 실행 노이즈). 디코드 LUT/int8: 1024² ×1.56, 4096×1024 ×1.83, 4096² ×2.35, 8192×2048 ×2.28, 16384×512 ×1.27(신규), 4096×256 ×0.98 동률·int8 약우세(루프라인은 LUT 선택 → auto +2~8% 경계 오차); 프리필 T=64는 int8 ×1.49~1.54.
+  테스트 **34/34** (`test_v121_ops.krn` 13/13, `test_v121_lut_compact.c` 26/26, compile-fail 61/61), 벤치 `benchmarks/v121_lut.krn`+`harness/bench_v121_lut.py`+`harness/memprobe_v121.c`. GitHub 대조: NITRO transposed243(라이선스 없음, 개념만) → 다음 후보 '타일 전용 단일 레이아웃'(1.6 b/w + 선형 스트림 동시), llama.cpp #35395 PTQ1_0(MIT) → 비-VBMI 호스트용 테이블프리 VNNI 후보. 한계: 경계가 ragged(int8 엣지 타일), 2T T=17/18 미세 손실, 4096×256 경계 오선택, 절대 µs는 v1.20.0(9R45)과 비교 불가.
+- **v1.20.0 (Phase 30):** **삼진 가중치 1.600 b/w LUT 행렬곱 내장함수 `ternary_matmul(x [M,K], w [K,N])`** — `projects/kerna-lut-lab/`의 `lut_mm` v0.3를 `runtime/kerna_lut_mm.h`(단일 헤더 static 포트: 5-trit/byte 압축 가중치 + 타일 미러 `wt` + radix-32 `VPERMI2B` AVX-512 VBMI 커널, VPERMI2W·스칼라 폴백, 토큰별 absmax int8 양자화, 루프라인 `lut_mm_auto_pick`)로 이식해 `kerna_lut_matmul`/`kerna_lut_bind`로 연결. `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, 소형 형상 규칙, 그리고 실측 **토큰 게이트 `KERNA_LUT_MAX_T`(기본 6)** 로 W8A8 `kerna_int8_matmul` 경로로 폴백.
   페어 A/B(같은 바이너리 `KERNA_LUT_MM=0` + v1.19.0 런타임 기준선, 1T, 7회, loadavg 1.08–1.23): 디코드 T=1에서 **×1.42(512²)·×2.29(1024²)·×3.36(4096×1024)·×3.30(4096²)·×3.34(8192×2048)**(563–678 vs 192–298 Gop/s); T=4/6 LUT ×2.07/×2.04, T=8/16/64는 게이트가 int8로 보내 강제 LUT보다 ×1.68–1.72 빠름; 소형 형상 규칙 D1x4096·D64x4096은 int8(×0.96–1.01), 256² 경계는 동률(×1.09).
   메모리: LUT 1.602 b/w(w만)·3.203 b/w(`wt` 포함) vs int8 1 B/w vs f32 4 B/w — **f32 GEMM보다 빠르다는 주장 아님**(이득은 메모리·정수 정확성; T=1..64 f32 `matmul`은 언패킹 소형-M 경로라 참조일 뿐).
   정직한 한계: 삼진 가중치 전용, 디코드(T≤6) 이득·프리필은 int8 우세, 타일 `wt`가 압축 크기 2배, LUT 커널 자체는 단일 토큰(풀은 토큰 분할만, 1T==4T 비트동일), `@grad` 불가(추론 전용).

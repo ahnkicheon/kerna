@@ -1,0 +1,143 @@
+// v1.21.0 runtime test: KERNA_LUT_COMPACT=1 (no tiled wt mirror -> 1.600 b/w
+// block-major container) and the thread-aware token gate (default
+// T <= max(7, 4*nth)) through the ternary_matmul builtin.
+//
+// Four cases x [M=1024, K=1024, N=1024] exact-trit weights (LCG fill), each
+// computing y = ternary_matmul(x, w) (builtin -> runtime dispatch) and
+// z = int8_quant_eval(x, w) (W8A8 reference path), printing:
+//   V121_Tn_MSD   = ||y - z||^2 / ||z||^2   (0 exactly = int8 path was taken,
+//                                            0 < MSD <= 1e-10 = LUT path)
+//   V121_Tn_YSUM  = tensor_sum(y)           (bit-exact compact == tiled)
+//   V121_Tn_ZSUM  = tensor_sum(z)
+//   T=7, T=8, T=16, T=17, T=22  (1T gate 7, 4T gate 16 + ragged edge clause
+//                                4T T=22 -> LUT)
+//
+// run_tests.py section 34 runs the SAME binary in these env modes:
+//   default (4T)                            -> T=7,8,16,22 LUT; T=17 int8
+//   KERNA_LUT_COMPACT=1                     -> same paths; YSUM == default
+//   KERNA_THREADS=1                         -> T=7 LUT; T=8,16,17,22 int8
+//   KERNA_THREADS=1 KERNA_LUT_COMPACT=1 KERNA_LUT_MAX_T=0
+//                                           -> all LUT; YSUM == default
+//   KERNA_LUT_MM=0                          -> all int8 (MSD == 0)
+//   KERNA_LUT_MAX_T=6                       -> T=7,8,16,17,22 int8 (fixed limit)
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- V121_T7: T=7 ----
+    arena {
+        let x: Tensor<f32, [7, 1024]> = rand(1301, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 12345;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V121_T7_MSD=", dd / (zz + 1.0e-30));
+        println("V121_T7_YSUM=", tensor_sum(y));
+        println("V121_T7_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V121_T8: T=8 ----
+    arena {
+        let x: Tensor<f32, [8, 1024]> = rand(1302, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 22345;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V121_T8_MSD=", dd / (zz + 1.0e-30));
+        println("V121_T8_YSUM=", tensor_sum(y));
+        println("V121_T8_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V121_T16: T=16 ----
+    arena {
+        let x: Tensor<f32, [16, 1024]> = rand(1303, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 32345;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V121_T16_MSD=", dd / (zz + 1.0e-30));
+        println("V121_T16_YSUM=", tensor_sum(y));
+        println("V121_T16_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V121_T17: T=17 ----
+    arena {
+        let x: Tensor<f32, [17, 1024]> = rand(1304, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 42345;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V121_T17_MSD=", dd / (zz + 1.0e-30));
+        println("V121_T17_YSUM=", tensor_sum(y));
+        println("V121_T17_ZSUM=", tensor_sum(z));
+    }
+
+    // ---- V121_T22: T=22 (ragged int8 edge clause: 4T -> LUT, 1T -> int8) ----
+    arena {
+        let x: Tensor<f32, [22, 1024]> = rand(1305, 1.5);
+        let w: Tensor<f32, [1024, 1024]> = zeros();
+        let mut s: i32 = 52345;
+        for i in 0..1048576 {
+            s = (s * 1103 + 12345) % 104729;
+            let r = s % 3;
+            let mut v: f32 = 0.0;
+            if r == 1 { v = 1.0; }
+            if r == 2 { v = -1.0; }
+            tensor_set(w, i, v);
+        }
+        let y = ternary_matmul(x, w);
+        let z = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(z, z));
+        println("V121_T22_MSD=", dd / (zz + 1.0e-30));
+        println("V121_T22_YSUM=", tensor_sum(y));
+        println("V121_T22_ZSUM=", tensor_sum(z));
+    }
+
+    return 0;
+}

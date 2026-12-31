@@ -1,5 +1,10 @@
 /* ------------------------------------------------------------------------- */
 /* Kerna v1.20.0: runtime/kerna_lut_mm.h                                        */
+/*   v1.21.0: KERNA_LUT_COMPACT=1 skips the tiled mirror `wt` at build time  */
+/*   (lut_mat_make_tiled returns 0 with wt = NULL): the container is then    */
+/*   the 1.600 b/w block-major `w` only and the VBMI kernels stream it with  */
+/*   the natural Mpad block stride (pf_r256 software-prefetch variant when   */
+/*   the stream exceeds L2).  Default (unset / 0) keeps the mirror.         */
 /*                                                                           */
 /* Single-header static port of projects/kerna-lut-lab/ lut_mm v0.3          */
 /* (clean-room C11, zero external code, zero external dependencies):         */
@@ -62,7 +67,9 @@ typedef struct {
      * stream is a linear read (~128 GB/s on the test host) instead of a
      * 4 KB-strided 256-byte-burst pattern (~62 GB/s).  NULL unless built
      * by lut_mat_build_tiled() / lut_mat_make_tiled().  `wt_trows` is the
-     * row-tile height (64 * R) the layout was built for. */
+     * row-tile height (64 * R) the layout was built for.  v1.21.0: with
+     * KERNA_LUT_COMPACT=1 the mirror is never allocated (wt = NULL,
+     * wt_trows = 0) and the VBMI kernels read the block-major `w` directly. */
     int8_t *wt;
     int wt_trows;
 } lut_mat_t;
@@ -103,7 +110,9 @@ static int  lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K);
 /* v0.3: same as lut_mat_build + builds the tiled mirror `wt` (one extra
  * nb*Mpad-byte copy) for the auto row-block R(M) of the VBMI kernels.
  * lut_mm_vbmi* then streams `wt` linearly (bit-exact same math).  The
- * non-VBMI kernels and lut_mm_ref keep using `w`. */
+ * non-VBMI kernels and lut_mm_ref keep using `w`.  With
+ * KERNA_LUT_COMPACT=1 the mirror is skipped (wt = NULL): same bytes, half
+ * the container, block-major Mpad-strided reads. */
 static int  lut_mat_build_tiled(lut_mat_t *m, const int8_t *trits, int M, int K);
 /* Build (or rebuild) the tiled mirror on an existing container.
  * Returns 0 on success, -1 on allocation failure. */
@@ -511,12 +520,25 @@ static int lut_mm_auto_row_block(int M)
     return (M <= 128) ? 1 : (M <= 512 ? 2 : 4);
 }
 
+/* v1.21.0 compact memory mode: KERNA_LUT_COMPACT=1 (or on/true) drops the
+ * tiled mirror copy `wt` -> the packed container is exactly nb*Mpad bytes
+ * (1.600 b/w).  Read at build time only (lut_mat_make_tiled), so the env can
+ * be toggled between builds in one process. */
+static int lut_mm_compact(void)
+{
+    const char *e = getenv("KERNA_LUT_COMPACT");
+    return e && (*e == '1' || strcmp(e, "on") == 0 || strcmp(e, "true") == 0);
+}
+
 /* Permute the block-major packed bytes into the tiled order the VBMI
  * kernels traverse: group b0 of 32 blocks -> row tile r0 (trows rows) ->
- * block g < gc -> trows bytes.  Pure copy, same bytes (bit-exact). */
+ * block g < gc -> trows bytes.  Pure copy, same bytes (bit-exact).
+ * v1.21.0: in compact mode (KERNA_LUT_COMPACT=1) the mirror is NOT built:
+ * wt stays NULL and the kernels read the block-major `w` (Mpad stride). */
 static int lut_mat_make_tiled(lut_mat_t *m)
 {
     if (!m || !m->w) return -1;
+    if (lut_mm_compact()) { free(m->wt); m->wt = NULL; m->wt_trows = 0; return 0; }
     const int Mpad = m->Mpad, nb = m->nblocks;
     const int G = 32;
     const int R = lut_mm_auto_row_block(m->M);

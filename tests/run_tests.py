@@ -211,6 +211,19 @@ Covers:
      pipeline, roofline rule, kerna_lut_matmul slot path incl. stale-slot
      rebuild, env lamps), shape_fail_ternary_matmul.krn + grad_fail_ternary_matmul.krn.
 
+ 34. v1.21.0 KERNA_LUT_COMPACT=1 (no tiled wt mirror, 1.600 b/w block-major
+     container) + thread-aware token gate (default T <= max(7, 4*nth): 1T 7,
+     2T 8, 4T 16; ragged int8 edge clause: M%8 >= 5 with fewer 8-row blocks
+     than threads -> LUT (4T T=21..23); KERNA_LUT_MAX_T=N fixed override,
+     0 = no gate, suppresses the ragged clause).
+     Tests: tests/test_v121_ops.krn (T=7/8/16/17/22 x 1024x1024 in 7 env modes:
+     default 4T, KERNA_LUT_COMPACT=1, KERNA_THREADS=1, THREADS=1+LUT_MAX_T=0,
+     THREADS=1+COMPACT+LUT_MAX_T=0, KERNA_LUT_MM=0, KERNA_LUT_MAX_T=6),
+     tests/test_v121_lut_compact.c (pure C11: compact container wt==NULL,
+     kernel sweep vs int64 oracle incl. 1024x8192 pf_r256 large-stream path,
+     slot packed_bytes / bit-exactness, gate boundaries, boundary via real call,
+     5 env modes + NO_PTHREAD).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -299,7 +312,8 @@ def main():
                "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {},
                "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {},
                "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
-               "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {}}
+               "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {},
+               "v1210": {}, "v1210_ops": {}, "v1210_c": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -6252,6 +6266,174 @@ def main():
                 failures.append("v1.20 lut_mm C test")
             if not gradfail120_ok:
                 failures.append("v1.20 grad_fail ternary_matmul")
+
+        # 34) v1.21.0 KERNA_LUT_COMPACT + thread-aware token gate
+        print("\n== [34/34] v1.21.0: KERNA_LUT_COMPACT=1 (no tiled wt mirror, 1.600 b/w) + "
+              "thread-aware token gate (1T T<=7, 2T T<=8, 4T T<=16) ==")
+        v121_ok = False
+        v121_c_ok = False
+        v121_info = {}
+        v121_c_info = {}
+        v121_src = ROOT / "tests" / "test_v121_ops.krn"
+        v121_bin = td / "test_v121_ops"
+        p = run([KERNAC, "build", str(v121_src), "-o", str(v121_bin)], env=base_env)
+        if p.returncode != 0:
+            failures.append("v1.21 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v121(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_def, kv_def = run_bin_v121(v121_bin, {})
+            rc_cmp, kv_cmp = run_bin_v121(v121_bin, {"KERNA_LUT_COMPACT": "1"})
+            rc_1t, kv_1t = run_bin_v121(v121_bin, {"KERNA_THREADS": "1"})
+            rc_1t0, kv_1t0 = run_bin_v121(v121_bin, {"KERNA_THREADS": "1", "KERNA_LUT_MAX_T": "0"})
+            rc_1c, kv_1c = run_bin_v121(v121_bin, {"KERNA_THREADS": "1", "KERNA_LUT_COMPACT": "1", "KERNA_LUT_MAX_T": "0"})
+            rc_off, kv_off = run_bin_v121(v121_bin, {"KERNA_LUT_MM": "0"})
+            rc_6, kv_6 = run_bin_v121(v121_bin, {"KERNA_LUT_MAX_T": "6"})
+
+            def g121(kv, k):
+                try:
+                    return float(kv.get(k, "nan"))
+                except ValueError:
+                    return float("nan")
+
+            b121 = ("T7", "T8", "T16", "T17", "T22")
+            simd_512_121 = kv_def.get("SIMD_LEVEL") == "512"
+            def msd_int8(kv, tag):
+                return g121(kv, f"V121_{tag}_MSD") == 0.0
+            def msd_lut(kv, tag):
+                return 0.0 < g121(kv, f"V121_{tag}_MSD") <= 1.0e-10
+            def ysum_eq(ka, kb, tags):
+                return all(ka.get(f"V121_{t}_YSUM") is not None
+                           and ka.get(f"V121_{t}_YSUM") == kb.get(f"V121_{t}_YSUM") for t in tags)
+            checks121 = {
+                "runs_ok": all(rc == 0 for rc in (rc_def, rc_cmp, rc_1t, rc_1t0, rc_1c, rc_off, rc_6)),
+                # default run = base_env KERNA_THREADS=4 -> gate 4*nth = 16
+                "default_4t_gate_lut": (not simd_512_121) or all(msd_lut(kv_def, t) for t in ("T7", "T8", "T16", "T22")),
+                "default_4t_gate_int8_17": (not simd_512_121) or msd_int8(kv_def, "T17"),
+                # compact mode (KERNA_LUT_COMPACT=1, 4T): same gate, bit-exact same output
+                "compact_same_gate": (not simd_512_121) or (
+                    all(msd_lut(kv_cmp, t) for t in ("T7", "T8", "T16", "T22")) and msd_int8(kv_cmp, "T17")),
+                "compact_bit_exact_vs_tiled_4t": ysum_eq(kv_cmp, kv_def, b121),
+                # 1 thread: gate = 7 (T=22 ragged clause needs more blocks than threads -> int8)
+                "threads1_gate": (not simd_512_121) or (
+                    msd_lut(kv_1t, "T7") and all(msd_int8(kv_1t, t) for t in ("T8", "T16", "T17", "T22"))),
+                "threads1_max_t0_all_lut": (not simd_512_121) or all(msd_lut(kv_1t0, t) for t in b121),
+                # compact vs tiled on the pure LUT path (KERNA_LUT_MAX_T=0) bit-exact
+                "threads1_max_t0_bit_exact_vs_tiled": ysum_eq(kv_1c, kv_1t0, b121),
+                "threads1_compact_max_t0_all_lut": (not simd_512_121) or all(msd_lut(kv_1c, t) for t in b121),
+                "lamp_off_all_int8": all(msd_int8(kv_off, t) for t in b121),
+                "max_t6_fixed_limit_all_int8": all(msd_int8(kv_6, t) for t in b121),
+            }
+
+            # non-VNNI build (-mno-avx512vnni): the token gate is not applied -> all T LUT
+            novnni_ok = None
+            cc121 = find_compiler(args.cc)
+            if simd_512_121 and cc121 is not None:
+                cpath121 = td / "test_v121_ops.c"
+                novnni_bin = td / "test_v121_ops_novnni"
+                pe121 = run([KERNAC, "build", str(v121_src), "--emit-c", str(cpath121), "--emit-only"], env=base_env)
+                if pe121.returncode == 0 and cpath121.exists():
+                    ce121 = run(compiler_cmd(cc121) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                                       "-mno-avx512vnni", "-ffast-math", "-pthread", "-w",
+                                                       "-I", str(ROOT / "runtime"), str(cpath121),
+                                                       "-o", str(novnni_bin), "-lm"], env=base_env)
+                    if ce121.returncode == 0:
+                        rc_nv, kv_nv = run_bin_v121(novnni_bin, {})
+                        novnni_ok = (rc_nv == 0 and all(msd_lut(kv_nv, t) for t in b121))
+                    else:
+                        print(ce121.stderr[-1500:])
+            checks121["non_vnni_build_no_token_gate"] = (not simd_512_121) or bool(novnni_ok)
+
+            # pure-C11: tests/test_v121_lut_compact.c (5 env modes + NO_PTHREAD)
+            if cc121 is not None:
+                c121_bin = td / "test_v121_lut_compact"
+                c121_src = ROOT / "tests" / "test_v121_lut_compact.c"
+                c121_cmd = compiler_cmd(cc121) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                  "-pthread", "-w", "-I", str(ROOT / "runtime"), str(c121_src),
+                                                  "-o", str(c121_bin), "-lm"]
+                c121c = run(c121_cmd, env=base_env)
+                if c121c.returncode == 0:
+                    modes121 = [("default", {}), ("lut_mm_0", {"KERNA_LUT_MM": "0"}),
+                                ("simd_scalar", {"KERNA_SIMD": "scalar"}), ("threads_1", {"KERNA_THREADS": "1"}),
+                                ("lut_mm_off", {"KERNA_LUT_MM": "off"})]
+                    mode_results121 = {}
+                    mok121 = True
+                    for mname, menv in modes121:
+                        e = dict(base_env)
+                        e.update(menv)
+                        r = run([str(c121_bin)], env=e, timeout=600)
+                        kvl = {}
+                        for ln in r.stdout.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kvl[k.strip()] = v.strip()
+                        ok_m = (r.returncode == 0 and "V121_TESTS_PASS" in r.stdout
+                                and int(kvl.get("V121_FAILS", "-1")) == 0
+                                and int(kvl.get("V121_TESTS", "0")) > 0)
+                        mode_results121[mname] = {"passed": ok_m, "tests": int(kvl.get("V121_TESTS", "0")),
+                                                  "fails": int(kvl.get("V121_FAILS", "-1"))}
+                        if not ok_m:
+                            mok121 = False
+                            print(r.stdout[-1500:])
+                    c121n_bin = td / "test_v121_lut_compact_nopthread"
+                    c121n_cmd = compiler_cmd(cc121) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                       "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                       str(c121_src), "-o", str(c121n_bin), "-lm"]
+                    c121nc = run(c121n_cmd, env=base_env)
+                    npt121_ok = False
+                    npt121_tests = 0
+                    if c121nc.returncode == 0:
+                        rn = run([str(c121n_bin)], env=base_env, timeout=600)
+                        kvn = {}
+                        for ln in rn.stdout.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kvn[k.strip()] = v.strip()
+                        npt121_ok = (rn.returncode == 0 and "V121_TESTS_PASS" in rn.stdout
+                                     and int(kvn.get("V121_FAILS", "-1")) == 0)
+                        npt121_tests = int(kvn.get("V121_TESTS", "0"))
+                    else:
+                        print(c121nc.stderr[-1500:])
+                    v121_c_ok = mok121 and npt121_ok
+                    v121_c_info = {"modes": mode_results121, "nopthread": {"passed": npt121_ok, "tests": npt121_tests}}
+                else:
+                    print(c121c.stderr[-1500:])
+            checks121["lut_compact_c_test"] = v121_c_ok
+
+            v121_ok = all(checks121.values())
+            v121_info = {
+                "default": kv_def, "compact": kv_cmp, "threads1": kv_1t,
+                "threads1_max_t0": kv_1t0, "threads1_compact_max_t0": kv_1c,
+                "lamp_off": kv_off, "max_t6": kv_6,
+            }
+            results["v1210"] = {"passed": v121_ok, "checks": checks121}
+            results["v1210_ops"] = {"passed": v121_ok, "env_modes": v121_info}
+            results["v1210_c"] = {"passed": v121_c_ok, **v121_c_info}
+            bad121 = [k for k, v in checks121.items() if not v]
+            print(f"{'PASS' if v121_ok else 'FAIL'}  test_v121_ops.krn: {sum(checks121.values())}/{len(checks121)} checks "
+                  f"(default T7/8/16 MSD={g121(kv_def, 'V121_T7_MSD'):.2e}/{g121(kv_def, 'V121_T8_MSD'):.2e}/{g121(kv_def, 'V121_T16_MSD'):.2e}, "
+                  f"T17 MSD={g121(kv_def, 'V121_T17_MSD'):.2e}, T22 MSD={g121(kv_def, 'V121_T22_MSD'):.2e}; compact T16 YSUM={kv_cmp.get('V121_T16_YSUM')}; "
+                  f"1T T16 MSD={g121(kv_1t, 'V121_T16_MSD'):.2e})"
+                  + (f" failed={bad121}" if bad121 else ""))
+            print(f"{'PASS' if v121_c_ok else 'FAIL'}  test_v121_lut_compact.c (C11: compact + gate, 5 env modes + NO_PTHREAD): "
+                  f"tests={v121_c_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+                  f"fails={v121_c_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+                  f"modes_ok={all(m['passed'] for m in v121_c_info.get('modes', {}).values()) if v121_c_info.get('modes') else False} "
+                  f"nopthread={v121_c_info.get('nopthread', {})}")
+            if not v121_ok:
+                failures.append("v1.21 ops checks")
+            if not v121_c_ok:
+                failures.append("v1.21 lut compact C test")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

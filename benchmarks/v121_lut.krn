@@ -1,0 +1,433 @@
+// Kerna v1.21.0 release benchmark: ternary_matmul (Kerna runtime LUT matmul,
+// v1.21.0: KERNA_LUT_COMPACT=1 drops the tiled mirror wt -> 1.600 b/w
+// block-major container; thread-aware token gate T <= max(7, 4*nth)) —
+// one .krn timed in 4 env modes (see harness/bench_v121_lut.py):
+//   lut  : KERNA_LUT_MAX_T=0                     (LUT forced, tiled wt)
+//   lutc : KERNA_LUT_MAX_T=0 KERNA_LUT_COMPACT=1 (LUT forced, no wt)
+//   i8   : KERNA_LUT_MM=0                        (W8A8 VNNI int8 path)
+//   auto : no env                                (v1.21.0 default dispatch)
+// at KERNA_THREADS = 1, 2, 4.
+//
+// Arms (weight w [K, N] ternary {-1,0,+1} built with an LCG, x [T, K] rand):
+//   tag             T    K      N     reps   note
+//   S512           1    512    512   6000   decode shape (T=1)
+//   S1024          1    1024   1024  3000   decode shape (T=1)
+//   S4096x1024     1    1024   4096  800    decode shape (T=1)
+//   S4096          1    4096   4096  120    decode shape (T=1)
+//   S8192x2048     1    2048   8192  120    decode shape (T=1)
+//   S16384x512     1    16384  512   120    decode shape (T=1)
+//   S4096x256      1    4096   256   1500   decode shape (T=1)
+//   BT2            2    1024   1024  1500   boundary sweep (K=N=1024)
+//   BT4            4    1024   1024  800    boundary sweep (K=N=1024)
+//   BT6            6    1024   1024  600    boundary sweep (K=N=1024)
+//   BT7            7    1024   1024  500    boundary sweep (K=N=1024)
+//   BT8            8    1024   1024  450    boundary sweep (K=N=1024)
+//   BT9            9    1024   1024  400    boundary sweep (K=N=1024)
+//   BT12           12   1024   1024  300    boundary sweep (K=N=1024)
+//   BT16           16   1024   1024  250    boundary sweep (K=N=1024)
+//   BT17           17   1024   1024  180    boundary sweep (K=N=1024)
+//   BT18           18   1024   1024  180    boundary sweep (K=N=1024)
+//   BT19           19   1024   1024  180    boundary sweep (K=N=1024)
+//   BT20           20   1024   1024  180    boundary sweep (K=N=1024)
+//   BT21           21   1024   1024  180    boundary sweep (K=N=1024)
+//   BT22           22   1024   1024  180    boundary sweep (K=N=1024)
+//   BT23           23   1024   1024  180    boundary sweep (K=N=1024)
+//   BT24           24   1024   1024  120    boundary sweep (K=N=1024)
+//   BT64           64   1024   1024  50     boundary sweep (K=N=1024)
+//   BT128          128  1024   1024  20     boundary sweep (K=N=1024)
+//   P64_4096x1024  64   1024   4096  15     prefill arm
+//
+// Per arm: <TAG>_TERN_MS = now_ms() around a reps-literal loop of
+// ternary_matmul(x, w) (one call per iteration; the output tensor is the only
+// arena allocation per call, restored by the loop mark), and <TAG>_CHK =
+// tensor_sum of one fresh call (cross-mode checksum agreement).
+//
+// fn main() -> i32:
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+    arena {
+        // weight W512 [512, 512] (shared by 1 arm(s))
+        let w_W512: Tensor<f32, [512, 512]> = zeros();
+        let mut ws_W512: i32 = 12345;
+        for wi_W512 in 0..262144 {
+            ws_W512 = (ws_W512 * 1103 + 12345) % 104729;
+            let wr_W512 = ws_W512 % 3;
+            let mut wv_W512: f32 = 0.0;
+            if wr_W512 == 1 { wv_W512 = 1.0; }
+            if wr_W512 == 2 { wv_W512 = -1.0; }
+            tensor_set(w_W512, wi_W512, wv_W512);
+        }
+        // ---- S512: T=1 K=512 N=512 reps=6000 ----
+        let a0_x: Tensor<f32, [1, 512]> = rand(2000, 1.5);
+        let a0_yw = ternary_matmul(a0_x, w_W512);
+        let a0_t0 = now_ms();
+        for a0_k in 0..6000 {
+            let a0_y = ternary_matmul(a0_x, w_W512);
+        }
+        let a0_t1 = now_ms();
+        println("S512_TERN_MS=", a0_t1 - a0_t0);
+        let a0_yc = ternary_matmul(a0_x, w_W512);
+        println("S512_CHK=", tensor_sum(a0_yc));
+    }
+
+    arena {
+        // weight W1024 [1024, 1024] (shared by 19 arm(s))
+        let w_W1024: Tensor<f32, [1024, 1024]> = zeros();
+        let mut ws_W1024: i32 = 12345;
+        for wi_W1024 in 0..1048576 {
+            ws_W1024 = (ws_W1024 * 1103 + 12345) % 104729;
+            let wr_W1024 = ws_W1024 % 3;
+            let mut wv_W1024: f32 = 0.0;
+            if wr_W1024 == 1 { wv_W1024 = 1.0; }
+            if wr_W1024 == 2 { wv_W1024 = -1.0; }
+            tensor_set(w_W1024, wi_W1024, wv_W1024);
+        }
+        // ---- S1024: T=1 K=1024 N=1024 reps=3000 ----
+        let a1_x: Tensor<f32, [1, 1024]> = rand(2001, 1.5);
+        let a1_yw = ternary_matmul(a1_x, w_W1024);
+        let a1_t0 = now_ms();
+        for a1_k in 0..3000 {
+            let a1_y = ternary_matmul(a1_x, w_W1024);
+        }
+        let a1_t1 = now_ms();
+        println("S1024_TERN_MS=", a1_t1 - a1_t0);
+        let a1_yc = ternary_matmul(a1_x, w_W1024);
+        println("S1024_CHK=", tensor_sum(a1_yc));
+        // ---- BT2: T=2 K=1024 N=1024 reps=1500 ----
+        let a7_x: Tensor<f32, [2, 1024]> = rand(2007, 1.5);
+        let a7_yw = ternary_matmul(a7_x, w_W1024);
+        let a7_t0 = now_ms();
+        for a7_k in 0..1500 {
+            let a7_y = ternary_matmul(a7_x, w_W1024);
+        }
+        let a7_t1 = now_ms();
+        println("BT2_TERN_MS=", a7_t1 - a7_t0);
+        let a7_yc = ternary_matmul(a7_x, w_W1024);
+        println("BT2_CHK=", tensor_sum(a7_yc));
+        // ---- BT4: T=4 K=1024 N=1024 reps=800 ----
+        let a8_x: Tensor<f32, [4, 1024]> = rand(2008, 1.5);
+        let a8_yw = ternary_matmul(a8_x, w_W1024);
+        let a8_t0 = now_ms();
+        for a8_k in 0..800 {
+            let a8_y = ternary_matmul(a8_x, w_W1024);
+        }
+        let a8_t1 = now_ms();
+        println("BT4_TERN_MS=", a8_t1 - a8_t0);
+        let a8_yc = ternary_matmul(a8_x, w_W1024);
+        println("BT4_CHK=", tensor_sum(a8_yc));
+        // ---- BT6: T=6 K=1024 N=1024 reps=600 ----
+        let a9_x: Tensor<f32, [6, 1024]> = rand(2009, 1.5);
+        let a9_yw = ternary_matmul(a9_x, w_W1024);
+        let a9_t0 = now_ms();
+        for a9_k in 0..600 {
+            let a9_y = ternary_matmul(a9_x, w_W1024);
+        }
+        let a9_t1 = now_ms();
+        println("BT6_TERN_MS=", a9_t1 - a9_t0);
+        let a9_yc = ternary_matmul(a9_x, w_W1024);
+        println("BT6_CHK=", tensor_sum(a9_yc));
+        // ---- BT7: T=7 K=1024 N=1024 reps=500 ----
+        let a10_x: Tensor<f32, [7, 1024]> = rand(2010, 1.5);
+        let a10_yw = ternary_matmul(a10_x, w_W1024);
+        let a10_t0 = now_ms();
+        for a10_k in 0..500 {
+            let a10_y = ternary_matmul(a10_x, w_W1024);
+        }
+        let a10_t1 = now_ms();
+        println("BT7_TERN_MS=", a10_t1 - a10_t0);
+        let a10_yc = ternary_matmul(a10_x, w_W1024);
+        println("BT7_CHK=", tensor_sum(a10_yc));
+        // ---- BT8: T=8 K=1024 N=1024 reps=450 ----
+        let a11_x: Tensor<f32, [8, 1024]> = rand(2011, 1.5);
+        let a11_yw = ternary_matmul(a11_x, w_W1024);
+        let a11_t0 = now_ms();
+        for a11_k in 0..450 {
+            let a11_y = ternary_matmul(a11_x, w_W1024);
+        }
+        let a11_t1 = now_ms();
+        println("BT8_TERN_MS=", a11_t1 - a11_t0);
+        let a11_yc = ternary_matmul(a11_x, w_W1024);
+        println("BT8_CHK=", tensor_sum(a11_yc));
+        // ---- BT9: T=9 K=1024 N=1024 reps=400 ----
+        let a12_x: Tensor<f32, [9, 1024]> = rand(2012, 1.5);
+        let a12_yw = ternary_matmul(a12_x, w_W1024);
+        let a12_t0 = now_ms();
+        for a12_k in 0..400 {
+            let a12_y = ternary_matmul(a12_x, w_W1024);
+        }
+        let a12_t1 = now_ms();
+        println("BT9_TERN_MS=", a12_t1 - a12_t0);
+        let a12_yc = ternary_matmul(a12_x, w_W1024);
+        println("BT9_CHK=", tensor_sum(a12_yc));
+        // ---- BT12: T=12 K=1024 N=1024 reps=300 ----
+        let a13_x: Tensor<f32, [12, 1024]> = rand(2013, 1.5);
+        let a13_yw = ternary_matmul(a13_x, w_W1024);
+        let a13_t0 = now_ms();
+        for a13_k in 0..300 {
+            let a13_y = ternary_matmul(a13_x, w_W1024);
+        }
+        let a13_t1 = now_ms();
+        println("BT12_TERN_MS=", a13_t1 - a13_t0);
+        let a13_yc = ternary_matmul(a13_x, w_W1024);
+        println("BT12_CHK=", tensor_sum(a13_yc));
+        // ---- BT16: T=16 K=1024 N=1024 reps=250 ----
+        let a14_x: Tensor<f32, [16, 1024]> = rand(2014, 1.5);
+        let a14_yw = ternary_matmul(a14_x, w_W1024);
+        let a14_t0 = now_ms();
+        for a14_k in 0..250 {
+            let a14_y = ternary_matmul(a14_x, w_W1024);
+        }
+        let a14_t1 = now_ms();
+        println("BT16_TERN_MS=", a14_t1 - a14_t0);
+        let a14_yc = ternary_matmul(a14_x, w_W1024);
+        println("BT16_CHK=", tensor_sum(a14_yc));
+        // ---- BT17: T=17 K=1024 N=1024 reps=180 ----
+        let a15_x: Tensor<f32, [17, 1024]> = rand(2015, 1.5);
+        let a15_yw = ternary_matmul(a15_x, w_W1024);
+        let a15_t0 = now_ms();
+        for a15_k in 0..180 {
+            let a15_y = ternary_matmul(a15_x, w_W1024);
+        }
+        let a15_t1 = now_ms();
+        println("BT17_TERN_MS=", a15_t1 - a15_t0);
+        let a15_yc = ternary_matmul(a15_x, w_W1024);
+        println("BT17_CHK=", tensor_sum(a15_yc));
+        // ---- BT18: T=18 K=1024 N=1024 reps=180 ----
+        let a16_x: Tensor<f32, [18, 1024]> = rand(2016, 1.5);
+        let a16_yw = ternary_matmul(a16_x, w_W1024);
+        let a16_t0 = now_ms();
+        for a16_k in 0..180 {
+            let a16_y = ternary_matmul(a16_x, w_W1024);
+        }
+        let a16_t1 = now_ms();
+        println("BT18_TERN_MS=", a16_t1 - a16_t0);
+        let a16_yc = ternary_matmul(a16_x, w_W1024);
+        println("BT18_CHK=", tensor_sum(a16_yc));
+        // ---- BT19: T=19 K=1024 N=1024 reps=180 ----
+        let a17_x: Tensor<f32, [19, 1024]> = rand(2017, 1.5);
+        let a17_yw = ternary_matmul(a17_x, w_W1024);
+        let a17_t0 = now_ms();
+        for a17_k in 0..180 {
+            let a17_y = ternary_matmul(a17_x, w_W1024);
+        }
+        let a17_t1 = now_ms();
+        println("BT19_TERN_MS=", a17_t1 - a17_t0);
+        let a17_yc = ternary_matmul(a17_x, w_W1024);
+        println("BT19_CHK=", tensor_sum(a17_yc));
+        // ---- BT20: T=20 K=1024 N=1024 reps=180 ----
+        let a18_x: Tensor<f32, [20, 1024]> = rand(2018, 1.5);
+        let a18_yw = ternary_matmul(a18_x, w_W1024);
+        let a18_t0 = now_ms();
+        for a18_k in 0..180 {
+            let a18_y = ternary_matmul(a18_x, w_W1024);
+        }
+        let a18_t1 = now_ms();
+        println("BT20_TERN_MS=", a18_t1 - a18_t0);
+        let a18_yc = ternary_matmul(a18_x, w_W1024);
+        println("BT20_CHK=", tensor_sum(a18_yc));
+        // ---- BT21: T=21 K=1024 N=1024 reps=180 ----
+        let a19_x: Tensor<f32, [21, 1024]> = rand(2019, 1.5);
+        let a19_yw = ternary_matmul(a19_x, w_W1024);
+        let a19_t0 = now_ms();
+        for a19_k in 0..180 {
+            let a19_y = ternary_matmul(a19_x, w_W1024);
+        }
+        let a19_t1 = now_ms();
+        println("BT21_TERN_MS=", a19_t1 - a19_t0);
+        let a19_yc = ternary_matmul(a19_x, w_W1024);
+        println("BT21_CHK=", tensor_sum(a19_yc));
+        // ---- BT22: T=22 K=1024 N=1024 reps=180 ----
+        let a20_x: Tensor<f32, [22, 1024]> = rand(2020, 1.5);
+        let a20_yw = ternary_matmul(a20_x, w_W1024);
+        let a20_t0 = now_ms();
+        for a20_k in 0..180 {
+            let a20_y = ternary_matmul(a20_x, w_W1024);
+        }
+        let a20_t1 = now_ms();
+        println("BT22_TERN_MS=", a20_t1 - a20_t0);
+        let a20_yc = ternary_matmul(a20_x, w_W1024);
+        println("BT22_CHK=", tensor_sum(a20_yc));
+        // ---- BT23: T=23 K=1024 N=1024 reps=180 ----
+        let a21_x: Tensor<f32, [23, 1024]> = rand(2021, 1.5);
+        let a21_yw = ternary_matmul(a21_x, w_W1024);
+        let a21_t0 = now_ms();
+        for a21_k in 0..180 {
+            let a21_y = ternary_matmul(a21_x, w_W1024);
+        }
+        let a21_t1 = now_ms();
+        println("BT23_TERN_MS=", a21_t1 - a21_t0);
+        let a21_yc = ternary_matmul(a21_x, w_W1024);
+        println("BT23_CHK=", tensor_sum(a21_yc));
+        // ---- BT24: T=24 K=1024 N=1024 reps=120 ----
+        let a22_x: Tensor<f32, [24, 1024]> = rand(2022, 1.5);
+        let a22_yw = ternary_matmul(a22_x, w_W1024);
+        let a22_t0 = now_ms();
+        for a22_k in 0..120 {
+            let a22_y = ternary_matmul(a22_x, w_W1024);
+        }
+        let a22_t1 = now_ms();
+        println("BT24_TERN_MS=", a22_t1 - a22_t0);
+        let a22_yc = ternary_matmul(a22_x, w_W1024);
+        println("BT24_CHK=", tensor_sum(a22_yc));
+        // ---- BT64: T=64 K=1024 N=1024 reps=50 ----
+        let a23_x: Tensor<f32, [64, 1024]> = rand(2023, 1.5);
+        let a23_yw = ternary_matmul(a23_x, w_W1024);
+        let a23_t0 = now_ms();
+        for a23_k in 0..50 {
+            let a23_y = ternary_matmul(a23_x, w_W1024);
+        }
+        let a23_t1 = now_ms();
+        println("BT64_TERN_MS=", a23_t1 - a23_t0);
+        let a23_yc = ternary_matmul(a23_x, w_W1024);
+        println("BT64_CHK=", tensor_sum(a23_yc));
+        // ---- BT128: T=128 K=1024 N=1024 reps=20 ----
+        let a24_x: Tensor<f32, [128, 1024]> = rand(2024, 1.5);
+        let a24_yw = ternary_matmul(a24_x, w_W1024);
+        let a24_t0 = now_ms();
+        for a24_k in 0..20 {
+            let a24_y = ternary_matmul(a24_x, w_W1024);
+        }
+        let a24_t1 = now_ms();
+        println("BT128_TERN_MS=", a24_t1 - a24_t0);
+        let a24_yc = ternary_matmul(a24_x, w_W1024);
+        println("BT128_CHK=", tensor_sum(a24_yc));
+    }
+
+    arena {
+        // weight W1024x4096 [1024, 4096] (shared by 2 arm(s))
+        let w_W1024x4096: Tensor<f32, [1024, 4096]> = zeros();
+        let mut ws_W1024x4096: i32 = 12345;
+        for wi_W1024x4096 in 0..4194304 {
+            ws_W1024x4096 = (ws_W1024x4096 * 1103 + 12345) % 104729;
+            let wr_W1024x4096 = ws_W1024x4096 % 3;
+            let mut wv_W1024x4096: f32 = 0.0;
+            if wr_W1024x4096 == 1 { wv_W1024x4096 = 1.0; }
+            if wr_W1024x4096 == 2 { wv_W1024x4096 = -1.0; }
+            tensor_set(w_W1024x4096, wi_W1024x4096, wv_W1024x4096);
+        }
+        // ---- S4096x1024: T=1 K=1024 N=4096 reps=800 ----
+        let a2_x: Tensor<f32, [1, 1024]> = rand(2002, 1.5);
+        let a2_yw = ternary_matmul(a2_x, w_W1024x4096);
+        let a2_t0 = now_ms();
+        for a2_k in 0..800 {
+            let a2_y = ternary_matmul(a2_x, w_W1024x4096);
+        }
+        let a2_t1 = now_ms();
+        println("S4096x1024_TERN_MS=", a2_t1 - a2_t0);
+        let a2_yc = ternary_matmul(a2_x, w_W1024x4096);
+        println("S4096x1024_CHK=", tensor_sum(a2_yc));
+        // ---- P64_4096x1024: T=64 K=1024 N=4096 reps=15 ----
+        let a25_x: Tensor<f32, [64, 1024]> = rand(2025, 1.5);
+        let a25_yw = ternary_matmul(a25_x, w_W1024x4096);
+        let a25_t0 = now_ms();
+        for a25_k in 0..15 {
+            let a25_y = ternary_matmul(a25_x, w_W1024x4096);
+        }
+        let a25_t1 = now_ms();
+        println("P64_4096x1024_TERN_MS=", a25_t1 - a25_t0);
+        let a25_yc = ternary_matmul(a25_x, w_W1024x4096);
+        println("P64_4096x1024_CHK=", tensor_sum(a25_yc));
+    }
+
+    arena {
+        // weight W4096 [4096, 4096] (shared by 1 arm(s))
+        let w_W4096: Tensor<f32, [4096, 4096]> = zeros();
+        let mut ws_W4096: i32 = 12345;
+        for wi_W4096 in 0..16777216 {
+            ws_W4096 = (ws_W4096 * 1103 + 12345) % 104729;
+            let wr_W4096 = ws_W4096 % 3;
+            let mut wv_W4096: f32 = 0.0;
+            if wr_W4096 == 1 { wv_W4096 = 1.0; }
+            if wr_W4096 == 2 { wv_W4096 = -1.0; }
+            tensor_set(w_W4096, wi_W4096, wv_W4096);
+        }
+        // ---- S4096: T=1 K=4096 N=4096 reps=120 ----
+        let a3_x: Tensor<f32, [1, 4096]> = rand(2003, 1.5);
+        let a3_yw = ternary_matmul(a3_x, w_W4096);
+        let a3_t0 = now_ms();
+        for a3_k in 0..120 {
+            let a3_y = ternary_matmul(a3_x, w_W4096);
+        }
+        let a3_t1 = now_ms();
+        println("S4096_TERN_MS=", a3_t1 - a3_t0);
+        let a3_yc = ternary_matmul(a3_x, w_W4096);
+        println("S4096_CHK=", tensor_sum(a3_yc));
+    }
+
+    arena {
+        // weight W2048x8192 [2048, 8192] (shared by 1 arm(s))
+        let w_W2048x8192: Tensor<f32, [2048, 8192]> = zeros();
+        let mut ws_W2048x8192: i32 = 12345;
+        for wi_W2048x8192 in 0..16777216 {
+            ws_W2048x8192 = (ws_W2048x8192 * 1103 + 12345) % 104729;
+            let wr_W2048x8192 = ws_W2048x8192 % 3;
+            let mut wv_W2048x8192: f32 = 0.0;
+            if wr_W2048x8192 == 1 { wv_W2048x8192 = 1.0; }
+            if wr_W2048x8192 == 2 { wv_W2048x8192 = -1.0; }
+            tensor_set(w_W2048x8192, wi_W2048x8192, wv_W2048x8192);
+        }
+        // ---- S8192x2048: T=1 K=2048 N=8192 reps=120 ----
+        let a4_x: Tensor<f32, [1, 2048]> = rand(2004, 1.5);
+        let a4_yw = ternary_matmul(a4_x, w_W2048x8192);
+        let a4_t0 = now_ms();
+        for a4_k in 0..120 {
+            let a4_y = ternary_matmul(a4_x, w_W2048x8192);
+        }
+        let a4_t1 = now_ms();
+        println("S8192x2048_TERN_MS=", a4_t1 - a4_t0);
+        let a4_yc = ternary_matmul(a4_x, w_W2048x8192);
+        println("S8192x2048_CHK=", tensor_sum(a4_yc));
+    }
+
+    arena {
+        // weight W16384x512 [16384, 512] (shared by 1 arm(s))
+        let w_W16384x512: Tensor<f32, [16384, 512]> = zeros();
+        let mut ws_W16384x512: i32 = 12345;
+        for wi_W16384x512 in 0..8388608 {
+            ws_W16384x512 = (ws_W16384x512 * 1103 + 12345) % 104729;
+            let wr_W16384x512 = ws_W16384x512 % 3;
+            let mut wv_W16384x512: f32 = 0.0;
+            if wr_W16384x512 == 1 { wv_W16384x512 = 1.0; }
+            if wr_W16384x512 == 2 { wv_W16384x512 = -1.0; }
+            tensor_set(w_W16384x512, wi_W16384x512, wv_W16384x512);
+        }
+        // ---- S16384x512: T=1 K=16384 N=512 reps=120 ----
+        let a5_x: Tensor<f32, [1, 16384]> = rand(2005, 1.5);
+        let a5_yw = ternary_matmul(a5_x, w_W16384x512);
+        let a5_t0 = now_ms();
+        for a5_k in 0..120 {
+            let a5_y = ternary_matmul(a5_x, w_W16384x512);
+        }
+        let a5_t1 = now_ms();
+        println("S16384x512_TERN_MS=", a5_t1 - a5_t0);
+        let a5_yc = ternary_matmul(a5_x, w_W16384x512);
+        println("S16384x512_CHK=", tensor_sum(a5_yc));
+    }
+
+    arena {
+        // weight W4096x256 [4096, 256] (shared by 1 arm(s))
+        let w_W4096x256: Tensor<f32, [4096, 256]> = zeros();
+        let mut ws_W4096x256: i32 = 12345;
+        for wi_W4096x256 in 0..1048576 {
+            ws_W4096x256 = (ws_W4096x256 * 1103 + 12345) % 104729;
+            let wr_W4096x256 = ws_W4096x256 % 3;
+            let mut wv_W4096x256: f32 = 0.0;
+            if wr_W4096x256 == 1 { wv_W4096x256 = 1.0; }
+            if wr_W4096x256 == 2 { wv_W4096x256 = -1.0; }
+            tensor_set(w_W4096x256, wi_W4096x256, wv_W4096x256);
+        }
+        // ---- S4096x256: T=1 K=4096 N=256 reps=1500 ----
+        let a6_x: Tensor<f32, [1, 4096]> = rand(2006, 1.5);
+        let a6_yw = ternary_matmul(a6_x, w_W4096x256);
+        let a6_t0 = now_ms();
+        for a6_k in 0..1500 {
+            let a6_y = ternary_matmul(a6_x, w_W4096x256);
+        }
+        let a6_t1 = now_ms();
+        println("S4096x256_TERN_MS=", a6_t1 - a6_t0);
+        let a6_yc = ternary_matmul(a6_x, w_W4096x256);
+        println("S4096x256_CHK=", tensor_sum(a6_yc));
+    }
+
+    return 0;
+}
