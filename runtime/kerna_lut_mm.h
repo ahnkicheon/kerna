@@ -1,19 +1,21 @@
-/* ------------------------------------------------------------------------- */
 /* Kerna v1.20.0: runtime/kerna_lut_mm.h                                        */
-/*   v1.21.0: KERNA_LUT_COMPACT=1 skips the tiled mirror `wt` at build time  */
-/*   (lut_mat_make_tiled returns 0 with wt = NULL): the container is then    */
-/*   the 1.600 b/w block-major `w` only and the VBMI kernels stream it with  */
-/*   the natural Mpad block stride (pf_r256 software-prefetch variant when   */
-/*   the stream exceeds L2).  Default (unset / 0) keeps the mirror.         */
+/*   v1.22.0: tiled-only single layout.  The packed container `w` itself is  */
+/*   stored in the row-tile order the VBMI kernels traverse (group b0 of 32  */
+/*   blocks -> row tile r0 (trows rows) -> block g < gc -> trows bytes), so  */
+/*   the former second copy `wt` (a 2x mirror of `w`) is gone: one 1.600 b/w */
+/*   buffer with a linear tile stream.  Every kernel, the scalar oracle and  */
+/*   unpack read the same layout through the container's tile height `trows` */
+/*   (64 * lut_mm_auto_row_block(M)).  `KERNA_LUT_COMPACT` is obsolete (no    */
+/*   mirror is left to drop) and is ignored.                                 */
 /*                                                                           */
 /* Single-header static port of projects/kerna-lut-lab/ lut_mm v0.3          */
 /* (clean-room C11, zero external code, zero external dependencies):         */
 /*   5-trits-per-byte (1.600 b/w) balanced-ternary weights + mirror LUT      */
 /*   radix-32 VPERMI2B AVX-512 VBMI kernel (VPERMI2W BW fallback, scalar     */
-/*   fallback) + tiled mirror `wt` + per-token absmax int8 quantizer +       */
-/*   roofline auto-dispatch.  Every entry point is static (Kerna runtime is  */
-/*   one translation unit).  Included by runtime/kerna.h after the system    */
-/*   includes / immintrin.h.                                                 */
+/*   fallback) + tiled-only packed layout (v1.22.0, no mirror) + per-token  */
+/*   absmax int8 quantizer + roofline auto-dispatch.  Every entry point is  */
+/*   static (Kerna runtime is one translation unit).  Included by           */
+/*   runtime/kerna.h after the system includes / immintrin.h.               */
 /* ------------------------------------------------------------------------- */
 #ifndef KERNA_LUT_MM_H
 #define KERNA_LUT_MM_H
@@ -57,21 +59,19 @@ typedef struct {
     int Mpad;        /* round_up(M, LUT_M_ALIGN)                       */
     int Kpad;        /* round_up(K, 5)                                 */
     int nblocks;     /* Kpad / 5                                       */
-    int8_t *w;       /* nblocks * Mpad signed packed bytes, block-major:
-                      *   w[(size_t)b * Mpad + m] = byte for row m,
-                      *   columns 5b .. 5b+4.  Padding rows/cols = 0.    */
-    /* v0.3 optional tiled mirror of `w` (same bytes, permutation only).
-     * Group b0 of LUT_V3_G=32 blocks -> [row tile r0 (trows rows)][g < gc]
-     * [trows rows]: offset = b0*Mpad + r0*gc + g*trows + row.  The r256
-     * VBMI kernel traverses exactly this order, so with `wt` the packed
-     * stream is a linear read (~128 GB/s on the test host) instead of a
-     * 4 KB-strided 256-byte-burst pattern (~62 GB/s).  NULL unless built
-     * by lut_mat_build_tiled() / lut_mat_make_tiled().  `wt_trows` is the
-     * row-tile height (64 * R) the layout was built for.  v1.21.0: with
-     * KERNA_LUT_COMPACT=1 the mirror is never allocated (wt = NULL,
-     * wt_trows = 0) and the VBMI kernels read the block-major `w` directly. */
-    int8_t *wt;
-    int wt_trows;
+    int trows;       /* layout row-tile height, 64 * lut_mm_auto_row_block(M)
+                      * (64 / 128 / 256 rows).                          */
+    int8_t *w;       /* nblocks * Mpad signed packed bytes, v1.22.0 tiled-only
+                      * layout (the only storage layout):
+                      *   group b0 (G=32 blocks):
+                      *     [row tile r0 (trows rows)][block g < gc][trows rows]
+                      *   off(b, r) = b0*Mpad + (r/trows)*(trows*gc)
+                      *             + (b-b0)*trows + (r % trows)
+                      *   gc = min(32, nblocks - b0)
+                      * A byte at off(b, r) is the packed byte for row r,
+                      * columns 5b .. 5b+4.  The VBMI kernel traversal is
+                      * exactly this order (linear stream, one buffer).
+                      * Padding rows/cols = 0.                            */
 } lut_mat_t;
 
 /* Dense int8 ternary matrix, row-major, K padded to a multiple of 64,
@@ -105,18 +105,13 @@ static int    lut_decode_byte(int8_t b, int8_t out5[5]);
 static int8_t lut_encode_trits(const int8_t w5[5]);
 
 /* Build / free the packed matrix from row-major trits (M x K, {-1,0,+1}).
- * Returns 0 on success, -1 on invalid input. */
+ * v1.22.0: written directly in the tiled-only layout (nb*Mpad bytes, 1.600
+ * b/w, no mirror copy).  Returns 0 on success, -1 on invalid input. */
 static int  lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K);
-/* v0.3: same as lut_mat_build + builds the tiled mirror `wt` (one extra
- * nb*Mpad-byte copy) for the auto row-block R(M) of the VBMI kernels.
- * lut_mm_vbmi* then streams `wt` linearly (bit-exact same math).  The
- * non-VBMI kernels and lut_mm_ref keep using `w`.  With
- * KERNA_LUT_COMPACT=1 the mirror is skipped (wt = NULL): same bytes, half
- * the container, block-major Mpad-strided reads. */
+/* v1.22.0: the tiled layout is the only container layout, so
+ * lut_mat_build_tiled() is the same build as lut_mat_build() (kept as an
+ * alias for callers/tests written against the v1.20-v1.21 API). */
 static int  lut_mat_build_tiled(lut_mat_t *m, const int8_t *trits, int M, int K);
-/* Build (or rebuild) the tiled mirror on an existing container.
- * Returns 0 on success, -1 on allocation failure. */
-static int  lut_mat_make_tiled(lut_mat_t *m);
 static int  lut_mm_auto_row_block(int M);   /* 1/2/4 = 64/128/256-row tiles */
 static void lut_mat_free(lut_mat_t *m);
 static void lut_mat_unpack(const lut_mat_t *m, int8_t *trits_out /* M*K row-major */);
@@ -485,6 +480,24 @@ static int8_t lut_encode_trits(const int8_t w5[5])
     return (int8_t)v;
 }
 
+/* v1.22.0 tiled-only layout: byte offset of (packed block b, padded row r).
+ * Group b0 of G=32 blocks -> row tile r0 (trows rows) -> block g < gc ->
+ * trows rows:  off = b0*Mpad + (r/trows)*(trows*gc) + (b-b0)*trows + r%trows.
+ * Non-hot callers (scalar oracle, unpack, tests) use this helper; the SIMD
+ * kernels compute the same address from a per-row-tile base pointer. */
+static inline size_t lut_mat_off(const lut_mat_t *m, int b, int r)
+{
+    const int G = 32;
+    const int b0 = (b / G) * G;
+    const int gc = (m->nblocks - b0 < G) ? (m->nblocks - b0) : G;
+    const int t  = r / m->trows;
+    const int rr = r - t * m->trows;
+    return (size_t)b0 * (size_t)m->Mpad
+         + (size_t)t * (size_t)gc * (size_t)m->trows
+         + (size_t)(b - b0) * (size_t)m->trows
+         + (size_t)rr;
+}
+
 static int lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K)
 {
     if (!m || !trits || M <= 0 || K <= 0) return -1;
@@ -492,24 +505,43 @@ static int lut_mat_build(lut_mat_t *m, const int8_t *trits, int M, int K)
     int Kpad = ((K + LUT_TRITS_PER_BYTE - 1) / LUT_TRITS_PER_BYTE) * LUT_TRITS_PER_BYTE;
     int nb = Kpad / LUT_TRITS_PER_BYTE;
 
-    m->M = M; m->K = K; m->Mpad = Mpad; m->Kpad = Kpad; m->nblocks = nb;
-    m->wt = NULL; m->wt_trows = 0;
-    m->w = (int8_t *)aligned_alloc64((size_t)nb * (size_t)Mpad);
-    if (!m->w) return -1;
-    memset(m->w, 0, (size_t)nb * (size_t)Mpad);
-
+    /* validate first so an invalid trit never leaves a half-built buffer */
     for (int r = 0; r < M; r++) {
         const int8_t *row = trits + (size_t)r * (size_t)K;
         for (int k = 0; k < K; k++) {
-            if (row[k] < -1 || row[k] > 1) { free(m->w); m->w = NULL; return -1; }
+            if (row[k] < -1 || row[k] > 1) return -1;
         }
-        for (int b = 0; b < nb; b++) {
-            int8_t w5[5] = {0, 0, 0, 0, 0};
-            for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
-                int k = b * LUT_TRITS_PER_BYTE + t;
-                if (k < K) w5[t] = row[k];
+    }
+
+    m->M = M; m->K = K; m->Mpad = Mpad; m->Kpad = Kpad; m->nblocks = nb;
+    m->trows = 64 * lut_mm_auto_row_block(M);
+    m->w = (int8_t *)aligned_alloc64((size_t)nb * (size_t)Mpad);
+    if (!m->w) return -1;
+
+    /* v1.22.0: write the packed bytes directly in the tiled layout in layout
+     * traversal order (sequential writes, one buffer, no mirror copy). */
+    const int G = 32, trows = m->trows;
+    for (int b0 = 0; b0 < nb; b0 += G) {
+        const int gc = (nb - b0 < G) ? (nb - b0) : G;
+        int8_t *dst = m->w + (size_t)b0 * (size_t)Mpad;
+        for (int r0 = 0; r0 < Mpad; r0 += trows) {
+            for (int g = 0; g < gc; g++) {
+                const int b = b0 + g;
+                for (int rr = 0; rr < trows; rr++) {
+                    const int r = r0 + rr;
+                    int8_t v = 0;
+                    if (r < M) {
+                        const int8_t *row = trits + (size_t)r * (size_t)K;
+                        int8_t w5[5] = {0, 0, 0, 0, 0};
+                        for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
+                            const int k = b * LUT_TRITS_PER_BYTE + t;
+                            if (k < K) w5[t] = row[k];
+                        }
+                        v = lut_encode_trits(w5);
+                    }
+                    *dst++ = v;
+                }
             }
-            m->w[(size_t)b * (size_t)Mpad + (size_t)r] = lut_encode_trits(w5);
         }
     }
     return 0;
@@ -520,62 +552,18 @@ static int lut_mm_auto_row_block(int M)
     return (M <= 128) ? 1 : (M <= 512 ? 2 : 4);
 }
 
-/* v1.21.0 compact memory mode: KERNA_LUT_COMPACT=1 (or on/true) drops the
- * tiled mirror copy `wt` -> the packed container is exactly nb*Mpad bytes
- * (1.600 b/w).  Read at build time only (lut_mat_make_tiled), so the env can
- * be toggled between builds in one process. */
-static int lut_mm_compact(void)
-{
-    const char *e = getenv("KERNA_LUT_COMPACT");
-    return e && (*e == '1' || strcmp(e, "on") == 0 || strcmp(e, "true") == 0);
-}
-
-/* Permute the block-major packed bytes into the tiled order the VBMI
- * kernels traverse: group b0 of 32 blocks -> row tile r0 (trows rows) ->
- * block g < gc -> trows bytes.  Pure copy, same bytes (bit-exact).
- * v1.21.0: in compact mode (KERNA_LUT_COMPACT=1) the mirror is NOT built:
- * wt stays NULL and the kernels read the block-major `w` (Mpad stride). */
-static int lut_mat_make_tiled(lut_mat_t *m)
-{
-    if (!m || !m->w) return -1;
-    if (lut_mm_compact()) { free(m->wt); m->wt = NULL; m->wt_trows = 0; return 0; }
-    const int Mpad = m->Mpad, nb = m->nblocks;
-    const int G = 32;
-    const int R = lut_mm_auto_row_block(m->M);
-    const int trows = 64 * R;
-    free(m->wt);
-    m->wt = (int8_t *)aligned_alloc64((size_t)nb * (size_t)Mpad);
-    if (!m->wt) { m->wt_trows = 0; return -1; }
-    m->wt_trows = trows;
-    for (int b0 = 0; b0 < nb; b0 += G) {
-        const int gc = (nb - b0 < G) ? (nb - b0) : G;
-        int8_t *dst = m->wt + (size_t)b0 * (size_t)Mpad;
-        for (int r0 = 0; r0 < Mpad; r0 += trows) {
-            const int nr = (r0 + trows <= Mpad) ? trows : (Mpad - r0);
-            for (int g = 0; g < gc; g++) {
-                memcpy(dst, m->w + (size_t)(b0 + g) * (size_t)Mpad + r0, (size_t)nr);
-                dst += nr;
-            }
-        }
-    }
-    return 0;
-}
-
 static int lut_mat_build_tiled(lut_mat_t *m, const int8_t *trits, int M, int K)
 {
-    if (lut_mat_build(m, trits, M, K) != 0) return -1;
-    if (lut_mat_make_tiled(m) != 0) { lut_mat_free(m); return -1; }
-    return 0;
+    /* v1.22.0: the tiled layout is the only container layout */
+    return lut_mat_build(m, trits, M, K);
 }
 
 static void lut_mat_free(lut_mat_t *m)
 {
     if (!m) return;
     free(m->w);
-    free(m->wt);
     m->w = NULL;
-    m->wt = NULL;
-    m->wt_trows = 0;
+    m->trows = 0;
     m->M = m->K = m->Mpad = m->Kpad = m->nblocks = 0;
 }
 
@@ -585,7 +573,7 @@ static void lut_mat_unpack(const lut_mat_t *m, int8_t *trits_out)
         int8_t *row = trits_out + (size_t)r * (size_t)m->K;
         for (int b = 0; b < m->nblocks; b++) {
             int8_t w5[5];
-            lut_decode_byte(m->w[(size_t)b * (size_t)m->Mpad + (size_t)r], w5);
+            lut_decode_byte(m->w[lut_mat_off(m, b, r)], w5);
             for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
                 int k = b * LUT_TRITS_PER_BYTE + t;
                 if (k < m->K) row[k] = w5[t];
@@ -697,12 +685,12 @@ static void i2_decode_to_dense(const i2_mat_t *src, dense_mat_t *dst)
 
 static void lut_mm_ref(const lut_mat_t *W, const int8_t *x, int32_t *y)
 {
-    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;
+    const int M = W->M, K = W->K, nb = W->nblocks;
     for (int r = 0; r < M; r++) {
         int64_t acc = 0;
         for (int b = 0; b < nb; b++) {
             int8_t w5[5];
-            lut_decode_byte(W->w[(size_t)b * (size_t)Mpad + (size_t)r], w5);
+            lut_decode_byte(W->w[lut_mat_off(W, b, r)], w5);
             int base = b * LUT_TRITS_PER_BYTE;
             for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
                 int k = base + t;
@@ -727,7 +715,7 @@ static void lut_mm_naive_trits(const int8_t *trits, int M, int K,
 static void lut_mm_lut_scalar(const lut_mat_t *W, const int8_t *x, int32_t *y)
 {
     lut_mm_init();
-    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;
+    const int M = W->M, K = W->K, nb = W->nblocks;
     int16_t T[LUT_TABLE_STRIDE];
     for (int r = 0; r < M; r++) y[r] = 0;
 
@@ -744,9 +732,8 @@ static void lut_mm_lut_scalar(const lut_mat_t *W, const int8_t *x, int32_t *y)
             for (int t = 0; t < 5; t++) s += (int32_t)g_digits[t][v] * (int32_t)xb[t];
             T[v] = (int16_t)s;
         }
-        const int8_t *wp = W->w + (size_t)b * (size_t)Mpad;
         for (int r = 0; r < M; r++) {
-            int v = (int)wp[r];
+            int v = (int)W->w[lut_mat_off(W, b, r)];
             int s = (v < 0) ? -(int)T[-v] : (int)T[v];
             y[r] += s;
         }
@@ -836,55 +823,61 @@ static void lut_flush64(__m512i lo, __m512i hi, int32_t *dst)
  *   int16 safety: |T[v]| <= 5 * 128 = 640;  G * 640 = 20480 < 32767.    */
 #define LUT_G 32
 
-#define DEFINE_LUT_KERNEL(SUFFIX, R)                                            \
-static void lut_mm_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x, int32_t *y, \
-                                   lut_mm_ws_t *ws)                             \
-{                                                                               \
-    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
-    lut_local_scratch sc;                                                       \
-    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
-    int16_t *x16 = sc.x16;                                                      \
-    int32_t *acc = sc.acc;                                                      \
-    int16_t *Tbuf = (int16_t *)sc.Tbuf;                                         \
-    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
-    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
-    memset(acc, 0, (size_t)Mpad * 4u);                                          \
-    const __m512i c64 = _mm512_set1_epi16(64);                                  \
-    const __m512i zero = _mm512_setzero_si512();                                \
-    /* Only touch row chunks that contain at least one real row. */             \
-    const int nchunks = (M + 63) / 64;                                          \
-    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
-    for (int b0 = 0; b0 < nb; b0 += LUT_G) {                                    \
-        const int gc = (nb - b0 < LUT_G) ? (nb - b0) : LUT_G;                   \
-        for (int g = 0; g < gc; g++)                                            \
-            lut_build_table(x16 + 5 * (size_t)(b0 + g),                         \
-                            Tbuf + (size_t)g * LUT_TABLE_STRIDE);               \
-        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
-            __m512i lo[R], hi[R];                                               \
-            for (int j = 0; j < (R); j++) {                                     \
-                lo[j] = _mm512_setzero_si512();                                 \
-                hi[j] = _mm512_setzero_si512();                                 \
-            }                                                                   \
-            const int8_t *wp = W->w + (size_t)b0 * (size_t)Mpad + r0;           \
-            for (int g = 0; g < gc; g++) {                                      \
-                const int16_t *T = Tbuf + (size_t)g * LUT_TABLE_STRIDE;         \
-                const __m512i t0 = _mm512_load_si512(T + 0);                    \
-                const __m512i t1 = _mm512_load_si512(T + 32);                   \
-                const __m512i t2 = _mm512_load_si512(T + 64);                   \
-                const __m512i t3 = _mm512_load_si512(T + 96);                   \
-                const int8_t *base = wp + (size_t)g * (size_t)Mpad;             \
-                for (int j = 0; j < (R); j++)                                   \
-                    lut_step64(base + (size_t)j * 64u, t0, t1, t2, t3, c64,     \
-                               zero, &lo[j], &hi[j]);                           \
-            }                                                                   \
-            for (int j = 0; j < (R); j++)                                       \
-                lut_flush64(lo[j], hi[j], acc + r0 + 64 * j);                   \
-        }                                                                       \
-    }                                                                           \
-    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
-    lut_local_scratch_put(&sc, ws);                                             \
+#define DEFINE_LUT_KERNEL(SUFFIX, R)                                               \
+static void lut_mm_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x, int32_t *y,\
+                                   lut_mm_ws_t *ws)                                \
+{                                                                                  \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;                 \
+    const int TL = W->trows;                                                       \
+    lut_local_scratch sc;                                                          \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                            \
+    int16_t *x16 = sc.x16;                                                         \
+    int32_t *acc = sc.acc;                                                         \
+    int16_t *Tbuf = (int16_t *)sc.Tbuf;                                            \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                            \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                                  \
+    memset(acc, 0, (size_t)Mpad * 4u);                                             \
+    const __m512i c64 = _mm512_set1_epi16(64);                                     \
+    const __m512i zero = _mm512_setzero_si512();                                   \
+    /* Only touch row chunks that contain at least one real row. */                \
+    const int nchunks = (M + 63) / 64;                                             \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                     \
+    for (int b0 = 0; b0 < nb; b0 += LUT_G) {                                       \
+        const int gc = (nb - b0 < LUT_G) ? (nb - b0) : LUT_G;                      \
+        for (int g = 0; g < gc; g++)                                               \
+            lut_build_table(x16 + 5 * (size_t)(b0 + g),                            \
+                            Tbuf + (size_t)g * LUT_TABLE_STRIDE);                  \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                            \
+            __m512i lo[R], hi[R];                                                  \
+            for (int j = 0; j < (R); j++) {                                        \
+                lo[j] = _mm512_setzero_si512();                                    \
+                hi[j] = _mm512_setzero_si512();                                    \
+            }                                                                      \
+            /* v1.22.0 tiled-only layout: base pointer of each 64-row chunk */     \
+            const int8_t *basej[R];                                                \
+            for (int j = 0; j < (R); j++) {                                        \
+                const int rj = r0 + 64 * j;                                        \
+                basej[j] = W->w + (size_t)b0 * (size_t)Mpad                        \
+                         + (size_t)(rj / TL) * (size_t)TL * (size_t)gc             \
+                         + (size_t)(rj % TL);                                      \
+            }                                                                      \
+            for (int g = 0; g < gc; g++) {                                         \
+                const int16_t *T = Tbuf + (size_t)g * LUT_TABLE_STRIDE;            \
+                const __m512i t0 = _mm512_load_si512(T + 0);                       \
+                const __m512i t1 = _mm512_load_si512(T + 32);                      \
+                const __m512i t2 = _mm512_load_si512(T + 64);                      \
+                const __m512i t3 = _mm512_load_si512(T + 96);                      \
+                for (int j = 0; j < (R); j++)                                      \
+                    lut_step64(basej[j] + (size_t)g * (size_t)TL, t0, t1, t2,      \
+                               t3, c64, zero, &lo[j], &hi[j]);                     \
+            }                                                                      \
+            for (int j = 0; j < (R); j++)                                          \
+                lut_flush64(lo[j], hi[j], acc + r0 + 64 * j);                      \
+        }                                                                          \
+    }                                                                              \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                     \
+    lut_local_scratch_put(&sc, ws);                                                \
 }
-
 DEFINE_LUT_KERNEL(r64, 1)
 DEFINE_LUT_KERNEL(r128, 2)
 DEFINE_LUT_KERNEL(r256, 4)
@@ -1040,62 +1033,67 @@ static void lut_flush64_b(__m512i qlo, __m512i qhi, __m512i rlo, __m512i rhi, in
 #define DEFINE_LUT_VBMI16_KERNEL(SUFFIX, R)                                      \
 static void lut_mm_vbmi16_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x,   \
                                           int32_t *y, lut_mm_ws_t *ws)           \
-{                                                                               \
-    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
-    lut_local_scratch sc;                                                       \
-    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
-    int16_t *x16 = sc.x16;                                                      \
-    int32_t *acc = sc.acc;                                                      \
-    int8_t  *Tbuf = sc.Tbuf;                                                    \
-    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
-    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
-    memset(acc, 0, (size_t)Mpad * 4u);                                          \
-    const __m512i zero = _mm512_setzero_si512();                                \
-    const int nchunks = (M + 63) / 64;                                          \
-    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
-    for (int b0 = 0; b0 < nb; b0 += LUT_G_B) {                                  \
-        const int gc = (nb - b0 < LUT_G_B) ? (nb - b0) : LUT_G_B;               \
-        for (int g = 0; g < gc; g++)                                            \
-            lut_build_byte_tables(x16 + 5 * (size_t)(b0 + g),                   \
-                                  Tbuf + (size_t)g * 256u,                      \
-                                  Tbuf + (size_t)g * 256u + 128u);              \
-        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
-            __m512i qlo[R], qhi[R], rlo[R], rhi[R];                             \
-            for (int j = 0; j < (R); j++) {                                     \
-                qlo[j] = _mm512_setzero_si512();                                \
-                qhi[j] = _mm512_setzero_si512();                                \
-                rlo[j] = _mm512_setzero_si512();                                \
-                rhi[j] = _mm512_setzero_si512();                                \
-            }                                                                   \
-            const int8_t *wp = W->w + (size_t)b0 * (size_t)Mpad + r0;           \
-            for (int g0 = 0; g0 < gc; g0 += LUT_ACC_BLOCKS) {                   \
-                const int ge = (g0 + LUT_ACC_BLOCKS < gc)                       \
-                             ? (g0 + LUT_ACC_BLOCKS) : gc;                      \
-                __m512i bq[R], br[R];                                           \
+{                                                                                \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;               \
+    const int TL = W->trows;                                                     \
+    lut_local_scratch sc;                                                        \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                          \
+    int16_t *x16 = sc.x16;                                                       \
+    int32_t *acc = sc.acc;                                                       \
+    int8_t  *Tbuf = sc.Tbuf;                                                     \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                          \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                                \
+    memset(acc, 0, (size_t)Mpad * 4u);                                           \
+    const __m512i zero = _mm512_setzero_si512();                                 \
+    const int nchunks = (M + 63) / 64;                                           \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                   \
+    for (int b0 = 0; b0 < nb; b0 += LUT_G_B) {                                   \
+        const int gc = (nb - b0 < LUT_G_B) ? (nb - b0) : LUT_G_B;                \
+        for (int g = 0; g < gc; g++)                                             \
+            lut_build_byte_tables(x16 + 5 * (size_t)(b0 + g),                    \
+                                  Tbuf + (size_t)g * 256u,                       \
+                                  Tbuf + (size_t)g * 256u + 128u);               \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                          \
+            __m512i qlo[R], qhi[R], rlo[R], rhi[R];                              \
+            for (int j = 0; j < (R); j++) {                                      \
+                qlo[j] = _mm512_setzero_si512();                                 \
+                qhi[j] = _mm512_setzero_si512();                                 \
+                rlo[j] = _mm512_setzero_si512();                                 \
+                rhi[j] = _mm512_setzero_si512();                                 \
+            }                                                                    \
+            const int8_t *basej[R];                                              \
+            for (int j = 0; j < (R); j++) {                                      \
+                const int rj = r0 + 64 * j;                                      \
+                basej[j] = W->w + (size_t)b0 * (size_t)Mpad                      \
+                         + (size_t)(rj / TL) * (size_t)TL * (size_t)gc           \
+                         + (size_t)(rj % TL);                                    \
+            }                                                                    \
+            for (int g0 = 0; g0 < gc; g0 += LUT_ACC_BLOCKS) {                    \
+                const int ge = (g0 + LUT_ACC_BLOCKS < gc)                        \
+                             ? (g0 + LUT_ACC_BLOCKS) : gc;                       \
+                __m512i bq[R], br[R];                                            \
                 for (int j = 0; j < (R); j++) { bq[j] = zero; br[j] = zero; }    \
-                for (int g = g0; g < ge; g++) {                                 \
-                    const int8_t *T = Tbuf + (size_t)g * 256u;                  \
-                    const __m512i tq0 = _mm512_load_si512(T +   0);             \
-                    const __m512i tq1 = _mm512_load_si512(T +  64);             \
-                    const __m512i tr0 = _mm512_load_si512(T + 128);             \
-                    const __m512i tr1 = _mm512_load_si512(T + 192);             \
-                    const int8_t *base = wp + (size_t)g * (size_t)Mpad;         \
-                    for (int j = 0; j < (R); j++)                               \
-                        lut_step64_b(base + (size_t)j * 64u, tq0, tq1, tr0, tr1,\
-                                     zero, &bq[j], &br[j]);                     \
-                }                                                               \
-                for (int j = 0; j < (R); j++)                                   \
-                    lut_acc_bytes64(bq[j], br[j], &qlo[j], &qhi[j],             \
-                                    &rlo[j], &rhi[j]);                          \
-            }                                                                   \
-            for (int j = 0; j < (R); j++)                                       \
-                lut_flush64_b(qlo[j], qhi[j], rlo[j], rhi[j], acc + r0 + 64 * j); \
-        }                                                                       \
-    }                                                                           \
-    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
-    lut_local_scratch_put(&sc, ws);                                             \
+                for (int g = g0; g < ge; g++) {                                  \
+                    const int8_t *T = Tbuf + (size_t)g * 256u;                   \
+                    const __m512i tq0 = _mm512_load_si512(T +   0);              \
+                    const __m512i tq1 = _mm512_load_si512(T +  64);              \
+                    const __m512i tr0 = _mm512_load_si512(T + 128);              \
+                    const __m512i tr1 = _mm512_load_si512(T + 192);              \
+                    for (int j = 0; j < (R); j++)                                \
+                        lut_step64_b(basej[j] + (size_t)g * (size_t)TL, tq0,     \
+                                     tq1, tr0, tr1, zero, &bq[j], &br[j]);       \
+                }                                                                \
+                for (int j = 0; j < (R); j++)                                    \
+                    lut_acc_bytes64(bq[j], br[j], &qlo[j], &qhi[j],              \
+                                    &rlo[j], &rhi[j]);                           \
+            }                                                                    \
+            for (int j = 0; j < (R); j++)                                        \
+                lut_flush64_b(qlo[j], qhi[j], rlo[j], rhi[j], acc + r0 + 64 * j);\
+        }                                                                        \
+    }                                                                            \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                   \
+    lut_local_scratch_put(&sc, ws);                                              \
 }
-
 DEFINE_LUT_VBMI16_KERNEL(r64, 1)
 DEFINE_LUT_VBMI16_KERNEL(r128, 2)
 DEFINE_LUT_VBMI16_KERNEL(r256, 4)
@@ -1224,104 +1222,104 @@ static void lut_flush_t16(__m512i tlo, __m512i thi, int32_t *dst)
  *   U    block-loop unroll factor
  *   PF   prefetch mode (LUT_PF_NONE / LUT_PF_TILE / LUT_PF_BLOCK(dist PFD))
  */
-#define DEFINE_LUT_VBMI3_KERNEL(SUFFIX, R, ACC, U, PF, PFD)                     \
-static void lut_mm_vbmi3_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x,   \
-                                         int32_t *y, lut_mm_ws_t *ws)           \
-{                                                                               \
-    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;              \
-    lut_local_scratch sc;                                                       \
-    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                         \
-    int16_t *x16 = sc.x16;                                                      \
-    int32_t *acc = sc.acc;                                                      \
-    int8_t  *Tbuf = sc.Tbuf;                                                    \
-    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                         \
-    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                               \
-    memset(acc, 0, (size_t)Mpad * 4u);                                          \
-    const __m512i zero = _mm512_setzero_si512();                                \
-    const int nchunks = (M + 63) / 64;                                          \
-    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                  \
-    for (int b0 = 0; b0 < nb; b0 += LUT_V3_G) {                                 \
-        const int gc = (nb - b0 < LUT_V3_G) ? (nb - b0) : LUT_V3_G;             \
-        { lut_build32_consts bc; lut_build32_consts_load(&bc);                  \
-          for (int g = 0; g < gc; g++)                                          \
-              lut_build_byte_tables32(x16 + 5 * (size_t)(b0 + g),               \
-                                      Tbuf + (size_t)g * 256u,                  \
-                                      Tbuf + (size_t)g * 256u + 128u, &bc); }   \
-        /* Tiled mirror `wt` (when present and built for this row block) is   \
-         * a pure permutation of `w`: group b0 -> [row tile r0][g < gc]      \
-         * [64*R rows], so the traversal below is a linear stream.           \
-         * Prefetch variants always use the block-major `w`. */               \
-        const int tiled = ((PF) == LUT_PF_NONE && W->wt != NULL                  \
-                           && W->wt_trows == 64 * (R));                          \
-        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                         \
-            __m512i tlo[R], thi[R];                                             \
-            for (int j = 0; j < (R); j++) { tlo[j] = zero; thi[j] = zero; }     \
-            const int8_t *wp = tiled                                           \
-                ? (W->wt + (size_t)b0 * (size_t)Mpad + (size_t)r0 * (size_t)gc)\
-                : (W->w + (size_t)b0 * (size_t)Mpad + r0);                      \
-            const size_t wstride = tiled ? (size_t)(64 * (R))                   \
-                                         : (size_t)Mpad;                        \
-            const int next_tile = (r0 + 64 * (R) < rlimit);                     \
-            const int64_t pf_add = (PF) == LUT_PF_TILE                          \
-                ? (next_tile ? (int64_t)(64 * (R))                              \
-                             : (int64_t)LUT_V3_G * (int64_t)Mpad - r0)          \
-                : 0;                                                            \
-            const int pf_ok = (PF) == LUT_PF_TILE                               \
-                ? (next_tile || (b0 + LUT_V3_G < nb)) : 1;                      \
-            for (int g0 = 0; g0 < gc; g0 += (ACC)) {                            \
-                const int ge = (g0 + (ACC) < gc) ? (g0 + (ACC)) : gc;           \
-                __m512i bq[R], br[R];                                           \
-                for (int j = 0; j < (R); j++) { bq[j] = zero; br[j] = zero; }   \
-                int g = g0;                                                     \
-                for (; g + (U) <= ge; g += (U)) {                               \
-                    for (int u = 0; u < (U); u++) {                             \
-                        const int gg = g + u;                                   \
-                        const int8_t *T = Tbuf + (size_t)gg * 256u;             \
-                        const __m512i tq0 = _mm512_load_si512(T +   0);         \
-                        const __m512i tq1 = _mm512_load_si512(T +  64);         \
-                        const __m512i tr0 = _mm512_load_si512(T + 128);         \
-                        const __m512i tr1 = _mm512_load_si512(T + 192);         \
-                        const int8_t *base = wp + (size_t)gg * wstride;         \
-                        for (int j = 0; j < (R); j++) {                         \
-                            lut_step64_b(base + (size_t)j * 64u, tq0, tq1,      \
-                                         tr0, tr1, zero, &bq[j], &br[j]);   \
-                            if ((PF) == LUT_PF_TILE) {                          \
-                                if (pf_ok)                                      \
-                                    _mm_prefetch((const char *)(base +          \
-                                        (size_t)j * 64u + pf_add),              \
-                                        _MM_HINT_T1);                           \
-                            } else if ((PF) == LUT_PF_BLOCK) {                  \
-                                if (b0 + gg + (PFD) < nb)                       \
-                                    _mm_prefetch((const char *)(base +          \
-                                        (size_t)j * 64u +                            \
-                                        (int64_t)(PFD) * (int64_t)Mpad),        \
-                                        _MM_HINT_T0);                           \
-                            }                                                   \
-                        }                                                       \
-                    }                                                           \
-                }                                                               \
-                for (; g < ge; g++) {                                           \
-                    const int8_t *T = Tbuf + (size_t)g * 256u;                  \
-                    const __m512i tq0 = _mm512_load_si512(T +   0);             \
-                    const __m512i tq1 = _mm512_load_si512(T +  64);             \
-                    const __m512i tr0 = _mm512_load_si512(T + 128);             \
-                    const __m512i tr1 = _mm512_load_si512(T + 192);             \
-                    const int8_t *base = wp + (size_t)g * wstride;              \
-                    for (int j = 0; j < (R); j++)                               \
-                        lut_step64_b(base + (size_t)j * 64u, tq0, tq1, tr0, tr1,\
-                                     zero, &bq[j], &br[j]);                     \
-                }                                                               \
-                for (int j = 0; j < (R); j++)                                   \
-                    lut_acc_b32(bq[j], br[j], &tlo[j], &thi[j]);                \
-            }                                                                   \
-            for (int j = 0; j < (R); j++)                                       \
-                lut_flush_t16(tlo[j], thi[j], acc + r0 + 64 * j);               \
-        }                                                                       \
-    }                                                                           \
-    for (int r = 0; r < M; r++) y[r] = acc[r];                                  \
-    lut_local_scratch_put(&sc, ws);                                             \
+#define DEFINE_LUT_VBMI3_KERNEL(SUFFIX, R, ACC, U, PF, PFD)                    \
+static void lut_mm_vbmi3_kernel_##SUFFIX(const lut_mat_t *W, const int8_t *x,  \
+                                         int32_t *y, lut_mm_ws_t *ws)          \
+{                                                                              \
+    const int M = W->M, K = W->K, Mpad = W->Mpad, nb = W->nblocks;             \
+    const int TL = W->trows;                                                   \
+    lut_local_scratch sc;                                                      \
+    if (lut_local_scratch_get(&sc, W, ws) != 0) return;                        \
+    int16_t *x16 = sc.x16;                                                     \
+    int32_t *acc = sc.acc;                                                     \
+    int8_t  *Tbuf = sc.Tbuf;                                                   \
+    for (int i = 0; i < K; i++) x16[i] = (int16_t)x[i];                        \
+    for (int i = K; i < W->Kpad; i++) x16[i] = 0;                              \
+    memset(acc, 0, (size_t)Mpad * 4u);                                         \
+    const __m512i zero = _mm512_setzero_si512();                               \
+    const int nchunks = (M + 63) / 64;                                         \
+    const int rlimit = ((nchunks + (R) - 1) / (R)) * 64 * (R);                 \
+    /* v1.22.0: the layout tile height TL = 64*lut_mm_auto_row_block(M). */    \
+    /* The auto kernel's R equals TL/64 -> linear stream over W->w.  An  */    \
+    /* explicit kernel with a different R still reads the same layout    */    \
+    /* correctly through the per-chunk base pointers below.              */    \
+    const int canon = (TL == 64 * (R));                                        \
+    for (int b0 = 0; b0 < nb; b0 += LUT_V3_G) {                                \
+        const int gc = (nb - b0 < LUT_V3_G) ? (nb - b0) : LUT_V3_G;            \
+        { lut_build32_consts bc; lut_build32_consts_load(&bc);                 \
+          for (int g = 0; g < gc; g++)                                         \
+              lut_build_byte_tables32(x16 + 5 * (size_t)(b0 + g),              \
+                                      Tbuf + (size_t)g * 256u,                 \
+                                      Tbuf + (size_t)g * 256u + 128u, &bc); }  \
+        for (int r0 = 0; r0 < rlimit; r0 += 64 * (R)) {                        \
+            __m512i tlo[R], thi[R];                                            \
+            for (int j = 0; j < (R); j++) { tlo[j] = zero; thi[j] = zero; }    \
+            const int8_t *basej[R];                                            \
+            for (int j = 0; j < (R); j++) {                                    \
+                const int rj = r0 + 64 * j;                                    \
+                basej[j] = W->w + (size_t)b0 * (size_t)Mpad                    \
+                         + (size_t)(rj / TL) * (size_t)TL * (size_t)gc         \
+                         + (size_t)(rj % TL);                                  \
+            }                                                                  \
+            const size_t wstride = (size_t)TL;                                 \
+            const int next_tile = (r0 + 64 * (R) < rlimit);                    \
+            const int64_t pf_add = (PF) == LUT_PF_TILE                         \
+                ? (next_tile ? (int64_t)TL * (int64_t)gc                       \
+                             : (int64_t)LUT_V3_G * (int64_t)Mpad               \
+                               - (int64_t)r0 * (int64_t)gc)                    \
+                : 0;                                                           \
+            const int pf_ok = (PF) == LUT_PF_TILE                              \
+                ? (canon && (next_tile || (b0 + LUT_V3_G < nb))) : 1;          \
+            for (int g0 = 0; g0 < gc; g0 += (ACC)) {                           \
+                const int ge = (g0 + (ACC) < gc) ? (g0 + (ACC)) : gc;          \
+                __m512i bq[R], br[R];                                          \
+                for (int j = 0; j < (R); j++) { bq[j] = zero; br[j] = zero; }  \
+                int g = g0;                                                    \
+                for (; g + (U) <= ge; g += (U)) {                              \
+                    for (int u = 0; u < (U); u++) {                            \
+                        const int gg = g + u;                                  \
+                        const int8_t *T = Tbuf + (size_t)gg * 256u;            \
+                        const __m512i tq0 = _mm512_load_si512(T +   0);        \
+                        const __m512i tq1 = _mm512_load_si512(T +  64);        \
+                        const __m512i tr0 = _mm512_load_si512(T + 128);        \
+                        const __m512i tr1 = _mm512_load_si512(T + 192);        \
+                        for (int j = 0; j < (R); j++) {                        \
+                            const int8_t *bp = basej[j] + (size_t)gg * wstride;\
+                            lut_step64_b(bp, tq0, tq1, tr0, tr1, zero,         \
+                                         &bq[j], &br[j]);                      \
+                            if ((PF) == LUT_PF_TILE) {                         \
+                                if (pf_ok)                                     \
+                                    _mm_prefetch((const char *)(bp + pf_add),  \
+                                                 _MM_HINT_T1);                 \
+                            } else if ((PF) == LUT_PF_BLOCK) {                 \
+                                if (gg + (PFD) < gc)                           \
+                                    _mm_prefetch((const char *)(bp +           \
+                                        (int64_t)(PFD) * (int64_t)TL),         \
+                                        _MM_HINT_T0);                          \
+                            }                                                  \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+                for (; g < ge; g++) {                                          \
+                    const int8_t *T = Tbuf + (size_t)g * 256u;                 \
+                    const __m512i tq0 = _mm512_load_si512(T +   0);            \
+                    const __m512i tq1 = _mm512_load_si512(T +  64);            \
+                    const __m512i tr0 = _mm512_load_si512(T + 128);            \
+                    const __m512i tr1 = _mm512_load_si512(T + 192);            \
+                    for (int j = 0; j < (R); j++)                              \
+                        lut_step64_b(basej[j] + (size_t)g * wstride, tq0, tq1, \
+                                     tr0, tr1, zero, &bq[j], &br[j]);          \
+                }                                                              \
+                for (int j = 0; j < (R); j++)                                  \
+                    lut_acc_b32(bq[j], br[j], &tlo[j], &thi[j]);               \
+            }                                                                  \
+            for (int j = 0; j < (R); j++)                                      \
+                lut_flush_t16(tlo[j], thi[j], acc + r0 + 64 * j);              \
+        }                                                                      \
+    }                                                                          \
+    for (int r = 0; r < M; r++) y[r] = acc[r];                                 \
+    lut_local_scratch_put(&sc, ws);                                            \
 }
-
 DEFINE_LUT_VBMI3_KERNEL(r64,        1, 6, 1, LUT_PF_NONE,  0)
 DEFINE_LUT_VBMI3_KERNEL(r128,       2, 6, 1, LUT_PF_NONE,  0)
 DEFINE_LUT_VBMI3_KERNEL(r256,       4, 6, 1, LUT_PF_NONE,  0)
@@ -1334,33 +1332,25 @@ DEFINE_LUT_VBMI3_KERNEL(pfblk_r256, 4, 6, 2, LUT_PF_BLOCK, 8)
 DEFINE_LUT_VBMI3_KERNEL(pf_r128,    2, 6, 2, LUT_PF_TILE,  0)
 DEFINE_LUT_VBMI3_KERNEL(pf_r64,     1, 6, 2, LUT_PF_TILE,  0)
 
-/* L2-aware threshold: the packed stream read by one call is nb*nchunks*64
- * bytes (each byte is read exactly once); above the 1 MiB L2 it comes from
- * L3/DRAM every call. */
+/* L2 size constant (kept from v1.20/v1.21; the tiled-only stream is now
+ * always linear, so the auto route no longer needs a prefetch special case). */
 #define LUT_L2_BYTES (1048576u)
 
-/* Auto: row block by M; tiled mirror when present (linear stream); without
- * a tiled mirror and with the packed stream > 1 MiB L2, the software-
- * prefetch variant of the r256 kernel is used instead. */
+/* Auto: row block by M (== the layout tile height trows = 64*R); the small
+ * L1/L2-resident stream (<= ~512 KiB packed) uses the fully unrolled
+ * 6-block loop (~2-3 % faster there), larger streams the U=1 loop. */
 static void lut_mm_vbmi3_auto_impl(const lut_mat_t *W, const int8_t *x,
                                    int32_t *y, lut_mm_ws_t *ws)
 {
     const int M = W->M;
     const int R = lut_mm_auto_row_block(M);
-    const int tiled_ok = (W->wt != NULL && W->wt_trows == 64 * R);
     const size_t nchunks = (size_t)((M + 63) / 64);
     const size_t stream = (size_t)W->nblocks * nchunks * 64u;
-    const int spill = stream > (size_t)LUT_L2_BYTES;
     lut_mm_init();
     if (R == 1)      lut_mm_vbmi3_kernel_r64 (W, x, y, ws);
     else if (R == 2) lut_mm_vbmi3_kernel_r128(W, x, y, ws);
-    else if (tiled_ok || !spill) {
-        /* L1/L2-resident small stream (M*K <= ~1 MiB packed): the fully
-         * unrolled 6-block loop measures ~2-3 % faster than U=1 there;
-         * larger streams prefer the compact U=1 loop. */
-        if (stream <= (512u * 1024u)) lut_mm_vbmi3_kernel_u6_r256(W, x, y, ws);
-        else                          lut_mm_vbmi3_kernel_r256   (W, x, y, ws);
-    } else          lut_mm_vbmi3_kernel_pf_r256(W, x, y, ws);
+    else if (stream <= (512u * 1024u)) lut_mm_vbmi3_kernel_u6_r256(W, x, y, ws);
+    else                               lut_mm_vbmi3_kernel_r256   (W, x, y, ws);
 }
 
 static void lut_mm_vbmi_r64 (const lut_mat_t *W, const int8_t *x, int32_t *y)

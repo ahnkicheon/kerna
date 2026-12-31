@@ -1,20 +1,20 @@
-/* v1.21.0 regression test: KERNA_LUT_COMPACT=1 (no tiled mirror `wt`) +
- * thread-aware token gate (default T <= max(7, 4*nth)).
+/* v1.21.0 regression test (updated for v1.22.0 tiled-only runtime):
+ * thread-aware token gate (default T <= max(7, 4*nth)) + the v1.22.0 single
+ * tiled-only container (KERNA_LUT_COMPACT is obsolete and ignored).
  *
  * Pure C11 (compiles runtime/kerna.h directly, which pulls in
  * runtime/kerna_lut_mm.h).
  *
- *   C1  compact container: KERNA_LUT_COMPACT=1 -> lut_mat_build_tiled leaves
- *       wt == NULL / wt_trows == 0 (packed bytes = nblocks*Mpad, 1.600 b/w);
- *       lut_mm_vbmi / lut_mm_vbmi_ws on the block-major compact container ==
- *       int64 oracle (lut_mm_ref) on 5 shapes (odd M/K tails, multi-tile);
- *       tiled and compact containers give identical int32 results
- *   C2  compact large-stream path: 1024 x 8192 (packed stream 1.68 MB > 1 MiB
- *       L2 gate -> pf_r256 block-major prefetch kernel with wt == NULL) ==
- *       oracle; tiled and compact identical
- *   C3  Kerna slot path with KERNA_LUT_COMPACT=1: 512x512 T=6 -> slot->L.wt
- *       == NULL, packed_bytes == nb*Mpad (half of the tiled nb*Mpad*2),
- *       output == scalar LUT reference bit-exact == tiled-mode output
+ *   C1  single tiled container: lut_mat_build_tiled writes nb*Mpad bytes in
+ *       the row-tile layout (trows = 64*auto_row_block(M)); the obsolete
+ *       KERNA_LUT_COMPACT=1 env changes nothing (byte-identical container);
+ *       lut_mm_vbmi / lut_mm_vbmi_ws == int64 oracle (lut_mm_ref) on 6 shapes
+ *       (odd M/K tails, multi-tile)
+ *   C2  large-stream path: 1024 x 8192 (packed stream 1.68 MB > L2 gate ->
+ *       r256 U=1 kernel) == oracle, KERNA_LUT_COMPACT ignored
+ *   C3  Kerna slot path: 512x512 T=6 -> slot->L.trows == 128,
+ *       packed_bytes == nb*Mpad (1.600 b/w, no mirror), output == scalar LUT
+ *       reference bit-exact; same weights at two arena addresses bit-identical
  *   C4  token gate kerna_lut_use(T, 1024, 1024, nth): default boundaries
  *       1T: T<=7, 2T: T<=8, 4T: T<=16 (measured); ragged int8 edge clause
  *       (M%8 >= 5 with fewer 8-row blocks than threads -> LUT: 4T T=21..23
@@ -139,7 +139,7 @@ static void ref_i8_e2e(const float *X, int T, int K, const float *w, int N, floa
 }
 
 /* ------------------------------------------------------------------ */
-/* C1: compact container + kernel sweep vs int64 oracle               */
+/* C1: single tiled container + kernel sweep vs int64 oracle          */
 /* ------------------------------------------------------------------ */
 typedef struct { int M, K; } Shape;
 static const Shape k_cshapes[] = {
@@ -148,7 +148,7 @@ static const Shape k_cshapes[] = {
 #define N_CSHAPES ((int)(sizeof(k_cshapes) / sizeof(k_cshapes[0])))
 
 static void test_compact_kernels(void) {
-    int ok_null = 1, ok_exact = 1, ok_same = 1, ok_tiled = 1;
+    int ok_layout = 1, ok_exact = 1, ok_env = 1;
     for (int si = 0; si < N_CSHAPES; ++si) {
         const int M = k_cshapes[si].M, K = k_cshapes[si].K;
         int8_t *trits = (int8_t *)malloc((size_t)M * (size_t)K);
@@ -170,16 +170,14 @@ static void test_compact_kernels(void) {
             for (int k = 0; k < K; ++k) acc += (int64_t)trits[(size_t)r * K + k] * (int64_t)x[k];
             ref[r] = (int32_t)acc;
         }
-        /* compact build (env set) */
+        /* build with the obsolete env set: same single tiled container */
         setenv("KERNA_LUT_COMPACT", "1", 1);
-        if (lut_mat_build_tiled(&Lc, trits, M, K) != 0) ok_null = 0;
-        if (Lc.wt != NULL || Lc.wt_trows != 0) ok_null = 0;
-        /* tiled build (env unset) */
+        if (lut_mat_build_tiled(&Lc, trits, M, K) != 0) ok_layout = 0;
         unsetenv("KERNA_LUT_COMPACT");
-        if (lut_mat_build_tiled(&Lt, trits, M, K) != 0) ok_tiled = 0;
-        if (Lt.wt == NULL || Lt.wt_trows == 0) ok_tiled = 0;
+        if (lut_mat_build_tiled(&Lt, trits, M, K) != 0) ok_layout = 0;
+        if (Lc.trows != 64 * lut_mm_auto_row_block(M) || Lt.trows != Lc.trows) ok_layout = 0;
+        if (memcmp(Lc.w, Lt.w, (size_t)Lc.nblocks * (size_t)Lc.Mpad) != 0) ok_env = 0;
 
-        /* kernels on the compact container (wt == NULL -> block-major w) */
         lut_mm_vbmi(&Lc, x, y);
         if (memcmp(y, ref, sizeof(int32_t) * (size_t)M) != 0) ok_exact = 0;
         lut_mm_ws_t ws; lut_mm_ws_init(&ws);
@@ -187,21 +185,19 @@ static void test_compact_kernels(void) {
         lut_mm_vbmi_ws(&Lc, x, y, &ws);
         if (memcmp(y, ref, sizeof(int32_t) * (size_t)M) != 0) ok_exact = 0;
         lut_mm_ws_free(&ws);
-        /* tiled container -> identical result */
         lut_mm_vbmi(&Lt, x, yt);
-        if (memcmp(y, yt, sizeof(int32_t) * (size_t)M) != 0) ok_same = 0;
+        if (memcmp(y, yt, sizeof(int32_t) * (size_t)M) != 0) ok_exact = 0;
 
         lut_mat_free(&Lc); lut_mat_free(&Lt);
         free(trits); free(x); free(ref); free(y); free(yt);
     }
-    CHECK(ok_null, "C1 KERNA_LUT_COMPACT=1: lut_mat_build_tiled leaves wt == NULL / wt_trows == 0");
-    CHECK(ok_tiled, "C1 default build still allocates the tiled mirror wt");
-    CHECK(ok_exact, "C1 compact (block-major) vbmi / vbmi_ws == int64 oracle on 6 shapes");
-    CHECK(ok_same, "C1 compact and tiled containers give identical int32 results");
+    CHECK(ok_layout, "C1 v1.22 single tiled container: trows == 64*auto_row_block(M) on 6 shapes");
+    CHECK(ok_env, "C1 KERNA_LUT_COMPACT=1 is ignored (byte-identical container)");
+    CHECK(ok_exact, "C1 vbmi / vbmi_ws == int64 oracle on 6 shapes");
 }
 
 /* ------------------------------------------------------------------ */
-/* C2: compact large-stream path (stream > 1 MiB -> pf_r256, wt NULL)  */
+/* C2: large-stream path (stream > 512 KiB -> r256 U=1, tiled-only w)  */
 /* ------------------------------------------------------------------ */
 static void test_compact_large_stream(void) {
     const int M = 1024, K = 8192;      /* nb=1639, nchunks=16 -> stream 1.68 MB */
@@ -222,10 +218,9 @@ static void test_compact_large_stream(void) {
     int rc_c = lut_mat_build_tiled(&Lc, trits, M, K);
     unsetenv("KERNA_LUT_COMPACT");
     int rc_t = lut_mat_build_tiled(&Lt, trits, M, K);
-    CHECK(rc_c == 0 && rc_t == 0 && Lc.wt == NULL && Lt.wt != NULL,
-          "C2 compact 1024x8192 built without wt (tiled build has wt)");
+    CHECK(rc_c == 0 && rc_t == 0 && Lc.trows == 256 && Lt.trows == 256,
+          "C2 1024x8192 single container built (trows 256, no mirror)");
     if (rc_c == 0 && rc_t == 0) {
-        /* compact: auto -> pf_r256 (wt == NULL, stream > L2) */
         lut_mm_vbmi(&Lc, x, y);
         lut_mm_vbmi(&Lt, x, yt);
         /* oracle: spot-check 64 rows with int64 loop */
@@ -235,16 +230,18 @@ static void test_compact_large_stream(void) {
             for (int k = 0; k < K; ++k) acc += (int64_t)trits[(size_t)r * K + k] * (int64_t)x[k];
             if (y[r] != (int32_t)acc) ok = 0;
         }
-        CHECK(ok, "C2 compact large-stream (pf_r256, wt NULL) == int64 oracle");
+        CHECK(ok, "C2 large-stream r256 U=1 == int64 oracle");
         CHECK(memcmp(y, yt, sizeof(int32_t) * (size_t)M) == 0,
-              "C2 compact large-stream == tiled large-stream result");
+              "C2 KERNA_LUT_COMPACT ignored on the large stream (identical result)");
+        CHECK(memcmp(Lc.w, Lt.w, (size_t)Lc.nblocks * (size_t)Lc.Mpad) == 0,
+              "C2 large-stream container bytes identical with/without the env");
     }
     lut_mat_free(&Lc); lut_mat_free(&Lt);
     free(trits); free(x); free(y); free(yt);
 }
 
 /* ------------------------------------------------------------------ */
-/* C3: Kerna slot path in compact mode                                 */
+/* C3: Kerna slot path (v1.22 single container, 1.600 b/w)             */
 /* ------------------------------------------------------------------ */
 static KernaLutSlot *find_slot(const KernaTensor *w) {
     for (int i = 0; i < g_kerna_lut_count; ++i)
@@ -272,7 +269,7 @@ static void test_slot_compact(KernaCtx *ctx) {
     kerna_tensor_rand(&x, 121, 1.5f);
     float *ref = (float *)malloc(sizeof(float) * (size_t)T * N);
 
-    /* 1) compact: KERNA_LUT_COMPACT=1 during the first call (build time) */
+    /* 1) with the obsolete KERNA_LUT_COMPACT=1 env set: same single container */
     size_t mk = kerna_arena_save(&ctx->arena);
     KernaTensor w1 = kerna_tensor_alloc(ctx, K, N);
     KernaTensor yc = kerna_tensor_alloc(ctx, T, N);
@@ -283,17 +280,17 @@ static void test_slot_compact(KernaCtx *ctx) {
     KernaLutSlot *s1 = find_slot(&w1);
     if (lut_on) ref_lut_e2e(x.d, T, K, w1.d, N, ref); else ref_i8_e2e(x.d, T, K, w1.d, N, ref);
     if (lut_on) {
-        CHECK(s1 != NULL && s1->ready == 1 && s1->L.wt == NULL && s1->L.wt_trows == 0,
-              "C3 compact slot built: ready, wt == NULL");
+        CHECK(s1 != NULL && s1->ready == 1 && s1->L.trows == 128,
+              "C3 slot built: ready, trows == 128 (N=512 -> R=2)");
         CHECK(s1 != NULL && s1->packed_bytes == nb * mpad,
-              "C3 compact slot packed_bytes == nb*Mpad (1.600 b/w, no mirror)");
+              "C3 slot packed_bytes == nb*Mpad (1.600 b/w, single container)");
     }
     CHECK(buf_equal_exact(yc.d, ref, T * N),
-          lut_on ? "C3 compact slot result == scalar LUT reference bit-exact"
-                 : "C3 lamp off: compact run == scalar int8 reference bit-exact");
+          lut_on ? "C3 slot result == scalar LUT reference bit-exact"
+                 : "C3 lamp off: run == scalar int8 reference bit-exact");
     kerna_arena_restore(&ctx->arena, mk);
 
-    /* 2) default (tiled): same arena address, distinct weight -> fp rebuild */
+    /* 2) default env: same accounting */
     KernaTensor w2 = kerna_tensor_alloc(ctx, K, N);
     KernaTensor yt = kerna_tensor_alloc(ctx, T, N);
     fill_scaled_trits(&w2, 0xC2C2);
@@ -301,18 +298,15 @@ static void test_slot_compact(KernaCtx *ctx) {
     KernaLutSlot *s2 = find_slot(&w2);
     if (lut_on) ref_lut_e2e(x.d, T, K, w2.d, N, ref); else ref_i8_e2e(x.d, T, K, w2.d, N, ref);
     if (lut_on) {
-        CHECK(s2 != NULL && s2->ready == 1 && s2->L.wt != NULL,
-              "C3 default slot built with the tiled mirror wt");
-        CHECK(s2 != NULL && s2->packed_bytes == nb * mpad * 2,
-              "C3 default slot packed_bytes == nb*Mpad*2 (w + wt)");
+        CHECK(s2 != NULL && s2->ready == 1 && s2->packed_bytes == nb * mpad,
+              "C3 default slot packed_bytes == nb*Mpad (no mirror)");
     }
     CHECK(buf_equal_exact(yt.d, ref, T * N),
-          lut_on ? "C3 tiled slot result == scalar LUT reference bit-exact"
-                 : "C3 lamp off: tiled run == scalar int8 reference bit-exact");
+          lut_on ? "C3 default slot result == scalar LUT reference bit-exact"
+                 : "C3 lamp off: default run == scalar int8 reference bit-exact");
     kerna_arena_restore(&ctx->arena, mk);
 
-    /* 3) identical weights, one compact slot + one tiled slot (distinct
-     *    arena addresses -> two registry slots) -> bit-identical output */
+    /* 3) identical weights, two arena addresses -> bit-identical output */
     KernaTensor wA = kerna_tensor_alloc(ctx, K, N);
     KernaTensor wB = kerna_tensor_alloc(ctx, K, N);
     KernaTensor yA = kerna_tensor_alloc(ctx, T, N);
@@ -324,7 +318,7 @@ static void test_slot_compact(KernaCtx *ctx) {
     unsetenv("KERNA_LUT_COMPACT");
     kerna_lut_matmul(ctx, &yB, &x, &wB);
     CHECK(buf_equal_exact(yA.d, yB.d, T * N),
-          "C3 same weight: compact slot output == tiled slot output bit-exact");
+          "C3 same weight: output bit-identical with/without KERNA_LUT_COMPACT");
     kerna_arena_restore(&ctx->arena, mk);
     free(ref);
 }

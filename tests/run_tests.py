@@ -211,18 +211,30 @@ Covers:
      pipeline, roofline rule, kerna_lut_matmul slot path incl. stale-slot
      rebuild, env lamps), shape_fail_ternary_matmul.krn + grad_fail_ternary_matmul.krn.
 
- 34. v1.21.0 KERNA_LUT_COMPACT=1 (no tiled wt mirror, 1.600 b/w block-major
-     container) + thread-aware token gate (default T <= max(7, 4*nth): 1T 7,
-     2T 8, 4T 16; ragged int8 edge clause: M%8 >= 5 with fewer 8-row blocks
-     than threads -> LUT (4T T=21..23); KERNA_LUT_MAX_T=N fixed override,
-     0 = no gate, suppresses the ragged clause).
+ 34. v1.21.0 thread-aware token gate (default T <= max(7, 4*nth): 1T 7, 2T 8,
+     4T 16; ragged int8 edge clause: M%8 >= 5 with fewer 8-row blocks than
+     threads -> LUT (4T T=21..23); KERNA_LUT_MAX_T=N fixed override, 0 = no
+     gate, suppresses the ragged clause).  The v1.21.0 KERNA_LUT_COMPACT
+     switch is obsolete since v1.22.0 (no mirror left; ignored).
      Tests: tests/test_v121_ops.krn (T=7/8/16/17/22 x 1024x1024 in 7 env modes:
      default 4T, KERNA_LUT_COMPACT=1, KERNA_THREADS=1, THREADS=1+LUT_MAX_T=0,
      THREADS=1+COMPACT+LUT_MAX_T=0, KERNA_LUT_MM=0, KERNA_LUT_MAX_T=6),
-     tests/test_v121_lut_compact.c (pure C11: compact container wt==NULL,
-     kernel sweep vs int64 oracle incl. 1024x8192 pf_r256 large-stream path,
-     slot packed_bytes / bit-exactness, gate boundaries, boundary via real call,
-     5 env modes + NO_PTHREAD).
+     tests/test_v121_lut_compact.c (pure C11: single tiled container trows,
+     env ignored, kernel sweep vs int64 oracle incl. 1024x8192 large-stream
+     path, slot packed_bytes / bit-exactness, gate boundaries, boundary via
+     real call, 5 env modes + NO_PTHREAD).
+
+ 35. v1.22.0 tiled-only single layout: the packed LUT container `w` itself is
+     stored in the row-tile order the VBMI kernel streams (group b0 of 32
+     blocks -> row tile r0 (trows = 64*auto_row_block(M) rows) -> block g < gc
+     -> trows rows), removing the second `wt` copy: one nb*Mpad buffer =
+     1.600 b/w (4096^2: 3,358,720 B + 16,384 scales = 3,375,104 B = 3.375 MB,
+     4.98x smaller than dense int8) with the linear tile stream.  Every
+     kernel / scalar oracle / unpack reads the same layout (trows).
+     Tests: tests/test_v122_tiled_only.c (pure C11: layout byte identity +
+     lut_mat_off bijection, 11-shape kernel sweep vs int64 oracle incl.
+     explicit kernels with R != layout trows, 4096^2 accounting, runtime slot
+     600x70 with partial block group, 4 env modes + NO_PTHREAD).
 
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
@@ -313,7 +325,7 @@ def main():
                "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {},
                "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
                "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {},
-               "v1210": {}, "v1210_ops": {}, "v1210_c": {}}
+               "v1210": {}, "v1210_ops": {}, "v1210_c": {}, "v1220": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -6097,7 +6109,7 @@ def main():
             predicted_peak120 = int(m_peak120.group(1).replace(",", "")) if m_peak120 else -1
             m_auto120 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp120.stdout)
             predicted_auto120 = int(m_auto120.group(1).replace(",", "")) if m_auto120 else -1
-            memplan_lut_line = ("LUT ternary packed weights (malloc, v1.20.0)" in mp120.stdout)
+            memplan_lut_line = ("LUT ternary packed weights (malloc, v1.22.0 tiled-only)" in mp120.stdout)
 
             def g120(kv, k, d="nan"):
                 try:
@@ -6434,6 +6446,72 @@ def main():
                 failures.append("v1.21 ops checks")
             if not v121_c_ok:
                 failures.append("v1.21 lut compact C test")
+
+        # 35) v1.22.0 tiled-only single layout (no wt mirror, 1.600 b/w)
+        print("\n== [35/35] v1.22.0: tiled-only single layout (w in tile order, no wt mirror, 1.600 b/w) ==")
+        v122_ok = False
+        v122_info = {}
+        cc122 = find_compiler(args.cc)
+        if cc122 is not None:
+            c122_src = ROOT / "tests" / "test_v122_tiled_only.c"
+            c122_bin = td / "test_v122_tiled_only"
+            c122_cmd = compiler_cmd(cc122) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(c122_src),
+                                              "-o", str(c122_bin), "-lm"]
+            c122c = run(c122_cmd, env=base_env)
+            if c122c.returncode == 0:
+                modes122 = [("default", {}), ("lut_mm_0", {"KERNA_LUT_MM": "0"}),
+                            ("simd_scalar", {"KERNA_SIMD": "scalar"}), ("threads_1", {"KERNA_THREADS": "1"})]
+                mode_results122 = {}
+                mok122 = True
+                for mname, menv in modes122:
+                    e = dict(base_env)
+                    e.update(menv)
+                    r = run([str(c122_bin)], env=e, timeout=600)
+                    kvl = {}
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                    ok_m = (r.returncode == 0 and "V122_TESTS_PASS" in r.stdout
+                            and int(kvl.get("V122_FAILS", "-1")) == 0
+                            and int(kvl.get("V122_TESTS", "0")) > 0)
+                    mode_results122[mname] = {"passed": ok_m, "tests": int(kvl.get("V122_TESTS", "0")),
+                                              "fails": int(kvl.get("V122_FAILS", "-1"))}
+                    if not ok_m:
+                        mok122 = False
+                        print(r.stdout[-1500:])
+                c122n_bin = td / "test_v122_tiled_only_nopthread"
+                c122n_cmd = compiler_cmd(cc122) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                   "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(c122_src), "-o", str(c122n_bin), "-lm"]
+                c122nc = run(c122n_cmd, env=base_env)
+                npt122_ok = False
+                npt122_tests = 0
+                if c122nc.returncode == 0:
+                    rn = run([str(c122n_bin)], env=base_env, timeout=600)
+                    kvn = {}
+                    for ln in rn.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvn[k.strip()] = v.strip()
+                    npt122_ok = (rn.returncode == 0 and "V122_TESTS_PASS" in rn.stdout
+                                 and int(kvn.get("V122_FAILS", "-1")) == 0)
+                    npt122_tests = int(kvn.get("V122_TESTS", "0"))
+                else:
+                    print(c122nc.stderr[-1500:])
+                v122_ok = mok122 and npt122_ok
+                v122_info = {"modes": mode_results122, "nopthread": {"passed": npt122_ok, "tests": npt122_tests}}
+            else:
+                print(c122c.stderr[-1500:])
+        results["v1220"] = {"passed": v122_ok, **v122_info}
+        print(f"{'PASS' if v122_ok else 'FAIL'}  test_v122_tiled_only.c (C11: tiled-only single layout, 4 env modes + NO_PTHREAD): "
+              f"tests={v122_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+              f"fails={v122_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+              f"modes_ok={all(m['passed'] for m in v122_info.get('modes', {}).values()) if v122_info.get('modes') else False} "
+              f"nopthread={v122_info.get('nopthread', {})}")
+        if not v122_ok:
+            failures.append("v1.22 tiled-only C test")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

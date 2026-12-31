@@ -294,13 +294,14 @@ class MemPlan:
                     self.q8_heap += rows * cols + cols * 4
                     self.q8_tensors += 1
                 if st.name in self._lut_names:
-                    # v1.20.0 ternary LUT container: w[K, N] -> 5 trits/byte
-                    # block-major (ceil(K/5) * round_up(N,256)) + the tiled
-                    # mirror wt (same bytes again) + N f32 column scales.
+                    # v1.22.0 ternary LUT container: w[K, N] -> 5 trits/byte
+                    # single tiled-only layout (ceil(K/5) * round_up(N,256),
+                    # no mirror copy; v1.21.0 counted 2x for the removed wt)
+                    # + N f32 column scales.
                     rows, cols = tdims(ty.shape)
                     nb = (rows + 4) // 5
                     mpad = (cols + 255) // 256 * 256
-                    self.lut_heap += nb * mpad * 2 + cols * 4
+                    self.lut_heap += nb * mpad + cols * 4
                     self.lut_tensors += 1
             return
         if k == "Assign":
@@ -1427,8 +1428,8 @@ def format_mem_plan(plan, filename, grad_info_all=None):
     )
     if plan.get("lut_tensors", 0):
         lines.append(
-            f"  LUT ternary packed weights (malloc, v1.20.0) : {plan['lut_heap']:,} B "
-            f"(5 trits/byte 1.600 b/w + tiled mirror wt + per-channel f32 scales, "
+            f"  LUT ternary packed weights (malloc, v1.22.0 tiled-only) : {plan['lut_heap']:,} B "
+            f"(5 trits/byte 1.600 b/w single tiled container + per-channel f32 scales, "
             f"{plan['lut_tensors']} ternary tensor(s); built once per tensor on first use)"
         )
     if (plan.get("gdn_shapes") or plan.get("flash_decode_shapes") or plan.get("flash_decode_i8_shapes")

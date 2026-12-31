@@ -6044,10 +6044,11 @@ static void kerna_int8_matmul_raw(KernaCtx *ctx, KernaTensor *out, const KernaTe
  *   y[t][j] = (float)(sum_k trit[j][k] * q_t[k]) * sx_t * wscale[j]
  * q_t, sx_t = per-token absmax int8 quantization (== kerna_q8_round convention).
  *
- * The weight container (5 trits / byte = 1.600 b/w, plus the tiled mirror
- * `wt` the VBMI kernel streams linearly) is malloc'd outside the arena (same
- * pattern as KernaQ8Slot.qt/vpack) and cached per weight tensor, keyed by
- * w->d; it is freed in kerna_ctx_free via kerna_lut_cleanup_all().
+ * The weight container (5 trits / byte = 1.600 b/w, v1.22.0 tiled-only
+ * single layout: the packed buffer itself is stored in the row-tile order
+ * the VBMI kernel streams linearly, no mirror copy) is malloc'd outside the
+ * arena (same pattern as KernaQ8Slot.qt/vpack) and cached per weight tensor,
+ * keyed by w->d; it is freed in kerna_ctx_free via kerna_lut_cleanup_all().
  *
  * Falls back to the existing kerna_int8_matmul (W8A8) when:
  *   - the weight is not ternary (per-column |w - trit*scale| > 1e-4*scale),
@@ -6070,11 +6071,10 @@ static void kerna_int8_matmul_raw(KernaCtx *ctx, KernaTensor *out, const KernaTe
  *   - the compiler/host has no AVX-512 F+BW (the scalar LUT path is never the
  *     default; KERNA_LUT_MM=1 does not override the hardware/compiler gate).
  *
- * v1.21.0 KERNA_LUT_COMPACT=1 (or on/true): the tiled mirror `wt` is not
- * built (lut_mat_make_tiled returns with wt = NULL); the container is the
- * 1.600 b/w block-major `w` only (half the heap) and the VBMI kernels read
- * it with the natural Mpad block stride (pf_r256 prefetch when the stream
- * exceeds L2).  Read at container build time.  Default keeps the mirror.
+ * v1.22.0: the tiled-only layout replaced the v1.21.0 `KERNA_LUT_COMPACT`
+ * switch (the mirror `wt` no longer exists; the env var is ignored).  The
+ * container is always nb*Mpad bytes (4096^2: 3,358,720 B + 16,384 B scales
+ * = 3,375,104 B = 1.6016 b/w, 4.98x smaller than dense int8).
  *
  * Threading: the LUT kernel itself is single-threaded; kerna_lut_worker splits
  * the M token rows across the pool, each thread owning its own lut_mm_ws_t
@@ -6089,7 +6089,7 @@ typedef struct {
     uint64_t fp;           /* sampled content fingerprint (stale-slot guard)       */
     lut_mat_t L;           /* M = N rows (trits of output channel j at row j)      */
     float *wscale;         /* [N] per-output-channel scale (NULL = 1.0f)           */
-    size_t packed_bytes;   /* L.nblocks * L.Mpad (+ wt when tiled)                 */
+    size_t packed_bytes;   /* L.nblocks * L.Mpad (single tiled container, 1.600 b/w) */
 } KernaLutSlot;
 
 static KernaLutSlot g_kerna_lut[KERNA_LUT_MM_MAX_SLOTS];
@@ -6215,8 +6215,7 @@ static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w,
     }
     if (ok && lut_mat_build_tiled(&s->L, trits, N, K) == 0) {
         s->ready = 1;
-        s->packed_bytes = (size_t)s->L.nblocks * (size_t)s->L.Mpad
-                        * (s->L.wt ? 2u : 1u);
+        s->packed_bytes = (size_t)s->L.nblocks * (size_t)s->L.Mpad;
     }
     free(trits);
     return s;

@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
         sh = &single;
         nsh = 1;
     }
-    const int compact = lut_mm_compact() ? 1 : 0;
+    const int compact = 0;   /* v1.22.0: KERNA_LUT_COMPACT obsolete; kept for key compat */
     printf("COMPACT=%d\n", compact);
     for (int si = 0; si < nsh; ++si) {
         const int K = sh[si].K, N = sh[si].N;
@@ -84,8 +84,8 @@ int main(int argc, char **argv) {
                "PRED_LUT_US=%.2f PRED_DENSE_US=%.2f\n",
                K, N, compact,
                sl ? sl->ready : -1,
-               (sl && sl->L.wt != NULL) ? 1 : 0,
-               sl ? sl->L.wt_trows : -1,
+               0,   /* v1.22.0: no wt mirror */
+               sl ? sl->L.trows : -1,
                sl ? sl->packed_bytes : (size_t)0,
                nb, mpad, wbytes, wbytes * 2u, 4u * (size_t)N,
                8.0 * (double)wbytes / ((double)K * (double)N),

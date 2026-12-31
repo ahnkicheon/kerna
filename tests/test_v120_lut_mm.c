@@ -225,22 +225,34 @@ static void test_kernels(void) {
         lut_mat_t L, Lnt;
         lut_mat_build_tiled(&L, trits, M, K);
         lut_mat_build(&Lnt, trits, M, K);
-        if (L.nblocks != Kpad / 5 || L.Mpad != (M + 255) / 256 * 256 || L.wt == NULL) ok_tiled = 0;
-        {   /* tiled mirror is a byte-exact permutation: per 32-block group multiset */
-            for (int b0 = 0; b0 < L.nblocks && ok_tiled; b0 += 32) {
-                int hist_w[256] = {0}, hist_t[256] = {0};
-                int gc = (L.nblocks - b0 < 32) ? (L.nblocks - b0) : 32;
-                for (int g = 0; g < gc; ++g)
-                    for (int r = 0; r < L.Mpad; ++r)
-                        hist_w[(unsigned char)L.w[(size_t)(b0 + g) * L.Mpad + r]]++;
-                for (int i = 0; i < gc * L.Mpad; ++i)
-                    hist_t[(unsigned char)L.wt[(size_t)b0 * L.Mpad + (size_t)i]]++;
-                for (int v = 0; v < 256; ++v) if (hist_w[v] != hist_t[v]) ok_tiled = 0;
+        if (L.nblocks != Kpad / 5 || L.Mpad != (M + 255) / 256 * 256
+            || L.trows != 64 * lut_mm_auto_row_block(M)) ok_tiled = 0;
+        {   /* v1.22.0 single tiled layout: `w` itself is the old `wt` permutation,
+             * verified byte-by-byte against the layout formula; build == build_tiled */
+            const int G = 32, TL = L.trows;
+            if (memcmp(L.w, Lnt.w, (size_t)L.nblocks * (size_t)L.Mpad) != 0) ok_tiled = 0;
+            for (int b0 = 0; b0 < L.nblocks && ok_tiled; b0 += G) {
+                const int gc = (L.nblocks - b0 < G) ? (L.nblocks - b0) : G;
+                size_t off = (size_t)b0 * (size_t)L.Mpad;
+                for (int r0 = 0; r0 < L.Mpad && ok_tiled; r0 += TL) {
+                    for (int g = 0; g < gc && ok_tiled; g++) {
+                        for (int rr = 0; rr < TL; rr++, off++) {
+                            const int r = r0 + rr;
+                            int8_t expect = 0;
+                            if (r < M) {
+                                int8_t w5[5] = {0, 0, 0, 0, 0};
+                                const int8_t *row = trits + (size_t)r * K;
+                                for (int t = 0; t < 5; t++) {
+                                    int k = (b0 + g) * 5 + t;
+                                    if (k < K) w5[t] = row[k];
+                                }
+                                expect = lut_encode_trits(w5);
+                            }
+                            if (L.w[off] != expect) { ok_tiled = 0; break; }
+                        }
+                    }
+                }
             }
-        }
-        {   /* lut_mat_make_tiled on an existing plain container yields the same wt */
-            if (lut_mat_make_tiled(&Lnt) != 0
-                || memcmp(Lnt.wt, L.wt, (size_t)L.nblocks * (size_t)L.Mpad) != 0) ok_tiled = 0;
         }
         {   /* unpack round-trip */
             int8_t *un = (int8_t *)malloc((size_t)M * K);
@@ -294,7 +306,7 @@ static void test_kernels(void) {
         free(trits); free(x); free(y); free(yref);
     }
     CHECK(ok_lutsc, "T2 scalar mirror-LUT == int64 oracle (15 shapes)");
-    CHECK(ok_tiled, "T4 tiled mirror wt exact permutation + unpack round-trip");
+    CHECK(ok_tiled, "T4 v1.22 tiled-only layout (w in tile order) + unpack round-trip");
     CHECK(ok_vbmi, "T3 AVX-512 VBMI radix-32 kernels (r64/r128/r256/auto) == oracle");
     CHECK(ok_vbmi16, "T3 v0.2 radix-16 VBMI kernel == oracle");
     CHECK(ok_bw, "T3 VPERMI2W word-table kernels (r64/r128/r256/auto) == oracle");
@@ -496,10 +508,10 @@ static void test_slot(KernaCtx *ctx) {
         CHECK(kerna_lut_enabled() ? (sl != NULL && sl->ready == lut_on && sl->K == K && sl->N == N) : 1,
               "T8a slot built (K,N) + ready flag matches expected path");
         if (lut_on) {
-            /* packed bytes: nb * Mpad * 2 (w + wt) ; 1.600 b/w per copy */
+            /* v1.22.0 packed bytes: nb * Mpad only (single tiled container, no wt) */
             size_t nb = (size_t)((K + 4) / 5), mpad = (size_t)((N + 255) / 256 * 256);
-            CHECK(sl != NULL && sl->packed_bytes == nb * mpad * 2,
-                  "T8a packed_bytes == nb*Mpad*2 (w + tiled wt)");
+            CHECK(sl != NULL && sl->packed_bytes == nb * mpad,
+                  "T8a packed_bytes == nb*Mpad (single tiled container, 1.600 b/w)");
             /* quantizer convention: LUT result == int8 result within 1 ulp (127 scale factor) */
             KernaTensor z = kerna_tensor_alloc(ctx, T, N);
             kerna_int8_matmul(ctx, &z, &x, &w);
