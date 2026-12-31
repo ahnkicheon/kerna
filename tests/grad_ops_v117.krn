@@ -1,0 +1,87 @@
+// v1.17.0 finite-difference gradient verification for gdn2_scan reverse mode
+// (compile-time static AD, Gated DeltaNet-2 channel-wise gates):
+//   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]
+// every call differentiates w.r.t. ALL SIX tensors (dq, dk, dv, deb, dww, dwd)
+// including per-head L2-normalise (q carries 1/sqrt(dh)), the per-head RMSNorm
+// output and the three channel-wise sigmoid gates.
+//
+//   loss_g2_dh8    T=5 D=16 H=2  dh=8   scalar path
+//   loss_g2_dh12   T=4 D=48 H=4  dh=12  scalar path (dh % 16 != 0)
+//   loss_g2_dh16   T=4 D=64 H=4  dh=16  AVX-512 register-resident path
+//   loss_g2_dh32   T=3 D=64 H=2  dh=32  scalar path (wide head)
+//   loss_g2_dh64   T=2 D=64 H=1  dh=64  scalar path (max head dim, H=1)
+//   loss_g2_chain  T=5 D=32 H=2  dh=16  gdn2_scan -> rmsnorm -> scale -> mse_loss
+//   loss_g2_scale  T=4 D=32 H=4  dh=8   gdn2_scan -> scale(0.5) -> mse_loss
+//                                        (non-unit up-stream adjoint weight)
+// Run: kernac verify-grad tests/grad_ops_v117.krn -o build/grad_ops_v117_verify
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_dh8(q: Tensor<f32, [5, 16]>, k: Tensor<f32, [5, 16]>, v: Tensor<f32, [5, 16]>,
+               eb: Tensor<f32, [5, 16]>, ww: Tensor<f32, [5, 16]>, wd: Tensor<f32, [5, 16]>,
+               tgt: Tensor<f32, [5, 16]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_dh12(q: Tensor<f32, [4, 48]>, k: Tensor<f32, [4, 48]>, v: Tensor<f32, [4, 48]>,
+                eb: Tensor<f32, [4, 48]>, ww: Tensor<f32, [4, 48]>, wd: Tensor<f32, [4, 48]>,
+                tgt: Tensor<f32, [4, 48]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_dh16(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
+                eb: Tensor<f32, [4, 64]>, ww: Tensor<f32, [4, 64]>, wd: Tensor<f32, [4, 64]>,
+                tgt: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_dh32(q: Tensor<f32, [3, 64]>, k: Tensor<f32, [3, 64]>, v: Tensor<f32, [3, 64]>,
+                eb: Tensor<f32, [3, 64]>, ww: Tensor<f32, [3, 64]>, wd: Tensor<f32, [3, 64]>,
+                tgt: Tensor<f32, [3, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_dh64(q: Tensor<f32, [2, 64]>, k: Tensor<f32, [2, 64]>, v: Tensor<f32, [2, 64]>,
+                eb: Tensor<f32, [2, 64]>, ww: Tensor<f32, [2, 64]>, wd: Tensor<f32, [2, 64]>,
+                tgt: Tensor<f32, [2, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_chain(q: Tensor<f32, [5, 32]>, k: Tensor<f32, [5, 32]>, v: Tensor<f32, [5, 32]>,
+                 eb: Tensor<f32, [5, 32]>, ww: Tensor<f32, [5, 32]>, wd: Tensor<f32, [5, 32]>,
+                 tgt: Tensor<f32, [5, 32]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let r = rmsnorm(o);
+    let s = scale(r, 0.5);
+    let loss = mse_loss(s, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn loss_g2_scale(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+                 eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+                 tgt: Tensor<f32, [4, 32]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let s = scale(o, 0.5);
+    let loss = mse_loss(s, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v1.17 gdn2_scan gradient ops test binary");
+    return 0;
+}

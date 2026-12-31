@@ -524,6 +524,36 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > 1/3/7 sweep bit-identical; 4T pool arms slower than 1T on the loaded shared
 > host for both kernels (no 4T gain claimed); tests 29/29, compile-fail 60/60.
 >
+> v1.17.0 adds Phase 27 (no syntax change, no new builtin): **`gdn2_scan` is
+> now differentiable inside `@grad(...)` functions** (it was inference-only in
+> v1.14.0–v1.16.0). The static-AD planner accepts `gdn2_scan(q, k, v, eb, ww,
+> wd, H)` (six tensor SSA inputs + the `H` literal) and codegen emits the
+> reverse-mode kernel **`kerna_grad_gdn2_scan`** producing all six adjoints
+> `(dq, dk, dv, deb, dww, dwd)`. Per head and token descending with `carry =
+> dL/dS_t`: RMSNorm backward `do = r dy − (r²/dh)(dy·y) o`; `dq̂ = S_t do`,
+> `dS = carry + q̂ doᵀ`; `derr = dSᵀ k̂`, `dk̂ = dS err`; `dA = dS − (b⊙k̂)
+> derrᵀ`, `dbk = −A derr`, `db = dbk·k̂`, `dk̂ += dbk·b`, `da = ⟨dA, S_{t−1}⟩`,
+> `carry ← a⊙dA`; `dv += w⊙derr`, `dww += v⊙derr·w(1−w)`, `deb += db·b(1−b)`,
+> `dwd += da·a(1−a)`; per-head L2-norm chain rule with the 1e-12 clamp branch
+> (`q` carries `1/sqrt(dh)`). **AVX-512 register-resident dh=16 reverse kernel**
+> (`kerna_gdn2_grad_head16_avx512`) + generic scalar path for every `dh <= 64`
+> (dh=32/48/64 have no AVX-512 gradient kernel — honest limit); reverse
+> scratch `T·(dh²+2dh+1)` f32 per head lives in the shared heap scratch outside
+> the arena (arena_peak unchanged); head-parallel pool when `T·H·dh² >= 200,000`
+> and `H > 1`. The obsolete `@grad` rejection (`grad_fail_gdn2.krn`) is removed.
+> Checks: `verify-grad` on `grad_ops_v117.krn` (7 `@grad` fns: dh=8/12/16/32/64,
+> chain, scale) max abs err **6.14e-4** (tol 1e-3); float64 reference vs central
+> differences rel-norm **<=1.2e-6** (max abs <=2.0e-10, all 6 inputs); kernel vs
+> NumPy float64 **8/8 shapes** worst rel L2² **4.33e-12**, max abs **1.49e-6**;
+> broadcast gates collapse to the `gdn_scan` gradient (`dq, dk, dv` and
+> `Σdeb+Σdww == dwb`, `Σdwd == dwa`, rel L2² **<=2.5e-12**); in-kernel FD
+> **1.45e-5**; AdamW training sanity loss **0.02004 -> 3.44e-6** (300 steps);
+> `arena_peak()` 1,048,704 B == plan. Bench (1T, 7 trials, loadavg 3.61, D=64):
+> dh=16 forward ×4.49–4.61, full `@grad` call **×3.55–4.09** (21.69→85.88 µs/call
+> AVX vs 89.31→310.46 scalar at T=32→128); dh=32 `@grad` call ×1.07 (scalar
+> grad kernel, forward inside the call AVX ×2.4). Tests **30/30**, compile-fail
+> **60/60**, v1.17 parity 8/8 shapes + 4 FD shapes.
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -815,6 +845,15 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
 
+#### v1.17.0 additions (static-AD backward for `gdn2_scan` — `@grad`)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `@grad(q, k, v, eb, ww, wd)` over `gdn2_scan(q, k, v, eb, ww, wd, H)` | generated struct `loss`, `d_q`, `d_k`, `d_v`, `d_eb`, `d_ww`, `d_wd` (only the listed params get adjoints) | `gdn2_scan` is a differentiable tensor builtin inside `@grad` functions. Forward is the same `kerna_gdn2_scan` (v1.16 block-tiled fast path / `KERNA_GDN2_TILE=0` baseline); the compiler emits `kerna_grad_gdn2_scan(ctx, &dq..&dwd, &dy, &q..&wd, H)` in the reverse sweep after the loss adjoint is seeded (`1.0`). Uses the generic static-AD slab policy: one forward slab per SSA value + one zeroed adjoint slab per value; `memplan` counts them (largest fixture `g2_pool`: 65,600 B forward + 524,352 B adjoint per call; arena peak 1,048,704 B == plan). |
+| `kerna_grad_gdn2_scan` (reverse-mode kernel) | `dq, dk, dv, deb, dww, dwd` `[T, D]` accumulated (`+=`) | Per head, forward recompute saves `S_t, o_t, err_t, r_t` (`T*(dh²+2dh+1)` f32 per head in `kerna_v5_scratch_floats`, outside the arena); reverse sweep with carry `dL/dS_t`: RMSNorm back `do = r dy − (r²/dh)(dy·y) o`; `dq̂ = S_t do`; `dS = carry + q̂ doᵀ`; `derr = dSᵀ k̂`; `dk̂ = dS err`; `dA = dS − (b⊙k̂) derrᵀ`; `dbk = −A derr`; `db = dbk·k̂`; `dk̂ += dbk·b`; `da = ⟨dA, S_{t−1}⟩`; `carry ← a⊙dA`; `dv += w⊙derr`; `dww += v⊙derr·w(1−w)`; `deb += db·b(1−b)`; `dwd += da·a(1−a)`; L2-norm chain rule for `q` (scale `1/sqrt(dh)`) and `k` with the clamp branch (`raw norm < 1e-12` → norm frozen, linear term only). AVX-512 register-resident dh=16 path (16 state rows + 16 `dS` rows in zmm, `kerna_gdn2_sigmoid512` gates); scalar path for every `dh <= 64`. Pool for `T*H*dh² >= 200,000 && H > 1` (per-thread scratch slices). |
+| `gdn2_scan` broadcast collapse (gradients) | — | With `eb = ww = broadcast(wb)` and `wd = broadcast(wa)` per head: `dq, dk, dv` equal `gdn_scan` static-AD gradients and `Σ_c deb + Σ_c dww == dwb` (per t, head), `Σ_c dwd == dwa`; kernel rel L2² ≤ 2.5e-12, float64 refs ≤ 1.3e-15. |
+| `tests/grad_ops_v117.krn`, `tests/test_v117_ops.krn`, `tests/test_v117_parity.py`, `benchmarks/v117_gdn2_grad.krn`, `harness/bench_v117.py` (v1.17.0) | tests / bench | `verify-grad` 7 `@grad` fns (dh=8/12/16/32/64 + chain + scale; 144 samples each) max abs err 6.14e-4 (tol 1e-3); ops 13/13 checks, 61 keys (dh=8/16/32 sums/spot values, in-kernel FD max abs 1.45e-5, collapse rels, T=256 pool path, AdamW training sanity 0.02004 → 3.44e-6, ARENA_PEAK == memplan); scalar vs AVX max rel key diff 8.94e-7; 1T vs 4T 0.0; `KERNA_GDN2_TILE=0` 6.39e-7; `KERNA_NO_PTHREAD` 0.0; parity 8/8 shapes (dh 4/8/12/16/32/64, T 1/3/4/5/32) worst rel L2² 4.33e-12 / max abs 1.49e-6 vs float64, float64 FD rel-norm ≤1.21e-6 (max abs ≤4.36e-10); bench 1T 7 trials loadavg 3.61: dh16 fwd 3.19/6.32/12.67 vs scalar 14.44/29.19/58.05 µs (×4.49–4.61), grad call 21.69/42.54/85.88 vs 89.31/161.62/310.46 (×3.55–4.09), bwd~ est 18.50/36.22/73.21; dh32 fwd 5.66/11.16/22.36 vs 13.92/27.01/53.60 (×2.39–2.42), grad 108.65/202.16/397.13 vs 117.49/219.26/426.24 (×1.07, scalar grad kernel only), bwd~ est 102.99/191.00/374.78. |
+
 #### v1.16.0 additions (block-tiled `gdn2_scan` fast path — same signature, no new builtin)
 
 | Signature (informal) | Result | Notes |
@@ -833,7 +872,7 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 
 | Signature (informal) | Result | Notes |
 |---|---|---|
-| `gdn2_scan(q, k, v, eb, ww, wd, H)` | `[T, D]` (`D = H*dh`) | v1.14.0 Gated DeltaNet-2 scan (inference-only, rejected inside `@grad`). `q, k, v, eb, ww, wd` are rank-2 `[T, D]` tensors with identical shapes (compile-time checked); `H` is a positive integer literal, `D % H == 0`, `dh = D/H <= 64`. Per head: L2-normalized q/k (`eps 1e-12`), `q *= 1/sqrt(dh)`; channel-wise gates `b = sigmoid(eb)`, `w = sigmoid(ww)`, `a = sigmoid(wd)`; per step (state `S[i*dh+j]`, row i = key coordinate, column j = value coordinate): `A[i][j] = a_i S[i][j]`, `pred[j] = Σ_i (b_i k_i) A[i][j]`, `err[j] = w_j v_j − pred[j]`, `S[i][j] = A[i][j] + k_i err[j]`, `o[j] = Σ_i q_i S[i][j]`; output = per-head RMSNorm (`eps 1e-6`). With `eb/ww/wd` broadcast over a head's channels (`b = w = β`, `a = α`) the recurrence equals `gdn_scan`. AVX-512 fast path at `dh = 16` (`kerna_gdn2_head16_avx512`, 16 zmm state rows, 3 vector sigmoids), C11 scalar fallback otherwise; head-parallel pool for `T*H*dh² >= 200,000`. |
+| `gdn2_scan(q, k, v, eb, ww, wd, H)` | `[T, D]` (`D = H*dh`) | v1.14.0 Gated DeltaNet-2 scan (inference-only in v1.14.0–v1.16.0; **differentiable inside `@grad` since v1.17.0** — see the v1.17.0 additions table). `q, k, v, eb, ww, wd` are rank-2 `[T, D]` tensors with identical shapes (compile-time checked); `H` is a positive integer literal, `D % H == 0`, `dh = D/H <= 64`. Per head: L2-normalized q/k (`eps 1e-12`), `q *= 1/sqrt(dh)`; channel-wise gates `b = sigmoid(eb)`, `w = sigmoid(ww)`, `a = sigmoid(wd)`; per step (state `S[i*dh+j]`, row i = key coordinate, column j = value coordinate): `A[i][j] = a_i S[i][j]`, `pred[j] = Σ_i (b_i k_i) A[i][j]`, `err[j] = w_j v_j − pred[j]`, `S[i][j] = A[i][j] + k_i err[j]`, `o[j] = Σ_i q_i S[i][j]`; output = per-head RMSNorm (`eps 1e-6`). With `eb/ww/wd` broadcast over a head's channels (`b = w = β`, `a = α`) the recurrence equals `gdn_scan`. AVX-512 fast path at `dh = 16` (`kerna_gdn2_head16_avx512`, 16 zmm state rows, 3 vector sigmoids), C11 scalar fallback otherwise; head-parallel pool for `T*H*dh² >= 200,000`. |
 | `tests/test_v114_ops.krn`, `tests/test_v114_parity.py`, `examples/kerna_infer_v114_gdn2.krn`, `benchmarks/v114_gdn2.krn`, `harness/bench_v114.py` (v1.14.0) | tests / bench / example | 10/10 ops checks (23 keys: collapse fixture `gdn2_scan == gdn_scan` rel L2² 2.30e-14 maxdiff 8.72e-7; dh=8/16/32/64; T=256 pool path; scalar-vs-SIMD 5.44e-7; 1T-vs-4T 0.0; `KERNA_NO_PTHREAD` 0.0; `@grad` rejection; 4 shape compile-fail files); 23/23 NumPy float64 parity (max abs diff 7.49e-6); bench 9 trials (same binary scalar vs AVX-512, KERNA_THREADS=1, loadavg ~2.2): G2_D16 353.09 -> 23.02 µs/call (15.34×, paired median 15.40×), GDN_D16 110.41 -> 20.89 (5.28× / 5.23×), G2_D32 322.99 -> 327.81 (0.99×, scalar only), G2_D64 288.12 -> 290.69 (0.99×, scalar only); `gdn2`/`gdn_scan` default-mode paired median ×1.09; example arena_peak 191,296 B == plan, arena_cap 1,048,576 B == auto plan, collapse rel 3.66e-14, S0=3. |
 
 #### v1.13.0 additions (Orbit r ≥ d−1 safety guard, hybrid dense→int8 state pack, i8c AVX-512 head dims)

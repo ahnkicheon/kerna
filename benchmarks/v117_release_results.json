@@ -1,0 +1,715 @@
+{
+  "date_utc": "2026-12-31T10:40:00Z",
+  "kerna_version": "1.17.0",
+  "threads": 1,
+  "trials": 7,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "source": "harness/bench_v117.py",
+  "raw_file": "benchmarks/v117_gdn2_grad.krn",
+  "modes": {
+    "avx": "default: AVX-512 forward (dh=16/32) + AVX-512 grad kernel (dh=16), scalar grad (dh=32)",
+    "scalar": "KERNA_SIMD=scalar: scalar tiled forward + scalar grad kernel (dh=16/32)"
+  },
+  "results": {
+    "threads_1": {
+      "arms": {
+        "D16_T32": {
+          "dh": 16,
+          "T": 32,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 128,
+          "grad_reps": 64,
+          "avx_fwd_ms_trials": [
+            0.414161,
+            0.413511,
+            0.42941,
+            0.4242,
+            0.431071,
+            0.40832,
+            0.41157
+          ],
+          "avx_fwd_us_per_call": 3.19,
+          "scalar_fwd_ms_trials": [
+            1.903783,
+            1.848143,
+            1.922483,
+            1.906602,
+            1.919643,
+            1.905193,
+            1.919992
+          ],
+          "scalar_fwd_us_per_call": 14.4386171875,
+          "scalar_over_avx_fwd_ratios": [
+            4.596722047706085,
+            4.469392591732747,
+            4.477033604247689,
+            4.494582743988684,
+            4.4531944853632,
+            4.665931132445141,
+            4.665043613480089
+          ],
+          "scalar_over_avx_fwd_median": 4.494582743988684,
+          "avx_grad_ms_trials": [
+            1.398712,
+            1.398992,
+            1.450042,
+            1.416243,
+            1.435812,
+            1.435473,
+            1.388242
+          ],
+          "avx_grad_us_per_call": 21.69128125,
+          "scalar_grad_ms_trials": [
+            5.902729,
+            5.716109,
+            5.918869,
+            5.730219,
+            5.875079,
+            5.881259,
+            5.746749
+          ],
+          "scalar_grad_us_per_call": 89.314203125,
+          "scalar_over_avx_grad_ratios": [
+            4.220117508107459,
+            4.08587683131855,
+            4.081860387492224,
+            4.046070483666998,
+            4.091816338072115,
+            4.097087858845133,
+            4.139587334196776
+          ],
+          "scalar_over_avx_grad_median": 4.091816338072115,
+          "bwd_only_est_us": 18.501281249999998,
+          "checksums": {
+            "FWD": {
+              "avx": "-356.641785",
+              "scalar": "-356.641968"
+            },
+            "GRAD": {
+              "avx": "64.1988602",
+              "scalar": "64.1988602"
+            }
+          },
+          "checksum_max_rel_diff": 5.131199082371034e-07
+        },
+        "D16_T64": {
+          "dh": 16,
+          "T": 64,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 96,
+          "grad_reps": 48,
+          "avx_fwd_ms_trials": [
+            0.628191,
+            0.617261,
+            0.630651,
+            0.630071,
+            0.629711,
+            0.613941,
+            0.606671
+          ],
+          "avx_fwd_us_per_call": 6.319489583333333,
+          "scalar_fwd_ms_trials": [
+            2.819114,
+            2.853534,
+            2.907144,
+            2.804044,
+            2.833744,
+            2.856634,
+            2.802494
+          ],
+          "scalar_fwd_us_per_call": 29.19264583333333,
+          "scalar_over_avx_fwd_ratios": [
+            4.487670151275647,
+            4.622896959308947,
+            4.609750876475262,
+            4.450361943336545,
+            4.500070667337874,
+            4.652945478474316,
+            4.619462608234117
+          ],
+          "scalar_over_avx_fwd_median": 4.609750876475262,
+          "avx_grad_ms_trials": [
+            2.105383,
+            2.106843,
+            2.138434,
+            2.112473,
+            2.149333,
+            2.074193,
+            2.041793
+          ],
+          "avx_grad_us_per_call": 42.53735416666667,
+          "scalar_grad_ms_trials": [
+            7.959972,
+            7.757732,
+            7.911752,
+            7.939942,
+            8.007832,
+            7.979512,
+            7.780942
+          ],
+          "scalar_grad_us_per_call": 161.61941666666667,
+          "scalar_over_avx_grad_ratios": [
+            3.780771479583525,
+            3.6821595154456217,
+            3.6997877886341124,
+            3.7586004649526883,
+            3.72572886565274,
+            3.8470441275233305,
+            3.810837827340969
+          ],
+          "scalar_over_avx_grad_median": 3.7586004649526883,
+          "bwd_only_est_us": 36.21786458333334,
+          "checksums": {
+            "FWD": {
+              "avx": "226.785843",
+              "scalar": "226.785843"
+            },
+            "GRAD": {
+              "avx": "48.6967163",
+              "scalar": "48.6967163"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D16_T128": {
+          "dh": 16,
+          "T": 128,
+          "D": 64,
+          "H": 4,
+          "fwd_reps": 64,
+          "grad_reps": 32,
+          "avx_fwd_ms_trials": [
+            0.826681,
+            0.816571,
+            0.834101,
+            0.838621,
+            0.824252,
+            0.810661,
+            0.816191
+          ],
+          "avx_fwd_us_per_call": 12.666578125,
+          "scalar_fwd_ms_trials": [
+            3.817496,
+            3.741425,
+            3.780296,
+            3.806946,
+            3.822036,
+            3.715016,
+            3.733716
+          ],
+          "scalar_fwd_us_per_call": 58.047125,
+          "scalar_over_avx_fwd_ratios": [
+            4.617858641967095,
+            4.581873468443038,
+            4.532180155640623,
+            4.539530968101205,
+            4.636975099848105,
+            4.582699796832461,
+            4.574561591588243
+          ],
+          "scalar_over_avx_fwd_median": 4.581873468443038,
+          "avx_grad_ms_trials": [
+            2.858454,
+            2.870264,
+            2.866434,
+            2.965164,
+            2.893644,
+            2.831734,
+            2.748204
+          ],
+          "avx_grad_us_per_call": 85.88137499999999,
+          "scalar_grad_ms_trials": [
+            10.161175,
+            9.934625,
+            10.184475,
+            10.300545,
+            10.184625,
+            10.384015,
+            10.274905
+          ],
+          "scalar_grad_us_per_call": 310.45703125,
+          "scalar_over_avx_grad_ratios": [
+            3.554779961475679,
+            3.461223427531405,
+            3.5530122095956163,
+            3.4738533855125717,
+            3.5196537652869533,
+            3.6670163934889364,
+            3.738770848161199
+          ],
+          "scalar_over_avx_grad_median": 3.5530122095956163,
+          "bwd_only_est_us": 73.21479687499999,
+          "checksums": {
+            "FWD": {
+              "avx": "-53.798336",
+              "scalar": "-53.7983284"
+            },
+            "GRAD": {
+              "avx": "32.2651482",
+              "scalar": "32.265152"
+            }
+          },
+          "checksum_max_rel_diff": 1.4126830979389e-07
+        },
+        "D32_T32": {
+          "dh": 32,
+          "T": 32,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 64,
+          "grad_reps": 32,
+          "avx_fwd_ms_trials": [
+            0.385901,
+            0.383921,
+            0.377371,
+            0.40522,
+            0.37366,
+            0.371261,
+            0.3625
+          ],
+          "avx_fwd_us_per_call": 5.6640625,
+          "scalar_fwd_ms_trials": [
+            0.897672,
+            0.890781,
+            0.943292,
+            0.924902,
+            0.910252,
+            0.899712,
+            0.950201
+          ],
+          "scalar_fwd_us_per_call": 13.918453125000001,
+          "scalar_over_avx_fwd_ratios": [
+            2.3261717383474,
+            2.320219524329224,
+            2.4996409369029418,
+            2.2824687823898127,
+            2.4360434619707756,
+            2.423394862374448,
+            2.6212441379310345
+          ],
+          "scalar_over_avx_fwd_median": 2.423394862374448,
+          "avx_grad_ms_trials": [
+            3.575755,
+            3.529145,
+            3.574605,
+            3.787616,
+            3.616876,
+            3.496865,
+            3.476956
+          ],
+          "avx_grad_us_per_call": 108.654875,
+          "scalar_grad_ms_trials": [
+            3.759575,
+            3.785326,
+            3.895435,
+            3.897955,
+            3.861165,
+            3.860445,
+            3.879936
+          ],
+          "scalar_grad_us_per_call": 117.48671875,
+          "scalar_over_avx_grad_ratios": [
+            1.0514073251662934,
+            1.0725901032686387,
+            1.0897525740606304,
+            1.0291315170281254,
+            1.0675414363113362,
+            1.1039731302180666,
+            1.1159002299712737
+          ],
+          "scalar_over_avx_grad_median": 1.0725901032686387,
+          "bwd_only_est_us": 102.9908125,
+          "checksums": {
+            "FWD": {
+              "avx": "-26.5083885",
+              "scalar": "-26.5083866"
+            },
+            "GRAD": {
+              "avx": "28.7402992",
+              "scalar": "28.7402992"
+            }
+          },
+          "checksum_max_rel_diff": 7.167542445420964e-08
+        },
+        "D32_T64": {
+          "dh": 32,
+          "T": 64,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 48,
+          "grad_reps": 24,
+          "avx_fwd_ms_trials": [
+            0.567841,
+            0.550451,
+            0.567141,
+            0.567111,
+            0.546861,
+            0.543561,
+            0.53562
+          ],
+          "avx_fwd_us_per_call": 11.15875,
+          "scalar_fwd_ms_trials": [
+            1.296372,
+            1.325332,
+            1.336342,
+            1.359102,
+            1.340542,
+            1.337752,
+            1.354602
+          ],
+          "scalar_fwd_us_per_call": 27.00775,
+          "scalar_over_avx_fwd_ratios": [
+            2.2829841452096624,
+            2.407720214878345,
+            2.356278244739844,
+            2.3965361278479875,
+            2.4513395542925895,
+            2.46108900381006,
+            2.529035510249804
+          ],
+          "scalar_over_avx_fwd_median": 2.407720214878345,
+          "avx_grad_ms_trials": [
+            4.972398,
+            5.020878,
+            5.155608,
+            5.193487,
+            5.042637,
+            4.851737,
+            4.880758
+          ],
+          "avx_grad_us_per_call": 202.15570833333334,
+          "scalar_grad_ms_trials": [
+            5.262328,
+            5.388068,
+            5.424478,
+            5.449088,
+            5.626218,
+            5.318118,
+            5.490738
+          ],
+          "scalar_grad_us_per_call": 219.2636666666667,
+          "scalar_over_avx_grad_ratios": [
+            1.05830788283641,
+            1.0731326274010242,
+            1.0521509781193605,
+            1.0492156811021187,
+            1.1157293297137985,
+            1.096126603729757,
+            1.1249764893076035
+          ],
+          "scalar_over_avx_grad_median": 1.0731326274010242,
+          "bwd_only_est_us": 190.99695833333334,
+          "checksums": {
+            "FWD": {
+              "avx": "-49.9949837",
+              "scalar": "-49.9949837"
+            },
+            "GRAD": {
+              "avx": "21.8577538",
+              "scalar": "21.8577538"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        },
+        "D32_T128": {
+          "dh": 32,
+          "T": 128,
+          "D": 64,
+          "H": 2,
+          "fwd_reps": 32,
+          "grad_reps": 16,
+          "avx_fwd_ms_trials": [
+            0.743291,
+            0.738651,
+            0.753561,
+            0.739051,
+            0.728001,
+            0.731451,
+            0.715391
+          ],
+          "avx_fwd_us_per_call": 22.35596875,
+          "scalar_fwd_ms_trials": [
+            1.715313,
+            1.754923,
+            1.760692,
+            1.785462,
+            1.839153,
+            1.745443,
+            1.824703
+          ],
+          "scalar_fwd_us_per_call": 53.60353125,
+          "scalar_over_avx_fwd_ratios": [
+            2.307727390752747,
+            2.3758486754908614,
+            2.3364956519777427,
+            2.4158846953728497,
+            2.5263055957340717,
+            2.3862746786866107,
+            2.550637343774244
+          ],
+          "scalar_over_avx_fwd_median": 2.3862746786866107,
+          "avx_grad_ms_trials": [
+            6.56409,
+            6.73296,
+            6.5965,
+            6.67246,
+            6.49746,
+            6.46979,
+            6.354159
+          ],
+          "avx_grad_us_per_call": 397.13493750000004,
+          "scalar_grad_ms_trials": [
+            6.81977,
+            6.96495,
+            7.156591,
+            7.171481,
+            7.0312,
+            6.92496,
+            7.187181
+          ],
+          "scalar_grad_us_per_call": 426.235625,
+          "scalar_over_avx_grad_ratios": [
+            1.0389513245552697,
+            1.0344558708205602,
+            1.0849072993253999,
+            1.074788159089751,
+            1.0821459462620777,
+            1.0703531335638405,
+            1.1310987024404016
+          ],
+          "scalar_over_avx_grad_median": 1.074788159089751,
+          "bwd_only_est_us": 374.77896875000005,
+          "checksums": {
+            "FWD": {
+              "avx": "-26.3862896",
+              "scalar": "-26.3862896"
+            },
+            "GRAD": {
+              "avx": "14.6821394",
+              "scalar": "14.6821394"
+            }
+          },
+          "checksum_max_rel_diff": 0.0
+        }
+      },
+      "simd_levels": {
+        "avx": "512",
+        "scalar": "0"
+      }
+    }
+  },
+  "load_windows": [
+    {
+      "mode": "avx",
+      "trial": 0,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 0,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 1,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 1,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 2,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 2,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 3,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 3,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 4,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 4,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 5,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 5,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "avx",
+      "trial": 6,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    },
+    {
+      "mode": "scalar",
+      "trial": 6,
+      "before": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ],
+      "after": [
+        "3.61",
+        "3.75",
+        "3.38"
+      ]
+    }
+  ],
+  "notes": [
+    "same binary for both modes; mode order rotates every trial; KERNA_THREADS=1 always",
+    "us/call = min over trials of (MS * 1000 / reps); paired ratios use per-trial MS (median)",
+    "grad_us_per_call is the WHOLE @grad training-step call: loss = mse_loss(gdn2_scan(...), tgt) -> forward inside @grad + reverse sweep (the grad kernel recomputes its own forward state; there is no saved forward tape across calls), returning loss + all six adjoints",
+    "fwd_us_per_call is the standalone gdn2_scan forward call",
+    "bwd_only_est_us = grad_us - fwd_us is an ESTIMATE (the @grad call's forward is the standalone gdn2_scan call; the grad kernel adds its internal forward recompute + reverse sweep)",
+    "dh=16 HAS an AVX-512 reverse-mode kernel (register-resident state); dh=32 has NO AVX-512 grad kernel - it always runs the generic scalar grad kernel, so for dh=32 only the forward part of the @grad call benefits from AVX-512 (scalar/avx ratio there is mostly the forward share)",
+    "pool arms not benchmarked: KERNA_THREADS=1; v1.16.0 already documented that the 4T pool arms were slower than 1T on this shared 4-vCPU host",
+    "host is shared (see /proc/loadavg windows); absolute us drift with neighbour load - the paired per-trial ratios are the signal"
+  ]
+}

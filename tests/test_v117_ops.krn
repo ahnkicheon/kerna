@@ -1,0 +1,470 @@
+// v1.17.0 runtime test: compile-time static reverse-mode AD for gdn2_scan
+// (Gated DeltaNet-2 channel-wise erase/write/decay gates).
+//
+//   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]
+//   @grad(q, k, v, eb, ww, wd) loss = mse_loss(gdn2_scan(...), tgt)
+//   returns loss and all six adjoints (dq, dk, dv, deb, dww, dwd).
+//
+// Sections:
+//   V117_DH16  T=4  D=64 H=4 dh=16  AVX-512 path, non-zero channel-wise gates
+//   V117_DH8   T=5  D=16 H=2 dh=8   scalar path
+//   V117_DH32  T=3  D=64 H=2 dh=32  scalar path (wide head)
+//   V117_FD    T=4  D=32 H=2 dh=16  in-kernel central-difference check on 4
+//              sampled indices of EVERY one of the six gradient tensors
+//   V117_COLL  T=8  D=64 H=4 dh=16  broadcast-gate collapse: gdn2_scan gradient
+//              == gdn_scan gradient (dq/dk/dv channelwise, and the channel
+//              sums of deb/dww/dwd == dwb/dwa)
+//   V117_POOL  T=256 D=64 H=4 dh=16 gradient pool path (work 262,144 >= 200k)
+//   V117_TRAIN T=12 D=64 H=4 dh=16  AdamW training sanity: learn teacher gates
+//              (loss must drop cleanly over 300 steps)
+//   ARENA_PEAK / ARENA_CAP compared to the static memplan by run_tests.py.
+//
+// run_tests.py runs the SAME binary under default (AVX-512) / KERNA_SIMD=scalar /
+// KERNA_THREADS=1 and asserts parity + checks; tests/test_v117_parity.py recomputes
+// the gradients in NumPy float64 (and finite-differences the reference).
+
+fn rel_8x64(a: Tensor<f32, [8, 64]>, b: Tensor<f32, [8, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..512 {
+        let d = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + d * d;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+// channel-sum of a [8, 64] gate gradient (H=4, dh=16) vs a [8, 4] gate gradient
+fn gate_sum_rel_8x64_4(a: Tensor<f32, [8, 64]>, b: Tensor<f32, [8, 4]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for t in 0..8 {
+        for h in 0..4 {
+            let mut acc: f32 = 0.0;
+            for i in 0..16 {
+                acc = acc + tensor_at(a, t * 64 + h * 16 + i);
+            }
+            let ref = tensor_at(b, t * 4 + h);
+            let d = acc - ref;
+            ss = ss + d * d;
+            rr = rr + ref * ref;
+        }
+    }
+    return ss / rr;
+}
+
+// channel-sum of TWO [8, 64] gate gradients (H=4, dh=16) vs a [8, 4] gate gradient:
+// in the broadcast collapse eb == ww == wb (b = w = beta), the erase logit and
+// write logit are two halves of the single gdn_scan beta, so their sums add up.
+fn gate_sum2_rel_8x64_4(a: Tensor<f32, [8, 64]>, c: Tensor<f32, [8, 64]>,
+                        b: Tensor<f32, [8, 4]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for t in 0..8 {
+        for h in 0..4 {
+            let mut acc: f32 = 0.0;
+            for i in 0..16 {
+                acc = acc + tensor_at(a, t * 64 + h * 16 + i) + tensor_at(c, t * 64 + h * 16 + i);
+            }
+            let ref = tensor_at(b, t * 4 + h);
+            let d = acc - ref;
+            ss = ss + d * d;
+            rr = rr + ref * ref;
+        }
+    }
+    return ss / rr;
+}
+
+// ======================= @grad functions under test =======================
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_dh16(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
+           eb: Tensor<f32, [4, 64]>, ww: Tensor<f32, [4, 64]>, wd: Tensor<f32, [4, 64]>,
+           tgt: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_dh8(q: Tensor<f32, [5, 16]>, k: Tensor<f32, [5, 16]>, v: Tensor<f32, [5, 16]>,
+          eb: Tensor<f32, [5, 16]>, ww: Tensor<f32, [5, 16]>, wd: Tensor<f32, [5, 16]>,
+          tgt: Tensor<f32, [5, 16]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_dh32(q: Tensor<f32, [3, 64]>, k: Tensor<f32, [3, 64]>, v: Tensor<f32, [3, 64]>,
+           eb: Tensor<f32, [3, 64]>, ww: Tensor<f32, [3, 64]>, wd: Tensor<f32, [3, 64]>,
+           tgt: Tensor<f32, [3, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_coll(q: Tensor<f32, [8, 64]>, k: Tensor<f32, [8, 64]>, v: Tensor<f32, [8, 64]>,
+           eb: Tensor<f32, [8, 64]>, ww: Tensor<f32, [8, 64]>, wd: Tensor<f32, [8, 64]>,
+           tgt: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, wb, wa)
+fn gs_coll(q: Tensor<f32, [8, 64]>, k: Tensor<f32, [8, 64]>, v: Tensor<f32, [8, 64]>,
+           wb: Tensor<f32, [8, 4]>, wa: Tensor<f32, [8, 4]>,
+           tgt: Tensor<f32, [8, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn_scan(q, k, v, wb, wa);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_pool(q: Tensor<f32, [256, 64]>, k: Tensor<f32, [256, 64]>, v: Tensor<f32, [256, 64]>,
+           eb: Tensor<f32, [256, 64]>, ww: Tensor<f32, [256, 64]>, wd: Tensor<f32, [256, 64]>,
+           tgt: Tensor<f32, [256, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(eb, ww, wd)
+fn g2_train(q: Tensor<f32, [12, 64]>, k: Tensor<f32, [12, 64]>, v: Tensor<f32, [12, 64]>,
+            eb: Tensor<f32, [12, 64]>, ww: Tensor<f32, [12, 64]>, wd: Tensor<f32, [12, 64]>,
+            tgt: Tensor<f32, [12, 64]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd)
+fn g2_fd(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+         eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+         tgt: Tensor<f32, [4, 32]>) -> Tensor<f32, [1]> {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+// plain forward (for the in-kernel finite differences)
+fn g2_loss_4x32(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+                eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+                tgt: Tensor<f32, [4, 32]>) -> f32 {
+    let o = gdn2_scan(q, k, v, eb, ww, wd, 2);
+    let l = mse_loss(o, tgt);
+    return tensor_at(l, 0);
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ============ V117_DH16: T=4 D=64 H=4 dh=16 (AVX-512 path) ============
+    arena {
+        let q: Tensor<f32, [4, 64]> = rand(5101, 0.4);
+        let k: Tensor<f32, [4, 64]> = rand(5102, 0.4);
+        let v: Tensor<f32, [4, 64]> = rand(5103, 0.4);
+        let eb: Tensor<f32, [4, 64]> = rand(5104, 0.9);
+        let ww: Tensor<f32, [4, 64]> = rand(5105, 0.9);
+        let wd: Tensor<f32, [4, 64]> = rand(5106, 0.9);
+        let tgt: Tensor<f32, [4, 64]> = rand(5107, 0.4);
+        let g = g2_dh16_grad(q, k, v, eb, ww, wd, tgt);
+        println("V117_DH16_LOSS=", g.loss);
+        println("V117_DH16_DQ_SUM=", tensor_sum(g.d_q));
+        println("V117_DH16_DK_SUM=", tensor_sum(g.d_k));
+        println("V117_DH16_DV_SUM=", tensor_sum(g.d_v));
+        println("V117_DH16_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V117_DH16_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V117_DH16_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V117_DH16_DQ_AT=", tensor_at(g.d_q, 37));
+        println("V117_DH16_DEB_AT=", tensor_at(g.d_eb, 250));
+        println("V117_DH16_DWW_AT=", tensor_at(g.d_ww, 251));
+        println("V117_DH16_DWD_AT=", tensor_at(g.d_wd, 252));
+    }
+
+    // ============ V117_DH8: T=5 D=16 H=2 dh=8 (scalar path) ============
+    arena {
+        let q: Tensor<f32, [5, 16]> = rand(5111, 0.4);
+        let k: Tensor<f32, [5, 16]> = rand(5112, 0.4);
+        let v: Tensor<f32, [5, 16]> = rand(5113, 0.4);
+        let eb: Tensor<f32, [5, 16]> = rand(5114, 0.9);
+        let ww: Tensor<f32, [5, 16]> = rand(5115, 0.9);
+        let wd: Tensor<f32, [5, 16]> = rand(5116, 0.9);
+        let tgt: Tensor<f32, [5, 16]> = rand(5117, 0.4);
+        let g = g2_dh8_grad(q, k, v, eb, ww, wd, tgt);
+        println("V117_DH8_LOSS=", g.loss);
+        println("V117_DH8_DQ_SUM=", tensor_sum(g.d_q));
+        println("V117_DH8_DK_SUM=", tensor_sum(g.d_k));
+        println("V117_DH8_DV_SUM=", tensor_sum(g.d_v));
+        println("V117_DH8_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V117_DH8_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V117_DH8_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V117_DH8_DQ_AT=", tensor_at(g.d_q, 21));
+        println("V117_DH8_DWD_AT=", tensor_at(g.d_wd, 79));
+    }
+
+    // ============ V117_DH32: T=3 D=64 H=2 dh=32 (scalar path) ============
+    arena {
+        let q: Tensor<f32, [3, 64]> = rand(5121, 0.4);
+        let k: Tensor<f32, [3, 64]> = rand(5122, 0.4);
+        let v: Tensor<f32, [3, 64]> = rand(5123, 0.4);
+        let eb: Tensor<f32, [3, 64]> = rand(5124, 0.9);
+        let ww: Tensor<f32, [3, 64]> = rand(5125, 0.9);
+        let wd: Tensor<f32, [3, 64]> = rand(5126, 0.9);
+        let tgt: Tensor<f32, [3, 64]> = rand(5127, 0.4);
+        let g = g2_dh32_grad(q, k, v, eb, ww, wd, tgt);
+        println("V117_DH32_LOSS=", g.loss);
+        println("V117_DH32_DQ_SUM=", tensor_sum(g.d_q));
+        println("V117_DH32_DK_SUM=", tensor_sum(g.d_k));
+        println("V117_DH32_DV_SUM=", tensor_sum(g.d_v));
+        println("V117_DH32_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V117_DH32_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V117_DH32_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V117_DH32_DK_AT=", tensor_at(g.d_k, 100));
+        println("V117_DH32_DWW_AT=", tensor_at(g.d_ww, 190));
+    }
+
+    // ============ V117_FD: in-kernel central differences (all 6 inputs) ============
+    arena {
+        let q: Tensor<f32, [4, 32]> = rand(5131, 0.5);
+        let k: Tensor<f32, [4, 32]> = rand(5132, 0.5);
+        let v: Tensor<f32, [4, 32]> = rand(5133, 0.5);
+        let eb: Tensor<f32, [4, 32]> = rand(5134, 1.1);
+        let ww: Tensor<f32, [4, 32]> = rand(5135, 1.1);
+        let wd: Tensor<f32, [4, 32]> = rand(5136, 1.1);
+        let tgt: Tensor<f32, [4, 32]> = rand(5137, 0.5);
+        let g = g2_fd_grad(q, k, v, eb, ww, wd, tgt);
+        let eps: f32 = 0.004;
+        let mut fd_maxabs: f32 = 0.0;
+        let mut fd_maxg: f32 = 0.0;
+
+        let xq: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xq, q);
+        for s in 0..4 {
+            let idx = s * 31 + 5;
+            let orig = tensor_at(xq, idx);
+            tensor_set(xq, idx, orig + eps);
+            let lp = g2_loss_4x32(xq, k, v, eb, ww, wd, tgt);
+            tensor_set(xq, idx, orig - eps);
+            let lm = g2_loss_4x32(xq, k, v, eb, ww, wd, tgt);
+            tensor_set(xq, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_q, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        let xk: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xk, k);
+        for s in 0..4 {
+            let idx = s * 31 + 6;
+            let orig = tensor_at(xk, idx);
+            tensor_set(xk, idx, orig + eps);
+            let lp = g2_loss_4x32(q, xk, v, eb, ww, wd, tgt);
+            tensor_set(xk, idx, orig - eps);
+            let lm = g2_loss_4x32(q, xk, v, eb, ww, wd, tgt);
+            tensor_set(xk, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_k, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        let xv: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xv, v);
+        for s in 0..4 {
+            let idx = s * 31 + 7;
+            let orig = tensor_at(xv, idx);
+            tensor_set(xv, idx, orig + eps);
+            let lp = g2_loss_4x32(q, k, xv, eb, ww, wd, tgt);
+            tensor_set(xv, idx, orig - eps);
+            let lm = g2_loss_4x32(q, k, xv, eb, ww, wd, tgt);
+            tensor_set(xv, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_v, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        let xeb: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xeb, eb);
+        for s in 0..4 {
+            let idx = s * 31 + 8;
+            let orig = tensor_at(xeb, idx);
+            tensor_set(xeb, idx, orig + eps);
+            let lp = g2_loss_4x32(q, k, v, xeb, ww, wd, tgt);
+            tensor_set(xeb, idx, orig - eps);
+            let lm = g2_loss_4x32(q, k, v, xeb, ww, wd, tgt);
+            tensor_set(xeb, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_eb, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        let xww: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xww, ww);
+        for s in 0..4 {
+            let idx = s * 31 + 9;
+            let orig = tensor_at(xww, idx);
+            tensor_set(xww, idx, orig + eps);
+            let lp = g2_loss_4x32(q, k, v, eb, xww, wd, tgt);
+            tensor_set(xww, idx, orig - eps);
+            let lm = g2_loss_4x32(q, k, v, eb, xww, wd, tgt);
+            tensor_set(xww, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_ww, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        let xwd: Tensor<f32, [4, 32]> = zeros();
+        tensor_copy(xwd, wd);
+        for s in 0..4 {
+            let idx = s * 31 + 10;
+            let orig = tensor_at(xwd, idx);
+            tensor_set(xwd, idx, orig + eps);
+            let lp = g2_loss_4x32(q, k, v, eb, ww, xwd, tgt);
+            tensor_set(xwd, idx, orig - eps);
+            let lm = g2_loss_4x32(q, k, v, eb, ww, xwd, tgt);
+            tensor_set(xwd, idx, orig);
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = tensor_at(g.d_wd, idx);
+            let mut ae = num - ana;
+            if ae < 0.0 { ae = 0.0 - ae; }
+            if ae > fd_maxabs { fd_maxabs = ae; }
+            let mut ag = ana; if ag < 0.0 { ag = 0.0 - ag; }
+            if ag > fd_maxg { fd_maxg = ag; }
+        }
+
+        println("V117_FD_LOSS=", g.loss);
+        println("V117_FD_MAXABS=", fd_maxabs);
+        println("V117_FD_MAXG=", fd_maxg);
+        println("V117_FD_REL=", fd_maxabs / fd_maxg);
+    }
+
+    // ============ V117_COLL: broadcast gates -> gdn2 grad == gdn_scan grad ============
+    arena {
+        let q: Tensor<f32, [8, 64]> = rand(5141, 0.4);
+        let k: Tensor<f32, [8, 64]> = rand(5142, 0.4);
+        let v: Tensor<f32, [8, 64]> = rand(5143, 0.4);
+        let wb: Tensor<f32, [8, 4]> = rand(5144, 0.5);
+        let wa: Tensor<f32, [8, 4]> = rand(5145, 0.5);
+        let eb: Tensor<f32, [8, 64]> = zeros();
+        let ww: Tensor<f32, [8, 64]> = zeros();
+        let wd: Tensor<f32, [8, 64]> = zeros();
+        for t in 0..8 {
+            for h in 0..4 {
+                let bval = tensor_at(wb, t * 4 + h);
+                let aval = tensor_at(wa, t * 4 + h);
+                for i in 0..16 {
+                    tensor_set(eb, t * 64 + h * 16 + i, bval);
+                    tensor_set(ww, t * 64 + h * 16 + i, bval);
+                    tensor_set(wd, t * 64 + h * 16 + i, aval);
+                }
+            }
+        }
+        let tgt: Tensor<f32, [8, 64]> = rand(5147, 0.4);
+        let gs = gs_coll_grad(q, k, v, wb, wa, tgt);
+        let g2 = g2_coll_grad(q, k, v, eb, ww, wd, tgt);
+        println("V117_COLL_LOSS_DIFF=", g2.loss - gs.loss);
+        println("V117_COLL_DQ_REL=", rel_8x64(g2.d_q, gs.d_q));
+        println("V117_COLL_DK_REL=", rel_8x64(g2.d_k, gs.d_k));
+        println("V117_COLL_DV_REL=", rel_8x64(g2.d_v, gs.d_v));
+        println("V117_COLL_DEB_REL=", gate_sum_rel_8x64_4(g2.d_eb, gs.d_wb));
+        println("V117_COLL_DWW_REL=", gate_sum_rel_8x64_4(g2.d_ww, gs.d_wb));
+        println("V117_COLL_DEBWW_REL=", gate_sum2_rel_8x64_4(g2.d_eb, g2.d_ww, gs.d_wb));
+        println("V117_COLL_DWD_REL=", gate_sum_rel_8x64_4(g2.d_wd, gs.d_wa));
+        println("V117_COLL_DQ_SUM=", tensor_sum(g2.d_q));
+        println("V117_COLL_DWB_SUM=", tensor_sum(gs.d_wb));
+    }
+
+    // ============ V117_POOL: T=256 D=64 H=4 (head-parallel pool path) ============
+    arena {
+        let q: Tensor<f32, [256, 64]> = rand(5151, 0.4);
+        let k: Tensor<f32, [256, 64]> = rand(5152, 0.4);
+        let v: Tensor<f32, [256, 64]> = rand(5153, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(5154, 0.6);
+        let ww: Tensor<f32, [256, 64]> = rand(5155, 0.6);
+        let wd: Tensor<f32, [256, 64]> = rand(5156, 0.6);
+        let tgt: Tensor<f32, [256, 64]> = rand(5157, 0.4);
+        let g = g2_pool_grad(q, k, v, eb, ww, wd, tgt);
+        println("V117_POOL_LOSS=", g.loss);
+        println("V117_POOL_DQ_SUM=", tensor_sum(g.d_q));
+        println("V117_POOL_DK_SUM=", tensor_sum(g.d_k));
+        println("V117_POOL_DV_SUM=", tensor_sum(g.d_v));
+        println("V117_POOL_DEB_SUM=", tensor_sum(g.d_eb));
+        println("V117_POOL_DWW_SUM=", tensor_sum(g.d_ww));
+        println("V117_POOL_DWD_SUM=", tensor_sum(g.d_wd));
+        println("V117_POOL_DQ_AT=", tensor_at(g.d_q, 9001));
+        println("V117_POOL_DEB_AT=", tensor_at(g.d_eb, 12003));
+        println("V117_POOL_DWD_AT=", tensor_at(g.d_wd, 16005));
+    }
+
+    // ============ V117_TRAIN: AdamW learns teacher gates (dh=16) ============
+    let q: Tensor<f32, [12, 64]> = rand(5161, 0.4);
+    let k: Tensor<f32, [12, 64]> = rand(5162, 0.4);
+    let v: Tensor<f32, [12, 64]> = rand(5163, 0.4);
+    let eb0: Tensor<f32, [12, 64]> = rand(5164, 0.7);
+    let ww0: Tensor<f32, [12, 64]> = rand(5165, 0.7);
+    let wd0: Tensor<f32, [12, 64]> = rand(5166, 0.7);
+    let off: Tensor<f32, [12, 64]> = full(0.5);
+    let eb_t: Tensor<f32, [12, 64]> = add(eb0, off);
+    let ww_t: Tensor<f32, [12, 64]> = add(ww0, off);
+    let wd_t: Tensor<f32, [12, 64]> = add(wd0, off);
+    let tgt: Tensor<f32, [12, 64]> = gdn2_scan(q, k, v, eb_t, ww_t, wd_t, 4);
+    let eb: Tensor<f32, [12, 64]> = zeros();
+    let ww: Tensor<f32, [12, 64]> = zeros();
+    let wd: Tensor<f32, [12, 64]> = zeros();
+    tensor_copy(eb, eb0);
+    tensor_copy(ww, ww0);
+    tensor_copy(wd, wd0);
+    let mut l_first: f32 = 0.0;
+    let mut l_100: f32 = 0.0;
+    let mut l_200: f32 = 0.0;
+    let mut l_300: f32 = 0.0;
+    for step in 1..301 {
+        arena {
+            let g = g2_train_grad(q, k, v, eb, ww, wd, tgt);
+            adamw(eb, g.d_eb, 0.05, 0.9, 0.999, 0.00000001, 0.0, step);
+            adamw(ww, g.d_ww, 0.05, 0.9, 0.999, 0.00000001, 0.0, step);
+            adamw(wd, g.d_wd, 0.05, 0.9, 0.999, 0.00000001, 0.0, step);
+            if step == 1 { l_first = g.loss; }
+            if step == 100 { l_100 = g.loss; }
+            if step == 200 { l_200 = g.loss; }
+            if step == 300 { l_300 = g.loss; }
+        }
+    }
+    let mut l_final: f32 = 0.0;
+    arena {
+        let g = g2_train_grad(q, k, v, eb, ww, wd, tgt);
+        l_final = g.loss;
+        println("V117_TRAIN_DQ_ABS=", max_abs(g.d_eb));
+    }
+    println("V117_TRAIN_LOSS0=", l_first);
+    println("V117_TRAIN_LOSS100=", l_100);
+    println("V117_TRAIN_LOSS200=", l_200);
+    println("V117_TRAIN_LOSS300=", l_300);
+    println("V117_TRAIN_FINAL=", l_final);
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

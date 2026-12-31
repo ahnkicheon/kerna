@@ -356,6 +356,9 @@ class Codegen:
         elif op == "gdn_scan":
             self.emit(
                 f"kerna_gdn_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]});")
+        elif op == "gdn2_scan":
+            self.emit(
+                f"kerna_gdn2_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_gram_cos_loss(ctx, &{out}, &{args[0]}, &{args[1]});")
         else:
@@ -401,6 +404,10 @@ class Codegen:
             self.emit(
                 f"kerna_grad_gdn_scan(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{adjs[3]}, &{adjs[4]}, "
                 f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]});")
+        elif op == "gdn2_scan":
+            self.emit(
+                f"kerna_grad_gdn2_scan(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{adjs[3]}, &{adjs[4]}, &{adjs[5]}, "
+                f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_grad_gram_cos(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
         else:

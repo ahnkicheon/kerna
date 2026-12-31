@@ -1,9 +1,0 @@
-@grad(q, k, v, eb, ww, wd)
-fn g(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
-     eb: Tensor<f32, [4, 64]>, ww: Tensor<f32, [4, 64]>, wd: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
-    let o = gdn2_scan(q, k, v, eb, ww, wd, 4);
-    return mse_loss(o, k);
-}
-fn main() -> i32 {
-    return 0;
-}

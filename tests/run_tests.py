@@ -139,6 +139,21 @@ Covers:
      (full-output NumPy float64 + v1.14.0 baseline rel L2^2 / max abs diff over
      dh=16/32/64 x T=64/128/256/512 plus the tail fixtures).
 
+ 30. v1.17.0 compile-time static reverse-mode AD for gdn2_scan (@grad) —
+     exact backward through the whole Gated DeltaNet-2 scan producing all six
+     adjoints (dq, dk, dv, deb, dww, dwd): per-step delta-rule reverse sweep
+     (RMSNorm backward, readout, outer-product update, channel-wise erase
+     pred / write w*v / decay gate), per-head L2-norm backward with the 1e-12
+     clamp branch (q carries 1/sqrt(dh)) and all three channel-wise sigmoid
+     gates; AVX-512 register-resident dh=16 path + generic scalar dh<=64.
+     Tests: grad_ops_v117.krn finite-difference @grad verification (dh=8/12/
+     16/32/64, chain, scale), test_v117_ops.krn (dh=8/16/32, in-kernel central
+     differences on all 6 inputs, broadcast collapse == gdn_scan gradient,
+     T=256 pool path, AdamW training sanity, arena_peak == memplan) run as
+     default / KERNA_SIMD=scalar / KERNA_THREADS=1 / KERNA_GDN2_TILE=0 /
+     KERNA_NO_PTHREAD, and tests/test_v117_parity.py (NumPy float64 reference
+     gradients + float64 finite differences + full-output kernel parity).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -223,7 +238,8 @@ def main():
                "v1130": {}, "v1130_nopthread": {}, "v1130_parity": {}, "v1130_memplan": {},
                "v1130_orbit": {}, "v1130_example": {},
                "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {},
-               "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {}}
+               "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {},
+               "v1170": {}, "v1170_nopthread": {}, "v1170_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -355,6 +371,7 @@ def main():
             ("examples/kerna_arch_v9_flash.krn", "v0.9 ATTN4-Flash example (4 flash_attn_rope layers, D=64)"),
             ("examples/kerna_arch_v10_hybrid_flash.krn", "v1.0 GDN_3to1_flash hybrid example (3 GDN + 1 flash_attn_rope, D=64)"),
             ("tests/grad_ops_v11.krn", "v1.1 causal + GQA flash_attn_rope (4:2 dh=16, 8:2 dh=8, MHA 4:4 nc, chain, T=256)"),
+            ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
         ]
         for rel, label in grad_targets:
             outbin = td / ("verify_" + Path(rel).stem)
@@ -4784,12 +4801,8 @@ def main():
                 "channel_gates_differ_from_scan": g114("G2W16_VS_SCAN_REL") > 1.0e-3,
                 "fixture_keys_present": all(math.isfinite(g114(k)) for k in fixture_keys),
             }
-            g114m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_gdn2.krn"),
-                         "--emit-c", str(td / "grad_fail_gdn2.c"), "--emit-only"], env=base_env)
-            gm114 = (g114m.stderr or "") + (g114m.stdout or "")
-            checks114["grad_rejects_gdn2_scan"] = (
-                g114m.returncode != 0 and "inference-only" in gm114
-                and "gdn2_scan is inference-only" in gm114 and ":4:" in gm114)
+            # v1.17.0: gdn2_scan is now differentiable (@grad supported), so the
+            # former inference-only rejection check moved to section 30.
             npt114_ok = False
             npt114_info = {}
             cc = find_compiler(args.cc)
@@ -5416,6 +5429,190 @@ def main():
         if not v116_parity_ran:
             print("SKIP: python/numpy not available for v1.16 parity")
             results["v1160_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+
+        # 30) v1.17.0 compile-time static reverse-mode AD for gdn2_scan (@grad)
+        print("\n== [30/30] v1.17.0: static-AD backward for gdn2_scan (@grad: dq, dk, dv, deb, dww, dwd; "
+              "AVX-512 dh=16 + scalar dh<=64; training sanity) ==")
+        v117_src = ROOT / "tests" / "test_v117_ops.krn"
+        v117_bin = td / "test_v117_ops"
+        p = run([KERNAC, "build", str(v117_src), "-o", str(v117_bin)], env=base_env)
+        v117_ok = False
+        if p.returncode != 0:
+            failures.append("v1.17 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v117(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v117(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_d, kv_d, _ = run_bin_v117(v117_bin, {})
+            rc_sc, kv_sc, _ = run_bin_v117(v117_bin, {"KERNA_SIMD": "scalar"})
+            rc_1, kv_1, _ = run_bin_v117(v117_bin, {"KERNA_THREADS": "1"})
+            rc_t0, kv_t0, _ = run_bin_v117(v117_bin, {"KERNA_GDN2_TILE": "0"})
+
+            mp117 = run([KERNAC, "check", str(v117_src), "--print-mem-plan"], env=base_env)
+            m_peak117 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp117.stdout)
+            predicted_peak117 = int(m_peak117.group(1).replace(",", "")) if m_peak117 else -1
+            m_auto117 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp117.stdout)
+            predicted_auto117 = int(m_auto117.group(1).replace(",", "")) if m_auto117 else -1
+
+            def g117(kv, k, d="nan"):
+                try:
+                    return float(kv.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            d_ds, w_ds, keys_ds, nf_ds = compare_v117(kv_d, kv_sc)
+            d_1t, w_1t, _, nf_1t = compare_v117(kv_1, kv_d)
+            d_t0, w_t0, _, nf_t0 = compare_v117(kv_t0, kv_d)
+
+            actual_peak117 = int(g117(kv_d, "ARENA_PEAK", "-1"))
+            actual_cap117 = int(g117(kv_d, "ARENA_CAP", "-1"))
+            train0 = g117(kv_d, "V117_TRAIN_LOSS0")
+            trainF = g117(kv_d, "V117_TRAIN_FINAL")
+            checks117 = {
+                "runs_ok": all(rc == 0 for rc in (rc_d, rc_sc, rc_1, rc_t0)),
+                "simd_levels": (kv_sc.get("SIMD_LEVEL") == "0"
+                                and int(kv_d.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_5": d_ds <= 1.0e-5 and not (nf_ds or []),
+                "threads1_vs_4t_le_1e_9": d_1t <= 1.0e-9,
+                "tile0_vs_tiled_le_1e_5": d_t0 <= 1.0e-5,
+                "all_values_finite": not (nf_ds or []),
+                "fd_maxabs_le_1e_3": 0.0 < g117(kv_d, "V117_FD_MAXABS") <= 1.0e-3,
+                "collapse_dq_dk_dv_le_1e_8": max(
+                    g117(kv_d, "V117_COLL_DQ_REL"), g117(kv_d, "V117_COLL_DK_REL"),
+                    g117(kv_d, "V117_COLL_DV_REL")) <= 1.0e-8,
+                "collapse_debww_dwd_le_1e_8": max(
+                    g117(kv_d, "V117_COLL_DEBWW_REL"), g117(kv_d, "V117_COLL_DWD_REL")) <= 1.0e-8,
+                "train_loss_drops_100x": (
+                    train0 > 0.0 and trainF > 0.0 and trainF <= train0 / 100.0
+                    and g117(kv_d, "V117_TRAIN_LOSS100") < train0),
+                "arena_peak_matches_plan": (actual_peak117 == predicted_peak117 and predicted_peak117 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap117 == predicted_auto117 and predicted_auto117 > 0),
+            }
+            npt117_ok = False
+            npt117_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath117 = td / "test_v117_ops.c"
+                npt117_bin = td / "test_v117_ops_nopthread"
+                pe117 = run([KERNAC, "build", str(v117_src), "--emit-c", str(cpath117), "--emit-only"], env=base_env)
+                if pe117.returncode == 0 and Path(cpath117).exists():
+                    cc117 = compiler_cmd(cc)
+                    ce117 = run(cc117 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath117), "-o", str(npt117_bin), "-lm"], env=base_env)
+                    if ce117.returncode == 0:
+                        rc_n117, kv_n117, _ = run_bin_v117(npt117_bin, {})
+                        d_n117, wk_n117, cnt_n117, nonfin_n117 = compare_v117(kv_d, kv_n117)
+                        npt117_ok = (rc_n117 == 0 and d_n117 <= 1.0e-9 and not nonfin_n117)
+                        npt117_info = {"max_abs_diff": d_n117, "worst_key": wk_n117, "keys": cnt_n117}
+            checks117["nopthread_parity"] = npt117_ok
+            v117_ok = all(checks117.values())
+            results["v1170"] = {
+                "passed": v117_ok, "keys_checked": keys_ds,
+                "max_rel_diff_scalar_vs_simd": d_ds, "worst_key_scalar": w_ds,
+                "threads1_max_rel_diff": d_1t, "tile0_max_rel_diff": d_t0,
+                "fd_maxabs": g117(kv_d, "V117_FD_MAXABS"),
+                "fd_rel": g117(kv_d, "V117_FD_REL"),
+                "collapse_rel": {
+                    "dq": g117(kv_d, "V117_COLL_DQ_REL"), "dk": g117(kv_d, "V117_COLL_DK_REL"),
+                    "dv": g117(kv_d, "V117_COLL_DV_REL"), "debww_dwb": g117(kv_d, "V117_COLL_DEBWW_REL"),
+                    "dwd_dwa": g117(kv_d, "V117_COLL_DWD_REL")},
+                "train_loss0": train0, "train_loss100": g117(kv_d, "V117_TRAIN_LOSS100"),
+                "train_loss200": g117(kv_d, "V117_TRAIN_LOSS200"),
+                "train_loss300": g117(kv_d, "V117_TRAIN_LOSS300"),
+                "train_final": trainF,
+                "arena_peak_actual": actual_peak117, "arena_peak_predicted": predicted_peak117,
+                "arena_cap_actual": actual_cap117, "arena_cap_predicted": predicted_auto117,
+                "checks": checks117,
+            }
+            results["v1170_nopthread"] = {"passed": npt117_ok, **npt117_info}
+            bad117 = [k for k, v in checks117.items() if not v]
+            print(f"{'PASS' if v117_ok else 'FAIL'}  test_v117_ops.krn: {sum(checks117.values())}/{len(checks117)} checks "
+                  f"({keys_ds} keys; scalar vs AVX max rel {d_ds:.2e} ({w_ds}); 1T vs 4T {d_1t:.2e}; tile0 {d_t0:.2e}; "
+                  f"FD maxabs {g117(kv_d, 'V117_FD_MAXABS'):.2e}; collapse rel dq {g117(kv_d, 'V117_COLL_DQ_REL'):.2e} "
+                  f"(deb+dww)/dwb {g117(kv_d, 'V117_COLL_DEBWW_REL'):.2e}; train loss {train0:.4g} -> {trainF:.3g}; "
+                  f"arena_peak {actual_peak117} == plan {predicted_peak117})"
+                  + (f" failed={bad117}" if bad117 else ""))
+            print(f"{'PASS' if npt117_ok else 'FAIL'}  KERNA_NO_PTHREAD v117 build parity: {npt117_info}")
+            if not v117_ok:
+                failures.append("v1.17 ops checks")
+            if not npt117_ok:
+                failures.append("v1.17 NO_PTHREAD parity")
+
+        # 30b) v1.17.0 NumPy float64 parity + finite differences (static-AD gdn2_scan)
+        v117_parity_ran = False
+        v117_parity_ok = False
+        v117_parity_info = {}
+        torch_py117 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py117 = cand
+                break
+        if torch_py117:
+            pj117 = td / "v117_parity.json"
+            cmd = [torch_py117, str(ROOT / "tests" / "test_v117_parity.py"), "--kernac", KERNAC,
+                   "--threads", "1", "--json-out", str(pj117)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v117_parity_ran = True
+            v117_parity_ok = (r.returncode == 0 and "V117_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v117_parity_ok else 'FAIL'}  v1.17 NumPy float64 parity + FD "
+                  f"(static-AD gdn2_scan gradients): {last[0] if last else 'no summary'}")
+            if not v117_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.17 parity")
+            if pj117.exists():
+                try:
+                    pjd = json.loads(pj117.read_text())
+                    rows = pjd.get("rows", [])
+                    v117_parity_info = {
+                        "rows": len(rows),
+                        "worst_rel_l2sq_avx_vs_f64": max(
+                            (x["rel_l2sq_avx_tiled_vs_f64"] for x in rows), default=0.0),
+                        "worst_rel_l2sq_scalar_vs_f64": max(
+                            (x["rel_l2sq_scalar_vs_f64"] for x in rows), default=0.0),
+                        "worst_max_abs_vs_f64": max(
+                            (max(x["max_abs_avx_tiled_vs_f64"], x["max_abs_scalar_vs_f64"]) for x in rows),
+                            default=0.0),
+                        "fd_rows": len(pjd.get("fd", [])),
+                    }
+                except Exception:
+                    v117_parity_info = {}
+            results["v1170_parity"] = {"ran": True, "passed": v117_parity_ok, "python": torch_py117,
+                                       **v117_parity_info}
+        if not v117_parity_ran:
+            print("SKIP: python/numpy not available for v1.17 parity")
+            results["v1170_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

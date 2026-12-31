@@ -8007,6 +8007,412 @@ static void kerna_grad_gdn_scan(KernaCtx *ctx, KernaTensor *dq, KernaTensor *dk,
 }
 
 /* ------------------------------------------------------------------------- */
+/* v1.17.0: Gated DeltaNet-2 scan reverse-mode kernel (static-autodiff target) */
+/*                                                                           */
+/*   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]  (forward v1.14/v1.16)    */
+/*   reverse mode: given dy [T, H*dh] -> dq, dk, dv, deb, dww, dwd [T, H*dh]  */
+/*                                                                           */
+/*   Per head h and token t (all channel vectors of length dh):              */
+/*     qh = q * (1/sqrt(dh)) / max(||q||, eps),  kh = k / max(||k||, eps)    */
+/*     b = sigmoid(eb)  (erase, key axis),  w = sigmoid(ww) (write, val)      */
+/*     a = sigmoid(wd)  (decay, key axis),  bk = b * kh,  wv = w * v         */
+/*     A[i][j] = a_i S_{t-1}[i][j]                                           */
+/*     pred[j] = sum_i bk_i A[i][j],  err[j] = wv_j - pred[j]                */
+/*     S_t[i][j] = A[i][j] + kh_i err[j]                                     */
+/*     o[j] = sum_i qh_i S_t[i][j],   y = RMSNorm(o, eps 1e-6)               */
+/*                                                                           */
+/*   Reverse sweep (carry = dL/dS_t from t+1):                               */
+/*     do   = r dy - (r^2/dh)(dy . y) o            (RMSNorm backward)        */
+/*     dqh_i = sum_j S_t[i][j] do_j ;  dS[i][j] = carry[i][j] + qh_i do_j    */
+/*     derr_j = sum_i kh_i dS[i][j] ;  dkh_i = sum_j dS[i][j] err_j          */
+/*     dA[i][j] = dS[i][j] - bk_i derr_j                                     */
+/*     dbk_i = -sum_j A[i][j] derr_j  ->  db_i = dbk_i kh_i, dkh_i += dbk_i b_i */
+/*     da_i = sum_j dA[i][j] S_{t-1}[i][j] ;  carry <- a_i dA[i][j]          */
+/*     dv_j += w_j derr_j ;  dww_j += v_j derr_j w_j(1-w_j)                  */
+/*     deb_i += db_i b_i(1-b_i) ;  dwd_i += da_i a_i(1-a_i)                  */
+/*     dq, dk: per-head L2-norm chain rule (clamp branch: raw norm < eps     */
+/*     freezes the norm, so only the linear term survives), dq carries the   */
+/*     1/sqrt(dh) factor.                                                    */
+/*   Scratch per head: T*(dh*dh + 2*dh + 1) f32 (S_t, o_t, err_t, r_t) in the */
+/*   shared heap scratch outside the arena (same policy as gdn_scan grad);   */
+/*   the arena peak is unchanged.                                            */
+/*   AVX-512 dh=16 path mirrors the forward fast path (16 state rows in zmm, */
+/*   channel-wise gates via kerna_gdn2_sigmoid512); all other shapes use the */
+/*   generic scalar path (dh <= 64, any dh incl. non-multiples of 16).       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    KernaTensor *dq, *dk, *dv, *deb, *dww, *dwd;
+    const KernaTensor *dy, *q, *k, *v, *eb, *ww, *wd;
+    int T, D, H, dh;
+    float *scratch;
+    size_t per;
+} KernaGdn2GradJob;
+
+#if KERNA_HAS_AVX512
+static void kerna_gdn2_grad_head16_avx512(KernaGdn2GradJob *j, int h, float *scratch) {
+    const int T = j->T, D = j->D;
+    const int nn = 256; /* 16 x 16 */
+    const float eps = KERNA_GDN_L2_EPS;
+    const float *q = j->q->d, *k = j->k->d, *v = j->v->d;
+    const float *eb = j->eb->d, *ww = j->ww->d, *wd = j->wd->d, *dy = j->dy->d;
+    float *dq = j->dq->d, *dk = j->dk->d, *dv = j->dv->d;
+    float *deb = j->deb->d, *dww = j->dww->d, *dwd = j->dwd->d;
+    float *Sstore = scratch;                         /* [T][256] */
+    float *ostore = Sstore + (size_t)T * nn;         /* [T][16] */
+    float *estore = ostore + (size_t)T * 16;         /* [T][16] err */
+    float *rstore = estore + (size_t)T * 16;         /* [T] */
+    const __m512 vscale = _mm512_set1_ps(0.25f);
+
+    /* ---- forward recompute, saving S_t, o_t (unscaled), err_t, r_t ---- */
+    __m512 S[16];
+    for (int i = 0; i < 16; ++i) S[i] = _mm512_setzero_ps();
+    float ba[16], ka[16], qa[16], aa[16];
+    for (int t = 0; t < T; ++t) {
+        const size_t roff = (size_t)t * D + (size_t)h * 16;
+        __m512 qv = _mm512_loadu_ps(q + roff);
+        __m512 kv = _mm512_loadu_ps(k + roff);
+        __m512 vv = _mm512_loadu_ps(v + roff);
+        float nq = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(qv, qv)));
+        float nk = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(kv, kv)));
+        if (nq < eps) nq = eps;
+        if (nk < eps) nk = eps;
+        qv = _mm512_mul_ps(qv, _mm512_set1_ps(0.25f / nq));
+        kv = _mm512_mul_ps(kv, _mm512_set1_ps(1.0f / nk));
+        __m512 bv = kerna_gdn2_sigmoid512(_mm512_loadu_ps(eb + roff));
+        __m512 wv = kerna_gdn2_sigmoid512(_mm512_loadu_ps(ww + roff));
+        __m512 av = kerna_gdn2_sigmoid512(_mm512_loadu_ps(wd + roff));
+        _mm512_storeu_ps(ka, kv);
+        _mm512_storeu_ps(qa, qv);
+        _mm512_storeu_ps(ba, bv);
+        _mm512_storeu_ps(aa, av);
+        __m512 wvec = _mm512_mul_ps(wv, vv);
+        for (int i = 0; i < 16; ++i) S[i] = _mm512_mul_ps(S[i], _mm512_set1_ps(aa[i]));
+        __m512 pred = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i)
+            pred = _mm512_fmadd_ps(_mm512_set1_ps(ba[i] * ka[i]), S[i], pred);
+        __m512 err = _mm512_sub_ps(wvec, pred);
+        for (int i = 0; i < 16; ++i)
+            S[i] = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), err, S[i]);
+        __m512 o = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i)
+            o = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), S[i], o);
+        float ms = _mm512_reduce_add_ps(_mm512_mul_ps(o, o)) * (1.0f / 16.0f) + KERNA_RMS_EPS;
+        for (int i = 0; i < 16; ++i)
+            _mm512_storeu_ps(Sstore + (size_t)t * nn + (size_t)i * 16, S[i]);
+        _mm512_storeu_ps(ostore + (size_t)t * 16, o);
+        _mm512_storeu_ps(estore + (size_t)t * 16, err);
+        rstore[t] = 1.0f / sqrtf(ms);
+    }
+
+    /* ---- reverse sweep: carry = dL/dS_t in 16 zmm rows ---- */
+    __m512 carry[16], dS[16];
+    for (int i = 0; i < 16; ++i) carry[i] = _mm512_setzero_ps();
+    for (int t = T - 1; t >= 0; --t) {
+        const size_t roff = (size_t)t * D + (size_t)h * 16;
+        const float *dyr = dy + roff;
+        const float *St = Sstore + (size_t)t * nn;
+        const float *Sprev = (t > 0) ? (Sstore + (size_t)(t - 1) * nn) : NULL;
+        __m512 dyv = _mm512_loadu_ps(dyr);
+        __m512 ot = _mm512_loadu_ps(ostore + (size_t)t * 16);
+        __m512 errv = _mm512_loadu_ps(estore + (size_t)t * 16);
+        const float r = rstore[t];
+        /* RMSNorm backward: y = r o -> do = r dy - (r^2/dh)(dy . y) o */
+        float doty = _mm512_reduce_add_ps(_mm512_mul_ps(dyv, _mm512_mul_ps(_mm512_set1_ps(r), ot)));
+        __m512 vdo = _mm512_sub_ps(_mm512_mul_ps(_mm512_set1_ps(r), dyv),
+                                   _mm512_mul_ps(_mm512_set1_ps(r * r * doty * (1.0f / 16.0f)), ot));
+        /* recompute qhat, khat, gates */
+        __m512 qrv = _mm512_loadu_ps(q + roff), krv = _mm512_loadu_ps(k + roff), vrv = _mm512_loadu_ps(v + roff);
+        float nqraw = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(qrv, qrv)));
+        float nkraw = sqrtf(_mm512_reduce_add_ps(_mm512_mul_ps(krv, krv)));
+        float nq = nqraw < eps ? eps : nqraw;
+        float nk = nkraw < eps ? eps : nkraw;
+        __m512 uq = _mm512_mul_ps(qrv, _mm512_set1_ps(1.0f / nq));       /* q / nq */
+        __m512 uk = _mm512_mul_ps(krv, _mm512_set1_ps(1.0f / nk));       /* k / nk */
+        __m512 qhatv = _mm512_mul_ps(uq, vscale);
+        __m512 bsv = kerna_gdn2_sigmoid512(_mm512_loadu_ps(eb + roff));
+        __m512 wsv = kerna_gdn2_sigmoid512(_mm512_loadu_ps(ww + roff));
+        __m512 asv = kerna_gdn2_sigmoid512(_mm512_loadu_ps(wd + roff));
+        _mm512_storeu_ps(ba, bsv);
+        _mm512_storeu_ps(ka, uk);
+        _mm512_storeu_ps(qa, qhatv);
+        _mm512_storeu_ps(aa, asv);
+        float dqh[16], dkh[16], dbrow[16], darow[16];
+        /* dqh = S_t @ do ;  dS = carry + qhat (x) do */
+        for (int i = 0; i < 16; ++i) {
+            __m512 srow = _mm512_loadu_ps(St + (size_t)i * 16);
+            dqh[i] = _mm512_reduce_add_ps(_mm512_mul_ps(srow, vdo));
+            dS[i] = _mm512_fmadd_ps(_mm512_set1_ps(qa[i]), vdo, carry[i]);
+        }
+        /* derr = dS^T khat ;  dkhat = dS err */
+        __m512 derr = _mm512_setzero_ps();
+        for (int i = 0; i < 16; ++i)
+            derr = _mm512_fmadd_ps(_mm512_set1_ps(ka[i]), dS[i], derr);
+        for (int i = 0; i < 16; ++i)
+            dkh[i] = _mm512_reduce_add_ps(_mm512_mul_ps(dS[i], errv));
+        /* dA = dS - bk (x) derr ; dbk = -A derr ; da = <dA, Sprev> ;
+         * carry <- a * dA ; db = dbk * khat ; dkhat += dbk * b */
+        for (int i = 0; i < 16; ++i) {
+            __m512 dAi = _mm512_fnmadd_ps(_mm512_set1_ps(ba[i] * ka[i]), derr, dS[i]);
+            __m512 sp = Sprev ? _mm512_loadu_ps(Sprev + (size_t)i * 16) : _mm512_setzero_ps();
+            float dbk = -aa[i] * _mm512_reduce_add_ps(_mm512_mul_ps(sp, derr));
+            darow[i] = _mm512_reduce_add_ps(_mm512_mul_ps(dAi, sp));
+            carry[i] = _mm512_mul_ps(_mm512_set1_ps(aa[i]), dAi);
+            dbrow[i] = dbk * ka[i];
+            dkh[i] += dbk * ba[i];
+        }
+        __m512 dbv = _mm512_loadu_ps(dbrow), dav = _mm512_loadu_ps(darow);
+        __m512 one = _mm512_set1_ps(1.0f);
+        /* dv += w derr ; dww += v derr w(1-w) */
+        _mm512_storeu_ps(dv + roff, _mm512_fmadd_ps(wsv, derr, _mm512_loadu_ps(dv + roff)));
+        _mm512_storeu_ps(dww + roff, _mm512_add_ps(_mm512_loadu_ps(dww + roff),
+            _mm512_mul_ps(_mm512_mul_ps(vrv, derr), _mm512_mul_ps(wsv, _mm512_sub_ps(one, wsv)))));
+        /* deb += db b(1-b) ; dwd += da a(1-a) */
+        _mm512_storeu_ps(deb + roff, _mm512_add_ps(_mm512_loadu_ps(deb + roff),
+            _mm512_mul_ps(dbv, _mm512_mul_ps(bsv, _mm512_sub_ps(one, bsv)))));
+        _mm512_storeu_ps(dwd + roff, _mm512_add_ps(_mm512_loadu_ps(dwd + roff),
+            _mm512_mul_ps(dav, _mm512_mul_ps(asv, _mm512_sub_ps(one, asv)))));
+        /* L2-norm chain rules */
+        __m512 dqhv = _mm512_loadu_ps(dqh);
+        __m512 dqv;
+        if (nqraw >= eps) {
+            float dotq = _mm512_reduce_add_ps(_mm512_mul_ps(dqhv, uq));
+            dqv = _mm512_mul_ps(_mm512_set1_ps(0.25f / nq),
+                                _mm512_fnmadd_ps(uq, _mm512_set1_ps(dotq), dqhv));
+        } else {
+            dqv = _mm512_mul_ps(_mm512_set1_ps(0.25f / nq), dqhv);
+        }
+        _mm512_storeu_ps(dq + roff, _mm512_add_ps(_mm512_loadu_ps(dq + roff), dqv));
+        __m512 dkhv = _mm512_loadu_ps(dkh);
+        __m512 dkv;
+        if (nkraw >= eps) {
+            float dotk = _mm512_reduce_add_ps(_mm512_mul_ps(dkhv, uk));
+            dkv = _mm512_mul_ps(_mm512_set1_ps(1.0f / nk),
+                                _mm512_fnmadd_ps(uk, _mm512_set1_ps(dotk), dkhv));
+        } else {
+            dkv = _mm512_mul_ps(_mm512_set1_ps(1.0f / nk), dkhv);
+        }
+        _mm512_storeu_ps(dk + roff, _mm512_add_ps(_mm512_loadu_ps(dk + roff), dkv));
+    }
+}
+#endif
+
+static void kerna_gdn2_grad_head_scalar(KernaGdn2GradJob *j, int h, float *scratch) {
+    const int T = j->T, D = j->D, dh = j->dh;
+    const int nn = dh * dh;
+    if (nn > KERNA_GDN_STACK_MAX || dh > KERNA_GDN2_MAX_DH)
+        kerna_fatal("gdn2_scan grad: head dim too large (dh <= 64 required)");
+    const float *q = j->q->d, *k = j->k->d, *v = j->v->d;
+    const float *eb = j->eb->d, *ww = j->ww->d, *wd = j->wd->d, *dy = j->dy->d;
+    float *dq = j->dq->d, *dk = j->dk->d, *dv = j->dv->d;
+    float *deb = j->deb->d, *dww = j->dww->d, *dwd = j->dwd->d;
+    const float scale = 1.0f / sqrtf((float)dh);
+    const float eps = KERNA_GDN_L2_EPS;
+    float *Sstore = scratch;                         /* [T][nn] */
+    float *ostore = Sstore + (size_t)T * nn;         /* [T][dh] */
+    float *estore = ostore + (size_t)T * dh;         /* [T][dh] err */
+    float *rstore = estore + (size_t)T * dh;         /* [T] */
+    float S[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
+    float carry[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
+    float dS[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
+    float qhat[64], khat[64], bb[64], wwv[64], aa[64], bk[64];
+    float err[64], o[64], do_[64], derr[64], dqh[64], dkh[64];
+
+    /* ---- forward recompute, saving S_t, o_t, err_t, r_t ---- */
+    memset(S, 0, (size_t)nn * sizeof(float));
+    for (int t = 0; t < T; ++t) {
+        const size_t roff = (size_t)t * D + (size_t)h * dh;
+        const float *qr = q + roff, *kr = k + roff, *vr = v + roff;
+        const float *er = eb + roff, *wr = ww + roff, *dr = wd + roff;
+        float nq = 0.0f, nk = 0.0f;
+        for (int i = 0; i < dh; ++i) { nq += qr[i] * qr[i]; nk += kr[i] * kr[i]; }
+        nq = sqrtf(nq); nk = sqrtf(nk);
+        if (nq < eps) nq = eps;
+        if (nk < eps) nk = eps;
+        const float qs = scale / nq, ks = 1.0f / nk;
+        for (int i = 0; i < dh; ++i) {
+            qhat[i] = qr[i] * qs;
+            khat[i] = kr[i] * ks;
+            bb[i] = kerna_gdn2_sigmoidf(er[i]);
+            aa[i] = kerna_gdn2_sigmoidf(dr[i]);
+            bk[i] = bb[i] * khat[i];
+        }
+        for (int j = 0; j < dh; ++j) wwv[j] = kerna_gdn2_sigmoidf(wr[j]) * vr[j];
+        for (int i = 0; i < dh; ++i) {
+            float ai = aa[i];
+            float *srow = S + (size_t)i * dh;
+            for (int j = 0; j < dh; ++j) srow[j] *= ai;
+        }
+        for (int j = 0; j < dh; ++j) {
+            float pj = 0.0f;
+            for (int i = 0; i < dh; ++i) pj += bk[i] * S[(size_t)i * dh + j];
+            err[j] = wwv[j] - pj;
+        }
+        for (int i = 0; i < dh; ++i) {
+            float ki = khat[i];
+            float *srow = S + (size_t)i * dh;
+            for (int j = 0; j < dh; ++j) srow[j] += ki * err[j];
+        }
+        float ms = 0.0f;
+        for (int j = 0; j < dh; ++j) {
+            float vj = 0.0f;
+            for (int i = 0; i < dh; ++i) vj += S[(size_t)i * dh + j] * qhat[i];
+            o[j] = vj;
+            ms += vj * vj;
+        }
+        ms = ms / (float)dh + KERNA_RMS_EPS;
+        rstore[t] = 1.0f / sqrtf(ms);
+        memcpy(Sstore + (size_t)t * nn, S, (size_t)nn * sizeof(float));
+        memcpy(ostore + (size_t)t * dh, o, (size_t)dh * sizeof(float));
+        memcpy(estore + (size_t)t * dh, err, (size_t)dh * sizeof(float));
+    }
+
+    /* ---- reverse sweep ---- */
+    memset(carry, 0, (size_t)nn * sizeof(float));
+    for (int t = T - 1; t >= 0; --t) {
+        const size_t roff = (size_t)t * D + (size_t)h * dh;
+        const float *dyr = dy + roff;
+        const float *St = Sstore + (size_t)t * nn;
+        const float *Sprev = (t > 0) ? (Sstore + (size_t)(t - 1) * nn) : NULL;
+        const float *ot = ostore + (size_t)t * dh;
+        const float *errt = estore + (size_t)t * dh;
+        const float r = rstore[t];
+        /* RMSNorm backward: y = r o -> do = r dy - (r^2/dh)(dy . y) o */
+        float doty = 0.0f;
+        for (int j = 0; j < dh; ++j) doty += dyr[j] * (r * ot[j]);
+        for (int j = 0; j < dh; ++j)
+            do_[j] = r * dyr[j] - (r * r * ot[j] / (float)dh) * doty;
+        /* recompute qhat, khat, gates */
+        const float *qr = q + roff, *kr = k + roff, *vr = v + roff;
+        const float *er = eb + roff, *wr = ww + roff, *dr = wd + roff;
+        float nqraw = 0.0f, nkraw = 0.0f;
+        for (int i = 0; i < dh; ++i) { nqraw += qr[i] * qr[i]; nkraw += kr[i] * kr[i]; }
+        nqraw = sqrtf(nqraw); nkraw = sqrtf(nkraw);
+        const float nq = nqraw < eps ? eps : nqraw;
+        const float nk = nkraw < eps ? eps : nkraw;
+        const float qs = scale / nq, ks = 1.0f / nk;
+        for (int i = 0; i < dh; ++i) {
+            qhat[i] = qr[i] * qs;
+            khat[i] = kr[i] * ks;
+            bb[i] = kerna_gdn2_sigmoidf(er[i]);
+            aa[i] = kerna_gdn2_sigmoidf(dr[i]);
+            bk[i] = bb[i] * khat[i];
+        }
+        for (int j = 0; j < dh; ++j) wwv[j] = kerna_gdn2_sigmoidf(wr[j]); /* w (no v) */
+        /* dqh = S_t @ do ;  dS = carry + qhat (x) do */
+        for (int i = 0; i < dh; ++i) {
+            const float *srow = St + (size_t)i * dh;
+            float acc = 0.0f;
+            const float qi = qhat[i];
+            for (int j = 0; j < dh; ++j) {
+                acc += srow[j] * do_[j];
+                dS[(size_t)i * dh + j] = carry[(size_t)i * dh + j] + qi * do_[j];
+            }
+            dqh[i] = acc;
+        }
+        /* derr = dS^T khat ;  dkhat = dS err */
+        for (int j = 0; j < dh; ++j) {
+            float sj = 0.0f;
+            for (int i = 0; i < dh; ++i) sj += dS[(size_t)i * dh + j] * khat[i];
+            derr[j] = sj;
+        }
+        for (int i = 0; i < dh; ++i) {
+            const float *srow = dS + (size_t)i * dh;
+            float acc = 0.0f;
+            for (int j = 0; j < dh; ++j) acc += srow[j] * errt[j];
+            dkh[i] = acc;
+        }
+        /* dA = dS - bk (x) derr ; dbk = -A derr ; da = <dA, Sprev> ;
+           next carry = a * dA ; db = dbk * khat ; dkhat += dbk * b */
+        for (int i = 0; i < dh; ++i) {
+            const float ai = aa[i], bki = bk[i];
+            const float *sprow = Sprev ? (Sprev + (size_t)i * dh) : NULL;
+            float *srow = dS + (size_t)i * dh;
+            float accp = 0.0f, d_ai = 0.0f;
+            for (int j = 0; j < dh; ++j) {
+                float sp = sprow ? sprow[j] : 0.0f;
+                accp += (ai * sp) * derr[j];
+                float dpij = srow[j] - bki * derr[j];
+                d_ai += dpij * sp;
+                srow[j] = ai * dpij;
+            }
+            float dbk = -accp;
+            float dbi = dbk * khat[i];
+            dkh[i] += dbk * bb[i];
+            deb[roff + i] += dbi * bb[i] * (1.0f - bb[i]);
+            dwd[roff + i] += d_ai * ai * (1.0f - ai);
+        }
+        memcpy(carry, dS, (size_t)nn * sizeof(float));
+        /* dv, dww */
+        for (int j = 0; j < dh; ++j) {
+            float wj = wwv[j];
+            float dj = derr[j];
+            dv[roff + j] += wj * dj;
+            dww[roff + j] += vr[j] * dj * wj * (1.0f - wj);
+        }
+        /* q/k L2-normalize chain rule */
+        if (nqraw >= eps) {
+            float dotq = 0.0f;
+            for (int i = 0; i < dh; ++i) dotq += dqh[i] * (qr[i] / nq);
+            for (int i = 0; i < dh; ++i) {
+                float u = qr[i] / nq;
+                dq[roff + i] += (scale / nq) * (dqh[i] - u * dotq);
+            }
+        } else {
+            for (int i = 0; i < dh; ++i) dq[roff + i] += (scale / nq) * dqh[i];
+        }
+        if (nkraw >= eps) {
+            float dotk = 0.0f;
+            for (int i = 0; i < dh; ++i) dotk += dkh[i] * (kr[i] / nk);
+            for (int i = 0; i < dh; ++i) {
+                float u = kr[i] / nk;
+                dk[roff + i] += (1.0f / nk) * (dkh[i] - u * dotk);
+            }
+        } else {
+            for (int i = 0; i < dh; ++i) dk[roff + i] += (1.0f / nk) * dkh[i];
+        }
+    }
+}
+
+static void kerna_gdn2_grad_head(KernaGdn2GradJob *j, int h, float *scratch) {
+#if KERNA_HAS_AVX512
+    if (j->dh == 16 && kerna_simd_enabled()) {
+        kerna_gdn2_grad_head16_avx512(j, h, scratch);
+        return;
+    }
+#endif
+    kerna_gdn2_grad_head_scalar(j, h, scratch);
+}
+
+static void kerna_gdn2_grad_worker(void *argp, int tid, int nth) {
+    KernaGdn2GradJob *j = (KernaGdn2GradJob *)argp;
+    float *scratch = j->scratch + (size_t)tid * j->per;
+    for (int h = tid; h < j->H; h += nth) kerna_gdn2_grad_head(j, h, scratch);
+}
+
+static void kerna_grad_gdn2_scan(KernaCtx *ctx, KernaTensor *dq, KernaTensor *dk, KernaTensor *dv,
+                                 KernaTensor *deb, KernaTensor *dww, KernaTensor *dwd,
+                                 const KernaTensor *dy, const KernaTensor *q, const KernaTensor *k,
+                                 const KernaTensor *v, const KernaTensor *eb, const KernaTensor *ww,
+                                 const KernaTensor *wd, int H) {
+    int T = q->rows, D = q->cols, dh = D / H;
+    size_t per = (size_t)T * ((size_t)dh * dh + 2 * (size_t)dh + 1);
+    long long work = (long long)T * H * dh * dh;
+    int use_pool = (ctx->pool && H > 1 && work >= 200000LL);
+    int nth = use_pool ? ctx->threads : 1;
+    if (nth < 1) nth = 1;
+    float *scratch = kerna_v5_scratch_floats((size_t)nth * per, "could not allocate GDN2 gradient scratch");
+    KernaGdn2GradJob j;
+    j.dq = dq; j.dk = dk; j.dv = dv; j.deb = deb; j.dww = dww; j.dwd = dwd;
+    j.dy = dy; j.q = q; j.k = k; j.v = v; j.eb = eb; j.ww = ww; j.wd = wd;
+    j.T = T; j.D = D; j.H = H; j.dh = dh;
+    j.scratch = scratch;
+    j.per = per;
+    if (use_pool) kerna_pool_run(ctx->pool, kerna_gdn2_grad_worker, &j);
+    else kerna_gdn2_grad_worker(&j, 0, 1);
+}
+
+/* ------------------------------------------------------------------------- */
 /* v0.5.0: PRH cosine-Gram geometric alignment loss (gram_cos_loss)          */
 /*                                                                           */
 /*   student [N, Ds], teacher [N, Dt] (dims may differ). Each input is column- */

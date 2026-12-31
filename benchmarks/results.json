@@ -32388,5 +32388,113 @@
         }
       }
     }
+  },
+  "v1_17_0_release_bench": {
+    "date_utc": "2026-12-31T10:40:00Z",
+    "source": "harness/bench_v117.py",
+    "raw_file": "benchmarks/v117_release_results.json",
+    "host": {
+      "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+      "logical_cpus": 4,
+      "platform": "linux"
+    },
+    "results": {
+      "D16_T32": {
+        "dh": 16,
+        "T": 32,
+        "D": 64,
+        "H": 4,
+        "fwd_reps": 128,
+        "grad_reps": 64,
+        "avx_fwd_us_per_call": 3.19,
+        "scalar_fwd_us_per_call": 14.4386171875,
+        "avx_grad_us_per_call": 21.69128125,
+        "scalar_grad_us_per_call": 89.314203125,
+        "scalar_over_avx_fwd_median": 4.494582743988684,
+        "scalar_over_avx_grad_median": 4.091816338072115,
+        "bwd_only_est_us": 18.501281249999998,
+        "checksum_max_rel_diff": 5.131199082371034e-07
+      },
+      "D16_T64": {
+        "dh": 16,
+        "T": 64,
+        "D": 64,
+        "H": 4,
+        "fwd_reps": 96,
+        "grad_reps": 48,
+        "avx_fwd_us_per_call": 6.319489583333333,
+        "scalar_fwd_us_per_call": 29.19264583333333,
+        "avx_grad_us_per_call": 42.53735416666667,
+        "scalar_grad_us_per_call": 161.61941666666667,
+        "scalar_over_avx_fwd_median": 4.609750876475262,
+        "scalar_over_avx_grad_median": 3.7586004649526883,
+        "bwd_only_est_us": 36.21786458333334,
+        "checksum_max_rel_diff": 0.0
+      },
+      "D16_T128": {
+        "dh": 16,
+        "T": 128,
+        "D": 64,
+        "H": 4,
+        "fwd_reps": 64,
+        "grad_reps": 32,
+        "avx_fwd_us_per_call": 12.666578125,
+        "scalar_fwd_us_per_call": 58.047125,
+        "avx_grad_us_per_call": 85.88137499999999,
+        "scalar_grad_us_per_call": 310.45703125,
+        "scalar_over_avx_fwd_median": 4.581873468443038,
+        "scalar_over_avx_grad_median": 3.5530122095956163,
+        "bwd_only_est_us": 73.21479687499999,
+        "checksum_max_rel_diff": 1.4126830979389e-07
+      },
+      "D32_T32": {
+        "dh": 32,
+        "T": 32,
+        "D": 64,
+        "H": 2,
+        "fwd_reps": 64,
+        "grad_reps": 32,
+        "avx_fwd_us_per_call": 5.6640625,
+        "scalar_fwd_us_per_call": 13.918453125000001,
+        "avx_grad_us_per_call": 108.654875,
+        "scalar_grad_us_per_call": 117.48671875,
+        "scalar_over_avx_fwd_median": 2.423394862374448,
+        "scalar_over_avx_grad_median": 1.0725901032686387,
+        "bwd_only_est_us": 102.9908125,
+        "checksum_max_rel_diff": 7.167542445420964e-08
+      },
+      "D32_T64": {
+        "dh": 32,
+        "T": 64,
+        "D": 64,
+        "H": 2,
+        "fwd_reps": 48,
+        "grad_reps": 24,
+        "avx_fwd_us_per_call": 11.15875,
+        "scalar_fwd_us_per_call": 27.00775,
+        "avx_grad_us_per_call": 202.15570833333334,
+        "scalar_grad_us_per_call": 219.2636666666667,
+        "scalar_over_avx_fwd_median": 2.407720214878345,
+        "scalar_over_avx_grad_median": 1.0731326274010242,
+        "bwd_only_est_us": 190.99695833333334,
+        "checksum_max_rel_diff": 0.0
+      },
+      "D32_T128": {
+        "dh": 32,
+        "T": 128,
+        "D": 64,
+        "H": 2,
+        "fwd_reps": 32,
+        "grad_reps": 16,
+        "avx_fwd_us_per_call": 22.35596875,
+        "scalar_fwd_us_per_call": 53.60353125,
+        "avx_grad_us_per_call": 397.13493750000004,
+        "scalar_grad_us_per_call": 426.235625,
+        "scalar_over_avx_fwd_median": 2.3862746786866107,
+        "scalar_over_avx_grad_median": 1.074788159089751,
+        "bwd_only_est_us": 374.77896875000005,
+        "checksum_max_rel_diff": 0.0
+      }
+    }
   }
 }

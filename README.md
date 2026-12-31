@@ -19,7 +19,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 
 | What | Verified result | Baseline / shape · caveat |
 |---|---|---|
-| Test suite (v1.16.0) | **29/29** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **60/60** + `@grad` rejections; v1.15 NumPy parity **54/54**; v1.16 full-output parity **18/18 shapes** | includes finite-difference gradient checks and PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
+| Test suite (v1.17.0) | **30/30** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **60/60** + `@grad` rejections; v1.16 full-output parity **18/18 shapes**; v1.17 gradient parity **8/8 shapes** + float64 finite differences **4 shapes / 5 rows** | includes finite-difference gradient checks (`grad_ops_v117`: 7 `@grad` fns, all 6 `gdn2_scan` inputs) and PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
 | PyTorch numerical parity | max loss diff **4.84e-08**, max gradient-sum diff **5.96e-08** | v0.1.0 MLP, identical seed/init, 20 AdamW steps |
 | Cold start & footprint | cold start **0.95 ms** vs 1305 ms (`import torch`); peak RSS **14.3 MB** vs ~299 MB (PyTorch Eager); `mlp_b32` **0.5328 ms/step = 1.94×** PyTorch Eager | v0.1.0, 4 threads, CPU; small/medium f32 models only |
 | Dense f32 GEMM (AVX-512) | GEMM 512: 0.4138 ms / **648.7 GFLOP/s (2.24×)**; 1024: 2.8305 ms / **758.7 GFLOP/s (2.42×)** | vs PyTorch 2.16.0+cpu MKL/oneDNN, v0.4.0, interleaved 9 trials min, shared host loadavg 4.46→6.01 |
@@ -29,6 +29,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 | Orbit `r ≥ d−1` guard (v1.13.0) | reflection fixture: S6 ReBasis r4 **0.594 (38/64) unguarded → 1.000 (64/64) guarded** (`min_rank=5`), output sum identical to dense_i8 arm (diff 0) | 16×16 head, 64 transposition steps; kernel-level probe, not a trained model; static rank gating with a caller-supplied compile-time literal |
 | Gated DeltaNet-2 scan (v1.14.0) | channel-wise erase/write/decay gates: same-binary scalar→AVX-512 **15.34×** (353.09 → 23.02 µs/call, paired median **15.40×**); broadcast-gate collapse to `gdn_scan` rel L2² **2.30e-14** | T=128 D=64 H=4 dh=16, 9 trials, shared 4-vCPU host loadavg ~2.2; channel-wise vs scalar-gate `gdn_scan` AVX-512 costs **×1.09**; dh=32/64 scalar-only (×0.99) |
 | Block-tiled GDN-2 scan (v1.16.0) | `gdn2_scan` default block-tiled fast path vs the v1.14.0 baseline of the same binary (`KERNA_GDN2_TILE=0`), paired-median speedup **×1.56–1.66** at dh=16, **×26.8–27.5** at dh=32, **×33.0–33.8** at dh=64 (new AVX-512 2-pass L1-tiled state); tiled scalar→AVX **×2.4–4.6**; full-output rel L2² vs baseline **≤4.3e-14** / vs NumPy float64 **≤2.7e-14** (max abs ≤1.7e-6) | T=64/128/256/512, D=64, H=64/dh, 7 trials, 1 thread, shared 4-vCPU host loadavg ~3.1–3.2; **4T pool arms are 5–18× slower than 1T on this loaded host for tiled AND baseline → no 4T gain claimed**; arena peak unchanged (stack-only blocks) |
+| Static-AD `gdn2_scan` backward (v1.17.0) | `@grad` backward for **all six inputs** `(dq, dk, dv, deb, dww, dwd)`; float64 FD ref rel-norm **≤1.2e-6** (max abs ≤2.0e-10); kernel vs NumPy float64 **8/8 shapes** worst rel L2² **4.33e-12**, max abs **1.49e-6**; broadcast-gate collapse == `gdn_scan` grad rel L2² **≤2.5e-12**; `test_v117_ops` FD max abs **1.45e-5**; training sanity AdamW 300 steps loss **0.02004 → 3.44e-6** | AVX-512 dh=16 reverse kernel + generic scalar dh≤64; bench 1T 7 trials loadavg 3.61: dh16 fwd ×4.49–4.61, **@grad call ×3.55–4.09** (21.69→85.88 µs/call, scalar 89.31→310.46); **dh=32 grad is scalar-only ×1.07** (forward inside the call is AVX ×2.4) — honest limit |
 | KVarN tile-norm KV decode (v1.15.0) | `flash_attn_decode_kvarn`: at dh=16 the K4/V2 preset **loses to pc4** (rel L2² **0.0989 vs 0.00345** at 48.0 B/tok = same bytes); K4/V4 `rotate=0` **beats pc4** (0.00243 vs 0.00345, 56.0 vs 48.0 B/tok); bytes win only at larger dh (dh=64 tile=128: 114.0 vs 136.0 B/tok = **1.19× smaller**, still V2-bound accuracy); latency **1.31–2.67× slower than pc4**, 2.26–5.17× slower than f32 | honest verdict **keep as option (conditional)**; GQA 4:2, paired median of 7 trials, loadavg 3.46; K8V2 == K4V2 (V2 is the bottleneck), Hadamard widens RTN min/max range on i.i.d. fixtures |
 
 ## Quickstart
@@ -67,11 +68,13 @@ KERNA_THREADS=4 ./build/mlp_train                          # 200 AdamW steps, st
 # static memory plan without running anything (prints the arena peak)
 ./kernac check examples/kerna_infer_v115_kvarn.krn --print-mem-plan   # v1.15.0 KVarN KV example → peak arena 31,488 B
 
-# full test suite (29 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
+# full test suite (30 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
 python3 tests/run_tests.py --threads 4
 ```
 
-**Latest — v1.16.0 (Phase 26):** block-tiled `gdn2_scan` — block precompute of the three channel-wise gates (rcp14+Newton vector sigmoid + Cody-Waite scalar exp twin), readout identity `o = q̂ᵀ(a⊙S) + (q̂·k̂)·err`, 2-pass L1-tiled state loop with **new AVX-512 paths for dh=32/48/64** (W = dh/16 zmm per row, 1 store + 2 loads per state element per token), register-resident dh=16 with 4-way accumulators, exact tail blocks, `KERNA_GDN2_TILE` / `KERNA_GDN2_CHUNK` toggles. Same binary vs v1.14.0 baseline: **×1.56–1.66** (dh=16), **×26.8–27.5** (dh=32), **×33.0–33.8** (dh=64), tiled scalar→AVX **×2.4–4.6**; full-output rel L2² vs baseline **≤4.3e-14**, vs NumPy float64 **≤2.7e-14**; 29/29 tests. Details: [v1.16.0 results](#v1160--phase-26-block-tiled-gdn2_scan-fast-path-avx-512-dh324864--block-gate-precompute-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+**Latest — v1.17.0 (Phase 27):** compile-time static reverse-mode AD for `gdn2_scan` (`@grad`) — exact backward through the whole Gated DeltaNet-2 scan for **all six inputs** `(dq, dk, dv, deb, dww, dwd)`: RMSNorm backward, readout, outer-product update, channel-wise erase `pred` / write `w·v` / decay `A=a⊙S` gates, per-head L2-norm backward with the 1e-12 clamp branch (`q` carries `1/√dh`), all three channel-wise sigmoid gates; **AVX-512 register-resident dh=16 reverse kernel** + generic scalar dh≤64, heap scratch outside the arena (arena peak unchanged). Verified: `verify-grad` 7 `@grad` fns (dh=8/12/16/32/64, chain, scale) max abs err **6.14e-4** (tol 1e-3); float64 finite differences on all 6 inputs rel-norm **≤1.2e-6**; kernel-vs-NumPy float64 **8/8 shapes**, worst rel L2² **4.33e-12** / max abs **1.49e-6**; broadcast-gate collapse `gdn2` grad == `gdn_scan` grad rel L2² **≤2.5e-12**; in-kernel FD **1.45e-5**; AdamW training sanity **0.02004 → 3.44e-6** in 300 steps. Speed (1T, 7 trials, loadavg 3.61, shared 4-vCPU host): dh=16 forward ×4.49–4.61, full `@grad` call **×3.55–4.09** (21.69→85.88 vs 89.31→310.46 µs/call at T=32→128); dh=32 **grad scalar-only ×1.07** (honest limit). **30/30 tests**. Details: [v1.17.0 results](#v1170--phase-27-compile-time-static-ad-backward-for-gdn2_scan-grad-all-six-inputs-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+
+**v1.16.0 (Phase 26):** block-tiled `gdn2_scan` — block precompute of the three channel-wise gates (rcp14+Newton vector sigmoid + Cody-Waite scalar exp twin), readout identity `o = q̂ᵀ(a⊙S) + (q̂·k̂)·err`, 2-pass L1-tiled state loop with **new AVX-512 paths for dh=32/48/64** (W = dh/16 zmm per row, 1 store + 2 loads per state element per token), register-resident dh=16 with 4-way accumulators, exact tail blocks, `KERNA_GDN2_TILE` / `KERNA_GDN2_CHUNK` toggles. Same binary vs v1.14.0 baseline: **×1.56–1.66** (dh=16), **×26.8–27.5** (dh=32), **×33.0–33.8** (dh=64), tiled scalar→AVX **×2.4–4.6**; full-output rel L2² vs baseline **≤4.3e-14**, vs NumPy float64 **≤2.7e-14**; 29/29 tests. Details: [v1.16.0 results](#v1160--phase-26-block-tiled-gdn2_scan-fast-path-avx-512-dh324864--block-gate-precompute-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
 
 **v1.15.0 (Phase 25):** KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn` — Hadamard channel rotation + VarN dual-scaling + K4/V2 RTN (clean-room C11 of huawei-csl/KVarN, arXiv:2606.03458), exact in-flight tile, tail flush, memplan bytes including metadata (28/28 tests, NumPy parity 54/54). Honest verdict: **keep as option** — at dh=16 the K4/V2 preset loses to `pc4` on accuracy (rel L2² 0.0989 vs 0.00345) and is 1.31–2.67× slower; `rotate=0` K4/V4 beats pc4 on accuracy (0.00243); bytes win only at dh≥32–64 (dh64 tile128 114.0 vs 136.0 B/tok). Details: [v1.15.0 results](#v1150--phase-25-kvarn-tile-variance-normalized-asymmetric-kv-decode-flash_attn_decode_kvarn-hadamard--varn--k4v2-rtn-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1150--cumulative-evolution) · [release notes](#release-notes-v1150--v020).
 
@@ -106,6 +109,7 @@ python3 tests/run_tests.py --threads 4
 | **v1.14.0** | Gated DeltaNet-2 scan `gdn2_scan(q,k,v,eb,ww,wd,H)` — channel-wise erase / write / decay gates (clean-room C11 of NVlabs/GatedDeltaNet-2 arXiv:2605.22791), AVX-512 dh=16, broadcast-gate collapse to `gdn_scan`, example `kerna_infer_v114_gdn2.krn`, 27/27 tests & tag `v1.14.0` | AVX-512 vs scalar **15.34×** (353.09 → 23.02 µs/call, paired median 15.40×, T=128 D=64 H=4, 9 trials); collapse rel L2² **2.30e-14** (maxdiff 8.72e-7); channel-wise vs `gdn_scan` AVX-512 **×1.09**; dh=32/64 scalar-only ×0.99; NumPy parity 23/23 (max diff 7.49e-6); compile-fail 56/56 |
 | **v1.15.0** | KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn(q,k,v,kcache,vcache,kaux,vaux,kstage,vstage,pos[,period[,scale[,hq[,tile[,k_bits[,v_bits[,rotate]]]]]]])` — Hadamard channel rotation + 4-iter log-domain VarN dual-scaling + K4/V2 RTN (K per channel, V per token, f16 folded scales), exact in-flight tile, tail tile flushed at CAP-1 (clean-room C11 of huawei-csl/KVarN arXiv:2606.03458), example `kerna_infer_v115_kvarn.krn`, 28/28 tests & tag `v1.15.0` | **keep as option (conditional)**: dh=16 tile=16 K4V2 rel L2² 0.0989 vs pc4 0.00345 (48.0 B/tok both); K4V4 `rotate=0` 0.00243 beats pc4 at 56.0 B/tok; bytes win at dh≥32–64 (dh64 tile128 K4V2 114.0 vs 136.0 B/tok = 1.19× smaller); latency 1.31–2.67× pc4, 2.26–5.17× f32; scalar→AVX-512 up to 1.50×; NumPy parity 54/54; compile-fail 60/60 |
 | **v1.16.0** | Block-tiled `gdn2_scan` fast path (llama.cpp CPU GDN tiling idea, clean-room C11): per-chunk block precompute of q/k norm + three channel-wise gate sigmoids (AVX-512 `exp512`+`rcp14`+1 Newton, scalar Cody-Waite twin) into stack buffers, readout identity `o = q̂ᵀA + (q̂·k̂)·err`, 2-pass L1-tiled state for **dh=32/48/64 (new AVX-512 paths)**, register-resident dh=16 with 4-way accumulators, exact tail blocks, `KERNA_GDN2_TILE`/`KERNA_GDN2_CHUNK` env toggles, 29/29 tests & tag `v1.16.0` | vs v1.14.0 baseline (same binary, `TILE=0`, 1T, 7 trials, loadavg ~3.1): dh=16 6.48→10.79 µs/call at T=64 (**×1.66**), 53.85→86.97 at T=512 (**×1.56**); dh=32 11.11→300.46 (**×27.2**) … 87.84→2438.91 (**×27.5**); dh=64 15.79→527.29 (**×33.0**) … 124.50→4192.26 (**×33.0**); tiled scalar→AVX ×4.5–4.6 / ×2.6 / ×2.4–2.5; rel L2² vs baseline ≤4.3e-14, vs NumPy float64 ≤2.7e-14 (max abs 1.7e-6); arena peak unchanged; 4T pool arms slower than 1T on this loaded host (honest, no gain claimed) |
+| **v1.17.0** | Compile-time static reverse-mode AD for `gdn2_scan` (`@grad`): exact backward for all six inputs `dq, dk, dv, deb, dww, dwd` (RMSNorm back, readout, outer update, channel-wise erase/write/decay gates, per-head L2-norm chain rule with clamp branch, 3 channel sigmoids); AVX-512 register-resident dh=16 reverse kernel + generic scalar dh≤64; `grad_ops_v117.krn`, `test_v117_ops.krn`, `test_v117_parity.py`; 30/30 tests & tag `v1.17.0` | `verify-grad` 7 fns max abs **6.14e-4**; float64 FD rel-norm ≤1.2e-6; kernel vs NumPy f64 **8/8 shapes** rel L2² ≤**4.33e-12** / max abs ≤**1.49e-6**; collapse vs `gdn_scan` grad ≤**2.5e-12**; in-kernel FD **1.45e-5**; AdamW sanity **0.02004 → 3.44e-6** (300 steps); `arena_peak` 1,048,704 B == plan; bench loadavg 3.61: dh16 `@grad` call **×3.55–4.09** (AVX vs scalar), dh32 scalar-only ×1.07 (honest) |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -134,7 +138,7 @@ python3 tests/run_tests.py --threads 4
 | v1.11.0 primitives & runtime | ✅ **`gdn_step_rebasis(q, k, v, wb, wa, U, M, r, pos)`** — ReBasis token step on f32 factors (U [H, dh*r], M [H, r*dh], rank r literal 1..dh, pos → rc = min(pos, r); expand-read-truncate with f64 cyclic-Jacobi smallest eigenvector + Householder complement; readout from the expanded state before truncation; inference-only). **`gdn_step_rebasis_i8(q, k, v, wb, wa, Uw, Mw, sc, r, pos)`** — same with per-head symmetric int8 factor storage (`Uw [H, ceil(dh*r/4)]`, `Mw [H, ceil(r*dh/4)]` codes 4/word; `sc [H, 1]` word = low16 f16 U scale, high16 f16 M scale; round-half-away, amax clamp 1e-8, f16 scale; stored codes dequantized + MGS QR at load, R absorbed into M). **`gdn_scan_i8(q, k, v, wb, wa, Sw, sc)`** dense int8-state baseline (Sw [H, ceil(dh*dh/4)], sc low16 f16 scale). **`gdn_final_state(q, k, v, wb, wa)`** → [H, dh*dh] dense f32 final state. **`gdn_rebasis_i8_unpack(Uw, Mw, sc, r, dh)`** → [H, dh*r + r*dh] (post-QR); **`gdn_dense_i8_unpack(Sw, sc, dh)`** → [H, dh*dh]. `--print-mem-plan` **GDN recurrent state, ReBasis online low-rank step (v1.11.0)** and **GDN dense int8 state (v1.11.0)** reports; `benchmarks/v111_rebasis.krn`, `harness/bench_v111_rebasis.py`, `examples/kerna_infer_v111_rebasis_pc4.krn`, `tests/test_v111_ops.krn`, `tests/test_v111_parity.py` |
 | v1.12.0 primitives & runtime | ✅ **`gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)`** — per-head hybrid int8 GDN step: `modes` i32 literal, 2 bits per head (h: `(modes >> 2h) & 3`: 0 = dense_i8 `[dh×dh]` int8 state + f16 scale, 1 = ReBasis int8 factors rank `r` (`r` literal), 2 = ReBasis rank `r/2` (`r` even ≥ 2)), flat state `Hst [1, Wt]` (words per head: dense `ceil(dh²/4)+1`, ReBasis `ceil(dh·rr/4)+ceil(rr·dh/4)+1`; no padding → `4·Wt` bytes), `pos` → `rc = min(pos, rr)`; SIMD batches the ReBasis heads by rank class (8 lanes). **`gdn_hybrid_i8_dense(Hst, modes, r, dh, H)`** → `[H, dh·dh]` (dense heads dequantised; ReBasis heads dequantised + MGS-QR with R absorbed + `Q·M`). `--print-mem-plan` **GDN per-head hybrid int8 state (v1.12.0)** report (B/seq, per-head breakdown, vs dense int8 / dense f32 / uniform r). AVX-512 paths: `gdn_scan_i8` (dh=16 `kerna_gdn_tree_step16_avx512`, dh=32/48/64 streaming zmm step, zmm int8 pack/unpack), `gdn_step_rebasis_i8` (8-head lane SoA float QR/step/UQ/MQ/quant + 8-head batched f64 Jacobi, r ≤ 8; r > 8 scalar), asm-pinned `vdivps/vsqrtps` + fma wrappers so the vector path rounds like the scalar fallback | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` |
 | v1.13.0 primitives & runtime | ✅ **`gdn_hybrid_select_mode(modes, H, r, min_rank)`** (i32 effective 2-bit head mask: ReBasis heads whose effective rank r (mode 1) / r/2 (mode 2) is < min_rank → dense_i8; min_rank ≤ 0 unchanged); **`gdn_step_hybrid_i8(..., pos [, min_rank])`** / **`gdn_hybrid_i8_dense(..., H [, min_rank])`** optional Orbit `r ≥ d−1` guard literal (0/omitted = v1.12.0 bit-identical; state layout follows the effective modes); **`gdn_hybrid_i8_from_dense(Sd, modes, r, dh, H)`** → `[1, Wt]` (dense head per-head int8; ReBasis head truncated-SVD rank-rr factors, f64 Jacobi `SᵀS`); memplan `Orbit guard min_rank=… -> effective modes=…` line; `gdn_verify_tree_i8c` AVX-512 tree step + per-column int8 snapshot pack/unpack for dh = 8 (masked 8-lane zmm rows) and dh = 32/48/64 (streaming zmm blocks), scalar fallback | `tests/test_v113_ops.krn`, `tests/test_v113_orbit.krn`, `tests/test_v113_parity.py`, `examples/kerna_infer_v113_unified.krn`, `benchmarks/v113_i8c_tree.krn`, `harness/bench_v113.py` |
-| v1.14.0 primitives & runtime | ✅ **`gdn2_scan(q, k, v, eb, ww, wd, H)`** → `[T, H*dh]` Gated DeltaNet-2 scan (Gated Delta Rule-2: `S_t = (I − k_t (b_t ⊙ k_t)^T) D_t S_{t−1} + k_t (w_t ⊙ v_t)^T`): channel-wise sigmoid gates `eb` (erase, key axis) / `ww` (write, value axis) / `wd` (decay, key axis), each `[T, D]`; same per-head L2 norm, `1/sqrt(dh)` scale, `H·dh²` f32 state and per-head RMSNorm as `gdn_scan`; `H` positive integer literal (`D % H == 0`, `dh ≤ 64`); AVX-512 `dh=16` path (`kerna_gdn2_head16_avx512`) + C11 scalar fallback; broadcast gates collapse to `gdn_scan`; inference-only (`@grad` rejected at compile time) | `tests/test_v114_ops.krn`, `tests/test_v114_parity.py`, `examples/kerna_infer_v114_gdn2.krn`, `benchmarks/v114_gdn2.krn`, `harness/bench_v114.py` |
+| v1.14.0 primitives & runtime | ✅ **`gdn2_scan(q, k, v, eb, ww, wd, H)`** → `[T, H*dh]` Gated DeltaNet-2 scan (Gated Delta Rule-2: `S_t = (I − k_t (b_t ⊙ k_t)^T) D_t S_{t−1} + k_t (w_t ⊙ v_t)^T`): channel-wise sigmoid gates `eb` (erase, key axis) / `ww` (write, value axis) / `wd` (decay, key axis), each `[T, D]`; same per-head L2 norm, `1/sqrt(dh)` scale, `H·dh²` f32 state and per-head RMSNorm as `gdn_scan`; `H` positive integer literal (`D % H == 0`, `dh ≤ 64`); AVX-512 `dh=16` path (`kerna_gdn2_head16_avx512`) + C11 scalar fallback; broadcast gates collapse to `gdn_scan`; inference-only until v1.16, **differentiable via `@grad` since v1.17.0** (`dq, dk, dv, deb, dww, dwd`) | `tests/test_v114_ops.krn`, `tests/test_v114_parity.py`, `tests/test_v117_ops.krn`, `tests/test_v117_parity.py`, `examples/kerna_infer_v114_gdn2.krn`, `benchmarks/v114_gdn2.krn`, `benchmarks/v117_gdn2_grad.krn` |
 | v1.15.0 primitives & runtime | ✅ **`flash_attn_decode_kvarn(q_t, k_t, v_t, kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq [, tile [, k_bits [, v_bits [, rotate]]]]]]])`** → `[1, DQ]` KVarN KV decode: Hadamard channel rotation (orthonormal FWHT for power-of-two dh, `rotate=0` disables), 4-iteration log-domain VarN alternating variance normalization (double recurrence, log scales clamped [-0.3,10], best-imbalance snapshot), asymmetric RTN K per channel (k_bits 2/4/8, default 4) / V per token (v_bits 2/4/8, default 2) with f16 folded scale+zero and per-axis residual f16 scale (K `kr[r]·(ks[d]·c+kz[d])`, V `vc[d]·(vs[r]·c+vz[r])`), exact in-flight tile in `kstage/vstage`, remainder tail tile quantized at `pos=CAP-1` with its true row count; AVX-512 16-dim chunks + dh=8 256-bit + scalar; `--print-mem-plan` kvarn report (bytes incl. all metadata); inference-only (`@grad` rejected) | `tests/test_v115_ops.krn`, `tests/test_v115_parity.py`, `examples/kerna_infer_v115_kvarn.krn`, `benchmarks/v115_kvarn.krn`, `harness/bench_v115.py` |
 | v1.16.0 runtime improvement | ✅ **block-tiled `gdn2_scan` fast path (default)** — per-chunk block precompute of q/k L2 norm + the 3 channel-wise gates (vector: `kerna_exp512` + `rcp14` + 1 Newton step, no `vdivps`; scalar: same Cody-Waite polynomial as `exp512`) + `bk`/`wv`/`qk` into per-head stack buffers (≤20 KiB, zero arena bytes); readout identity `o = oA + qk·err` removes the readout from the rank-1 update dependency chain; `dh=16` 16 named zmm state rows with 4-way accumulators; **new AVX-512 paths `dh=32` (4-way accumulators), `dh=48`, `dh=64`** via 2-pass L1-tiled state (pass 1 streams `S_old` for pred/oA, pass 2 recomputes `a_i·S_old + k_i·err` and writes `S_new` once); tail blocks `T % chunk` handled exactly; `KERNA_GDN2_TILE=0` restores the v1.14.0 kernels bit-for-bit, `KERNA_GDN2_CHUNK=1..16` overrides the block size (default 16, 8 for dh>32) | `tests/test_v116_ops.krn`, `tests/test_v116_parity.py`, `benchmarks/v116_gdn2_tile.krn`, `harness/bench_v116.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
@@ -1467,6 +1471,33 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 
 ## Release notes (v1.16.0 → v0.2.0)
 
+> **v1.17.0 (Phase 27)** makes `gdn2_scan` differentiable inside `@grad(...)`
+> functions: the compiler emits an exact static reverse-mode backward
+> (`kerna_grad_gdn2_scan`) producing **all six adjoints** `(dq, dk, dv, deb,
+> dww, dwd)` with no runtime tape. Per head/token the reverse sweep runs
+> RMSNorm backward → `do`; `dq̂ = S_t do`, `dS = carry + q̂ doᵀ`; `derr = dSᵀ k̂`,
+> `dk̂ = dS err`; `dA = dS − (b⊙k̂) derrᵀ`, `dbk = −A derr`, `db = dbk·k̂`,
+> `dk̂ += dbk·b`, `da = ⟨dA, S_{t−1}⟩`, `carry ← a⊙dA`; `dv += w⊙derr`,
+> `dww += v⊙derr·w(1−w)`, `deb += db·b(1−b)`, `dwd += da·a(1−a)`; per-head L2
+> norm chain rule with the `1e-12` clamp branch (`q` carries `1/√dh`).
+> **AVX-512 register-resident dh=16 reverse kernel** + generic scalar dh≤64;
+> scratch `T·(dh²+2dh+1)` f32 per head in the shared heap scratch (arena peak
+> unchanged; `memplan` adjoint slabs 524,352 B for the T=256 fixture). Checks:
+> `verify-grad` on `grad_ops_v117.krn` (7 `@grad` fns: dh=8/12/16/32/64 + chain
+> + scale, 144 samples each) max abs err **6.14e-4** (tol 1e-3); float64 FD on
+> every sampled element of all 6 inputs rel-norm **≤1.2e-6** (max abs ≤2.0e-10);
+> kernel-vs-NumPy float64 **8/8 shapes** (dh 4/8/12/16/32/64, T 1–32) worst
+> rel L2² **4.33e-12**, max abs **1.49e-6**; broadcast gates (eb=ww=wb,
+> wd=wa) collapse: `dq,dk,dv` == `gdn_scan` grad and
+> Σ(deb)+Σ(dww) == dwb, Σ(dwd) == dwa, rel L2² **≤2.5e-12**; in-kernel central
+> differences **1.45e-5**; AdamW training sanity (learn teacher gates, 300
+> steps) loss **0.02004 → 3.44e-6**. Speed (1T, 7 trials, loadavg 3.61, D=64):
+> dh=16 forward ×4.49–4.61, full `@grad` call **×3.55–4.09** (21.69→85.88 µs
+> AVX vs 89.31→310.46 scalar at T=32→128, dh16); **dh=32 gradient is
+> scalar-only → ×1.07** (only the forward inside the call is AVX ×2.4) —
+> honest limit. Tests **30/30** (`ALL_TESTS_PASSED`, compile-fail **60/60**,
+> the former `grad_fail_gdn2` rejection removed).
+>
 > **v1.16.0 (Phase 26)** absorbs the GitHub peer scan #3 **ggml-org/llama.cpp CPU
 > GDN tiling PR #35262** (MIT — idea only, zero external code) as a block-tiled
 > fast path **inside `gdn2_scan`** (no new builtin; `KERNA_GDN2_TILE=0` restores
@@ -2112,6 +2143,88 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 
 ---
 
+## v1.17.0 — Phase 27: compile-time static AD backward for `gdn2_scan` (`@grad`, all six inputs) (CPU S0-tiny)
+
+`gdn2_scan` was inference-only in v1.14.0–v1.16.0 (`@grad` rejected at compile
+time). v1.17.0 makes it differentiable inside `@grad(...)` functions: the
+compiler emits an exact reverse-mode backward `kerna_grad_gdn2_scan` returning
+all six adjoints `(dq, dk, dv, deb, dww, dwd)` in one sweep — still no runtime
+tape, deterministic arena.
+
+    @grad(q, k, v, eb, ww, wd)
+    fn loss(q, k, v, eb, ww, wd, tgt) -> Tensor<f32, [1]> {
+        let o = gdn2_scan(q, k, v, eb, ww, wd, H);
+        return mse_loss(o, tgt);
+    }
+    // g = loss_grad(...)  ->  g.loss, g.d_q, g.d_k, g.d_v, g.d_eb, g.d_ww, g.d_wd
+
+### What changed in v1.17.0
+
+| Change (v1.17.0) | What it does | Verified |
+|---|---|---|
+| **`gdn2_scan` in the static-AD planner** (`compiler/autodiff.py`, `compiler/codegen.py`) | `gdn2_scan` joins `TENSOR_OPS`; the 7th operand (the `H` integer literal) is captured with the 6 tensor SSA inputs; codegen emits the forward call inside the `@grad` function and `kerna_grad_gdn2_scan(ctx, &dq..&dwd, &dy, &q..&wd, H)` in the reverse sweep; `memplan` adjoint slabs are counted by the existing `build_plan` walk (524,352 B adjoint + 65,600 B forward for the T=256 fixture) | `arena_peak()` 1,048,704 B == memplan, `arena_cap()` 1,114,304 B == auto plan; `KERNA_NO_PTHREAD` parity 0.0 |
+| **Exact reverse sweep** (`kerna_grad_gdn2_scan`) | Per head, per token descending with `carry = dL/dS_t`: RMSNorm backward `do = r dy − (r²/dh)(dy·y) o`; `dq̂ = S_t do`, `dS = carry + q̂ doᵀ`; `derr = dSᵀ k̂`, `dk̂ = dS err`; `dA = dS − (b⊙k̂) derrᵀ`; `dbk = −A derr`, `db = dbk·k̂`, `dk̂ += dbk·b`; `da = ⟨dA, S_{t−1}⟩`, `carry ← a⊙dA`; `dv += w⊙derr`, `dww += v⊙derr·w(1−w)`, `deb += db·b(1−b)`, `dwd += da·a(1−a)`; per-head L2-norm chain rule (`q` carries `1/√dh`) with the `1e-12` clamp branch (clamped: linear term only) | float64 reference vs central differences: rel-norm **≤1.2e-6**, max abs **≤2.0e-10** (all 6 inputs, dh=4/8/16/32, gates `rand(1.2)`); kernel vs float64 **8/8 shapes** worst rel L2² **4.33e-12**, max abs **1.49e-6** |
+| **AVX-512 dh=16 reverse kernel** (`kerna_gdn2_grad_head16_avx512`) + generic scalar dh≤64 | dh=16 keeps the 16 state rows and the 16 `dS` rows in zmm, channel-wise gates via `kerna_gdn2_sigmoid512`; all other head dims (incl. 8/12/32/64) use the scalar path (the same forward recompute policy as `gdn_scan` grad: no saved activations across calls — internal forward recompute + reverse sweep, scratch `T·(dh²+2dh+1)` f32 per head in the shared heap scratch outside the arena). Pool for `T·H·dh² ≥ 200,000 && H > 1` | scalar vs AVX max rel key diff **8.94e-7**; 1T vs 4T **0.0**; TILE=0 vs tiled 6.39e-7 |
+| **Broadcast-gate collapse** | eb=ww=broadcast(wb), wd=broadcast(wa) → the gdn2 gradient must satisfy `dq,dk,dv == gdn_scan_grad` and (per t, head) `Σdeb+Σdww == dwb`, `Σdwd == dwa` (b and w are the two halves of gdn_scan's β) | kernel: `dq/dk/dv` rel L2² 7.6e-13/8.2e-13/6.1e-13; `(deb+dww)/dwb` 2.13e-12; `dwd/dwa` 1.03e-12 (both AVX and scalar modes); float64 refs ≤1.3e-15 |
+| **Tests / parity / bench** | `tests/grad_ops_v117.krn` (7 `@grad` fns added to the suite's `--verify-grad` list), `tests/test_v117_ops.krn` (13/13 checks, 61 keys), `tests/test_v117_parity.py` (float64 reference + FD + generated kernel gradients + collapse), `benchmarks/v117_gdn2_grad.krn` + `harness/bench_v117.py`; removed `tests/compile_fail/grad_fail_gdn2.krn` (obsolete rejection) | `verify-grad` 7 fns max abs err **6.14e-4** (tol 1e-3, 144 samples each); in-kernel FD max abs **1.45e-5** (4 sampled indices × 6 inputs); AdamW training sanity (teacher gates +0.5, 300 steps, lr 0.05) loss **0.02004 → 1.28e-5 (step 100) → 5.48e-6 (200) → 3.45e-6 (300)**, final **3.44e-6**; suite **30/30** `ALL_TESTS_PASSED` |
+
+### Accuracy summary
+
+| Check | Result |
+|---|---|
+| `verify-grad tests/grad_ops_v117.krn` (f32 central diff, tol 1e-3; dh=8/12/16/32/64 + chain + scale, 7 `@grad` fns × 144 samples) | all PASS, worst **5.805e-4** (dh8) / **3.732e-4** (dh12) / **2.818e-5** (dh16) / **3.000e-5** (dh32) / **4.952e-5** (dh64) / chain **2.447e-5** / scale **6.135e-4** |
+| `tests/test_v117_parity.py` float64 reference vs central differences of the loss (every sampled element of all 6 inputs; dh=4/8/16/32, gate logits `rand(1.2)`) | rel-norm **5.40e-8 / 1.58e-7 / 1.21e-6 / 4.21e-7**, max abs **≤4.36e-10** |
+| `tests/test_v117_parity.py` kernel (default AVX-512 / `KERNA_SIMD=scalar`) vs float64 reference, 8 shapes `dh=4,8,12,16,32,64` × `T=1,3,4,5,32` | 8/8 PASS: worst rel L2² **4.33e-12** (D8_T5), worst max abs **1.49e-6** (D16_T1) |
+| Broadcast collapse vs `gdn_scan` static-AD gradients (kernel + float64) | `dq/dk/dv` ≤ **8.2e-13**, `Σ(deb+dww)/dwb` **2.13e-12**, `Σdwd/dwa` **1.03e-12** |
+| `tests/test_v117_ops.krn` in-kernel FD (dh=16 AVX, 4 indices × 6 tensors, eps 0.004) | max abs **1.45e-5** (rel 1.14e-4) |
+| AdamW training sanity (dh=16, T=12, H=4; learn teacher gates `+0.5`, lr 0.05, 300 steps) | loss **0.02004 → 3.44e-6** (~5,800× drop) |
+
+### Speed — same binary, 2 modes (AVX-512 vs `KERNA_SIMD=scalar`), 7 trials, 1 thread, loadavg 3.61
+
+Arms: D=64, H=64/dh, dh ∈ {16, 32} × T ∈ {32, 64, 128}. `fwd` = standalone
+`gdn2_scan`; `grad` = the whole `@grad` training-step call (forward inside the
+`@grad` function + reverse sweep + `mse_loss` backward, returning loss + all six
+adjoints). `bwd~` = `grad − fwd` (estimate; the grad kernel adds its internal
+forward recompute + reverse sweep).
+
+| Arm | dh | T | fwd AVX µs | fwd scalar µs | fwd ratio | grad AVX µs | grad scalar µs | grad ratio | bwd~ est µs |
+|---|---|---|---|---|---|---|---|---|---|
+| `D16_T32` | 16 | 32 | 3.19 | 14.44 | **4.49×** | 21.69 | 89.31 | **4.09×** | 18.50 |
+| `D16_T64` | 16 | 64 | 6.32 | 29.19 | **4.61×** | 42.54 | 161.62 | **3.76×** | 36.22 |
+| `D16_T128` | 16 | 128 | 12.67 | 58.05 | **4.58×** | 85.88 | 310.46 | **3.55×** | 73.21 |
+| `D32_T32` | 32 | 32 | 5.66 | 13.92 | 2.42× | 108.65 | 117.49 | 1.07× | 102.99 |
+| `D32_T64` | 32 | 64 | 11.16 | 27.01 | 2.41× | 202.16 | 219.26 | 1.07× | 191.00 |
+| `D32_T128` | 32 | 128 | 22.36 | 53.60 | 2.39× | 397.13 | 426.24 | 1.07× | 374.78 |
+
+### Honest notes and limits on v1.17.0
+
+- **dh=32 has NO AVX-512 gradient kernel**: only dh=16 is vectorized on the
+  reverse path; dh=32 (and 48/64, 8/12, any dh≤64) runs the generic scalar
+  grad kernel, which is why its `@grad` call is ×1.07 (AVX vs scalar) — the
+  forward inside the call is AVX-512 tiled (×2.4 alone), the backward is not.
+  An AVX-512 dh=32/48/64 reverse path is future work.
+- The `@grad` call **recomputes the forward state** inside the gradient kernel
+  (no saved-activation tape across the call boundary, same policy as
+  `gdn_scan` grad), so `grad` ≈ forward + recompute + reverse sweep; the
+  `bwd~` column is an estimate, not a separately timed kernel.
+- The reverse scratch (`T·(dh²+2dh+1)` f32 per head: 148 KB/head at dh=16
+  T=128, 557 KB/head at dh=32 T=128) lives in the shared **heap** scratch
+  outside the arena (like `gdn_scan` grad) — `arena_peak()` is unchanged by
+  scratch. The reverse sweep requires `T·H·dh²` work in one head at a time;
+  only H is parallel.
+- 4-thread pool arms were **not** re-benchmarked: as documented in v1.16.0
+  the pool arms were slower than 1T on this shared host; all runs here use
+  `KERNA_THREADS=1` (dh=32 T=128 has work 262,144 and would otherwise enter
+  the pool). 1T-vs-4T gradient parity itself is exact (diff 0.0 in
+  `test_v117_ops.krn`).
+- Shared-host loadavg was **3.61** during all trials; absolute µs drift with
+  neighbour load, paired per-trial ratios are the signal.
+- The `1e-12` norm clamp branch is implemented (clamped ⇒ norm derivative
+  frozen, linear term only) but not finite-differenced at the kink (the
+  forward is not differentiable across the clamp boundary).
+- Synthetic fixtures only (no trained model quality claim); the training
+  sanity test fits a teacher-gate target, not a language-model loss.
+
 ## v1.16.0 — Phase 26: block-tiled `gdn2_scan` fast path (AVX-512 dh=32/48/64 + block gate precompute) (CPU S0-tiny)
 
 Track C absorption #3: the GitHub competitor scan picked **ggml-org/llama.cpp
@@ -2212,8 +2325,9 @@ adds no thread parallelism.
 - Shared-host loadavg was 3.11–3.18 during the bench; absolute µs drift with
   neighbour load, paired per-trial ratios are the signal. 4T numbers are
   dominated by host scheduling jitter (above).
-- `gdn2_scan` remains inference-only (`@grad` rejected); no memplan KV report
-  line was added for it (its returned tensor is counted in arena peak/cap).
+- `gdn2_scan` was inference-only in v1.16.0 (`@grad` rejected; v1.17.0 adds the
+  static-AD backward); no memplan KV report line was added for it (its returned
+  tensor is counted in arena peak/cap).
 
 ## v1.15.0 — Phase 25: KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn` (Hadamard + VarN + K4/V2 RTN) (CPU S0-tiny)
 
@@ -5901,7 +6015,15 @@ kerna/
 
 **AI로 생성된 실험적 언어입니다. 피드백 · 버그 제보 · 벤치마크 검증 · PR을 대환영합니다!**
 
-- **최신 v1.16.0 (Phase 26):** GitHub 스캔 3순위 **ggml-org/llama.cpp CPU GDN 타일링 PR #35262**(MIT, 아이디어만·코드 복사 0줄)의
+- **최신 v1.17.0 (Phase 27):** `gdn2_scan`을 `@grad(...)` 안에서 미분 가능하게 — 컴파일 타임 정적 역전파 `kerna_grad_gdn2_scan`이
+  **여섯 입력 전부 `(dq, dk, dv, deb, dww, dwd)`**를 한 번의 역방향 스윕으로 생성(런타임 테이프 없음). RMSNorm 역전파 → 읽기 → rank-1 갱신 →
+  채널별 erase `pred`/write `w·v`/decay `A=a⊙S` 게이트 → 헤드별 L2 정규화 체인룰(1e-12 clamp 분기, q는 `1/√dh` 배율) → 시그모이드 게이트 3종까지 정확히.
+  **AVX-512 dh=16 레지스터 상주 역방향 커널** + dh≤64 일반 스칼라 경로, 스크래치는 아레나 밖 힙(arena peak 불변). 검증: `verify-grad` 7개 `@grad`
+  함수 최대 절대오차 **6.14e-4**(허용 1e-3), float64 유한차분 rel-norm **≤1.2e-6**, 커널 vs NumPy float64 **8/8 형상** 최악 rel L2² **4.33e-12**·최대절대차 **1.49e-6**,
+  broadcast 게이트 붕괴 시 `gdn_scan` 역전파와 **≤2.5e-12** 일치, 커널 내 유한차분 **1.45e-5**, AdamW 학습 sanity(교사 게이트 학습, 300스텝) 손실 **0.02004 → 3.44e-6**.
+  속도(1T, 7회, loadavg 3.61): dh=16 순전파 ×4.49–4.61, `@grad` 호출 전체 **×3.55–4.09**(T=32→128에서 21.69→85.88 µs vs 스칼라 89.31→310.46);
+  **dh=32 역전파는 스칼라 전용이라 ×1.07**(정직한 한계 — 호출 안의 순전파만 AVX ×2.4). 테스트 **30/30**.
+- **v1.16.0 (Phase 26):** GitHub 스캔 3순위 **ggml-org/llama.cpp CPU GDN 타일링 PR #35262**(MIT, 아이디어만·코드 복사 0줄)의
   원리를 **`gdn2_scan` 내부 블록 타일링 고속 경로**로 흡수(새 빌트인 없음, `KERNA_GDN2_TILE=0`으로 v1.14.0 커널 그대로 복원,
   `KERNA_GDN2_CHUNK=1..16`으로 블록 크기 조절). 청크 단위 **블록 사전계산**(q/k L2 정규화 + 채널별 게이트 3종 시그모이드 —
   AVX-512는 `exp512`+`rcp14`+Newton 1회로 `vdivps` 제거, 스칼라는 같은 Cody-Waite 다항식 — + `bk`/`wv`/`qk`)을
