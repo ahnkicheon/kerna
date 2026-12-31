@@ -505,6 +505,25 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > bytes win only at dh≥32–64 (dh=64 tile=128 K4V2 114.0 vs pc4 136.0 B/tok).
 > Tests 28/28, compile-fail 60/60, v1.15 NumPy parity 54/54.
 >
+> v1.16.0 adds Phase 26 (no syntax change, no new builtin): a **block-tiled
+> fast path inside `gdn2_scan`** (llama.cpp CPU GDN tiling idea, clean-room
+> C11). For a chunk of B tokens (default 16, 8 for dh>32; `KERNA_GDN2_CHUNK=1..16`
+> overrides) it precomputes the token-independent work — q/k L2 norm, the three
+> channel-wise sigmoids (AVX-512 `kerna_exp512` + `rcp14` + one Newton step; scalar
+> Cody-Waite polynomial twin), `bk = b·k̂`, `wv = w·v`, `qk = q̂·k̂` — into
+> per-head stack buffers, uses the exact readout identity
+> `o = q̂ᵀ(a⊙S_old) + (q̂·k̂)·err`, keeps dh=16 state rows in zmm registers
+> (4-way accumulators) and runs **new AVX-512 2-pass L1-tiled paths for
+> dh=32/48/64** (W = dh/16 zmm per row; 1 store + 2 loads per state element per
+> token); tail blocks `T % chunk` are exact. `KERNA_GDN2_TILE=0` restores the
+> v1.14.0 kernels bit-for-bit in the same binary. Zero extra arena bytes
+> (arena_peak unchanged). Same-binary A/B vs v1.14.0 baseline (1T, 7 trials,
+> loadavg ~3.1): paired-median **×1.56–1.66** (dh=16), **×26.8–27.5** (dh=32),
+> **×33.0–33.8** (dh=64); tiled scalar→AVX ×2.4–4.6; full-output rel L2² vs
+> baseline ≤ 4.3e-14, vs NumPy float64 ≤ 2.7e-14 (max abs 1.7e-6); chunk
+> 1/3/7 sweep bit-identical; 4T pool arms slower than 1T on the loaded shared
+> host for both kernels (no 4T gain claimed); tests 29/29, compile-fail 60/60.
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -795,6 +814,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)` | `[1, D]` | Per-head hybrid int8 GDN token step (inference-only). `q/k/v [1, D]` identical, `wb/wa [1, H]` identical, `D % H == 0`, `H <= 16`, `dh = D/H <= 64`. `modes` non-negative i32 literal with 2 bits per head (`(modes >> 2h) & 3`): **0 = dense_i8** (`ceil(dh*dh/4)+1` words: symmetric int8 state + f16 scale word, `gdn_scan_i8` math), **1 = ReBasis int8 factors rank `r`** (`ceil(dh*r/4) + ceil(r*dh/4) + 1` words, `gdn_step_rebasis_i8` math), **2 = ReBasis rank `r/2`** (`r` even ≥ 2). Mode 3 is rejected. `r` positive integer literal ≤ 64 (`r <= dh` for mode 1; `r/2 <= dh` for mode 2). `Hst [1, Wt]` where `Wt` is the sum of the per-head word counts in head order — heads packed without padding, state bytes = `4*Wt`. `pos` i32 drives `rc = min(pos, rr)` for the ReBasis heads. |
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
+
+#### v1.16.0 additions (block-tiled `gdn2_scan` fast path — same signature, no new builtin)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `gdn2_scan(q, k, v, eb, ww, wd, H)` (v1.16.0 fast path) | `[T, D]` | Same contract as v1.14.0. Block-tiled implementation: per-chunk (B=16, 8 for dh>32) block precompute into stack buffers (zero arena bytes), readout identity `o = qA + qk·err`, 4-way accumulators, register-resident dh=16, 2-pass L1-tiled state for dh=32/48/64, exact tail blocks. Runtime env toggles: `KERNA_GDN2_TILE=0|off` = v1.14.0 kernels (bit-for-bit), `KERNA_GDN2_CHUNK=1..16` = block size override. `KERNA_SIMD=scalar` selects the tiled scalar path (inline Cody-Waite exp, no libm `expf`). Head-parallel pool unchanged (`T*H*dh² >= 200,000`, `H > 1`). |
+| `tests/test_v116_ops.krn`, `tests/test_v116_parity.py`, `benchmarks/v116_gdn2_tile.krn`, `harness/bench_v116.py` (v1.16.0) | tests / bench | 13/13 ops checks (38 keys): tail T=17 (dh16), T=33 (dh32), T=23 (dh48 D=96), T=19 (dh64), T=13 (dh8), T=5; pool paths T=256 dh=16 and T=192 dh=32; collapse `gdn2_scan == gdn_scan` rel L2² 2.42e-14; tiled vs v1.14.0 baseline max rel 2.14e-6 on cancelled sums (per-element ~2e-7); chunk 1/3/7 sweep 0.0; 1T vs 4T 0.0; NO_PTHREAD 0.0; arena_peak 458,752 B == plan (same tiled/base/scalar). Full-output parity 18 shapes: rel L2² vs baseline ≤4.29e-14 (max abs ≤1.73e-6), vs NumPy float64 ≤2.66e-14 (max abs ≤1.67e-6). Bench 1T 7 trials loadavg 3.11–3.18: dh16 6.48→10.79 µs/call (T=64, ×1.66) … 53.85→86.97 (T=512, ×1.56); dh32 11.11→300.46 (×27.2) … 87.84→2438.91 (×27.5); dh64 15.79→527.29 (×33.0) … 124.50→4192.26 (×33.0); tiled scalar→AVX ×4.5–4.6 / ×2.6 / ×2.4–2.5; 4T arms 5–18× slower than 1T for tiled and baseline (shared-host pool jitter, no gain claimed). |
 
 #### v1.15.0 additions (KVarN tile variance-normalized asymmetric KV decode)
 

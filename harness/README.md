@@ -100,6 +100,15 @@ layer-skip arm would set `mutation_type: "dynamic_early_exit"`,
 `saved_flops_pct: <measured>`, `budget_flops: <spent>`, and a Net2Net expansion
 would point `parent_id` at the checkpoint arm it grew from. Append-only: never
 edit a prior line; record reversals as new lines with a reason.
+# v1.16.0 release bench: block-tiled gdn2_scan vs v1.14.0 baseline (same binary; 4 modes:
+#   default tiled / KERNA_GDN2_TILE=0 / KERNA_SIMD=scalar / TILE=0+scalar; dh=16/32/64 x T=64/128/256/512,
+#   KERNA_THREADS=1 and 4) -> benchmarks/v116_release_results.json
+python3 harness/bench_v116.py --threads 1,4 --trials 7
+
+# v1.16.0 NumPy parity: full outputs over dh=16/32/64 x T=64/128/256/512 + tail fixtures,
+#   tiled vs v1.14.0 baseline and vs NumPy float64 (rel L2^2 + max abs diff)
+python3 tests/test_v116_parity.py --kernac ./kernac --threads 1
+
 # v1.14.0 release bench: gdn2_scan (Gated DeltaNet-2 channel-wise erase/write/decay gates, scalar vs AVX-512
 #   same binary: G2_D16 / GDN_D16 / G2_D32 / G2_D64) -> benchmarks/v114_release_results.json
 python3 harness/bench_v114.py --threads 1 --trials 9

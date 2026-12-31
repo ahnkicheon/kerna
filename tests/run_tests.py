@@ -124,6 +124,21 @@ Covers:
      CAP=160 tail fixture, dh=8/12/32 paths, memplan kvarn report, @grad + shape
      compile-fail rejection, and NumPy parity (tests/test_v115_parity.py).
 
+ 29. v1.16.0 block-tiled gdn2_scan — blink fast path of Gated DeltaNet-2 scan
+     (llama.cpp CPU GDN tiling idea, clean-room C11): per-chunk block precompute
+     (q/k L2 normalisation + three channel-wise sigmoids with a rcp14/Newton
+     vector sigmoid and a scalar Cody-Waite exp twin, products bk/wv/qk) kept
+     in per-head stack buffers + readout identity o = qA + qk*err + 2-pass
+     L1-tiled state loop for dh=32 (2 zmm/row, 4-way accumulators), dh=48 and
+     dh=64 (W=3/4 zmm/row), and register-resident dh=16 with 4-way accumulators.
+     Tests: test_v116_ops.krn (tail T=17/33/23/19/5, dh=8/16/32/48/64, T=256
+     dh=16 and T=192 dh=32 pool paths, broadcast-gate collapse) run as default
+     tiled / KERNA_GDN2_TILE=0 v1.14.0 baseline / KERNA_SIMD=scalar tiled /
+     KERNA_GDN2_CHUNK=1,3,7 sweep (bit-identical) / 1T-vs-4T / KERNA_NO_PTHREAD,
+     arena_peak == memplan (unchanged with tiling), and tests/test_v116_parity.py
+     (full-output NumPy float64 + v1.14.0 baseline rel L2^2 / max abs diff over
+     dh=16/32/64 x T=64/128/256/512 plus the tail fixtures).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -207,7 +222,8 @@ def main():
                "v1120": {}, "v1120_nopthread": {}, "v1120_parity": {}, "v1120_memplan": {},
                "v1130": {}, "v1130_nopthread": {}, "v1130_parity": {}, "v1130_memplan": {},
                "v1130_orbit": {}, "v1130_example": {},
-               "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {}}
+               "v1140": {}, "v1140_nopthread": {}, "v1140_parity": {}, "v1140_example": {},
+               "v1160": {}, "v1160_chunk_sweep": {}, "v1160_nopthread": {}, "v1160_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -4929,7 +4945,7 @@ def main():
                 failures.append("v1.14 integrated example checks")
 
         # 28) v1.15.0 KVarN tile variance-normalized asymmetric KV decode
-        print("\n== [28/28] v1.15.0: flash_attn_decode_kvarn (KVarN tile variance-normalized "
+        print("\n== [28/29] v1.15.0: flash_attn_decode_kvarn (KVarN tile variance-normalized "
               "asymmetric K4/V2 KV decode, Hadamard + VarN + RTN) ==")
         v115_src = ROOT / "tests" / "test_v115_ops.krn"
         v115_bin = td / "test_v115_ops"
@@ -5215,6 +5231,191 @@ def main():
                   + (f" failed={bade115}" if bade115 else ""))
             if not ex115_ok:
                 failures.append("v1.15 example checks")
+
+
+        # 29) v1.16.0 block-tiled gdn2_scan (default; KERNA_GDN2_TILE=0 = v1.14.0 baseline)
+        print("\n== [29/29] v1.16.0: block-tiled gdn2_scan (dh=16/32/48/64 AVX-512, tail blocks, "
+              "KERNA_GDN2_TILE / KERNA_GDN2_CHUNK toggles) ==")
+        v116_src = ROOT / "tests" / "test_v116_ops.krn"
+        v116_bin = td / "test_v116_ops"
+        p = run([KERNAC, "build", str(v116_src), "-o", str(v116_bin)], env=base_env)
+        v116_ok = False
+        if p.returncode != 0:
+            failures.append("v1.16 ops build")
+            print(p.stderr[-3000:])
+        else:
+            def run_bin_v116(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v116(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_t, kv_t, _ = run_bin_v116(v116_bin, {})
+            rc_b, kv_b, _ = run_bin_v116(v116_bin, {"KERNA_GDN2_TILE": "0"})
+            rc_sc, kv_sc, _ = run_bin_v116(v116_bin, {"KERNA_SIMD": "scalar"})
+            rc_1, kv_1, _ = run_bin_v116(v116_bin, {"KERNA_THREADS": "1"})
+            rc_c1, kv_c1, _ = run_bin_v116(v116_bin, {"KERNA_GDN2_CHUNK": "1"})
+            rc_c3, kv_c3, _ = run_bin_v116(v116_bin, {"KERNA_GDN2_CHUNK": "3"})
+            rc_c7, kv_c7, _ = run_bin_v116(v116_bin, {"KERNA_GDN2_CHUNK": "7"})
+            # TILE=0 + scalar together must reproduce the v1.14.0 scalar baseline
+            rc_bs, kv_bs, _ = run_bin_v116(v116_bin, {"KERNA_GDN2_TILE": "0", "KERNA_SIMD": "scalar"})
+
+            mp116 = run([KERNAC, "check", str(v116_src), "--print-mem-plan"], env=base_env)
+            m_peak116 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp116.stdout)
+            predicted_peak116 = int(m_peak116.group(1).replace(",", "")) if m_peak116 else -1
+            m_auto116 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp116.stdout)
+            predicted_auto116 = int(m_auto116.group(1).replace(",", "")) if m_auto116 else -1
+
+            def g116(kv, k, d="nan"):
+                try:
+                    return float(kv.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            d_tb, w_tb, keys_tb, nf_tb = compare_v116(kv_t, kv_b)
+            d_ts, w_ts, _, nf_ts = compare_v116(kv_t, kv_sc)
+            d_bs, _, _, _ = compare_v116(kv_sc, kv_bs)
+            d_1t, w_1t, _, _ = compare_v116(kv_1, kv_t)
+            d_c1, w_c1, _, _ = compare_v116(kv_c1, kv_t)
+            d_c3, w_c3, _, _ = compare_v116(kv_c3, kv_t)
+            d_c7, w_c7, _, _ = compare_v116(kv_c7, kv_t)
+
+            actual_peak116 = int(g116(kv_t, "ARENA_PEAK", "-1"))
+            actual_cap116 = int(g116(kv_t, "ARENA_CAP", "-1"))
+            fixture_tags = ("COLL_G2_SUM", "T17_SUM", "T33_SUM", "T23_SUM", "T19_SUM",
+                            "T13_SUM", "P256_SUM", "P192_SUM", "T5_SUM")
+            checks116 = {
+                "runs_ok": all(rc == 0 for rc in (rc_t, rc_b, rc_sc, rc_1, rc_c1, rc_c3, rc_c7, rc_bs)),
+                "simd_levels": (kv_sc.get("SIMD_LEVEL") == "0" and kv_bs.get("SIMD_LEVEL") == "0"
+                                and int(kv_t.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "tiled_vs_v114_baseline_le_5e_6": 0.0 < d_tb <= 5.0e-6 and not (nf_tb or []),
+                "tiled_vs_tiled_scalar_le_5e_6": d_ts <= 5.0e-6 and not (nf_ts or []),
+                "scalar_tiled_vs_scalar_baseline_le_5e_6": d_bs <= 5.0e-6,
+                "chunk_sweep_bit_identical": max(d_c1, d_c3, d_c7) <= 1.0e-9,
+                "threads1_vs_4t_le_1e_9": d_1t <= 1.0e-9,
+                "collapse_to_gdn_scan": (0.0 <= g116(kv_t, "V116_COLL_REL") < 1.0e-9
+                                         and 0.0 <= g116(kv_sc, "V116_COLL_REL") < 1.0e-9
+                                         and g116(kv_t, "V116_COLL_MAXDIFF") < 1.0e-4),
+                "fixture_keys_present": all(
+                    math.isfinite(g116(kv_t, "V116_" + k)) and math.isfinite(g116(kv_sc, "V116_" + k))
+                    for k in fixture_tags),
+                "arena_peak_matches_plan": (actual_peak116 == predicted_peak116 and predicted_peak116 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap116 == predicted_auto116 and predicted_auto116 > 0),
+                "arena_peak_unchanged_by_tile": (
+                    int(g116(kv_t, "ARENA_PEAK", "-1")) == int(g116(kv_b, "ARENA_PEAK", "-2"))
+                    == int(g116(kv_sc, "ARENA_PEAK", "-3"))),
+            }
+            npt116_ok = False
+            npt116_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath116 = td / "test_v116_ops.c"
+                npt116_bin = td / "test_v116_ops_nopthread"
+                pe116 = run([KERNAC, "build", str(v116_src), "--emit-c", str(cpath116), "--emit-only"], env=base_env)
+                if pe116.returncode == 0 and Path(cpath116).exists():
+                    cc116 = compiler_cmd(cc)
+                    ce116 = run(cc116 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath116), "-o", str(npt116_bin), "-lm"], env=base_env)
+                    if ce116.returncode == 0:
+                        rc_n116, kv_n116, _ = run_bin_v116(npt116_bin, {})
+                        d_n116, wk_n116, cnt_n116, nonfin_n116 = compare_v116(kv_t, kv_n116)
+                        npt116_ok = (rc_n116 == 0 and d_n116 <= 1.0e-9 and not nonfin_n116)
+                        npt116_info = {"max_abs_diff": d_n116, "worst_key": wk_n116, "keys": cnt_n116}
+            checks116["nopthread_parity"] = npt116_ok
+            v116_ok = all(checks116.values())
+            results["v1160"] = {
+                "passed": v116_ok, "keys_checked": keys_tb,
+                "max_rel_diff_tiled_vs_baseline": d_tb, "worst_key_tb": w_tb,
+                "max_rel_diff_tiled_vs_scalar": d_ts, "worst_key_ts": w_ts,
+                "max_rel_diff_scalar_tiled_vs_base": d_bs,
+                "chunk_sweep_max_rel_diff": max(d_c1, d_c3, d_c7),
+                "threads1_max_rel_diff": d_1t,
+                "coll_rel": g116(kv_t, "V116_COLL_REL"),
+                "arena_peak_actual": actual_peak116, "arena_peak_predicted": predicted_peak116,
+                "arena_cap_actual": actual_cap116, "arena_cap_predicted": predicted_auto116,
+                "checks": checks116,
+            }
+            results["v1160_chunk_sweep"] = {"chunk1": d_c1, "chunk3": d_c3, "chunk7": d_c7}
+            results["v1160_nopthread"] = {"passed": npt116_ok, **npt116_info}
+            bad116 = [k for k, v in checks116.items() if not v]
+            print(f"{'PASS' if v116_ok else 'FAIL'}  test_v116_ops.krn: {sum(checks116.values())}/{len(checks116)} checks "
+                  f"({keys_tb} keys; tiled vs v1.14.0 baseline max rel {d_tb:.2e} ({w_tb}); vs tiled-scalar {d_ts:.2e}; "
+                  f"scalar-tiled vs scalar-base {d_bs:.2e}; chunk sweep 1/3/7 max {max(d_c1, d_c3, d_c7):.2e}; "
+                  f"1T vs 4T {d_1t:.2e}; collapse rel {g116(kv_t, 'V116_COLL_REL'):.2e}; "
+                  f"arena_peak {actual_peak116} == plan {predicted_peak116})"
+                  + (f" failed={bad116}" if bad116 else ""))
+            print(f"{'PASS' if npt116_ok else 'FAIL'}  KERNA_NO_PTHREAD v116 build parity: {npt116_info}")
+            if not v116_ok:
+                failures.append("v1.16 ops checks")
+            if not npt116_ok:
+                failures.append("v1.16 NO_PTHREAD parity")
+
+        # 29b) v1.16.0 NumPy parity + full-output rel L2^2 vs baseline
+        v116_parity_ran = False
+        v116_parity_ok = False
+        v116_parity_info = {}
+        torch_py116 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py116 = cand
+                break
+        if torch_py116:
+            pj116 = td / "v116_parity.json"
+            cmd = [torch_py116, str(ROOT / "tests" / "test_v116_parity.py"), "--kernac", KERNAC,
+                   "--threads", "1", "--json-out", str(pj116)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v116_parity_ran = True
+            v116_parity_ok = (r.returncode == 0 and "V116_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v116_parity_ok else 'FAIL'}  v1.16 NumPy parity (full outputs, tiled vs v1.14.0 baseline + float64): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v116_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.16 parity")
+            if pj116.exists():
+                try:
+                    pjd = json.loads(pj116.read_text())
+                    rows = pjd.get("rows", [])
+                    v116_parity_info = {
+                        "rows": len(rows),
+                        "worst_rel_l2sq_tile_vs_base": max((x["rel_l2sq_tile_vs_base"] for x in rows), default=0.0),
+                        "worst_max_abs_tile_vs_base": max((x["max_abs_tile_vs_base"] for x in rows), default=0.0),
+                        "worst_rel_l2sq_tile_vs_numpy64": max((x["rel_l2sq_tile_vs_numpy64"] for x in rows), default=0.0),
+                        "worst_max_abs_tile_vs_numpy64": max((x["max_abs_tile_vs_numpy64"] for x in rows), default=0.0),
+                    }
+                except Exception:
+                    v116_parity_info = {}
+            results["v1160_parity"] = {"ran": True, "passed": v116_parity_ok, "python": torch_py116,
+                                       **v116_parity_info}
+        if not v116_parity_ran:
+            print("SKIP: python/numpy not available for v1.16 parity")
+            results["v1160_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

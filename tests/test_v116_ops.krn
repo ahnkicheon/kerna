@@ -1,0 +1,206 @@
+// v1.16.0 runtime test: block-tiled GDN-2 scan (gdn2_scan fast path).
+//
+//   gdn2_scan(q, k, v, eb, ww, wd, H) -> [T, H*dh]
+//
+// v1.16.0 makes the block-tiled path the default (KERNA_GDN2_TILE=0 restores
+// the v1.14.0 token-by-token kernels for exact A/B; KERNA_GDN2_CHUNK=1..16
+// overrides the block size).  run_tests.py runs this SAME binary under
+//   default          -> tiled AVX-512 path (dh=16/32/48/64) / tiled scalar (dh=8)
+//   KERNA_GDN2_TILE=0-> v1.14.0 baseline kernels (accuracy parity vs tiled)
+//   KERNA_SIMD=scalar-> tiled scalar precompute + tiled scalar state loop
+//   KERNA_GDN2_CHUNK=1 / 3 / 7 -> chunk sweep (must be bit-identical: the
+//                      per-token arithmetic does not depend on the block size)
+//   KERNA_THREADS=1  -> 1T vs 4T parity on the pool fixtures
+//
+// Sections (T is deliberately not a multiple of the chunk size on every
+// fixture except V116_POOL*):
+//   V116_COLL  T=16 D=64 H=4  broadcast gates -> gdn2_scan == gdn_scan
+//   V116_T17   T=17 D=64 H=4  dh=16  tail nb=1   (chunk 16)
+//   V116_T33   T=33 D=64 H=2  dh=32  tail nb=1   (chunk 16, 2-pass L1 tile)
+//   V116_T23   T=23 D=96 H=2  dh=48  tail nb=7   (chunk 8, W=3 wide tile)
+//   V116_T19   T=19 D=64 H=1  dh=64  tail nb=3   (chunk 8, W=4 wide tile)
+//   V116_T13   T=13 D=32 H=4  dh=8   scalar tiled path
+//   V116_P256  T=256 D=64 H=4 dh=16  head-parallel pool path (work 262,144)
+//   V116_P192  T=192 D=64 H=2 dh=32  pool path + wide dh=32 (work 393,216)
+//   V116_T5    T=5  D=64 H=4  dh=16  small T (chunk=1 sweep)
+//
+// tests/test_v116_parity.py recomputes every key in NumPy float64 and also
+// checks full-output rel L2^2 / max abs diff vs the v1.14.0 baseline.
+
+fn red_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn mxd_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for i in 0..1024 {
+        let mut ad = tensor_at(a, i) - tensor_at(b, i);
+        if ad < 0.0 { ad = 0.0 - ad; }
+        if ad > mx { mx = ad; }
+    }
+    return mx;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ============ V116_COLL: broadcast gates collapse to gdn_scan ============
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(4301, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(4302, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(4303, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(4304, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(4305, 0.5);
+        let eb: Tensor<f32, [16, 64]> = zeros();
+        let ww: Tensor<f32, [16, 64]> = zeros();
+        let wd: Tensor<f32, [16, 64]> = zeros();
+        for t in 0..16 {
+            for h in 0..4 {
+                let bval = tensor_at(wb, t * 4 + h);
+                let aval = tensor_at(wa, t * 4 + h);
+                for i in 0..16 {
+                    tensor_set(eb, t * 64 + h * 16 + i, bval);
+                    tensor_set(ww, t * 64 + h * 16 + i, bval);
+                    tensor_set(wd, t * 64 + h * 16 + i, aval);
+                }
+            }
+        }
+        let o_scan = gdn_scan(qa, ka, va, wb, wa);
+        let o_g2 = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("V116_COLL_REL=", red_16x64(o_g2, o_scan));
+        println("V116_COLL_MAXDIFF=", mxd_16x64(o_g2, o_scan));
+        println("V116_COLL_SCAN_SUM=", tensor_sum(o_scan));
+        println("V116_COLL_G2_SUM=", tensor_sum(o_g2));
+    }
+
+    // ============ V116_T17: T=17 D=64 H=4 dh=16 (tail nb=1) ============
+    arena {
+        let qa: Tensor<f32, [17, 64]> = rand(4311, 0.4);
+        let ka: Tensor<f32, [17, 64]> = rand(4312, 0.4);
+        let va: Tensor<f32, [17, 64]> = rand(4313, 0.4);
+        let eb: Tensor<f32, [17, 64]> = rand(4314, 0.5);
+        let ww: Tensor<f32, [17, 64]> = rand(4315, 0.5);
+        let wd: Tensor<f32, [17, 64]> = rand(4316, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("V116_T17_SUM=", tensor_sum(o));
+        println("V116_T17_FIRST=", tensor_at(o, 0));
+        println("V116_T17_MID=", tensor_at(o, 545));
+        println("V116_T17_LAST=", tensor_at(o, 1087));
+    }
+
+    // ============ V116_T33: T=33 D=64 H=2 dh=32 (tail nb=1) ============
+    arena {
+        let qa: Tensor<f32, [33, 64]> = rand(4321, 0.4);
+        let ka: Tensor<f32, [33, 64]> = rand(4322, 0.4);
+        let va: Tensor<f32, [33, 64]> = rand(4323, 0.4);
+        let eb: Tensor<f32, [33, 64]> = rand(4324, 0.5);
+        let ww: Tensor<f32, [33, 64]> = rand(4325, 0.5);
+        let wd: Tensor<f32, [33, 64]> = rand(4326, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+        println("V116_T33_SUM=", tensor_sum(o));
+        println("V116_T33_FIRST=", tensor_at(o, 0));
+        println("V116_T33_MID=", tensor_at(o, 1057));
+        println("V116_T33_LAST=", tensor_at(o, 2111));
+    }
+
+    // ============ V116_T23: T=23 D=96 H=2 dh=48 (tail nb=7, chunk 8) ============
+    arena {
+        let qa: Tensor<f32, [23, 96]> = rand(4331, 0.4);
+        let ka: Tensor<f32, [23, 96]> = rand(4332, 0.4);
+        let va: Tensor<f32, [23, 96]> = rand(4333, 0.4);
+        let eb: Tensor<f32, [23, 96]> = rand(4334, 0.5);
+        let ww: Tensor<f32, [23, 96]> = rand(4335, 0.5);
+        let wd: Tensor<f32, [23, 96]> = rand(4336, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+        println("V116_T23_SUM=", tensor_sum(o));
+        println("V116_T23_FIRST=", tensor_at(o, 0));
+        println("V116_T23_MID=", tensor_at(o, 1105));
+        println("V116_T23_LAST=", tensor_at(o, 2207));
+    }
+
+    // ============ V116_T19: T=19 D=64 H=1 dh=64 (tail nb=3, chunk 8) ============
+    arena {
+        let qa: Tensor<f32, [19, 64]> = rand(4341, 0.4);
+        let ka: Tensor<f32, [19, 64]> = rand(4342, 0.4);
+        let va: Tensor<f32, [19, 64]> = rand(4343, 0.4);
+        let eb: Tensor<f32, [19, 64]> = rand(4344, 0.5);
+        let ww: Tensor<f32, [19, 64]> = rand(4345, 0.5);
+        let wd: Tensor<f32, [19, 64]> = rand(4346, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+        println("V116_T19_SUM=", tensor_sum(o));
+        println("V116_T19_FIRST=", tensor_at(o, 0));
+        println("V116_T19_MID=", tensor_at(o, 609));
+        println("V116_T19_LAST=", tensor_at(o, 1215));
+    }
+
+    // ============ V116_T13: T=13 D=32 H=4 dh=8 (scalar tiled path) ============
+    arena {
+        let qa: Tensor<f32, [13, 32]> = rand(4351, 0.4);
+        let ka: Tensor<f32, [13, 32]> = rand(4352, 0.4);
+        let va: Tensor<f32, [13, 32]> = rand(4353, 0.4);
+        let eb: Tensor<f32, [13, 32]> = rand(4354, 0.5);
+        let ww: Tensor<f32, [13, 32]> = rand(4355, 0.5);
+        let wd: Tensor<f32, [13, 32]> = rand(4356, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("V116_T13_SUM=", tensor_sum(o));
+        println("V116_T13_FIRST=", tensor_at(o, 0));
+        println("V116_T13_MID=", tensor_at(o, 209));
+        println("V116_T13_LAST=", tensor_at(o, 415));
+    }
+
+    // ============ V116_P256: T=256 D=64 H=4 dh=16 (pool path) ============
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4361, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4362, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4363, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(4364, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(4365, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(4366, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("V116_P256_SUM=", tensor_sum(o));
+        println("V116_P256_FIRST=", tensor_at(o, 0));
+        println("V116_P256_MID=", tensor_at(o, 8193));
+        println("V116_P256_LAST=", tensor_at(o, 16383));
+    }
+
+    // ============ V116_P192: T=192 D=64 H=2 dh=32 (pool + wide tile) ============
+    arena {
+        let qa: Tensor<f32, [192, 64]> = rand(4371, 0.4);
+        let ka: Tensor<f32, [192, 64]> = rand(4372, 0.4);
+        let va: Tensor<f32, [192, 64]> = rand(4373, 0.4);
+        let eb: Tensor<f32, [192, 64]> = rand(4374, 0.5);
+        let ww: Tensor<f32, [192, 64]> = rand(4375, 0.5);
+        let wd: Tensor<f32, [192, 64]> = rand(4376, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+        println("V116_P192_SUM=", tensor_sum(o));
+        println("V116_P192_FIRST=", tensor_at(o, 0));
+        println("V116_P192_MID=", tensor_at(o, 6145));
+        println("V116_P192_LAST=", tensor_at(o, 12287));
+    }
+
+    // ============ V116_T5: T=5 D=64 H=4 dh=16 (small T, chunk=1 sweep) ============
+    arena {
+        let qa: Tensor<f32, [5, 64]> = rand(4381, 0.4);
+        let ka: Tensor<f32, [5, 64]> = rand(4382, 0.4);
+        let va: Tensor<f32, [5, 64]> = rand(4383, 0.4);
+        let eb: Tensor<f32, [5, 64]> = rand(4384, 0.5);
+        let ww: Tensor<f32, [5, 64]> = rand(4385, 0.5);
+        let wd: Tensor<f32, [5, 64]> = rand(4386, 0.5);
+        let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        println("V116_T5_SUM=", tensor_sum(o));
+        println("V116_T5_FIRST=", tensor_at(o, 0));
+        println("V116_T5_MID=", tensor_at(o, 161));
+        println("V116_T5_LAST=", tensor_at(o, 319));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

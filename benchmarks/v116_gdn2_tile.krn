@@ -1,0 +1,235 @@
+// Kerna v1.16.0 microbenchmark: block-tiled gdn2_scan vs v1.14.0 baseline.
+//
+// One arm per (dh, T): gdn2_scan T in {64,128,256,512}, D=64, H=64/dh.
+// harness/bench_v116.py runs the SAME binary in four env modes, alternating
+// trial order and recording /proc/loadavg:
+//   default              -> v1.16.0 block-tiled AVX-512 (dh=16/32/48/64)
+//   KERNA_GDN2_TILE=0    -> v1.14.0 token-by-token baseline kernels
+//   KERNA_SIMD=scalar    -> v1.16.0 tiled scalar path
+//   TILE=0 + SIMD=scalar -> v1.14.0 scalar baseline
+// and at KERNA_THREADS=1 and KERNA_THREADS=4 (pool arms: work = T*H*dh^2 >=
+// 200,000 with H > 1 -> dh16 T>=256, dh32 T>=128).
+//
+// Each arm prints <TAG>_MS (summed over the reps loop) and <TAG>_CHK
+// (sum of three output elements per call, for cross-mode parity).
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- D16_T64: gdn2_scan T=64 D=64 H=4 dh=16 x 32 calls ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7202, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7203, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7204, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7205, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7206, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7207, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..32 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D16_T64_MS=", now_ms() - t0);
+        println("D16_T64_CHK=", chk);
+    }
+
+    // ---- D16_T128: gdn2_scan T=128 D=64 H=4 dh=16 x 24 calls ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7212, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7213, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7214, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7215, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7216, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7217, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..24 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 4097) + tensor_at(o, 8191);
+        }
+        println("D16_T128_MS=", now_ms() - t0);
+        println("D16_T128_CHK=", chk);
+    }
+
+    // ---- D16_T256: gdn2_scan T=256 D=64 H=4 dh=16 x 12 calls ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(7222, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(7223, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(7224, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(7225, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(7226, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(7227, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..12 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 8193) + tensor_at(o, 16383);
+        }
+        println("D16_T256_MS=", now_ms() - t0);
+        println("D16_T256_CHK=", chk);
+    }
+
+    // ---- D16_T512: gdn2_scan T=512 D=64 H=4 dh=16 x 8 calls ----
+    arena {
+        let qa: Tensor<f32, [512, 64]> = rand(7232, 0.4);
+        let ka: Tensor<f32, [512, 64]> = rand(7233, 0.4);
+        let va: Tensor<f32, [512, 64]> = rand(7234, 0.4);
+        let eb: Tensor<f32, [512, 64]> = rand(7235, 0.5);
+        let ww: Tensor<f32, [512, 64]> = rand(7236, 0.5);
+        let wd: Tensor<f32, [512, 64]> = rand(7237, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..8 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 16385) + tensor_at(o, 32767);
+        }
+        println("D16_T512_MS=", now_ms() - t0);
+        println("D16_T512_CHK=", chk);
+    }
+
+    // ---- D32_T64: gdn2_scan T=64 D=64 H=2 dh=32 x 32 calls ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7242, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7243, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7244, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7245, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7246, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7247, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..32 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D32_T64_MS=", now_ms() - t0);
+        println("D32_T64_CHK=", chk);
+    }
+
+    // ---- D32_T128: gdn2_scan T=128 D=64 H=2 dh=32 x 24 calls ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7252, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7253, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7254, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7255, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7256, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7257, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..24 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 4097) + tensor_at(o, 8191);
+        }
+        println("D32_T128_MS=", now_ms() - t0);
+        println("D32_T128_CHK=", chk);
+    }
+
+    // ---- D32_T256: gdn2_scan T=256 D=64 H=2 dh=32 x 12 calls ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(7262, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(7263, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(7264, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(7265, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(7266, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(7267, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..12 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 8193) + tensor_at(o, 16383);
+        }
+        println("D32_T256_MS=", now_ms() - t0);
+        println("D32_T256_CHK=", chk);
+    }
+
+    // ---- D32_T512: gdn2_scan T=512 D=64 H=2 dh=32 x 8 calls ----
+    arena {
+        let qa: Tensor<f32, [512, 64]> = rand(7272, 0.4);
+        let ka: Tensor<f32, [512, 64]> = rand(7273, 0.4);
+        let va: Tensor<f32, [512, 64]> = rand(7274, 0.4);
+        let eb: Tensor<f32, [512, 64]> = rand(7275, 0.5);
+        let ww: Tensor<f32, [512, 64]> = rand(7276, 0.5);
+        let wd: Tensor<f32, [512, 64]> = rand(7277, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..8 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 2);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 16385) + tensor_at(o, 32767);
+        }
+        println("D32_T512_MS=", now_ms() - t0);
+        println("D32_T512_CHK=", chk);
+    }
+
+    // ---- D64_T64: gdn2_scan T=64 D=64 H=1 dh=64 x 32 calls ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(7282, 0.4);
+        let ka: Tensor<f32, [64, 64]> = rand(7283, 0.4);
+        let va: Tensor<f32, [64, 64]> = rand(7284, 0.4);
+        let eb: Tensor<f32, [64, 64]> = rand(7285, 0.5);
+        let ww: Tensor<f32, [64, 64]> = rand(7286, 0.5);
+        let wd: Tensor<f32, [64, 64]> = rand(7287, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..32 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 2049) + tensor_at(o, 4095);
+        }
+        println("D64_T64_MS=", now_ms() - t0);
+        println("D64_T64_CHK=", chk);
+    }
+
+    // ---- D64_T128: gdn2_scan T=128 D=64 H=1 dh=64 x 24 calls ----
+    arena {
+        let qa: Tensor<f32, [128, 64]> = rand(7292, 0.4);
+        let ka: Tensor<f32, [128, 64]> = rand(7293, 0.4);
+        let va: Tensor<f32, [128, 64]> = rand(7294, 0.4);
+        let eb: Tensor<f32, [128, 64]> = rand(7295, 0.5);
+        let ww: Tensor<f32, [128, 64]> = rand(7296, 0.5);
+        let wd: Tensor<f32, [128, 64]> = rand(7297, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..24 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 4097) + tensor_at(o, 8191);
+        }
+        println("D64_T128_MS=", now_ms() - t0);
+        println("D64_T128_CHK=", chk);
+    }
+
+    // ---- D64_T256: gdn2_scan T=256 D=64 H=1 dh=64 x 12 calls ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(7302, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(7303, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(7304, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(7305, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(7306, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(7307, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..12 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 8193) + tensor_at(o, 16383);
+        }
+        println("D64_T256_MS=", now_ms() - t0);
+        println("D64_T256_CHK=", chk);
+    }
+
+    // ---- D64_T512: gdn2_scan T=512 D=64 H=1 dh=64 x 8 calls ----
+    arena {
+        let qa: Tensor<f32, [512, 64]> = rand(7312, 0.4);
+        let ka: Tensor<f32, [512, 64]> = rand(7313, 0.4);
+        let va: Tensor<f32, [512, 64]> = rand(7314, 0.4);
+        let eb: Tensor<f32, [512, 64]> = rand(7315, 0.5);
+        let ww: Tensor<f32, [512, 64]> = rand(7316, 0.5);
+        let wd: Tensor<f32, [512, 64]> = rand(7317, 0.5);
+        let mut chk: f32 = 0.0;
+        let t0 = now_ms();
+        for r in 0..8 {
+            let o = gdn2_scan(qa, ka, va, eb, ww, wd, 1);
+            chk = chk + tensor_at(o, 0) + tensor_at(o, 16385) + tensor_at(o, 32767);
+        }
+        println("D64_T512_MS=", now_ms() - t0);
+        println("D64_T512_CHK=", chk);
+    }
+    return 0;
+}
