@@ -1,0 +1,296 @@
+// Kerna v1.15.0 microbenchmark: flash_attn_decode_kvarn (KVarN tile
+// variance-normalized asymmetric KV decode) vs v1.10.0 pc4 (per-channel affine
+// 4-bit) vs f32 flash_attn_decode, on identical inputs, single-threaded.
+// Each rep allocates fresh caches and replays a full streaming decode over T
+// tokens (so the average call cost includes tile quantization when tiles close
+// and the exact-stage rows of the open tile).
+//
+//   S64_*   GQA 4:2 dh=16 DKV=32 CAP=64  tile/group=16   T=64  replay (41 reps)
+//   L256_*  GQA 4:2 dh=16 DKV=32 CAP=256 tile/group=128  T=256 replay (15 reps)
+//   D64_*   GQA 4:2 dh=64 DKV=128 CAP=64 tile/group=64   T=64  replay (25 reps)
+//   *_KVARN = kvarn K4/V2 (Hadamard + VarN), *_PC4 = pc4, *_F32 = f32 decode
+//
+// harness/bench_v115.py runs the SAME binary with KERNA_SIMD=scalar and the
+// default AVX-512 build, alternating trial order, and reports per-call us and
+// paired ratios (kvarn vs pc4, kvarn vs f32) per arm.
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- S64_KVARN: kvarn T=64 DQ=64 DKV=32 dh=16 hq=4 CAP=64 tile=16 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(8101, 0.5);
+        let ka: Tensor<f32, [64, 32]> = rand(8102, 0.4);
+        let vb: Tensor<f32, [64, 32]> = rand(8103, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..41 {
+            let kc: Tensor<f32, [64, 4]> = zeros();
+            let vc: Tensor<f32, [64, 2]> = zeros();
+            let kaux: Tensor<f32, [4, 48]> = zeros();
+            let vaux: Tensor<f32, [4, 48]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kvarn(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 64, 0.25, 4, 16, 4, 2);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("S64_KVARN_R", r, "_MS=", el);
+            if r == 0 { println("S64_KVARN_CHK=", acc); }
+        }
+    }
+
+    // ---- S64_PC4: pc4 T=64 DQ=64 DKV=32 dh=16 hq=4 CAP=64 tile=16 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(8101, 0.5);
+        let ka: Tensor<f32, [64, 32]> = rand(8102, 0.4);
+        let vb: Tensor<f32, [64, 32]> = rand(8103, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..41 {
+            let kc: Tensor<f32, [64, 4]> = zeros();
+            let vc: Tensor<f32, [64, 4]> = zeros();
+            let kaux: Tensor<f32, [4, 32]> = zeros();
+            let vaux: Tensor<f32, [4, 32]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 64, 0.25, 4, 16);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("S64_PC4_R", r, "_MS=", el);
+            if r == 0 { println("S64_PC4_CHK=", acc); }
+        }
+    }
+
+    // ---- S64_F32: f32 T=64 DQ=64 DKV=32 dh=16 hq=4 CAP=64 tile=16 ----
+    arena {
+        let qa: Tensor<f32, [64, 64]> = rand(8101, 0.5);
+        let ka: Tensor<f32, [64, 32]> = rand(8102, 0.4);
+        let vb: Tensor<f32, [64, 32]> = rand(8103, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..41 {
+            let kc: Tensor<f32, [64, 32]> = zeros();
+            let vc: Tensor<f32, [64, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode(q1, k1, v1, kc, vc, t, 64, 0.25, 4);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("S64_F32_R", r, "_MS=", el);
+            if r == 0 { println("S64_F32_CHK=", acc); }
+        }
+    }
+
+    // ---- L256_KVARN: kvarn T=256 DQ=64 DKV=32 dh=16 hq=4 CAP=256 tile=128 ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(8201, 0.5);
+        let ka: Tensor<f32, [256, 32]> = rand(8202, 0.4);
+        let vb: Tensor<f32, [256, 32]> = rand(8203, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..15 {
+            let kc: Tensor<f32, [256, 4]> = zeros();
+            let vc: Tensor<f32, [256, 2]> = zeros();
+            let kaux: Tensor<f32, [2, 160]> = zeros();
+            let vaux: Tensor<f32, [2, 272]> = zeros();
+            let kst: Tensor<f32, [128, 32]> = zeros();
+            let vst: Tensor<f32, [128, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..256 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kvarn(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 256, 0.25, 4, 128, 4, 2);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("L256_KVARN_R", r, "_MS=", el);
+            if r == 0 { println("L256_KVARN_CHK=", acc); }
+        }
+    }
+
+    // ---- L256_PC4: pc4 T=256 DQ=64 DKV=32 dh=16 hq=4 CAP=256 tile=128 ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(8201, 0.5);
+        let ka: Tensor<f32, [256, 32]> = rand(8202, 0.4);
+        let vb: Tensor<f32, [256, 32]> = rand(8203, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..15 {
+            let kc: Tensor<f32, [256, 4]> = zeros();
+            let vc: Tensor<f32, [256, 4]> = zeros();
+            let kaux: Tensor<f32, [2, 32]> = zeros();
+            let vaux: Tensor<f32, [2, 32]> = zeros();
+            let kst: Tensor<f32, [128, 32]> = zeros();
+            let vst: Tensor<f32, [128, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..256 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 256, 0.25, 4, 128);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("L256_PC4_R", r, "_MS=", el);
+            if r == 0 { println("L256_PC4_CHK=", acc); }
+        }
+    }
+
+    // ---- L256_F32: f32 T=256 DQ=64 DKV=32 dh=16 hq=4 CAP=256 tile=128 ----
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(8201, 0.5);
+        let ka: Tensor<f32, [256, 32]> = rand(8202, 0.4);
+        let vb: Tensor<f32, [256, 32]> = rand(8203, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+        for r in 0..15 {
+            let kc: Tensor<f32, [256, 32]> = zeros();
+            let vc: Tensor<f32, [256, 32]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..256 {
+                for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+                for d in 0..32 {
+                    tensor_set(k1, d, tensor_at(ka, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode(q1, k1, v1, kc, vc, t, 256, 0.25, 4);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 63);
+            }
+            let el = now_ms() - t0;
+            println("L256_F32_R", r, "_MS=", el);
+            if r == 0 { println("L256_F32_CHK=", acc); }
+        }
+    }
+
+    // ---- D64_KVARN: kvarn T=64 DQ=256 DKV=128 dh=64 hq=4 CAP=64 tile=64 ----
+    arena {
+        let qa: Tensor<f32, [64, 256]> = rand(8301, 0.5);
+        let ka: Tensor<f32, [64, 128]> = rand(8302, 0.4);
+        let vb: Tensor<f32, [64, 128]> = rand(8303, 0.4);
+        let q1: Tensor<f32, [1, 256]> = zeros();
+        let k1: Tensor<f32, [1, 128]> = zeros();
+        let v1: Tensor<f32, [1, 128]> = zeros();
+        for r in 0..25 {
+            let kc: Tensor<f32, [64, 16]> = zeros();
+            let vc: Tensor<f32, [64, 8]> = zeros();
+            let kaux: Tensor<f32, [1, 192]> = zeros();
+            let vaux: Tensor<f32, [1, 192]> = zeros();
+            let kst: Tensor<f32, [64, 128]> = zeros();
+            let vst: Tensor<f32, [64, 128]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..256 { tensor_set(q1, d, tensor_at(qa, t * 256 + d)); }
+                for d in 0..128 {
+                    tensor_set(k1, d, tensor_at(ka, t * 128 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 128 + d));
+                }
+                let o: Tensor<f32, [1, 256]> = flash_attn_decode_kvarn(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 64, 0.25, 4, 64, 4, 2);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 255);
+            }
+            let el = now_ms() - t0;
+            println("D64_KVARN_R", r, "_MS=", el);
+            if r == 0 { println("D64_KVARN_CHK=", acc); }
+        }
+    }
+
+    // ---- D64_PC4: pc4 T=64 DQ=256 DKV=128 dh=64 hq=4 CAP=64 tile=64 ----
+    arena {
+        let qa: Tensor<f32, [64, 256]> = rand(8301, 0.5);
+        let ka: Tensor<f32, [64, 128]> = rand(8302, 0.4);
+        let vb: Tensor<f32, [64, 128]> = rand(8303, 0.4);
+        let q1: Tensor<f32, [1, 256]> = zeros();
+        let k1: Tensor<f32, [1, 128]> = zeros();
+        let v1: Tensor<f32, [1, 128]> = zeros();
+        for r in 0..25 {
+            let kc: Tensor<f32, [64, 16]> = zeros();
+            let vc: Tensor<f32, [64, 16]> = zeros();
+            let kaux: Tensor<f32, [1, 128]> = zeros();
+            let vaux: Tensor<f32, [1, 128]> = zeros();
+            let kst: Tensor<f32, [64, 128]> = zeros();
+            let vst: Tensor<f32, [64, 128]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..256 { tensor_set(q1, d, tensor_at(qa, t * 256 + d)); }
+                for d in 0..128 {
+                    tensor_set(k1, d, tensor_at(ka, t * 128 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 128 + d));
+                }
+                let o: Tensor<f32, [1, 256]> = flash_attn_decode_gala_pc4(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 64, 0.25, 4, 64);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 255);
+            }
+            let el = now_ms() - t0;
+            println("D64_PC4_R", r, "_MS=", el);
+            if r == 0 { println("D64_PC4_CHK=", acc); }
+        }
+    }
+
+    // ---- D64_F32: f32 T=64 DQ=256 DKV=128 dh=64 hq=4 CAP=64 tile=64 ----
+    arena {
+        let qa: Tensor<f32, [64, 256]> = rand(8301, 0.5);
+        let ka: Tensor<f32, [64, 128]> = rand(8302, 0.4);
+        let vb: Tensor<f32, [64, 128]> = rand(8303, 0.4);
+        let q1: Tensor<f32, [1, 256]> = zeros();
+        let k1: Tensor<f32, [1, 128]> = zeros();
+        let v1: Tensor<f32, [1, 128]> = zeros();
+        for r in 0..25 {
+            let kc: Tensor<f32, [64, 128]> = zeros();
+            let vc: Tensor<f32, [64, 128]> = zeros();
+            let t0 = now_ms();
+            let mut acc: f32 = 0.0;
+            for t in 0..64 {
+                for d in 0..256 { tensor_set(q1, d, tensor_at(qa, t * 256 + d)); }
+                for d in 0..128 {
+                    tensor_set(k1, d, tensor_at(ka, t * 128 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 128 + d));
+                }
+                let o: Tensor<f32, [1, 256]> = flash_attn_decode(q1, k1, v1, kc, vc, t, 64, 0.25, 4);
+                acc = acc + tensor_at(o, 0) + tensor_at(o, 255);
+            }
+            let el = now_ms() - t0;
+            println("D64_F32_R", r, "_MS=", el);
+            if r == 0 { println("D64_F32_CHK=", acc); }
+        }
+    }
+    return 0;
+}

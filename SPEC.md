@@ -486,6 +486,25 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > T=128 D=64 H=4, 9 trials), ×1.09 over `gdn_scan` AVX-512, dh=32/64 scalar
 > only (×0.99). Tests 27/27, compile-fail 56/56, v1.14 NumPy parity 23/23.
 >
+> v1.15.0 adds Phase 25 (no syntax change): **`flash_attn_decode_kvarn(q, k, v,
+> kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq
+> [, tile [, k_bits [, v_bits [, rotate]]]]]]]) -> [1, DQ]`**, a clean-room C11
+> implementation of the KVarN principle (huawei-csl/KVarN, arXiv:2606.03458,
+> preset `kvarn_k4v2_g128`): orthonormal Hadamard channel rotation on post-RoPE
+> keys and values (q rotated by the same H, output rotated back; `rotate=0`
+> disables H), 4-iteration log-domain VarN alternating variance normalization
+> over the tile (double recurrence, log scales clamped [-0.3, 10], variance
+> clamped [1e-8, 1e8], best-imbalance snapshot), asymmetric RTN K per channel
+> (`k_bits` ∈ {2,4,8}, default 4) / V per token (`v_bits`, default 2) with the
+> VarN scales folded into f16 metadata (K `kr[r]·(ks[d]·c+kz[d])`, V
+> `vc[d]·(vs[r]·c+vz[r])`), exact in-flight tile in `kstage/vstage`, remainder
+> tail tile flushed at `pos = CAP-1` with its true row count. Inference-only.
+> Honest verdict: keep as option (conditional) — at dh=16 tile=16 K4V2 loses to
+> pc4 (rel L2² 0.0989 vs 0.00345 at the same 48.0 B/tok; K8V2 == K4V2, V2 is the
+> bottleneck) and is 1.31–2.67× slower; `rotate=0` K4V4 beats pc4 (0.00243);
+> bytes win only at dh≥32–64 (dh=64 tile=128 K4V2 114.0 vs pc4 136.0 B/tok).
+> Tests 28/28, compile-fail 60/60, v1.15 NumPy parity 54/54.
+>
 > v1.13.0 adds Phase 23 (no syntax change): the **Orbit `r ≥ d−1` safety
 > guard** (`gdn_hybrid_select_mode(modes, H, r, min_rank) -> i32`; optional
 > literal `min_rank` on `gdn_step_hybrid_i8(..., pos [, min_rank])` and
@@ -777,6 +796,13 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `gdn_hybrid_i8_dense(Hst, modes, r, dh, H)` | `[H, dh*dh]` | Materialise the hybrid state: dense heads dequantised; ReBasis heads dequantised, MGS-QR re-orthonormalised (R absorbed into M), reconstructed `Q·M`. Literals `modes/r/dh/H` must describe the same layout as `Hst [1, Wt]`. Inference-only. |
 | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` (v1.12.0) | tests / bench | 18/18 checks (37 keys): MIX α 0.5/0.5/0.5/0.95 (dh16 H4, T=64) uniform r4 8.49e-2 rel L2² (long 0.329) → hybrid modes=21 1.24e-3 (short 1.54e-3, long 3.88e-4) at 656 B/seq, ladder modes=22 8.17e-3 at 592 B, dense i8 1.25e-4 at 1,040 B; hybrid short heads `MAXDIFF 0` vs `gdn_step_rebasis_i8`, long head 0 vs `gdn_scan_i8`, all-r4 modes=85 0 vs `gdn_step_rebasis_i8`; state rel Frob² 1.90e-3 (ladder 8.56e-3); D32 hybrid modes=1 1,288 B rel 6.71e-4 (uniform r4 0.160); scalar-vs-SIMD max norm diff 6.98e-7, hybrid sums bit-identical, 1T==4T, NO_PTHREAD 0.0; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, 9.51→5.32 (1.79×) dh32, hybrid 9.85→3.81 (2.59×) / 6.54→5.55 (1.18×), `gdn_scan_i8` 1.90→0.39 (4.87×) / 3.40→0.88 (3.88×); parity 72/72. |
 
+#### v1.15.0 additions (KVarN tile variance-normalized asymmetric KV decode)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `flash_attn_decode_kvarn(q, k, v, kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq [, tile [, k_bits [, v_bits [, rotate]]]]]]])` | `[1, DQ]` | v1.15.0 KVarN KV decode (inference-only, rejected inside `@grad`). Same streaming single-token contract as `flash_attn_decode_gala_pc4` (RoPE on q/k, causal softmax over `0..pos`). Literals: `tile` (default 128, ≤ CAP), `k_bits`/`v_bits` ∈ {2,4,8} (defaults 4/2), `rotate` ∈ {0,1} (default 1 = Hadamard channel rotation). Per tile per kv head: Hadamard `1/sqrt(dh)·FWHT` of the post-RoPE keys and values → 4-iteration log-domain VarN (double recurrence) → RTN: K per channel over tile rows (`ks,kz` per channel absorb Sc, `kr` f16 per token = Sr), V per token over channels (`vs,vz` per token absorb Sr, `vc` f16 per channel = Sc); codes unsigned, packed 2/4/8 bits. Cache: `kcache [CAP, DKV*k_bits/32]`, `vcache [CAP, DKV*v_bits/32]` f32 words; `kaux [ceil(CAP/tile), HKV*(dh+ceil(tile/2))]` (per channel word = f16 ks\|kz, per token pair word = 2×f16 kr); `vaux [ceil(CAP/tile), HKV*(tile+ceil(dh/2))]` (per token word = f16 vs\|vz, per channel pair word = 2×f16 vc); `kstage/vstage [tile, DKV]` exact rotated in-flight rows. Tail: final partial tile quantized at `pos = CAP-1` with nrow = pos % tile + 1. Bit packing requires `dh*bits % 8 == 0` and `DKV*bits % 32 == 0`. AVX-512 16-dim chunks + dh=8 256-bit path + scalar; `--print-mem-plan` kvarn report counts all metadata bytes. |
+| `tests/test_v115_ops.krn`, `tests/test_v115_parity.py`, `examples/kerna_infer_v115_kvarn.krn`, `benchmarks/v115_kvarn.krn`, `harness/bench_v115.py` (v1.15.0) | tests / bench / example | 29/29 ops checks (59 keys): MAIN GQA 4:2 dh=16 CAP=64 tile=16 (K4V2 0.09895, K8V2 0.09898, K4V4 0.005528, K4V4 rotate=0 0.002429, pc4 0.003451, gala_i84 f32 1.80e-7, partial-8 1.68e-14 exact stage, tile-16 0.07370), OUT10 ×10 outlier (K4V2 0.09895, rotate=0 0.002428, pc4 0.003454), NRM normal-like (K4V2 0.09383, rotate=0 0.002789, pc4 0.003923), TAIL160 tile=128 CAP=160 (t=127 0.07566 / t=159 0.09829 tail flush), dh=8/12/32 paths; scalar-vs-AVX 2.39e-7, 1T-vs-4T and NO_PTHREAD 0.0; memplan test 3,072 B (48.00 B/tok) = pc4 same tile, dh=64 tile=128 K4V2 114.0 vs pc4 136.0 B/tok; parity 54/54 (max abs diff 1.63e-4); bench 7 trials loadavg 3.46: S64 2.70 vs pc4 1.45 vs f32 0.69 µs/call (×1.86/×3.93), L256 5.58 vs 4.31 vs 2.53 (×1.31/×2.26), D64 5.84 vs 2.21 vs 1.12 (×2.67/×5.17), scalar→AVX 1.40/1.50/1.05. |
+
 #### v1.14.0 additions (Gated DeltaNet-2 scan: channel-wise erase / write / decay gates)
 
 | Signature (informal) | Result | Notes |
@@ -916,6 +942,14 @@ Other rules:
   `[ceil(CAP/group), DKV]` (one word per (channel, group)); `kstage`/`vstage`
   `[group, DKV]`; `group` optional positive integer literal (default 128) with
   `group <= CAP`; inference-only.
+- `flash_attn_decode_kvarn` (v1.15.0): `q/k/v` first dimension 1, `k`/`v` identical
+  `[1, DKV]`, same `CAP` for both caches, `hq`/`dh`/`hkv` GQA rules as
+  `flash_attn_rope`, `dh` even, `dh*k_bits % 8 == 0`, `DKV*k_bits % 32 == 0`
+  (same for `v_bits`); `kcache [CAP, DKV*k_bits/32]`, `vcache [CAP, DKV*v_bits/32]`;
+  `kaux [ceil(CAP/tile), HKV*(dh + ceil(tile/2))]`, `vaux [ceil(CAP/tile),
+  HKV*(tile + ceil(dh/2))]`, `kstage`/`vstage [tile, DKV]`; literals `tile`
+  (default 128, `tile <= CAP`), `k_bits`/`v_bits` ∈ {2,4,8}, `rotate` ∈ {0,1};
+  inference-only.
 - `gdn_step_rebasis` (v1.11.0): `q/k/v` `[1, D]` identical, `wb/wa` `[1, H]`
   identical, `D % H == 0`, `dh = D/H <= 64`; `U` `[H, dh*r]`, `M` `[H, r*dh]`;
   `r` positive integer literal `1..dh` (diagnostic `rank r=N exceeds per-head

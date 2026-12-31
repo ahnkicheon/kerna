@@ -1,0 +1,671 @@
+{
+  "date_utc": "2026-12-31T09:40:01Z",
+  "kerna_version": "1.15.0",
+  "threads": 1,
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "platform": "linux"
+  },
+  "source": "harness/bench_v115.py",
+  "raw_file": "benchmarks/v115_kvarn.krn",
+  "arms": {
+    "S64_KVARN": {
+      "T": 64,
+      "dh": 16,
+      "tile": 16,
+      "CAP": 64,
+      "reps": 41,
+      "scalar_us_per_call_median_of_trials": 3.782359375,
+      "scalar_us_per_call_min": 3.7459375,
+      "scalar_us_per_call_trials": [
+        3.74671875,
+        3.7459375,
+        3.782359375,
+        3.772359375,
+        3.82609375,
+        3.81140625,
+        3.834703125
+      ],
+      "default_us_per_call_median_of_trials": 2.7028125,
+      "default_us_per_call_min": 2.6803125,
+      "default_us_per_call_trials": [
+        2.7234375,
+        2.6803125,
+        2.6878125,
+        2.7028125,
+        3.6154843750000003,
+        2.6984375,
+        2.7240625
+      ],
+      "speedup_median_paired": 1.3975749096420662,
+      "speedup": 1.3994161174702278,
+      "checksum_scalar": "-4.6484704",
+      "checksum_default": "-4.64847088",
+      "checksum_match_values": false
+    },
+    "S64_PC4": {
+      "T": 64,
+      "dh": 16,
+      "tile": 16,
+      "CAP": 64,
+      "reps": 41,
+      "scalar_us_per_call_median_of_trials": 2.56296875,
+      "scalar_us_per_call_min": 2.525953125,
+      "scalar_us_per_call_trials": [
+        2.56296875,
+        2.5451718750000003,
+        2.5765624999999996,
+        2.525953125,
+        2.61609375,
+        2.5465625000000003,
+        2.6
+      ],
+      "default_us_per_call_median_of_trials": 1.449390625,
+      "default_us_per_call_min": 1.4234375,
+      "default_us_per_call_trials": [
+        1.50078125,
+        1.44140625,
+        1.4378125000000002,
+        1.4234375,
+        1.8309375,
+        1.449390625,
+        1.4732812499999999
+      ],
+      "speedup_median_paired": 1.7647682681090255,
+      "speedup": 1.7683078017701406,
+      "checksum_scalar": "-4.8384881",
+      "checksum_default": "-4.83848763",
+      "checksum_match_values": false
+    },
+    "S64_F32": {
+      "T": 64,
+      "dh": 16,
+      "tile": 16,
+      "CAP": 64,
+      "reps": 41,
+      "scalar_us_per_call_median_of_trials": 0.71375,
+      "scalar_us_per_call_min": 0.674375,
+      "scalar_us_per_call_trials": [
+        0.7309375,
+        0.7234375000000001,
+        0.76984375,
+        0.674375,
+        0.71375,
+        0.7023437499999999,
+        0.7046875
+      ],
+      "default_us_per_call_median_of_trials": 0.69421875,
+      "default_us_per_call_min": 0.6778125,
+      "default_us_per_call_trials": [
+        0.69421875,
+        0.71703125,
+        0.6803125,
+        0.6778125,
+        0.7003125,
+        0.69140625,
+        0.71140625
+      ],
+      "speedup_median_paired": 1.015819209039548,
+      "speedup": 1.0281341435966689,
+      "checksum_scalar": "-4.88860464",
+      "checksum_default": "-4.88860464",
+      "checksum_match_values": true
+    },
+    "L256_KVARN": {
+      "T": 256,
+      "dh": 16,
+      "tile": 128,
+      "CAP": 256,
+      "reps": 15,
+      "scalar_us_per_call_median_of_trials": 8.37313671875,
+      "scalar_us_per_call_min": 8.24696484375,
+      "scalar_us_per_call_trials": [
+        8.37313671875,
+        8.305988281249999,
+        8.355171875,
+        8.24696484375,
+        8.42680859375,
+        8.55641796875,
+        8.557160156250001
+      ],
+      "default_us_per_call_median_of_trials": 5.5784843749999995,
+      "default_us_per_call_min": 5.4494648437499995,
+      "default_us_per_call_trials": [
+        5.4494648437499995,
+        5.514578125,
+        5.5329375,
+        5.68770703125,
+        5.8872734375,
+        5.5784843749999995,
+        5.70090625
+      ],
+      "speedup_median_paired": 1.5061874350089108,
+      "speedup": 1.5009698254734292,
+      "checksum_scalar": "-4.51417017",
+      "checksum_default": "-4.51417017",
+      "checksum_match_values": true
+    },
+    "L256_PC4": {
+      "T": 256,
+      "dh": 16,
+      "tile": 128,
+      "CAP": 256,
+      "reps": 15,
+      "scalar_us_per_call_median_of_trials": 7.19235546875,
+      "scalar_us_per_call_min": 7.08645703125,
+      "scalar_us_per_call_trials": [
+        7.19907421875,
+        7.141921875,
+        7.08645703125,
+        7.19235546875,
+        7.141457031250001,
+        7.51262890625,
+        7.69016796875
+      ],
+      "default_us_per_call_median_of_trials": 4.314027343749999,
+      "default_us_per_call_min": 4.1582109375,
+      "default_us_per_call_trials": [
+        4.28512109375,
+        4.1582109375,
+        4.59558984375,
+        4.24746875,
+        4.341019531250001,
+        4.314027343749999,
+        4.33578515625
+      ],
+      "speedup_median_paired": 1.6933274597370491,
+      "speedup": 1.6672021050515626,
+      "checksum_scalar": "-5.42904663",
+      "checksum_default": "-5.42904711",
+      "checksum_match_values": false
+    },
+    "L256_F32": {
+      "T": 256,
+      "dh": 16,
+      "tile": 128,
+      "CAP": 256,
+      "reps": 15,
+      "scalar_us_per_call_median_of_trials": 2.64258203125,
+      "scalar_us_per_call_min": 2.53086328125,
+      "scalar_us_per_call_trials": [
+        2.53086328125,
+        2.60773828125,
+        2.64258203125,
+        2.7960585937499998,
+        2.6543789062500003,
+        2.6450429687500003,
+        2.61711328125
+      ],
+      "default_us_per_call_median_of_trials": 2.5265664062499997,
+      "default_us_per_call_min": 2.42422265625,
+      "default_us_per_call_trials": [
+        2.5265664062499997,
+        2.42422265625,
+        2.68105859375,
+        2.5309414062499997,
+        2.89836328125,
+        2.52422265625,
+        2.52637109375
+      ],
+      "speedup_median_paired": 1.0359179962613123,
+      "speedup": 1.0459182963539018,
+      "checksum_scalar": "-5.08106995",
+      "checksum_default": "-5.08106995",
+      "checksum_match_values": true
+    },
+    "D64_KVARN": {
+      "T": 64,
+      "dh": 64,
+      "tile": 64,
+      "CAP": 64,
+      "reps": 25,
+      "scalar_us_per_call_median_of_trials": 6.1456406249999995,
+      "scalar_us_per_call_min": 5.905796875,
+      "scalar_us_per_call_trials": [
+        6.162359375,
+        6.1279843750000005,
+        5.9593750000000005,
+        5.905796875,
+        6.1456406249999995,
+        6.2409375,
+        7.179546875
+      ],
+      "default_us_per_call_median_of_trials": 5.836875,
+      "default_us_per_call_min": 5.69765625,
+      "default_us_per_call_trials": [
+        5.808453125,
+        5.69765625,
+        5.836875,
+        5.766875000000001,
+        5.94109375,
+        5.85109375,
+        5.906890625
+      ],
+      "speedup_median_paired": 1.060929518132248,
+      "speedup": 1.0528991326694506,
+      "checksum_scalar": "-3.25267816",
+      "checksum_default": "-3.25267792",
+      "checksum_match_values": false
+    },
+    "D64_PC4": {
+      "T": 64,
+      "dh": 64,
+      "tile": 64,
+      "CAP": 64,
+      "reps": 25,
+      "scalar_us_per_call_median_of_trials": 2.397359375,
+      "scalar_us_per_call_min": 2.3293749999999998,
+      "scalar_us_per_call_trials": [
+        2.37,
+        2.74046875,
+        2.38328125,
+        2.3293749999999998,
+        2.397359375,
+        2.4720312499999997,
+        2.4815625
+      ],
+      "default_us_per_call_median_of_trials": 2.21046875,
+      "default_us_per_call_min": 2.131875,
+      "default_us_per_call_trials": [
+        2.265,
+        2.131875,
+        2.18140625,
+        2.14,
+        2.21046875,
+        2.21765625,
+        2.2234531250000003
+      ],
+      "speedup_median_paired": 1.092543514074923,
+      "speedup": 1.0845479606983814,
+      "checksum_scalar": "-3.28733444",
+      "checksum_default": "-3.2873342",
+      "checksum_match_values": false
+    },
+    "D64_F32": {
+      "T": 64,
+      "dh": 64,
+      "tile": 64,
+      "CAP": 64,
+      "reps": 25,
+      "scalar_us_per_call_median_of_trials": 1.1395312499999999,
+      "scalar_us_per_call_min": 1.1053125,
+      "scalar_us_per_call_trials": [
+        1.11984375,
+        1.12296875,
+        1.14671875,
+        1.1395312499999999,
+        1.1614218749999998,
+        1.21015625,
+        1.1053125
+      ],
+      "default_us_per_call_median_of_trials": 1.1178125,
+      "default_us_per_call_min": 1.09265625,
+      "default_us_per_call_trials": [
+        1.1178125,
+        1.12015625,
+        1.09265625,
+        1.1015625,
+        1.15171875,
+        1.1159375,
+        1.1373437499999999
+      ],
+      "speedup_median_paired": 1.0084249084249084,
+      "speedup": 1.0194296896840926,
+      "checksum_scalar": "-3.2859571",
+      "checksum_default": "-3.2859571",
+      "checksum_match_values": true
+    }
+  },
+  "paired": {
+    "S64_KVARN_over_S64_PC4": {
+      "paired_ratios": [
+        1.8537325878491784,
+        1.8576729971621917,
+        1.8618216905516387,
+        1.8820546737213406,
+        1.9068228658205881,
+        1.8672759829069216,
+        1.8592372515125324
+      ],
+      "median_paired": 1.8618216905516387
+    },
+    "S64_KVARN_over_S64_F32": {
+      "paired_ratios": [
+        3.9328645951462917,
+        3.7497246089447014,
+        3.926011560693642,
+        3.9743947858473,
+        3.973553345388788,
+        3.8631818181818183,
+        3.8106953055801593
+      ],
+      "median_paired": 3.926011560693642
+    },
+    "L256_KVARN_over_L256_PC4": {
+      "paired_ratios": [
+        1.2796708145877407,
+        1.331334228952626,
+        1.3056911132093303,
+        1.3150447594233958,
+        1.3624276899165573,
+        1.2979138760244733,
+        1.3110993671036535
+      ],
+      "median_paired": 1.3110993671036535
+    },
+    "L256_KVARN_over_L256_F32": {
+      "paired_ratios": [
+        2.168219432940022,
+        2.2936363591147306,
+        2.264435287683327,
+        2.2310453512167303,
+        2.2791112917512772,
+        2.2234428098676773,
+        2.2631782462464547
+      ],
+      "median_paired": 2.2631782462464547
+    },
+    "D64_KVARN_over_D64_PC4": {
+      "paired_ratios": [
+        2.5783942833123157,
+        2.67473840445269,
+        2.5725433526011563,
+        2.7013715895610915,
+        2.686587431479192,
+        2.624174562159058,
+        2.698325186889017
+      ],
+      "median_paired": 2.67473840445269
+    },
+    "D64_KVARN_over_D64_F32": {
+      "paired_ratios": [
+        5.188777668123501,
+        5.054992987377279,
+        5.13988739714162,
+        5.225311917395669,
+        5.165017862050014,
+        5.1564858041494475,
+        5.190694137168141
+      ],
+      "median_paired": 5.165017862050014
+    }
+  },
+  "load_windows": [
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 0,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 1,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 2,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 3,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 4,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 5,
+      "order": [
+        "default",
+        "scalar"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "scalar",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    },
+    {
+      "bench": "v115_kvarn",
+      "mode": "default",
+      "trial": 6,
+      "order": [
+        "scalar",
+        "default"
+      ],
+      "before": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ],
+      "after": [
+        "3.46",
+        "3.24",
+        "2.88"
+      ]
+    }
+  ],
+  "notes": [
+    "same binary for both modes: KERNA_SIMD=scalar forces the C11 scalar path, default uses the AVX-512 16-dim chunk / 256-bit dh=8 paths; trial order alternates",
+    "us/call = per-rep MS * 1000 / T (median over the rep series); each rep allocates fresh caches and replays T streaming decode calls, so tile quantization and the exact-stage open-tile rows are included in the average call cost",
+    "ALL arms single-threaded (decode kernels have no thread pool)",
+    "kvarn = K4/V2 preset (Hadamard + VarN + asymmetric RTN); pc4 = v1.10.0 per-channel affine 4-bit; f32 = flash_attn_decode",
+    "paired ratios are ratios of the same trial's per-arm min-of-reps MS"
+  ],
+  "simd_level_scalar": "0",
+  "simd_level_default": "512"
+}

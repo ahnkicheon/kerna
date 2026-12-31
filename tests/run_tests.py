@@ -113,6 +113,17 @@ Covers:
      rejection, arena_peak() == memplan, and NumPy/PyTorch parity
      (tests/test_v1100_parity.py)
 
+ 28. v1.15.0 flash_attn_decode_kvarn — KVarN tile variance-normalized asymmetric
+     KV decode (clean-room C11 of huawei-csl/KVarN arXiv:2606.03458): Hadamard
+     channel rotation (literal rotate=0 ablation) + 4-iteration log-domain VarN
+     dual-scaling + asymmetric RTN K per channel (k_bits) / V per token (v_bits)
+     with f16 folded scales and per-axis residual f16 scale, exact in-flight
+     tile staged, remainder tail tile flushed at CAP-1.  Same-input A/B vs f32
+     and vs v1.10 pc4 / v1.3 gala_i84 on 8x and 10x channel-outlier, uniform and
+     normal-like fixtures (K4V2 preset, K8V2, K4V4, K4V4 rotate=0), tile=128
+     CAP=160 tail fixture, dh=8/12/32 paths, memplan kvarn report, @grad + shape
+     compile-fail rejection, and NumPy parity (tests/test_v115_parity.py).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -289,6 +300,10 @@ def main():
             ("shape_fail_gdn2_gate.krn", "shape mismatch in gdn2_scan: channel-wise gate eb [8, 4] must have the same shape as q [8, 64]", 8),
             ("shape_fail_gdn2_hdiv.krn", "shape mismatch in gdn2_scan: q width D=64 must be divisible by head count H=3", 8),
             ("shape_fail_gdn2_dh.krn", "gdn2_scan: per-head dim dh=128 exceeds the runtime limit 64 (D=128, H=1)", 8),
+            ("shape_fail_kvarn_cache.krn", "shape mismatch in flash_attn_decode_kvarn: kcache width must be DKV*k_bits/32 = 4 f32 words (DKV=32, k_bits=4), got 10", 11),
+            ("shape_fail_kvarn_stage.krn", "shape mismatch in flash_attn_decode_kvarn: kstage must be [tile=16, DKV=32]", 11),
+            ("shape_fail_kvarn_bits.krn", "flash_attn_decode_kvarn k_bits must be the integer literal 2, 4 or 8", 11),
+            ("shape_fail_kvarn_tile.krn", "flash_attn_decode_kvarn tile=32 exceeds the cache capacity CAP=16", 11),
         ]
         for fname, needle, line in expected_fail:
             fpath = ROOT / "tests" / "compile_fail" / fname
@@ -4912,6 +4927,294 @@ def main():
                   + (f" failed={bade}" if bade else ""))
             if not ex114_ok:
                 failures.append("v1.14 integrated example checks")
+
+        # 28) v1.15.0 KVarN tile variance-normalized asymmetric KV decode
+        print("\n== [28/28] v1.15.0: flash_attn_decode_kvarn (KVarN tile variance-normalized "
+              "asymmetric K4/V2 KV decode, Hadamard + VarN + RTN) ==")
+        v115_src = ROOT / "tests" / "test_v115_ops.krn"
+        v115_bin = td / "test_v115_ops"
+        p = run([KERNAC, "build", str(v115_src), "-o", str(v115_bin)], env=base_env)
+        v115_ok = False
+        if p.returncode != 0:
+            failures.append("v1.15 ops build")
+            print(p.stderr)
+        else:
+            def run_bin_v115(binpath, extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(binpath)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv, r.stderr
+
+            def compare_v115(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (KeyError, ValueError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            rc_s, kv_s115, _ = run_bin_v115(v115_bin, {"KERNA_SIMD": "scalar"})
+            rc_d, kv_d115, _ = run_bin_v115(v115_bin, {})
+            rc_1, kv_1151, _ = run_bin_v115(v115_bin, {"KERNA_THREADS": "1"})
+            mp115 = run([KERNAC, "check", str(v115_src), "--print-mem-plan"], env=base_env)
+            m_auto115 = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mp115.stdout)
+            predicted_auto115 = int(m_auto115.group(1).replace(",", "")) if m_auto115 else -1
+            m_peak115 = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mp115.stdout)
+            predicted_peak115 = int(m_peak115.group(1).replace(",", "")) if m_peak115 else -1
+
+            def g115(k, d="nan"):
+                try:
+                    return float(kv_d115.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            actual_cap115 = int(float(kv_d115.get("ARENA_CAP", "-1")))
+            actual_peak115 = int(float(kv_d115.get("ARENA_PEAK", "-1")))
+            diff_s115, worst_s115, keys_s115, nonfin_s115 = compare_v115(kv_s115, kv_d115)
+            diff_1151, worst_1151, _, _ = compare_v115(kv_1151, kv_d115)
+            memplan_kvarn_line = (
+                "KV cache, KVarN tile variance-normalized asymmetric KV decode (v1.15.0, analytic, per sequence):" in mp115.stdout
+                and "flash_attn_decode_kvarn [CAP=64, DQ=64, DKV=32, Hq=4, Hkv=2, dh=16, tile=16, K4V2]: "
+                    "3,072.0 B total (48.00 B/tok) = K codes 1,024 B + V codes 512 B + K meta 768 B + "
+                    "V meta 768 B; rows K 4 + V 2 words, aux rows kaux 48 / vaux 48 words; stage scratch "
+                    "4,096 B (kstage+vstage, exact in-flight tile, Hadamard-rotated); vs f32 GQA 16,384 B -> "
+                    "5.33x smaller, vs v1.10 pc4 same tile 3,072 B -> 1.000x (equal)" in mp115.stdout
+                and "kvarn sites: 16 call site(s), 7 unique shape(s)" in mp115.stdout)
+            checks115 = {
+                "runs_ok": rc_s == 0 and rc_d == 0 and rc_1 == 0,
+                "simd_levels": (kv_s115.get("SIMD_LEVEL") == "0"
+                                and int(kv_d115.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_4": diff_s115 <= 1.0e-4,
+                "threads1_vs_4t_le_1e_9": diff_1151 <= 1.0e-9,
+                "all_values_finite": not (nonfin_s115 or []),
+                "kvarn_k4v2_bounded": 0.05 < g115("DEC_KVARN_REL_L2_SQ") <= 0.15,
+                "kvarn_k4v2_loses_to_pc4_at_dh16": (g115("DEC_KVARN_REL_L2_SQ")
+                                                    > 5.0 * g115("DEC_PC4_REL_L2_SQ")),
+                "kvarn_k8v2_v_bottleneck": abs(g115("DEC_KVARN_K8V2_REL_L2_SQ")
+                                               - g115("DEC_KVARN_REL_L2_SQ")) < 0.01,
+                "kvarn_k4v4_bounded": 0.0 < g115("DEC_KVARN_K4V4_REL_L2_SQ") <= 0.01,
+                "kvarn_k4v4_norot_beats_pc4": (g115("DEC_KVARN_K4V4_NOROT_REL_L2_SQ")
+                                                < g115("DEC_PC4_REL_L2_SQ")),
+                "pc4_error_bounded": 0.0 < g115("DEC_PC4_REL_L2_SQ") <= 0.01,
+                "gala_i84_error_tiny": (g115("DEC_GALA_REL_L2_SQ") <= 1.0e-5
+                                        and g115("DEC_GALA_F16_REL_L2_SQ") <= 1.0e-5),
+                "gala_sum_matches_f32": abs(g115("DEC_GALA_SUM") - g115("DEC_F32_SUM")) <= 1.0e-3,
+                "partial_tile_exact": g115("PARTIAL8_KVARN_REL_L2_SQ") <= 1.0e-9,
+                "tile_boundary_quantized": 1.0e-4 < g115("TILE16_KVARN_REL_L2_SQ") <= 0.15,
+                "out10_kvarn_bounded": 0.05 < g115("OUT10_KVARN_REL_L2_SQ") <= 0.15,
+                "out10_kvarn_k4v4_norot_beats_pc4": (g115("OUT10_KVARN_K4V4_NOROT_REL_L2_SQ")
+                                                      < g115("OUT10_PC4_REL_L2_SQ")),
+                "out10_pc4_bounded": 0.0 < g115("OUT10_PC4_REL_L2_SQ") <= 0.01,
+                "out10_gala_tiny": 0.0 < g115("OUT10_GALA_REL_L2_SQ") <= 1.0e-5,
+                "nrm_kvarn_bounded": 0.05 < g115("NRM_KVARN_REL_L2_SQ") <= 0.15,
+                "nrm_kvarn_k4v4_norot_beats_pc4": (g115("NRM_KVARN_K4V4_NOROT_REL_L2_SQ")
+                                                    < g115("NRM_PC4_REL_L2_SQ")),
+                "nrm_pc4_bounded": 0.0 < g115("NRM_PC4_REL_L2_SQ") <= 0.01,
+                "tail_tile_bounded": (0.02 < g115("TAIL128_KVARN_REL_L2_SQ") <= 0.15
+                                      and 0.02 < g115("TAIL160_KVARN_REL_L2_SQ") <= 0.15
+                                      and g115("TAIL160_KVARN_MAXDIFF") > 1.0e-3),
+                "head_dim_paths_bounded": (0.0 < g115("DH8_KVARN_REL_L2_SQ") <= 0.06
+                                           and 0.0 < g115("DH12_KVARN_REL_L2_SQ") <= 0.02
+                                           and 0.0 < g115("DH32_KVARN_REL_L2_SQ") <= 0.25),
+                "arena_peak_matches_plan": (actual_peak115 == predicted_peak115 and predicted_peak115 > 0),
+                "arena_cap_matches_auto_plan": (actual_cap115 == predicted_auto115 and predicted_auto115 > 0),
+                "memplan_kvarn_report": memplan_kvarn_line,
+            }
+            g115m = run([KERNAC, "build", str(ROOT / "tests" / "compile_fail" / "grad_fail_kvarn.krn"),
+                         "--emit-c", str(td / "grad_fail_kvarn.c"), "--emit-only"], env=base_env)
+            gm115 = (g115m.stderr or "") + (g115m.stdout or "")
+            checks115["grad_rejects_kvarn"] = (
+                g115m.returncode != 0 and "inference-only" in gm115
+                and "flash_attn_decode_kvarn is inference-only" in gm115 and ":5:" in gm115)
+            npt115_ok = False
+            npt115_info = {}
+            cc = find_compiler(args.cc)
+            if cc is not None:
+                cpath115 = td / "test_v115_ops.c"
+                npt115_bin = td / "test_v115_ops_nopthread"
+                pe115 = run([KERNAC, "build", str(v115_src), "--emit-c", str(cpath115), "--emit-only"], env=base_env)
+                if pe115.returncode == 0 and Path(cpath115).exists():
+                    cc115 = compiler_cmd(cc)
+                    ce115 = run(cc115 + ["-std=c11", "-O3", "-march=native", "-ffast-math", "-pthread",
+                                         "-DKERNA_NO_PTHREAD", "-I", str(ROOT / "runtime"),
+                                         str(cpath115), "-o", str(npt115_bin), "-lm"], env=base_env)
+                    if ce115.returncode == 0:
+                        rc_n115, kv_n115, _ = run_bin_v115(npt115_bin, {})
+                        d_n115, wk_n115, cnt_n115, nonfin_n115 = compare_v115(kv_d115, kv_n115)
+                        npt115_ok = (rc_n115 == 0 and d_n115 <= 1.0e-9 and not nonfin_n115)
+                        npt115_info = {"max_abs_diff": d_n115, "worst_key": wk_n115, "keys": cnt_n115}
+            checks115["nopthread_parity"] = npt115_ok
+            v115_ok = all(checks115.values())
+            results["v1150"] = {
+                "passed": v115_ok, "keys_checked": keys_s115,
+                "max_abs_diff_scalar_vs_simd": diff_s115, "worst_key": worst_s115,
+                "threads1_max_abs_diff": diff_1151, "checks": checks115,
+                "dec_kvarn_rel_l2_sq": g115("DEC_KVARN_REL_L2_SQ"),
+                "dec_kvarn_k8v2_rel_l2_sq": g115("DEC_KVARN_K8V2_REL_L2_SQ"),
+                "dec_kvarn_k4v4_rel_l2_sq": g115("DEC_KVARN_K4V4_REL_L2_SQ"),
+                "dec_kvarn_k4v4_norot_rel_l2_sq": g115("DEC_KVARN_K4V4_NOROT_REL_L2_SQ"),
+                "dec_pc4_rel_l2_sq": g115("DEC_PC4_REL_L2_SQ"),
+                "dec_gala_rel_l2_sq": g115("DEC_GALA_REL_L2_SQ"),
+                "partial8_kvarn_rel_l2_sq": g115("PARTIAL8_KVARN_REL_L2_SQ"),
+                "tile16_kvarn_rel_l2_sq": g115("TILE16_KVARN_REL_L2_SQ"),
+                "out10_kvarn_rel_l2_sq": g115("OUT10_KVARN_REL_L2_SQ"),
+                "out10_kvarn_k4v4_norot_rel_l2_sq": g115("OUT10_KVARN_K4V4_NOROT_REL_L2_SQ"),
+                "out10_pc4_rel_l2_sq": g115("OUT10_PC4_REL_L2_SQ"),
+                "nrm_kvarn_rel_l2_sq": g115("NRM_KVARN_REL_L2_SQ"),
+                "nrm_kvarn_k4v4_norot_rel_l2_sq": g115("NRM_KVARN_K4V4_NOROT_REL_L2_SQ"),
+                "nrm_pc4_rel_l2_sq": g115("NRM_PC4_REL_L2_SQ"),
+                "tail128_kvarn_rel_l2_sq": g115("TAIL128_KVARN_REL_L2_SQ"),
+                "tail160_kvarn_rel_l2_sq": g115("TAIL160_KVARN_REL_L2_SQ"),
+                "dh8_kvarn_rel_l2_sq": g115("DH8_KVARN_REL_L2_SQ"),
+                "dh12_kvarn_rel_l2_sq": g115("DH12_KVARN_REL_L2_SQ"),
+                "dh32_kvarn_rel_l2_sq": g115("DH32_KVARN_REL_L2_SQ"),
+                "arena_peak_actual": actual_peak115, "arena_peak_predicted": predicted_peak115,
+                "arena_cap_actual": actual_cap115, "arena_cap_predicted": predicted_auto115,
+            }
+            results["v1150_nopthread"] = {"passed": npt115_ok, **npt115_info}
+            bad115 = [k for k, v in checks115.items() if not v]
+            print(f"{'PASS' if v115_ok else 'FAIL'}  test_v115_ops.krn: {sum(checks115.values())}/{len(checks115)} checks "
+                  f"({keys_s115} keys; scalar/1T diffs {diff_s115:.2e}/{diff_1151:.2e}; "
+                  f"kvarn K4V2 {g115('DEC_KVARN_REL_L2_SQ'):.4f} / K8V2 {g115('DEC_KVARN_K8V2_REL_L2_SQ'):.4f} / "
+                  f"K4V4 {g115('DEC_KVARN_K4V4_REL_L2_SQ'):.4f} / K4V4-norot {g115('DEC_KVARN_K4V4_NOROT_REL_L2_SQ'):.5f} "
+                  f"vs pc4 {g115('DEC_PC4_REL_L2_SQ'):.5f} vs gala_i84 {g115('DEC_GALA_REL_L2_SQ'):.2e}; "
+                  f"partial8 {g115('PARTIAL8_KVARN_REL_L2_SQ'):.2e}; tail128/160 "
+                  f"{g115('TAIL128_KVARN_REL_L2_SQ'):.4f}/{g115('TAIL160_KVARN_REL_L2_SQ'):.4f}; "
+                  f"dh8/12/32 {g115('DH8_KVARN_REL_L2_SQ'):.4f}/{g115('DH12_KVARN_REL_L2_SQ'):.4f}/"
+                  f"{g115('DH32_KVARN_REL_L2_SQ'):.4f})"
+                  + (f" failed={bad115}" if bad115 else ""))
+            print(f"{'PASS' if npt115_ok else 'FAIL'}  KERNA_NO_PTHREAD v115 build parity: {npt115_info}")
+            if not v115_ok:
+                failures.append("v1.15 ops checks")
+            if not npt115_ok:
+                failures.append("v1.15 NO_PTHREAD parity")
+
+        # 28b) v1.15.0 NumPy parity
+        v115_parity_ran = False
+        v115_parity_ok = False
+        v115_parity_info = {}
+        torch_py115 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py115 = cand
+                break
+        if torch_py115:
+            pj115 = td / "v115_parity.json"
+            cmd = [torch_py115, str(ROOT / "tests" / "test_v115_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj115)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v115_parity_ran = True
+            v115_parity_ok = (r.returncode == 0 and "V115_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v115_parity_ok else 'FAIL'}  v1.15 NumPy parity (kvarn Hadamard + VarN + RTN + decode): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v115_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.15 parity")
+            if pj115.exists():
+                try:
+                    pjd = json.loads(pj115.read_text())
+                    v115_parity_info = {
+                        "rows": len(pjd.get("rows", [])),
+                        "max_abs_diff": max((x["abs_diff"] for x in pjd.get("rows", [])), default=0.0),
+                    }
+                except Exception:
+                    v115_parity_info = {}
+            results["v1150_parity"] = {"ran": True, "passed": v115_parity_ok, "python": torch_py115,
+                                       **v115_parity_info}
+        if not v115_parity_ran:
+            print("SKIP: python/numpy not available for v1.15 parity")
+            results["v1150_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 28c) v1.15.0 example
+        ex115_src = ROOT / "examples" / "kerna_infer_v115_kvarn.krn"
+        ex115_text = ex115_src.read_text(encoding="utf-8")
+        ex115_code = [ln for ln in ex115_text.splitlines() if not ln.lstrip().startswith("//")]
+        ex115_struct = {
+            "flash_attn_decode_kvarn": sum(1 for ln in ex115_code if "flash_attn_decode_kvarn(" in ln),
+            "flash_attn_decode": sum(1 for ln in ex115_code if "flash_attn_decode(" in ln),
+            "flash_attn_decode_gala_pc4": sum(1 for ln in ex115_code if "flash_attn_decode_gala_pc4(" in ln),
+        }
+        mpex115 = run([KERNAC, "check", str(ex115_src), "--print-mem-plan"], env=base_env)
+        m_peak115e = re.search(r"peak arena usage \(static sim\)\s*:\s*([0-9,]+) B", mpex115.stdout)
+        predicted_peak115e = int(m_peak115e.group(1).replace(",", "")) if m_peak115e else -1
+        m_auto115e = re.search(r"auto static arena \(compiled\)\s*:\s*([0-9,]+) B", mpex115.stdout)
+        predicted_auto115e = int(m_auto115e.group(1).replace(",", "")) if m_auto115e else -1
+        ex115_bin = td / "kerna_infer_v115_kvarn"
+        pbe = run([KERNAC, "build", str(ex115_src), "-o", str(ex115_bin)], env=base_env)
+        ex115_ok = False
+        if pbe.returncode != 0:
+            failures.append("v1.15 example build")
+            print(pbe.stderr)
+        else:
+            def run_ex115(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(ex115_bin)], env=env, timeout=600)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc_e, ap = run_ex115({})
+            rc_es, ap_s = run_ex115({"KERNA_SIMD": "scalar"})
+            de115, wke115, cnte115, nonfine115 = compare_v115(ap_s, ap)
+
+            def ge115(k, d="nan"):
+                try:
+                    return float(ap.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            checks_e115 = {
+                "build_run_ok": rc_e == 0 and rc_es == 0,
+                "structure_calls": ex115_struct == {"flash_attn_decode_kvarn": 1, "flash_attn_decode": 1,
+                                                    "flash_attn_decode_gala_pc4": 1},
+                "scalar_vs_default_le_5e-5": de115 <= 5e-5 and cnte115 >= 6 and not (nonfine115 or []),
+                "kvarn_rel_bounded": 0.05 < ge115("KVARN_REL_L2_SQ") <= 0.15,
+                "pc4_rel_bounded": 0.0 < ge115("PC4_REL_L2_SQ") <= 0.01,
+                "kvarn_k4v2_loses_to_pc4": ge115("KVARN_REL_L2_SQ") > 5.0 * ge115("PC4_REL_L2_SQ"),
+                "arena_peak_matches_plan": (int(ge115("ARENA_PEAK", "-1")) == predicted_peak115e
+                                            and predicted_peak115e > 0),
+                "arena_cap_matches_auto_plan": (int(ge115("ARENA_CAP", "-1")) == predicted_auto115e
+                                                and predicted_auto115e >= predicted_peak115e),
+            }
+            ex115_ok = all(checks_e115.values())
+            results["v1150_example"] = {
+                "passed": ex115_ok, "checks": checks_e115, "structure": ex115_struct,
+                "kvarn_sum": ap.get("KVARN_SUM"), "kvarn_rel_l2_sq": ap.get("KVARN_REL_L2_SQ"),
+                "pc4_sum": ap.get("PC4_SUM"), "pc4_rel_l2_sq": ap.get("PC4_REL_L2_SQ"),
+                "f32_sum": ap.get("F32_SUM"),
+                "arena_peak_actual": ap.get("ARENA_PEAK"), "arena_peak_predicted": predicted_peak115e,
+                "arena_cap_actual": ap.get("ARENA_CAP"), "arena_cap_predicted": predicted_auto115e,
+                "scalar_vs_default_max_diff": de115,
+            }
+            bade115 = [k for k, v in checks_e115.items() if not v]
+            print(f"{'PASS' if ex115_ok else 'FAIL'}  examples/kerna_infer_v115_kvarn.krn: KVARN_REL_L2_SQ={ap.get('KVARN_REL_L2_SQ')} "
+                  f"PC4_REL_L2_SQ={ap.get('PC4_REL_L2_SQ')} arena_peak {ap.get('ARENA_PEAK')} vs plan {predicted_peak115e} "
+                  f"arena_cap {ap.get('ARENA_CAP')} vs plan {predicted_auto115e} scalar_diff={de115:.3e}"
+                  + (f" failed={bade115}" if bade115 else ""))
+            if not ex115_ok:
+                failures.append("v1.15 example checks")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

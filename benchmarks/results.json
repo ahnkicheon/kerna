@@ -31914,5 +31914,103 @@
       }
     },
     "gdn2_over_gdn_default_median": 1.0873965673202768
+  },
+  "v1_15_0_release_bench": {
+    "date_utc": "2026-12-31T09:40:01Z",
+    "source": "harness/bench_v115.py",
+    "raw_file": "benchmarks/v115_release_results.json",
+    "simd_level_scalar": "0",
+    "simd_level_default": "512",
+    "arms": {
+      "S64_KVARN": {
+        "dh": 16,
+        "T": 64,
+        "tile": 16,
+        "scalar_us_per_call_median_of_trials": 3.782359375,
+        "default_us_per_call_median_of_trials": 2.7028125,
+        "speedup_median_paired": 1.3975749096420662,
+        "checksum_match_values": false
+      },
+      "S64_PC4": {
+        "dh": 16,
+        "T": 64,
+        "tile": 16,
+        "scalar_us_per_call_median_of_trials": 2.56296875,
+        "default_us_per_call_median_of_trials": 1.449390625,
+        "speedup_median_paired": 1.7647682681090255,
+        "checksum_match_values": false
+      },
+      "S64_F32": {
+        "dh": 16,
+        "T": 64,
+        "tile": 16,
+        "scalar_us_per_call_median_of_trials": 0.71375,
+        "default_us_per_call_median_of_trials": 0.69421875,
+        "speedup_median_paired": 1.015819209039548,
+        "checksum_match_values": true
+      },
+      "L256_KVARN": {
+        "dh": 16,
+        "T": 256,
+        "tile": 128,
+        "scalar_us_per_call_median_of_trials": 8.37313671875,
+        "default_us_per_call_median_of_trials": 5.5784843749999995,
+        "speedup_median_paired": 1.5061874350089108,
+        "checksum_match_values": true
+      },
+      "L256_PC4": {
+        "dh": 16,
+        "T": 256,
+        "tile": 128,
+        "scalar_us_per_call_median_of_trials": 7.19235546875,
+        "default_us_per_call_median_of_trials": 4.314027343749999,
+        "speedup_median_paired": 1.6933274597370491,
+        "checksum_match_values": false
+      },
+      "L256_F32": {
+        "dh": 16,
+        "T": 256,
+        "tile": 128,
+        "scalar_us_per_call_median_of_trials": 2.64258203125,
+        "default_us_per_call_median_of_trials": 2.5265664062499997,
+        "speedup_median_paired": 1.0359179962613123,
+        "checksum_match_values": true
+      },
+      "D64_KVARN": {
+        "dh": 64,
+        "T": 64,
+        "tile": 64,
+        "scalar_us_per_call_median_of_trials": 6.1456406249999995,
+        "default_us_per_call_median_of_trials": 5.836875,
+        "speedup_median_paired": 1.060929518132248,
+        "checksum_match_values": false
+      },
+      "D64_PC4": {
+        "dh": 64,
+        "T": 64,
+        "tile": 64,
+        "scalar_us_per_call_median_of_trials": 2.397359375,
+        "default_us_per_call_median_of_trials": 2.21046875,
+        "speedup_median_paired": 1.092543514074923,
+        "checksum_match_values": false
+      },
+      "D64_F32": {
+        "dh": 64,
+        "T": 64,
+        "tile": 64,
+        "scalar_us_per_call_median_of_trials": 1.1395312499999999,
+        "default_us_per_call_median_of_trials": 1.1178125,
+        "speedup_median_paired": 1.0084249084249084,
+        "checksum_match_values": true
+      }
+    },
+    "paired_default_median": {
+      "S64_KVARN_over_S64_PC4": 1.8618216905516387,
+      "S64_KVARN_over_S64_F32": 3.926011560693642,
+      "L256_KVARN_over_L256_PC4": 1.3110993671036535,
+      "L256_KVARN_over_L256_F32": 2.2631782462464547,
+      "D64_KVARN_over_D64_PC4": 2.67473840445269,
+      "D64_KVARN_over_D64_F32": 5.165017862050014
+    }
   }
 }

@@ -91,6 +91,8 @@ BUILTIN_NAMES = {
     "gdn_hybrid_select_mode", "gdn_hybrid_i8_from_dense",
     # v1.14 primitives (Gated DeltaNet-2 scan: channel-wise erase/write/decay gates)
     "gdn2_scan",
+    # v1.15 primitives (KVarN tile variance-normalized asymmetric K4/V2 KV decode)
+    "flash_attn_decode_kvarn",
 }
 
 
@@ -2046,6 +2048,172 @@ class Sema:
             if vst.shape[0] < group or vst.shape[1] != DKV:
                 self.error(
                     f"shape mismatch in flash_attn_decode_gala_pc4: vstage must be [group={group}, "
+                    f"DKV={DKV}], got {shape_str(vst.shape)}", expr)
+            res = tensor_type((1, DQ))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = q
+            return res
+        if name == "flash_attn_decode_kvarn":
+            if len(args) not in (10, 11, 12, 13, 14, 15, 16, 17):
+                self.error(
+                    "'flash_attn_decode_kvarn' expects 10 to 17 arguments (q, k, v, kcache, vcache, kaux, "
+                    "vaux, kstage, vstage, pos [, period [, scale [, hq [, tile [, k_bits [, v_bits "
+                    "[, rotate]]]]]]]]), got "
+                    f"{len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "flash_attn_decode_kvarn")
+            k = self.infer_tensor_arg(args[1], "flash_attn_decode_kvarn")
+            v = self.infer_tensor_arg(args[2], "flash_attn_decode_kvarn")
+            kc = self.infer_tensor_arg(args[3], "flash_attn_decode_kvarn")
+            vc = self.infer_tensor_arg(args[4], "flash_attn_decode_kvarn")
+            kaux = self.infer_tensor_arg(args[5], "flash_attn_decode_kvarn")
+            vaux = self.infer_tensor_arg(args[6], "flash_attn_decode_kvarn")
+            kst = self.infer_tensor_arg(args[7], "flash_attn_decode_kvarn")
+            vst = self.infer_tensor_arg(args[8], "flash_attn_decode_kvarn")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (kc, "kcache"), (vc, "vcache"),
+                           (kaux, "kaux"), (vaux, "vaux"), (kst, "kstage"), (vst, "vstage")):
+                if len(ty.shape) != 2:
+                    self.error(f"flash_attn_decode_kvarn requires rank-2 tensors, got {nm}={ty}", expr)
+            if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+                self.error(
+                    "flash_attn_decode_kvarn expects single-token q/k/v of shape [1, D], got "
+                    f"q {shape_str(q.shape)}, k {shape_str(k.shape)}, v {shape_str(v.shape)}", expr)
+            if tuple(k.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in flash_attn_decode_kvarn: k and v must be identical, got "
+                    f"{shape_str(k.shape)} and {shape_str(v.shape)}", expr)
+            if kc.shape[0] != vc.shape[0]:
+                self.error(
+                    "shape mismatch in flash_attn_decode_kvarn: kcache and vcache must have the same row "
+                    f"count CAP, got {shape_str(kc.shape)} and {shape_str(vc.shape)}", expr)
+            pos_t = self.infer_expr(args[9], expected=I32)
+            if pos_t != I32:
+                if not self.coerce_literal(args[9], I32):
+                    self.error(f"flash_attn_decode_kvarn pos must be i32, got {pos_t}", args[9])
+            if len(args) >= 11:
+                pt = self.infer_expr(args[10], expected=I32)
+                if pt != I32:
+                    if not self.coerce_literal(args[10], I32):
+                        self.error(f"flash_attn_decode_kvarn period must be i32, got {pt}", args[10])
+            if len(args) >= 12:
+                st = self.infer_expr(args[11], expected=F32)
+                if not st.is_float():
+                    if not self.coerce_literal(args[11], F32):
+                        self.error(f"flash_attn_decode_kvarn scale must be f32, got {st}", args[11])
+            hq = 1
+            if len(args) >= 13:
+                if args[12].kind != "IntLit" or args[12].value < 1:
+                    self.error(
+                        "flash_attn_decode_kvarn hq (query head count) must be a positive integer literal "
+                        "so the head layout is statically known", args[12])
+                self.infer_expr(args[12], expected=I32)
+                hq = args[12].value
+            tile = 128
+            if len(args) >= 14:
+                if args[13].kind != "IntLit" or args[13].value < 1:
+                    self.error(
+                        "flash_attn_decode_kvarn tile (tokens per variance-normalized tile) must be a "
+                        "positive integer literal", args[13])
+                self.infer_expr(args[13], expected=I32)
+                tile = args[13].value
+            k_bits = 4
+            if len(args) >= 15:
+                if args[14].kind != "IntLit" or args[14].value not in (2, 4, 8):
+                    self.error(
+                        "flash_attn_decode_kvarn k_bits must be the integer literal 2, 4 or 8", args[14])
+                self.infer_expr(args[14], expected=I32)
+                k_bits = args[14].value
+            v_bits = 2
+            if len(args) >= 16:
+                if args[15].kind != "IntLit" or args[15].value not in (2, 4, 8):
+                    self.error(
+                        "flash_attn_decode_kvarn v_bits must be the integer literal 2, 4 or 8", args[15])
+                self.infer_expr(args[15], expected=I32)
+                v_bits = args[15].value
+            rotate = 1
+            if len(args) >= 17:
+                if args[16].kind != "IntLit" or args[16].value not in (0, 1):
+                    self.error(
+                        "flash_attn_decode_kvarn rotate (Hadamard channel rotation, 1 = on, 0 = off) must be "
+                        "the integer literal 0 or 1", args[16])
+                self.infer_expr(args[16], expected=I32)
+                rotate = args[16].value
+            DQ = q.shape[1]
+            DKV = k.shape[1]
+            if hq == 1:
+                if DQ != DKV:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kvarn: k/v width {DKV} must equal query width "
+                        f"{DQ} when hq=1", expr)
+                dh = DQ
+                hkv = 1
+            else:
+                if DQ % hq != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kvarn: query width {DQ} is not divisible by "
+                        f"head count hq={hq}", expr)
+                dh = DQ // hq
+                if DKV % dh != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kvarn: k/v width {DKV} is not divisible by "
+                        f"head dim dh={dh} (query width {DQ} / hq {hq})", expr)
+                hkv = DKV // dh
+                if hq % hkv != 0:
+                    self.error(
+                        f"shape mismatch in flash_attn_decode_kvarn: query heads hq={hq} must be a multiple "
+                        f"of kv heads hkv={hkv} (GQA grouping dh={dh})", expr)
+            if dh % 2 != 0:
+                self.error(
+                    f"flash_attn_decode_kvarn requires an even head dimension (for RoPE), got head dim={dh} in {q}",
+                    expr)
+            if (dh * k_bits) % 8 != 0 or (DKV * k_bits) % 32 != 0:
+                self.error(
+                    f"flash_attn_decode_kvarn k_bits={k_bits} requires dh*k_bits={dh * k_bits} divisible by 8 "
+                    f"and DKV*k_bits={DKV * k_bits} divisible by 32 (f32 word packing)", expr)
+            if (dh * v_bits) % 8 != 0 or (DKV * v_bits) % 32 != 0:
+                self.error(
+                    f"flash_attn_decode_kvarn v_bits={v_bits} requires dh*v_bits={dh * v_bits} divisible by 8 "
+                    f"and DKV*v_bits={DKV * v_bits} divisible by 32 (f32 word packing)", expr)
+            cap = kc.shape[0]
+            if tile > cap:
+                self.error(
+                    f"flash_attn_decode_kvarn tile={tile} exceeds the cache capacity CAP={cap} "
+                    f"(kcache {shape_str(kc.shape)})", args[13] if len(args) >= 14 else expr)
+            rwk = DKV * k_bits // 32
+            rwv = DKV * v_bits // 32
+            if kc.shape[1] != rwk:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: kcache width must be DKV*k_bits/32 = {rwk} "
+                    f"f32 words (DKV={DKV}, k_bits={k_bits}), got {kc.shape[1]}", expr)
+            if vc.shape[1] != rwv:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: vcache width must be DKV*v_bits/32 = {rwv} "
+                    f"f32 words (DKV={DKV}, v_bits={v_bits}), got {vc.shape[1]}", expr)
+            groups = (cap + tile - 1) // tile
+            nkrw = (tile + 1) // 2
+            nvcw = (dh + 1) // 2
+            rka = hkv * (dh + nkrw)
+            rva = hkv * (tile + nvcw)
+            if kaux.shape[0] < groups or kaux.shape[1] != rka:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: kaux must be "
+                    f"[ceil(CAP/tile)={groups}, Hkv*(dh+ceil(tile/2))={rka}] "
+                    f"(per tile per kv head: dh words f16 ks|kz pairs, ceil(tile/2) words f16 kr pairs), "
+                    f"got {shape_str(kaux.shape)}", expr)
+            if vaux.shape[0] < groups or vaux.shape[1] != rva:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: vaux must be "
+                    f"[ceil(CAP/tile)={groups}, Hkv*(tile+ceil(dh/2))={rva}] "
+                    f"(per tile per kv head: tile words f16 vs|vz pairs, ceil(dh/2) words f16 vc pairs), "
+                    f"got {shape_str(vaux.shape)}", expr)
+            if kst.shape[0] < tile or kst.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: kstage must be [tile={tile}, "
+                    f"DKV={DKV}] (exact in-flight tile rows), got {shape_str(kst.shape)}", expr)
+            if vst.shape[0] < tile or vst.shape[1] != DKV:
+                self.error(
+                    f"shape mismatch in flash_attn_decode_kvarn: vstage must be [tile={tile}, "
                     f"DKV={DKV}], got {shape_str(vst.shape)}", expr)
             res = tensor_type((1, DQ))
             expr.type = res

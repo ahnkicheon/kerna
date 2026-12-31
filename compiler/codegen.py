@@ -691,6 +691,33 @@ class Codegen:
                 f"{self.addr(vst)}, (int32_t)({pos}), (int32_t)({period}), (float)({scale}), (int32_t)({hq}), "
                 f"(int32_t)({grp}));")
             return tmp
+        if name == "flash_attn_decode_kvarn":
+            q = self.emit_expr(args[0])
+            k = self.emit_expr(args[1])
+            v = self.emit_expr(args[2])
+            kc = self.emit_expr(args[3])
+            vc = self.emit_expr(args[4])
+            kaux = self.emit_expr(args[5])
+            vaux = self.emit_expr(args[6])
+            kst = self.emit_expr(args[7])
+            vst = self.emit_expr(args[8])
+            pos = self.emit_expr(args[9])
+            period = self.emit_expr(args[10]) if len(args) > 10 else "0"
+            scale = self.emit_expr(args[11]) if len(args) > 11 else "0.0f"
+            hq = self.emit_expr(args[12]) if len(args) > 12 else "1"
+            tile = self.emit_expr(args[13]) if len(args) > 13 else "128"
+            kb = self.emit_expr(args[14]) if len(args) > 14 else "4"
+            vb = self.emit_expr(args[15]) if len(args) > 15 else "2"
+            rot = self.emit_expr(args[16]) if len(args) > 16 else "1"
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_flash_attn_decode_kvarn(ctx, &{tmp}, {self.addr(q)}, {self.addr(k)}, {self.addr(v)}, "
+                f"{self.addr(kc)}, {self.addr(vc)}, {self.addr(kaux)}, {self.addr(vaux)}, {self.addr(kst)}, "
+                f"{self.addr(vst)}, (int32_t)({pos}), (int32_t)({period}), (float)({scale}), (int32_t)({hq}), "
+                f"(int32_t)({tile}), (int32_t)({kb}), (int32_t)({vb}), (int32_t)({rot}));")
+            return tmp
         if name in ("matmul_bf16", "add_bf16"):
             a = self.emit_expr(args[0])
             b = self.emit_expr(args[1])

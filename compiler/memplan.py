@@ -37,6 +37,7 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_verify_tree_i8c",
     "matmul_bf16", "cast_bf16", "add_bf16", "flash_attn_decode_kaxis",
     "flash_attn_decode_gala_pc4",
+    "flash_attn_decode_kvarn",
     # v1.11 ReBasis low-rank GDN state
     "gdn_step_rebasis", "gdn_step_rebasis_i8", "gdn_scan_i8", "gdn_final_state",
     "gdn_rebasis_i8_unpack", "gdn_dense_i8_unpack",
@@ -796,6 +797,93 @@ class MemPlan:
         walk(self.program)
         return sites, list(unique.values())
 
+    def _scan_kvarn_decode(self):
+        """v1.15.0: analytic KV-cache footprint of flash_attn_decode_kvarn sites.
+
+        Per sequence: K codes CAP*DKV*k_bits/8 B + V codes CAP*DKV*v_bits/8 B
+        + K tile metadata ceil(CAP/tile)*HKV*(dh + ceil(tile/2))*4 B
+          (per channel f16 ks|kz word, per token f16 kr pair)
+        + V tile metadata ceil(CAP/tile)*HKV*(tile + ceil(dh/2))*4 B
+          (per token f16 vs|vz word, per channel f16 vc pair)
+        + exact in-flight stage [tile, DKV] f32 x2 (reported separately)."""
+        sites = 0
+        unique = {}
+
+        def walk(n):
+            nonlocal sites
+            if hasattr(n, "kind"):
+                if (n.kind == "Call" and getattr(n, "builtin", None) == "flash_attn_decode_kvarn"
+                        and len(n.args) >= 10):
+                    qty = getattr(n.args[0], "type", None)
+                    kc = getattr(n.args[3], "type", None)
+                    vc = getattr(n.args[4], "type", None)
+                    if (getattr(qty, "kind", None) == "tensor" and getattr(kc, "kind", None) == "tensor"
+                            and getattr(vc, "kind", None) == "tensor"
+                            and len(qty.shape) == 2 and len(kc.shape) == 2 and len(vc.shape) == 2):
+                        DQ = qty.shape[1]
+                        CAP = kc.shape[0]
+                        hq = 1
+                        if len(n.args) >= 13 and getattr(n.args[12], "kind", None) == "IntLit":
+                            hq = int(n.args[12].value)
+                        if hq < 1 or DQ % hq != 0:
+                            hq = 1
+                        dh = DQ // hq
+                        tile = 128
+                        if len(n.args) >= 14 and getattr(n.args[13], "kind", None) == "IntLit":
+                            tile = int(n.args[13].value)
+                        k_bits, v_bits = 4, 2
+                        if len(n.args) >= 15 and getattr(n.args[14], "kind", None) == "IntLit":
+                            k_bits = int(n.args[14].value)
+                        if len(n.args) >= 16 and getattr(n.args[15], "kind", None) == "IntLit":
+                            v_bits = int(n.args[15].value)
+                        RWK, RWV = kc.shape[1], vc.shape[1]
+                        if dh <= 0 or tile < 1 or k_bits not in (2, 4, 8) or v_bits not in (2, 4, 8):
+                            return
+                        if (RWK * 32) % k_bits != 0 or (RWV * 32) % v_bits != 0:
+                            return
+                        DKV = RWK * 32 // k_bits
+                        if DKV <= 0 or DKV % dh != 0 or RWV * 32 // v_bits != DKV:
+                            return
+                        HKV = DKV // dh
+                        if HKV < 1 or hq % HKV != 0:
+                            return
+                        sites += 1
+                        key = (CAP, DQ, DKV, hq, tile, k_bits, v_bits)
+                        if key not in unique:
+                            groups = (CAP + tile - 1) // tile
+                            k_payload = CAP * DKV * k_bits / 8.0
+                            v_payload = CAP * DKV * v_bits / 8.0
+                            rka = HKV * (dh + (tile + 1) // 2)
+                            rva = HKV * (tile + (dh + 1) // 2)
+                            meta_k = groups * rka * 4.0
+                            meta_v = groups * rva * 4.0
+                            stage = 2.0 * tile * DKV * 4.0
+                            total = k_payload + v_payload + meta_k + meta_v
+                            f32_gqa = 2 * CAP * DKV * 4
+                            # v1.10 pc4 (same tile) comparator: 4-bit K+V codes + f16 scale/zero per (channel, tile)
+                            pc4_total = CAP * DKV + 2 * groups * DKV * 4.0
+                            unique[key] = {
+                                "CAP": CAP, "DQ": DQ, "DKV": DKV, "Hq": hq, "Hkv": HKV, "dh": dh,
+                                "tile": tile, "tiles": groups, "k_bits": k_bits, "v_bits": v_bits,
+                                "RWK": RWK, "RWV": RWV, "RKA": rka, "RVA": rva,
+                                "k_payload": k_payload, "v_payload": v_payload,
+                                "meta_k": meta_k, "meta_v": meta_v, "stage_bytes": stage,
+                                "cache_bytes": total,
+                                "bytes_per_tok": total / CAP if CAP else 0.0,
+                                "f32_gqa_bytes": f32_gqa,
+                                "vs_f32_gqa_x": (f32_gqa / total) if total else 0.0,
+                                "pc4_same_tile_bytes": pc4_total,
+                                "vs_pc4_x": (pc4_total / total) if total else 0.0,
+                            }
+                for v in n.__dict__.values():
+                    walk(v)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(self.program)
+        return sites, list(unique.values())
+
     def _scan_pc4_decode(self):
         """v1.10.0: analytic KV-cache footprint of flash_attn_decode_gala_pc4 sites.
 
@@ -1233,6 +1321,7 @@ class MemPlan:
         bf16_sites, bf16_shapes = self._scan_bf16()
         kaxis_sites, kaxis_shapes = self._scan_kaxis_decode()
         pc4_sites, pc4_shapes = self._scan_pc4_decode()
+        kvarn_sites, kvarn_shapes = self._scan_kvarn_decode()
         main_fn = self.fn_decls.get("main")
         if main_fn is not None:
             ctx = _Ctx(0, 0, top=True)
@@ -1284,6 +1373,8 @@ class MemPlan:
             "kaxis_shapes": kaxis_shapes,
             "pc4_sites": pc4_sites,
             "pc4_shapes": pc4_shapes,
+            "kvarn_sites": kvarn_sites,
+            "kvarn_shapes": kvarn_shapes,
             "peak_arena": peak_arena,
             "auto_arena": auto_arena_bytes(peak_arena),
             "verifier_peak": vpeak,
@@ -1474,6 +1565,25 @@ def format_mem_plan(plan, filename, grad_info_all=None):
             f"    - pc4 sites: {plan['pc4_sites']} call site(s), {len(plan['pc4_shapes'])} unique shape(s); "
             f"per-channel affine 4-bit (one f16 scale + f16 zero per (channel, group)), all channels at 4 bits, "
             f"exact in-flight group staged in kstage/vstage"
+        )
+    if plan.get("kvarn_shapes"):
+        lines.append("  KV cache, KVarN tile variance-normalized asymmetric KV decode (v1.15.0, analytic, per sequence):")
+        for s in plan["kvarn_shapes"]:
+            lines.append(
+                f"    - flash_attn_decode_kvarn [CAP={s['CAP']}, DQ={s['DQ']}, DKV={s['DKV']}, Hq={s['Hq']}, "
+                f"Hkv={s['Hkv']}, dh={s['dh']}, tile={s['tile']}, K{s['k_bits']}V{s['v_bits']}]: "
+                f"{s['cache_bytes']:,.1f} B total ({s['bytes_per_tok']:.2f} B/tok) = K codes {s['k_payload']:,.0f} B + "
+                f"V codes {s['v_payload']:,.0f} B + K meta {s['meta_k']:,.0f} B + V meta {s['meta_v']:,.0f} B; "
+                f"rows K {s['RWK']} + V {s['RWV']} words, aux rows kaux {s['RKA']} / vaux {s['RVA']} words; "
+                f"stage scratch {s['stage_bytes']:,.0f} B (kstage+vstage, exact in-flight tile, Hadamard-rotated); "
+                f"vs f32 GQA {s['f32_gqa_bytes']:,} B -> {s['vs_f32_gqa_x']:.2f}x smaller, "
+                f"vs v1.10 pc4 same tile {s['pc4_same_tile_bytes']:,.0f} B -> {s['vs_pc4_x']:.3f}x "
+                f"({'smaller' if s['vs_pc4_x'] > 1.0005 else ('equal' if s['vs_pc4_x'] >= 0.9995 else 'larger')})"
+            )
+        lines.append(
+            f"    - kvarn sites: {plan['kvarn_sites']} call site(s), {len(plan['kvarn_shapes'])} unique shape(s); "
+            f"Hadamard channel rotation + VarN dual-scaling + asymmetric RTN (K per channel, V per token), "
+            f"f16 folded scales + per-axis residual scale, exact in-flight tile staged in kstage/vstage"
         )
     if plan.get("rebasis_shapes"):
         lines.append("  GDN recurrent state, ReBasis online low-rank step (v1.11.0, analytic, per sequence):")

@@ -19,7 +19,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 
 | What | Verified result | Baseline / shape · caveat |
 |---|---|---|
-| Test suite (v1.14.0) | **27/27** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **56/56** + `@grad` rejections; v1.14 NumPy parity **23/23** | includes finite-difference gradient checks and PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
+| Test suite (v1.15.0) | **28/28** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **60/60** + `@grad` rejections; v1.15 NumPy parity **54/54** | includes finite-difference gradient checks and PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
 | PyTorch numerical parity | max loss diff **4.84e-08**, max gradient-sum diff **5.96e-08** | v0.1.0 MLP, identical seed/init, 20 AdamW steps |
 | Cold start & footprint | cold start **0.95 ms** vs 1305 ms (`import torch`); peak RSS **14.3 MB** vs ~299 MB (PyTorch Eager); `mlp_b32` **0.5328 ms/step = 1.94×** PyTorch Eager | v0.1.0, 4 threads, CPU; small/medium f32 models only |
 | Dense f32 GEMM (AVX-512) | GEMM 512: 0.4138 ms / **648.7 GFLOP/s (2.24×)**; 1024: 2.8305 ms / **758.7 GFLOP/s (2.42×)** | vs PyTorch 2.16.0+cpu MKL/oneDNN, v0.4.0, interleaved 9 trials min, shared host loadavg 4.46→6.01 |
@@ -28,6 +28,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 | Per-column int8 tree verifier | v1.13.0 AVX-512 vs scalar **3.78×** at dh=16 (33.15 → 8.67 µs/call, paired median); per-channel snapshot slot 4,096 → **1,280 B (3.20×)** smaller than f32 | shared busy host (loadavg ~5.4; per-trial ratios 1.0–5.5); chain (slots=0) bit-identical (0.0); i8c vs f32 rel L2² 8.05e-6 (dh=8) … 3.26e-6 (dh=64) |
 | Orbit `r ≥ d−1` guard (v1.13.0) | reflection fixture: S6 ReBasis r4 **0.594 (38/64) unguarded → 1.000 (64/64) guarded** (`min_rank=5`), output sum identical to dense_i8 arm (diff 0) | 16×16 head, 64 transposition steps; kernel-level probe, not a trained model; static rank gating with a caller-supplied compile-time literal |
 | Gated DeltaNet-2 scan (v1.14.0) | channel-wise erase/write/decay gates: same-binary scalar→AVX-512 **15.34×** (353.09 → 23.02 µs/call, paired median **15.40×**); broadcast-gate collapse to `gdn_scan` rel L2² **2.30e-14** | T=128 D=64 H=4 dh=16, 9 trials, shared 4-vCPU host loadavg ~2.2; channel-wise vs scalar-gate `gdn_scan` AVX-512 costs **×1.09**; dh=32/64 scalar-only (×0.99) |
+| KVarN tile-norm KV decode (v1.15.0) | `flash_attn_decode_kvarn`: at dh=16 the K4/V2 preset **loses to pc4** (rel L2² **0.0989 vs 0.00345** at 48.0 B/tok = same bytes); K4/V4 `rotate=0` **beats pc4** (0.00243 vs 0.00345, 56.0 vs 48.0 B/tok); bytes win only at larger dh (dh=64 tile=128: 114.0 vs 136.0 B/tok = **1.19× smaller**, still V2-bound accuracy); latency **1.31–2.67× slower than pc4**, 2.26–5.17× slower than f32 | honest verdict **keep as option (conditional)**; GQA 4:2, paired median of 7 trials, loadavg 3.46; K8V2 == K4V2 (V2 is the bottleneck), Hadamard widens RTN min/max range on i.i.d. fixtures |
 
 ## Quickstart
 
@@ -63,17 +64,17 @@ git clone https://github.com/ahnkicheon/kerna && cd kerna
 KERNA_THREADS=4 ./build/mlp_train                          # 200 AdamW steps, static autodiff
 
 # static memory plan without running anything (prints the arena peak)
-./kernac check examples/kerna_infer_v114_gdn2.krn --print-mem-plan     # v1.14.0 GDN-2 example → peak arena 191,296 B
+./kernac check examples/kerna_infer_v115_kvarn.krn --print-mem-plan   # v1.15.0 KVarN KV example → peak arena 31,488 B
 
-# full test suite (27 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
+# full test suite (28 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
 python3 tests/run_tests.py --threads 4
 ```
 
-**Latest — v1.14.0 (Phase 24):** Gated DeltaNet-2 scan `gdn2_scan` — channel-wise erase / write / decay gates (NVlabs/GatedDeltaNet-2, arXiv:2605.22791) with AVX-512 dh=16 (15.34× vs scalar, ×1.09 over `gdn_scan`) and broadcast-gate collapse to `gdn_scan` (rel 2.30e-14) (27/27 tests). Details: [v1.14.0 results](#v1140--phase-24-gated-deltanet-2-scan-gdn2_scan-channel-wise-erase--write--decay-gates-avx-512-dh16-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1140--cumulative-evolution) · [release notes](#release-notes-v1140--v020).
+**Latest — v1.15.0 (Phase 25):** KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn` — Hadamard channel rotation + VarN dual-scaling + K4/V2 RTN (clean-room C11 of huawei-csl/KVarN, arXiv:2606.03458), exact in-flight tile, tail flush, memplan bytes including metadata (28/28 tests, NumPy parity 54/54). Honest verdict: **keep as option** — at dh=16 the K4/V2 preset loses to `pc4` on accuracy (rel L2² 0.0989 vs 0.00345) and is 1.31–2.67× slower; `rotate=0` K4/V4 beats pc4 on accuracy (0.00243); bytes win only at dh≥32–64 (dh64 tile128 114.0 vs 136.0 B/tok). Details: [v1.15.0 results](#v1150--phase-25-kvarn-tile-variance-normalized-asymmetric-kv-decode-flash_attn_decode_kvarn-hadamard--varn--k4v2-rtn-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1150--cumulative-evolution) · [release notes](#release-notes-v1150--v020).
 
 ---
 
-## Kerna v0.1.0 → v1.14.0 — cumulative evolution
+## Kerna v0.1.0 → v1.15.0 — cumulative evolution
 
 | Version | Phase / theme | Headline verified result (CPU S0-tiny unless noted) |
 |---|---|---|
@@ -100,6 +101,7 @@ python3 tests/run_tests.py --threads 4
 | **v1.12.0** | Per-Head Hybrid GDN int8 step `gdn_step_hybrid_i8` (2-bit mode/head: dense_i8 / ReBasis rank r / rank r/2, flat `Hst [1, Wt]` no padding) + materialiser `gdn_hybrid_i8_dense` + memplan hybrid report; AVX-512 SIMD paths for `gdn_scan_i8` (zmm dense step + int8 pack/unpack) and `gdn_step_rebasis_i8` (head-lane SoA + 8-head batched f64 Jacobi), `KERNA_SIMD=scalar` fallback unchanged, 25/25 tests & tag `v1.12.0` | MIX α 0.5/0.5/0.5/0.95 (dh16 H4 T=64): uniform r4 8.49e-2 (long 0.329) → **hybrid 1.24e-3 (long 3.88e-4) at 656 B** (1.59× < dense i8 1,040 B; short-head output bit-identical to r4, long to dense i8); D32 hybrid modes=1 1,288 B rel 6.71e-4 vs uniform r4 0.160; SIMD **12.38→3.74 µs/step (3.31×)** dh16 r4 i8, **1.90→0.39 (4.87×)** scan_i8; scalar-vs-SIMD max abs ≤ 7.2e-7, int8 code flips 0; parity **72/72**, compile-fail **49/49** |
 | **v1.13.0** | Orbit `r ≥ d−1` safety guard `gdn_hybrid_select_mode` + optional `min_rank` on `gdn_step_hybrid_i8` / `gdn_hybrid_i8_dense`, dense→hybrid int8 state pack `gdn_hybrid_i8_from_dense` (truncated-SVD ReBasis factors), `gdn_verify_tree_i8c` AVX-512 for dh=8/32/48/64 (tree step + per-column int8 snapshot pack/unpack, scalar fallback), unified example `kerna_infer_v113_unified.krn`, 26/26 tests & tag `v1.13.0` | Reflection fixture (16×16, T=64 transpositions): **S6 r4 unguarded 0.594 → guarded (min_rank=5) 1.000 == dense (sum diff 0)**; S6 r5 1.000, S5 r4 1.000 / r3 0.516 → guarded 1.000; hybrid fixture modes=21 min_rank=5 == dense (MAXDIFF 0, 1,040 B), ladder modes=22 min_rank=3 → 20 (784 B, per-head 0 diff); FD pack: dense 1.31e-5, r4 0.363, r8 0.0927, r16 9.11e-5; i8c dh=8/32/48/64 rel 8.05e-6/3.74e-6/1.44e-6/3.26e-6, code flips 0, paired-median AVX-512 **2.20×/3.78×/2.37×/2.59×/3.54×** (dh 8/16/32/48/64); parity 81/81, compile-fail 52/52 |
 | **v1.14.0** | Gated DeltaNet-2 scan `gdn2_scan(q,k,v,eb,ww,wd,H)` — channel-wise erase / write / decay gates (clean-room C11 of NVlabs/GatedDeltaNet-2 arXiv:2605.22791), AVX-512 dh=16, broadcast-gate collapse to `gdn_scan`, example `kerna_infer_v114_gdn2.krn`, 27/27 tests & tag `v1.14.0` | AVX-512 vs scalar **15.34×** (353.09 → 23.02 µs/call, paired median 15.40×, T=128 D=64 H=4, 9 trials); collapse rel L2² **2.30e-14** (maxdiff 8.72e-7); channel-wise vs `gdn_scan` AVX-512 **×1.09**; dh=32/64 scalar-only ×0.99; NumPy parity 23/23 (max diff 7.49e-6); compile-fail 56/56 |
+| **v1.15.0** | KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn(q,k,v,kcache,vcache,kaux,vaux,kstage,vstage,pos[,period[,scale[,hq[,tile[,k_bits[,v_bits[,rotate]]]]]]])` — Hadamard channel rotation + 4-iter log-domain VarN dual-scaling + K4/V2 RTN (K per channel, V per token, f16 folded scales), exact in-flight tile, tail tile flushed at CAP-1 (clean-room C11 of huawei-csl/KVarN arXiv:2606.03458), example `kerna_infer_v115_kvarn.krn`, 28/28 tests & tag `v1.15.0` | **keep as option (conditional)**: dh=16 tile=16 K4V2 rel L2² 0.0989 vs pc4 0.00345 (48.0 B/tok both); K4V4 `rotate=0` 0.00243 beats pc4 at 56.0 B/tok; bytes win at dh≥32–64 (dh64 tile128 K4V2 114.0 vs 136.0 B/tok = 1.19× smaller); latency 1.31–2.67× pc4, 2.26–5.17× f32; scalar→AVX-512 up to 1.50×; NumPy parity 54/54; compile-fail 60/60 |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
 ## What works today
@@ -129,6 +131,7 @@ python3 tests/run_tests.py --threads 4
 | v1.12.0 primitives & runtime | ✅ **`gdn_step_hybrid_i8(q, k, v, wb, wa, Hst, modes, r, pos)`** — per-head hybrid int8 GDN step: `modes` i32 literal, 2 bits per head (h: `(modes >> 2h) & 3`: 0 = dense_i8 `[dh×dh]` int8 state + f16 scale, 1 = ReBasis int8 factors rank `r` (`r` literal), 2 = ReBasis rank `r/2` (`r` even ≥ 2)), flat state `Hst [1, Wt]` (words per head: dense `ceil(dh²/4)+1`, ReBasis `ceil(dh·rr/4)+ceil(rr·dh/4)+1`; no padding → `4·Wt` bytes), `pos` → `rc = min(pos, rr)`; SIMD batches the ReBasis heads by rank class (8 lanes). **`gdn_hybrid_i8_dense(Hst, modes, r, dh, H)`** → `[H, dh·dh]` (dense heads dequantised; ReBasis heads dequantised + MGS-QR with R absorbed + `Q·M`). `--print-mem-plan` **GDN per-head hybrid int8 state (v1.12.0)** report (B/seq, per-head breakdown, vs dense int8 / dense f32 / uniform r). AVX-512 paths: `gdn_scan_i8` (dh=16 `kerna_gdn_tree_step16_avx512`, dh=32/48/64 streaming zmm step, zmm int8 pack/unpack), `gdn_step_rebasis_i8` (8-head lane SoA float QR/step/UQ/MQ/quant + 8-head batched f64 Jacobi, r ≤ 8; r > 8 scalar), asm-pinned `vdivps/vsqrtps` + fma wrappers so the vector path rounds like the scalar fallback | `tests/test_v112_ops.krn`, `tests/test_v112_parity.py`, `benchmarks/v112_hybrid.krn`, `harness/bench_v112_hybrid.py` |
 | v1.13.0 primitives & runtime | ✅ **`gdn_hybrid_select_mode(modes, H, r, min_rank)`** (i32 effective 2-bit head mask: ReBasis heads whose effective rank r (mode 1) / r/2 (mode 2) is < min_rank → dense_i8; min_rank ≤ 0 unchanged); **`gdn_step_hybrid_i8(..., pos [, min_rank])`** / **`gdn_hybrid_i8_dense(..., H [, min_rank])`** optional Orbit `r ≥ d−1` guard literal (0/omitted = v1.12.0 bit-identical; state layout follows the effective modes); **`gdn_hybrid_i8_from_dense(Sd, modes, r, dh, H)`** → `[1, Wt]` (dense head per-head int8; ReBasis head truncated-SVD rank-rr factors, f64 Jacobi `SᵀS`); memplan `Orbit guard min_rank=… -> effective modes=…` line; `gdn_verify_tree_i8c` AVX-512 tree step + per-column int8 snapshot pack/unpack for dh = 8 (masked 8-lane zmm rows) and dh = 32/48/64 (streaming zmm blocks), scalar fallback | `tests/test_v113_ops.krn`, `tests/test_v113_orbit.krn`, `tests/test_v113_parity.py`, `examples/kerna_infer_v113_unified.krn`, `benchmarks/v113_i8c_tree.krn`, `harness/bench_v113.py` |
 | v1.14.0 primitives & runtime | ✅ **`gdn2_scan(q, k, v, eb, ww, wd, H)`** → `[T, H*dh]` Gated DeltaNet-2 scan (Gated Delta Rule-2: `S_t = (I − k_t (b_t ⊙ k_t)^T) D_t S_{t−1} + k_t (w_t ⊙ v_t)^T`): channel-wise sigmoid gates `eb` (erase, key axis) / `ww` (write, value axis) / `wd` (decay, key axis), each `[T, D]`; same per-head L2 norm, `1/sqrt(dh)` scale, `H·dh²` f32 state and per-head RMSNorm as `gdn_scan`; `H` positive integer literal (`D % H == 0`, `dh ≤ 64`); AVX-512 `dh=16` path (`kerna_gdn2_head16_avx512`) + C11 scalar fallback; broadcast gates collapse to `gdn_scan`; inference-only (`@grad` rejected at compile time) | `tests/test_v114_ops.krn`, `tests/test_v114_parity.py`, `examples/kerna_infer_v114_gdn2.krn`, `benchmarks/v114_gdn2.krn`, `harness/bench_v114.py` |
+| v1.15.0 primitives & runtime | ✅ **`flash_attn_decode_kvarn(q_t, k_t, v_t, kcache, vcache, kaux, vaux, kstage, vstage, pos [, period [, scale [, hq [, tile [, k_bits [, v_bits [, rotate]]]]]]])`** → `[1, DQ]` KVarN KV decode: Hadamard channel rotation (orthonormal FWHT for power-of-two dh, `rotate=0` disables), 4-iteration log-domain VarN alternating variance normalization (double recurrence, log scales clamped [-0.3,10], best-imbalance snapshot), asymmetric RTN K per channel (k_bits 2/4/8, default 4) / V per token (v_bits 2/4/8, default 2) with f16 folded scale+zero and per-axis residual f16 scale (K `kr[r]·(ks[d]·c+kz[d])`, V `vc[d]·(vs[r]·c+vz[r])`), exact in-flight tile in `kstage/vstage`, remainder tail tile quantized at `pos=CAP-1` with its true row count; AVX-512 16-dim chunks + dh=8 256-bit + scalar; `--print-mem-plan` kvarn report (bytes incl. all metadata); inference-only (`@grad` rejected) | `tests/test_v115_ops.krn`, `tests/test_v115_parity.py`, `examples/kerna_infer_v115_kvarn.krn`, `benchmarks/v115_kvarn.krn`, `harness/bench_v115.py` |
 | v0.2.0 primitives | ✅ `swiglu(x, w_gate, w_up)`, `rope(x[, period])`, `engram_lookup(ids, table, gate)`, `int8_quant_eval(x, w)`, `int8_dequant(w)`, `max_abs`, `tensor_finite`, `isfinite`, `arena_peak` — all with compile-time shape checks and finite-difference `--verify-grad` |
 | Static memory plan | ✅ `kernac check <file> --print-mem-plan` (also on `build` / `verify-grad`): persistent state, Engram table, AdamW heap, INT8 packed buffers, forward/gradient slabs, peak arena, estimated peak RSS |
 | Closed-loop harness | ✅ `harness/closed_loop.py` + `harness/ledger.jsonl` (append-only) running real A0–A4 ablations on the CPU |
@@ -1457,7 +1460,30 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 
 ---
 
-## Release notes (v1.14.0 → v0.2.0)
+## Release notes (v1.15.0 → v0.2.0)
+
+> **v1.15.0 (Phase 25)** absorbs the GitHub peer scan #2, **huawei-csl/KVarN**
+> (Apache-2.0, arXiv:2606.03458, preset `kvarn_k4v2_g128`), as a clean-room C11
+> kernel **`flash_attn_decode_kvarn(q, k, v, kcache, vcache, kaux, vaux,
+> kstage, vstage, pos [, period [, scale [, hq [, tile [, k_bits [, v_bits
+> [, rotate]]]]]]]) → [1, DQ]`**: orthonormal Hadamard channel rotation (post-RoPE
+> keys and values, q rotated by the same H, output rotated back; `rotate=0`
+> ablation) → 4-iteration log-domain **VarN** alternating variance normalization
+> over the tile (double recurrence, log scales clamped [-0.3, 10], best
+> imbalance snapshot) → asymmetric RTN **K per channel / V per token** with the
+> two VarN scales folded into f16 metadata (K `kr[r]·(ks[d]·c+kz[d])`,
+> V `vc[d]·(vs[r]·c+vz[r])`), codes encoded against the stored f16 metadata; the
+> open tile is decoded exactly from `kstage/vstage` and the final partial tile
+> is flushed/quantized at `pos = CAP-1` with its true row count. **Honest
+> verdict: keep as option (conditional)** — at Kerna's dh=16–64 the K4/V2 preset
+> is V2-bound (K8V2 == K4V2) and loses to `pc4` (dh=16 tile=16: rel L2² 0.0989
+> vs 0.00345 at the same 48.0 B/tok), and it is 1.31–2.67× slower than pc4
+> (2.26–5.17× vs f32); `rotate=0` K4V4 beats pc4 on accuracy (0.00243) at 56.0
+> B/tok; bytes win only at larger dh (dh=64 tile=128 K4V2 114.0 vs pc4 136.0
+> B/tok = 1.19× smaller). Memplan kvarn report includes every metadata byte;
+> NumPy parity **54/54**, example `examples/kerna_infer_v115_kvarn.krn`
+> (`arena_peak()` 31,488 B == plan), tests **28/28** (`ALL_TESTS_PASSED`,
+> compile-fail **60/60** + `@grad` rejection).
 
 > **v1.14.0 (Phase 24)** absorbs the GitHub peer scan #1, **NVlabs/GatedDeltaNet-2**
 > (arXiv:2605.22791, NeurIPS 2026), as a clean-room C11 kernel
@@ -2049,6 +2075,127 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 > invented. See [Honest limits](#honest-limits-and-what-is-not-claimed).
 
 ---
+
+## v1.15.0 — Phase 25: KVarN tile variance-normalized asymmetric KV decode `flash_attn_decode_kvarn` (Hadamard + VarN + K4/V2 RTN) (CPU S0-tiny)
+
+Track C GitHub peer scan (2026-12-31: NVlabs/GatedDeltaNet-2, huawei-csl/KVarN,
+ggml-org/llama.cpp, FutureMLS-Lab/OSCAR, 0xSero/turboquant, amirzandieh/QJL,
+karpathy/llm.c, ggml-org/ggml, tinygrad, zml, candle, burn) ranked
+**huawei-csl/KVarN** (531★, Apache-2.0, arXiv:2606.03458) #2. With #1 absorbed
+in v1.14.0, this release is a **clean-room C11 implementation of the KVarN
+principle** (no external code copied) as `flash_attn_decode_kvarn`, plus an
+honest A/B against our existing KV decoders (`pc4`, `gala_i84`, `f32`).
+
+KVarN walks every token tile (default `tile=128` = the shipped `kvarn_k4v2_g128`
+geometry) through four stages, all done natively inside the streaming decode call:
+
+1. **Hadamard rotation** along the channel dimension, per head: orthonormal FWHT
+   (`1/sqrt(dh)·H`) applied once to the post-RoPE keys and to the values; q is
+   rotated by the same H (so `q'·k' = q·k` exactly) and the accumulated value
+   output is rotated back. Non-power-of-two dh or the optional literal
+   `rotate=0` uses the identity (ablation switch).
+2. **VarN** — 4-iteration log-domain alternating variance normalization over the
+   tile (rows = tokens, cols = channels): `ec[c]=exp(-Lc[c])`, `er[r]=exp(-Lr[r])`,
+   `C = T·ec·er`; per-axis variance clamped `[1e-8, 1e8]`, log scales clamped
+   `[-0.3, 10]`, best-imbalance snapshot kept. The recurrence runs in `double`
+   and only its multipliers round to f32 (stable against floor/fast-math).
+3. **Asymmetric RTN** with the two VarN scales folded where they collapse:
+   K per channel over the tile rows, V per token over the channels:
+   `K_dq[r][d] = kr[r]·(ks[d]·code + kz[d])` (`ks,kz` absorb Sc; `kr = f16(Sr[r])`),
+   `V_dq[r][d] = vc[d]·(vs[r]·code + vz[r])` (`vs,vz` absorb Sr; `vc = f16(Sc[d])`).
+   Codes are computed against the f16-rounded stored metadata.
+4. **Streaming rule**: the open tile's exact rotated rows live in `kstage/vstage`;
+   a tile is quantized when its last row arrives, and the final partial tile is
+   flushed at `pos = CAP-1` with its true row count (never padded).
+
+### What changed in v1.15.0
+
+| Change (v1.15.0) | What it does | Verified |
+|---|---|---|
+| **`flash_attn_decode_kvarn(...)`** | `[1, DQ]` streaming single-token decode: RoPE on q/k, Hadamard rotation, VarN tile quantization, fused in-place decode (score `kr[j]·(Σ q'·ks·code + Σ q'·kz)`, value `vc[d]·(Σ e·vs·code + Σ e·vz)`), exact stage rows, tail flush. Literals: `tile` (default 128), `k_bits`/`v_bits` ∈ {2,4,8} (defaults 4/2), `rotate` ∈ {0,1} (default 1) | compile-fail shape fixtures (4) + `grad_fail_kvarn.krn`; NumPy parity **54/54** |
+| **Cache layout (metadata counted)** | `kcache [CAP, DKV·k_bits/32]`, `vcache [CAP, DKV·v_bits/32]` f32 words (2-bit 4/byte, 4-bit 2/byte, 8-bit 1/byte); `kaux [ceil(CAP/tile), HKV·(dh+ceil(tile/2))]` (per channel f16 ks\|kz word + per token f16 kr pairs); `vaux [ceil(CAP/tile), HKV·(tile+ceil(dh/2))]` (per token f16 vs\|vz word + per channel f16 vc pairs); `kstage/vstage [tile, DKV]` exact in-flight rotated rows | memplan `--print-mem-plan` kvarn report (bytes/tok, vs pc4 same tile, vs f32 GQA) |
+| **Head-dim paths** | AVX-512 16-dim chunks (`dh` multiple of 16), 256-bit `dh=8` path, scalar otherwise; 2/4/8-bit unpack helpers (`kerna_kvarn_unpack16/8`) | scalar vs AVX max rel diff **2.39e-7**; 1T vs 4T **0**; `KERNA_NO_PTHREAD` **0** |
+| **Compiler / sema / codegen / memplan / autodiff** | builtin + shape checks (rank-2, q/k/v identical, cache/aux/stage widths, `tile ≤ CAP`, bit-packing alignment, literal bits/tile/rotate), memplan `TENSOR_RESULT_BUILTINS` + `_scan_kvarn_decode` + report, `@grad` compile-time rejection (`flash_attn_decode_kvarn is inference-only`), `__version__ = "1.15.0"` | `grad_fail_kvarn.krn`, `shape_fail_kvarn_{cache,stage,bits,tile}.krn` |
+| **Example** `examples/kerna_infer_v115_kvarn.krn` | GQA 4:2 dh=16 CAP=32 tile=16 32-token replay: f32 vs kvarn K4/V2 vs pc4 | `arena_peak()` **31,488 B** == memplan; scalar vs default max diff 1.2e-7; KVARN_REL_L2_SQ 0.0904 vs PC4 0.00340 (honest loss) |
+| **Tests** | `tests/test_v115_ops.krn` (29/29 checks, 59 keys), `tests/test_v115_parity.py` (54 keys, max abs diff 1.63e-4), 4 shape compile-fail + 1 `@grad` rejection | suite **28/28** `ALL_TESTS_PASSED`, compile-fail **60/60** |
+
+### Accuracy A/B — same inputs, rel L2² vs `f32` decode (default AVX-512; rel L2 = √value)
+
+| Fixture (GQA 4:2 unless noted) | kvarn K4V2 (preset) | kvarn K8V2 | kvarn K4V4 | kvarn K4V4 `rotate=0` | pc4 4-bit | gala_i84 (f32 scale) |
+|---|---|---|---|---|---|---|
+| MAIN dh=16 DKV=32 CAP=64 tile=16, 64 tok, K ch0 **×8 outlier** | 0.09895 (31.5%) | 0.09898 | 0.005528 | **0.002429** | 0.003451 (5.87%) | 1.80e-7 |
+| OUT10 same, K ch0 **×10 outlier** | 0.09895 | — | 0.005141 | **0.002428** | 0.003454 | 3.85e-7 |
+| NRM **normal-like** (Irwin–Hall sum of 4 uniforms) | 0.09383 | — | 0.005013 | **0.002789** | 0.003923 | 9.28e-8 |
+| TILE16 boundary (t=15, tile 0 in cache) | 0.07370 | — | — | — | — | — |
+| PARTIAL8 open tile (t=7, exact stage) | **1.68e-14** | — | — | — | — | — |
+| TAIL160 tile=128 CAP=160 (t=127 / t=159 tail flush) | 0.07566 / 0.09829 | — | — | — | — | — |
+| DH8 hq=2 dh=8 DKV=16 CAP=32 tile=8 | 0.04687 | — | — | — | — | — |
+| DH12 hq=2 dh=12 DKV=24 CAP=32 tile=8 (K4V4) | — | — | 0.01087 | — | — | — |
+| DH32 hq=2 dh=32 DKV=64 CAP=32 tile=8 | 0.17840 | — | — | — | — | — |
+
+### Cache bytes per token — analytic, **metadata included** (memplan; no hidden bytes)
+
+| Geometry | kvarn config | kvarn B/tok | vs f32 GQA | vs v1.10 pc4 same tile |
+|---|---|---|---|---|
+| dh=16 DKV=32 CAP=64 **tile=16** | K4V2 | **48.00** (3,072 B) | 5.33× smaller | **1.000× equal** (3,072 B) |
+| dh=16 DKV=32 CAP=64 tile=16 | K4V4 | 56.00 (3,584 B) | 4.57× smaller | 0.857× (1.17× larger) |
+| dh=16 DKV=32 CAP=128 **tile=128** | K4V2 | **37.50** | 6.83× smaller | 0.907× (1.10× larger) |
+| dh=32 DKV=64 CAP=32 tile=8 | K4V2 | 108.00 (3,456 B) | 4.74× smaller | 1.185× smaller |
+| dh=64 DKV=128 CAP=128 **tile=128** | K4V2 | **114.00** (14,592 B) | 8.98× smaller | **1.193× smaller** (136.0 B/tok) |
+| dh=64 DKV=128 CAP=128 tile=128 | K4V4 | 146.00 (18,688 B) | 7.01× smaller | 0.932× (1.07× larger) |
+
+(`kstage+vstage` scratch: 4,096 B at tile=16/dh=16, 32,768 B at tile=128/dh=16,
+131,072 B at tile=128/dh=64.)
+
+### Speed — same binary (`KERNA_SIMD=scalar` → AVX-512), and vs pc4 / f32 (7 trials, loadavg 3.46)
+
+Each rep allocates fresh caches and replays T streaming decode calls, so the
+average µs/call includes tile quantization when a tile closes and exact-stage
+rows. Paired median of per-trial ratios (default AVX-512 mode):
+
+| Arm | shape | kvarn K4V2 µs/call | pc4 µs/call | f32 µs/call | kvarn/pc4 | kvarn/f32 | scalar→AVX kvarn |
+|---|---|---|---|---|---|---|---|
+| `S64` | dh=16 CAP=64 tile=16, T=64 replay | 2.70 | 1.45 | 0.69 | **×1.86** | **×3.93** | ×1.40 |
+| `L256` | dh=16 CAP=256 tile=128, T=256 replay | 5.58 | 4.31 | 2.53 | **×1.31** | **×2.26** | ×1.50 |
+| `D64` | dh=64 DKV=128 CAP=64 tile=64, T=64 replay | 5.84 | 2.21 | 1.12 | **×2.67** | **×5.17** | **×1.05** (honest tie) |
+
+(Scalar µs/call: 3.78 / 8.37 / 6.15; scalar→AVX pc4 ×1.77/×1.69/×1.09. The
+`D64` AVX gain is ~1 because Hadamard FWHT, RoPE, stage copies and the
+double-precision VarN tile close dominate there. Checksums differ between
+scalar and AVX for kvarn/pc4 at float-rounding level.)
+
+### Verdict — **keep as option (conditional)**; honest notes and limits on v1.15.0
+
+- **At Kerna's small head dims the K4/V2 preset does not win.** 2-bit per-token
+  V is the bottleneck: K8V2 == K4V2 to four digits (0.09898 vs 0.09895) — key
+  bits are irrelevant; reference diagnostics on MAIN: K reconstruction rel L2²
+  0.0042 while V2 alone is 0.1085. Float32 attention averages V errors only
+  partly when softmax is peaked.
+- **pc4 beats it on accuracy at the same bytes at dh=16/tile=16** (0.00345 vs
+  0.09895 = 28.7× lower rel L2²): pc4 spends 4 bits on BOTH K and V per channel
+  and its per-channel affine range swallows the ×8/×10 channel outlier natively.
+- **Hadamard rotation is a net loss on i.i.d. uniform/normal-like fixtures**
+  under RTN min/max: mixing turns uniform rows into Gaussian-like rows whose
+  min/max range is wider relative to σ. The `rotate=0` K4/V4 ablation beats pc4
+  on all three fixtures (0.00243 / 0.00243 / 0.00279 vs 0.00345 / 0.00345 /
+  0.00392) — a KVarN-without-incoherence option, but its per-token V metadata
+  makes it 1.17× larger than pc4 at tile=16 and ~1.34× larger at tile=128/dh=16.
+- **Bytes win only at dh≥32–64**: dh=64 tile=128 K4V2 = 114.0 vs pc4 136.0 B/tok
+  (1.19× smaller), but that configuration is still V2-bound (reference A/B at
+  dh=64 tile=64: rel L2² 0.212 vs pc4 0.00462). KVarN's real design point
+  (dh=128, vLLM/H100 long-horizon decode) is not reproduced on our 4-vCPU host
+  — as the scan predicted, this is an honest "keep as option" rather than a win.
+- **Slower than both pc4 and f32** (1.31–2.67× vs pc4; 2.26–5.17× vs f32):
+  Hadamard FWHT on q/k/v/output per call, double-precision VarN at tile close,
+  extra per-row residual scale decode, and only 16-dim AVX-512 chunks at dh=64
+  with a scalar-dominated remainder.
+- **Tail tile**: the remainder tile is flushed at `pos = CAP-1` and quantized
+  with its true row count (TAIL160: 32-row tail; parity-verified). Open-tile
+  rows are decoded exactly from the stage (PARTIAL8 rel L2² 1.68e-14).
+- NumPy parity uses a boundary-flip-aware tolerance (≥5e-5, or 0.2% of the
+  metric): the kernel is built with FMA contraction and musl libm (zig cc) vs
+  glibc libm in the Python reference, so a 1-ULP difference can flip a code on
+  a rounding boundary in a 128-row tile (TAIL128/160 differ by ~1.4e-4).
 
 ## v1.14.0 — Phase 24: Gated DeltaNet-2 scan `gdn2_scan` (channel-wise erase / write / decay gates, AVX-512 dh=16) (CPU S0-tiny)
 
@@ -5349,6 +5496,14 @@ kerna/
 
 ## Honest limits and what is NOT claimed
 
+- **v1.15.0 wins and losses:** `flash_attn_decode_kvarn` (KVarN, Hadamard + VarN + K4/V2 RTN) is a faithful clean-room
+  kernel (exact open tile 1.68e-14, tail flush parity 54/54, memplan bytes with all metadata, scalar vs AVX 2.39e-7) whose
+  **K4/V2 preset loses to pc4 at Kerna's dh** (dh=16 tile=16 rel L2² 0.0989 vs 0.00345 at the same 48.0 B/tok; K8V2 == K4V2
+  so 2-bit V is the bottleneck), and it is **1.31–2.67× slower than pc4** / 2.26–5.17× slower than f32; the Hadamard
+  rotation hurts RTN min/max on i.i.d. fixtures (the `rotate=0` K4V4 ablation beats pc4: 0.00243 vs 0.00345, but 56.0
+  B/tok and ~1.34× larger than pc4 at tile=128/dh=16); bytes win only at larger dh (dh=64 tile=128 K4V2 114.0 vs 136.0
+  B/tok = 1.19× smaller, still V2-bound accuracy). No win claimed; kept as a conditional option for dh≥64 / token-magnitude-outlier
+  regimes that our S0-tiny synthetic fixtures do not exercise.
 - **v1.14.0 wins and losses:** `gdn2_scan` (Gated DeltaNet-2, channel-wise erase/write/decay gates) is **15.34×** faster
   on AVX-512 vs the scalar path (dh=16, T=128 D=64 H=4, paired median 15.40×) and costs **×1.09** over scalar-gate
   `gdn_scan` on the same AVX-512 path; broadcast gates collapse to `gdn_scan` (rel L2² 2.30e-14, maxdiff 8.72e-7). The honest
@@ -5599,7 +5754,14 @@ kerna/
 
 **AI로 생성된 실험적 언어입니다. 피드백 · 버그 제보 · 벤치마크 검증 · PR을 대환영합니다!**
 
-- **최신 v1.14.0 (Phase 24):** GitHub 경쟁 도구 스캔 1순위로 고른 **NVlabs/GatedDeltaNet-2**(arXiv:2605.22791, NeurIPS 2026)의
+- **최신 v1.15.0 (Phase 25):** GitHub 경쟁 도구 스캔 2순위 **huawei-csl/KVarN**(arXiv:2606.03458, Apache-2.0)의 원리를
+  clean-room C11 커널 **`flash_attn_decode_kvarn`** 으로 흡수 — Hadamard 채널 회전(`rotate=0` 절제 스위치) + 4회 log-domain VarN
+  이중 스케일링 + 비대칭 RTN(K는 채널별 4-bit, V는 토큰별 2-bit, f16 접힌 스케일·잔차 스케일, 메타데이터 전부 바이트에 포함) +
+  진행 중 타일은 exact stage, 마지막 부분 타일은 `pos=CAP-1`에서 실제 행 수로 flush. **정직한 판정: 조건부 옵션 유지** —
+  dh=16 tile=16 K4V2는 rel L2² 0.0989로 pc4(0.00345)에 패배(같은 48.0 B/tok), 지연도 pc4의 1.31–2.67배·f32의 2.26–5.17배로 느림;
+  `rotate=0` K4V4는 0.00243으로 pc4를 이기지만 56.0 B/tok; 바이트 우위는 dh≥32–64에서만(dh=64 tile=128 K4V2 114.0 vs pc4 136.0 B/tok = 1.19× 작음).
+  NumPy 패리티 54/54, 예제 `examples/kerna_infer_v115_kvarn.krn`(arena_peak 31,488 B == memplan), 테스트 **28/28**.
+- **v1.14.0 (Phase 24):** GitHub 경쟁 도구 스캔 1순위로 고른 **NVlabs/GatedDeltaNet-2**(arXiv:2605.22791, NeurIPS 2026)의
   채널별 erase/write/decay 게이트를 clean-room C11 커널 **`gdn2_scan(q,k,v,eb,ww,wd,H)`** 로 흡수. broadcast 게이트는 `gdn_scan`과
   대수적으로 동일(rel L2² 2.30e-14), AVX-512 dh=16 경로가 스칼라 대비 **15.34×**(353.09→23.02 µs/call, paired median 15.40×),
   `gdn_scan` AVX-512 대비 게이트 비용 **×1.09**, dh=32/64는 스칼라 전용(×0.99). NumPy 패리티 23/23(최대 7.49e-6), 예제

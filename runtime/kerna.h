@@ -10816,6 +10816,703 @@ static void kerna_gdn_dense_i8_unpack(KernaCtx *ctx, KernaTensor *out,
 }
 
 
+/* ========================================================================= */
+/* v1.15.0: KVarN — tile variance-normalized asymmetric KV decode            */
+/* ========================================================================= */
+/*
+ * flash_attn_decode_kvarn(q_t, k_t, v_t, kcache, vcache, kaux, vaux,
+ *                         kstage, vstage, pos
+ *                         [, period [, scale [, hq [, tile [, k_bits [, v_bits
+ *                         [, rotate]]]]]]]])
+ *
+ * Clean-room C11 implementation of the KVarN principle (Huawei CSL, KVarN:
+ * "Variance-Normalized KV-Cache Quantization Mitigates Error Accumulation in
+ * Reasoning Tasks", arXiv:2606.03458; preset kvarn_k4v2_g128 = 4-bit keys /
+ * 2-bit values on 128-token tiles).  Same streaming single-token decode
+ * contract as flash_attn_decode_gala_pc4 (RoPE on q/k, causal score over
+ * 0..pos, softmax, value accumulation) with a new cache format:
+ *
+ * 1. Hadamard rotation (incoherence) along the channel dimension, per head,
+ *    applied ONCE to the post-RoPE keys and to the values: H is the
+ *    orthonormal Walsh-Hadamard matrix (1/sqrt(DH) * FWHT) for power-of-two
+ *    DH >= 2 (identity for other DH, or when the optional literal
+ *    rotate=0 is passed — an ablation switch, default 1).  Decode rotates q
+ *    by the same H (so q' . k' = q . k exactly) and rotates the accumulated
+ *    value output back.
+ * 2. Tile variance normalization (VarN, log-domain alternating dual scaling,
+ *    KERNA_KVARN_VARN_ITERS iterations, clamps [-0.3, 10] on the log scales,
+ *    per-axis variance clamped to [1e-8, 1e8], best-imbalance snapshot kept):
+ *    for a tile of R tokens x C channels it balances per-channel and
+ *    per-token standard deviations, C = T / Sc[channel] / Sr[token].
+ * 3. Asymmetric round-to-nearest low-bit codes:
+ *      keys   (KIVI geometry)  per CHANNEL over the tile's rows, k_bits
+ *      values (KIVI geometry)  per TOKEN   over the channels,   v_bits
+ *    The two VarN scales are folded into the RTN metadata where possible:
+ *      K_dq[r][d] = kr[r] * (ks[d] * code[r][d] + kz[d])
+ *          ks,kz already absorb Sc (one f16 scale + f16 zero per channel
+ *          per tile); kr = round_f16(Sr[r]) is one residual f16 per token.
+ *      V_dq[r][d] = vc[d] * (vs[r] * code[r][d] + vz[r])
+ *          vs,vz absorb Sr (one f16 scale + f16 zero per token per tile);
+ *          vc = round_f16(Sc[d]) is one residual f16 per channel.
+ *    Codes are computed against the f16-rounded stored metadata (identical to
+ *    pc4's convention), so the stored metadata is exactly what the decoder
+ *    multiplies.
+ *
+ * Layout (f32 tensors; codes little-endian packed: 8-bit 1/byte, 4-bit 2/byte
+ * low nibble first, 2-bit 4/byte low bits first; channel d of kv head hk is
+ * code index hk*DH + d):
+ *   kcache : [CAP, DKV*k_bits/32] words   (packed K codes)
+ *   vcache : [CAP, DKV*v_bits/32] words   (packed V codes)
+ *   kaux   : [ceil(CAP/tile), HKV*(DH + ceil(tile/2))] words, per kv head:
+ *            DH words  low16 = ks f16, high16 = kz f16   (per channel)
+ *            ceil(tile/2) words  two kr f16 per word     (per token)
+ *   vaux   : [ceil(CAP/tile), HKV*(tile + ceil(DH/2))] words, per kv head:
+ *            tile words  low16 = vs f16, high16 = vz f16 (per token)
+ *            ceil(DH/2) words  two vc f16 per word       (per channel)
+ *   kstage : [tile, DKV] f32  exact in-flight Hadamard-rotated post-RoPE keys
+ *   vstage : [tile, DKV] f32  exact in-flight Hadamard-rotated values
+ *
+ * Tail rule: a tile is quantized when its last row arrives (pos % tile ==
+ * tile - 1) OR when the cache is full (pos == CAP - 1) — the final partial
+ * tile is then quantized as a tile of its true row count (nrow = pos % tile
+ * + 1), never padded.  Rows of the still-open tile are decoded exactly from
+ * the stage buffers.
+ *
+ * Fused in-place decode (no per-row dequantization buffer):
+ *   score_j = kr[j] * ( sum_d (q'[d]*ks[d]) * code_j[d] + sum_d q'[d]*kz[d] )
+ *   out'[d] = sum_g vc[d] * ( sum_{j in g} (e_j*vs[j]) * code_j[d]
+ *                             + sum_{j in g} e_j*vz[j] )
+ *
+ * Head dims: DH multiple of 16 -> AVX-512 16-dim chunks; DH == 8 -> 256-bit
+ * path; every other head dim -> scalar.  Inference-only (no @grad rule).
+ */
+
+#define KERNA_KVARN_VARN_ITERS 4
+
+static inline void kerna_kvarn_put(uint8_t *codes, int bits, int d, int c) {
+    if (bits == 8) {
+        codes[d] = (uint8_t)(c & 0xFF);
+    } else if (bits == 4) {
+        uint8_t *p = codes + (d >> 1);
+        if ((d & 1) == 0) *p = (uint8_t)((*p & 0xF0u) | (uint8_t)(c & 0x0F));
+        else *p = (uint8_t)((*p & 0x0Fu) | (uint8_t)((c & 0x0F) << 4));
+    } else { /* 2-bit: 4 codes per byte, low bits first */
+        uint8_t *p = codes + (d >> 2);
+        int sh = (d & 3) * 2;
+        *p = (uint8_t)((*p & (uint8_t)~(3u << sh)) | (uint8_t)((c & 3) << sh));
+    }
+}
+
+static inline int kerna_kvarn_get(const uint8_t *codes, int bits, int d) {
+    if (bits == 8) return (int)codes[d];
+    if (bits == 4) {
+        uint8_t b = codes[d >> 1];
+        return (d & 1) ? (int)(b >> 4) : (int)(b & 0x0F);
+    }
+    return (int)((codes[d >> 2] >> ((d & 3) * 2)) & 3);
+}
+
+/* orthonormal Walsh-Hadamard transform in place (n a power of two) */
+static void kerna_kvarn_fwht(float *v, int n) {
+    for (int len = 1; len < n; len <<= 1) {
+        for (int i = 0; i < n; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    float inv = 1.0f / sqrtf((float)n);
+    for (int i = 0; i < n; ++i) v[i] *= inv;
+}
+
+/* column (per-channel, across rows) population variances of T*ec[c]*er[r] */
+static void kerna_kvarn_var_col(const float *T, int R, int C, const float *ec,
+                                const float *er, float *vcol) {
+    for (int c = 0; c < C; ++c) {
+        double mean = 0.0;
+        for (int r = 0; r < R; ++r)
+            mean += (double)T[(size_t)r * C + c] * (double)ec[c] * (double)er[r];
+        mean /= (double)R;
+        double var = 0.0;
+        for (int r = 0; r < R; ++r) {
+            double x = (double)T[(size_t)r * C + c] * (double)ec[c] * (double)er[r] - mean;
+            var += x * x;
+        }
+        vcol[c] = (float)(var / (double)R);
+    }
+}
+
+/* row (per-token, across channels) population variances of T*ec[c]*er[r] */
+static void kerna_kvarn_var_row(const float *T, int R, int C, const float *ec,
+                                const float *er, float *vrow) {
+    for (int r = 0; r < R; ++r) {
+        double mean = 0.0;
+        for (int c = 0; c < C; ++c)
+            mean += (double)T[(size_t)r * C + c] * (double)ec[c] * (double)er[r];
+        mean /= (double)C;
+        double var = 0.0;
+        for (int c = 0; c < C; ++c) {
+            double x = (double)T[(size_t)r * C + c] * (double)ec[c] * (double)er[r] - mean;
+            var += x * x;
+        }
+        vrow[r] = (float)(var / (double)C);
+    }
+}
+
+static double kerna_kvarn_imbalance(const float *vcol, int C, const float *vrow, int R) {
+    double cmin = 1.0e300, cmax = 0.0, rmin = 1.0e300, rmax = 0.0;
+    for (int c = 0; c < C; ++c) {
+        double x = (double)vcol[c];
+        if (x < cmin) cmin = x;
+        if (x > cmax) cmax = x;
+    }
+    for (int r = 0; r < R; ++r) {
+        double x = (double)vrow[r];
+        if (x < rmin) rmin = x;
+        if (x > rmax) rmax = x;
+    }
+    if (!(cmin > 1.0e-8)) cmin = 1.0e-8;
+    if (!(rmin > 1.0e-8)) rmin = 1.0e-8;
+    return cmax / cmin + rmax / rmin;
+}
+
+/* VarN: alternating log-domain variance normalization (best snapshot kept).
+ * Outputs the inverse scales ec[c] = 1/Sc[c] -> written to ScB (as 1/Sc)
+ * ... the caller needs Sc and Sr (the multipliers), so ScB/SrB store exp(L)
+ * directly.  The log-domain recurrence (Lc, Lr, log/exp, clamps) runs in
+ * double and only its exp(-L) multipliers are rounded to f32, so the
+ * quantizer's discrete choices are stable w.r.t. the floor/fast-math codegen. */
+static void kerna_kvarn_varn(const float *T, int R, int C, int iters,
+                             float *ScB, float *SrB, double *Lc, double *Lr,
+                             float *vcol, float *vrow, float *ec, float *er) {
+    for (int c = 0; c < C; ++c) { Lc[c] = 0.0; ScB[c] = 1.0f; ec[c] = 1.0f; }
+    for (int r = 0; r < R; ++r) { Lr[r] = 0.0; SrB[r] = 1.0f; er[r] = 1.0f; }
+    kerna_kvarn_var_col(T, R, C, ec, er, vcol);
+    kerna_kvarn_var_row(T, R, C, ec, er, vrow);
+    double best = kerna_kvarn_imbalance(vcol, C, vrow, R);
+    for (int it = 0; it < iters; ++it) {
+        for (int c = 0; c < C; ++c) {
+            double v = (double)vcol[c];
+            if (!(v > 1.0e-8)) v = 1.0e-8;
+            if (v > 1.0e8) v = 1.0e8;
+            double ln = Lc[c] + 0.5 * log(v);
+            if (ln < -0.3) ln = -0.3;
+            if (ln > 10.0) ln = 10.0;
+            Lc[c] = ln;
+            ec[c] = (float)exp(-ln);
+        }
+        kerna_kvarn_var_row(T, R, C, ec, er, vrow);
+        for (int r = 0; r < R; ++r) {
+            double v = (double)vrow[r];
+            if (!(v > 1.0e-8)) v = 1.0e-8;
+            if (v > 1.0e8) v = 1.0e8;
+            double ln = Lr[r] + 0.5 * log(v);
+            if (ln < -0.3) ln = -0.3;
+            if (ln > 10.0) ln = 10.0;
+            Lr[r] = ln;
+            er[r] = (float)exp(-ln);
+        }
+        kerna_kvarn_var_col(T, R, C, ec, er, vcol);
+        kerna_kvarn_var_row(T, R, C, ec, er, vrow);
+        double cur = kerna_kvarn_imbalance(vcol, C, vrow, R);
+        if (cur <= best) {
+            best = cur;
+            for (int c = 0; c < C; ++c) ScB[c] = ec[c];
+            for (int r = 0; r < R; ++r) SrB[r] = er[r];
+        }
+    }
+}
+
+/* Quantize one KV head's K tile (rotated keys in kstage rows [0, nrow)) into
+ * per-channel asymmetric kb-bit codes + kaux row gi. */
+static void kerna_kvarn_quant_k(const KernaTensor *kstage,
+                                KernaTensor *kcache, KernaTensor *kaux,
+                                int gi, int nrow, int G, int DKV, int DH, int hk,
+                                int RWK, int RKA, int kb, int maxkb, int nkrw,
+                                float *Tmat, double *Lc, double *Lr, float *Sc, float *Sr,
+                                float *vcol, float *vrow, float *ec, float *er, float *krf) {
+    int hw = kerna_f16c_enabled();
+    for (int r = 0; r < nrow; ++r)
+        for (int d = 0; d < DH; ++d)
+            Tmat[(size_t)r * DH + d] = kstage->d[(size_t)r * DKV + (size_t)hk * DH + d];
+    kerna_kvarn_varn(Tmat, nrow, DH, KERNA_KVARN_VARN_ITERS, Sc, Sr, Lc, Lr, vcol, vrow, ec, er);
+    int kw_w = DH + nkrw;
+    float *kw = kaux->d + (size_t)gi * RKA + (size_t)hk * kw_w;
+    float *krw = kw + DH;
+    for (int r = 0; r < nrow; ++r) krf[r] = kerna_pc4_f16_round(Sr[r], hw);
+    for (int k = 0; k < nkrw; ++k) {
+        uint16_t lo = (2 * k < nrow) ? kerna_f32_to_f16_bits_hw(krf[2 * k], hw) : (uint16_t)0;
+        uint16_t hi = (2 * k + 1 < nrow) ? kerna_f32_to_f16_bits_hw(krf[2 * k + 1], hw) : (uint16_t)0;
+        uint32_t w = (uint32_t)lo | ((uint32_t)hi << 16);
+        memcpy(&krw[k], &w, sizeof(w));
+    }
+    for (int d = 0; d < DH; ++d) {
+        float mn = 0.0f, mx = 0.0f;
+        for (int r = 0; r < nrow; ++r) {
+            float x = (krf[r] != 0.0f) ? Tmat[(size_t)r * DH + d] / krf[r] : 0.0f;
+            if (r == 0 || x < mn) mn = x;
+            if (r == 0 || x > mx) mx = x;
+        }
+        float sk = (mx - mn) / (float)maxkb;
+        if (!(sk > 0.0f)) sk = 0.0f;
+        float ks = kerna_pc4_f16_round(sk, hw);
+        float kz = kerna_pc4_f16_round(mn, hw);
+        uint32_t w = (uint32_t)kerna_f32_to_f16_bits_hw(ks, hw) |
+                     ((uint32_t)kerna_f32_to_f16_bits_hw(kz, hw) << 16);
+        memcpy(&kw[d], &w, sizeof(w));
+        float invks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        for (int r = 0; r < nrow; ++r) {
+            int c = 0;
+            if (ks > 0.0f) {
+                float x = (krf[r] != 0.0f) ? Tmat[(size_t)r * DH + d] / krf[r] : 0.0f;
+                c = kerna_kaxis_round_aff((x - kz) * invks, maxkb);
+            }
+            uint8_t *row = (uint8_t *)(kcache->d + (size_t)(gi * G + r) * RWK) +
+                           (size_t)(hk * DH * kb) / 8;
+            kerna_kvarn_put(row, kb, d, c);
+        }
+    }
+}
+
+/* Quantize one KV head's V tile (rotated values in vstage rows [0, nrow)) into
+ * per-token asymmetric vb-bit codes + vaux row gi. */
+static void kerna_kvarn_quant_v(const KernaTensor *vstage,
+                                KernaTensor *vcache, KernaTensor *vaux,
+                                int gi, int nrow, int G, int DKV, int DH, int hk,
+                                int RWV, int RVA, int vb, int maxvb, int nvcw,
+                                float *Tmat, double *Lc, double *Lr, float *Sc, float *Sr,
+                                float *vcol, float *vrow, float *ec, float *er, float *vcf) {
+    int hw = kerna_f16c_enabled();
+    for (int r = 0; r < nrow; ++r)
+        for (int d = 0; d < DH; ++d)
+            Tmat[(size_t)r * DH + d] = vstage->d[(size_t)r * DKV + (size_t)hk * DH + d];
+    kerna_kvarn_varn(Tmat, nrow, DH, KERNA_KVARN_VARN_ITERS, Sc, Sr, Lc, Lr, vcol, vrow, ec, er);
+    int vw_w = G + nvcw;
+    float *vw = vaux->d + (size_t)gi * RVA + (size_t)hk * vw_w;
+    float *vcw = vw + G;
+    for (int d = 0; d < DH; ++d) vcf[d] = kerna_pc4_f16_round(Sc[d], hw);
+    for (int k = 0; k < nvcw; ++k) {
+        uint16_t lo = kerna_f32_to_f16_bits_hw(vcf[2 * k], hw);
+        uint16_t hi = (2 * k + 1 < DH) ? kerna_f32_to_f16_bits_hw(vcf[2 * k + 1], hw) : (uint16_t)0;
+        uint32_t w = (uint32_t)lo | ((uint32_t)hi << 16);
+        memcpy(&vcw[k], &w, sizeof(w));
+    }
+    for (int r = 0; r < nrow; ++r) {
+        float mn = 0.0f, mx = 0.0f;
+        for (int d = 0; d < DH; ++d) {
+            float x = (vcf[d] != 0.0f) ? Tmat[(size_t)r * DH + d] / vcf[d] : 0.0f;
+            if (d == 0 || x < mn) mn = x;
+            if (d == 0 || x > mx) mx = x;
+        }
+        float sv = (mx - mn) / (float)maxvb;
+        if (!(sv > 0.0f)) sv = 0.0f;
+        float vsf = kerna_pc4_f16_round(sv, hw);
+        float vzf = kerna_pc4_f16_round(mn, hw);
+        uint32_t w = (uint32_t)kerna_f32_to_f16_bits_hw(vsf, hw) |
+                     ((uint32_t)kerna_f32_to_f16_bits_hw(vzf, hw) << 16);
+        memcpy(&vw[r], &w, sizeof(w));
+        float invvs = (vsf > 0.0f) ? (1.0f / vsf) : 0.0f;
+        uint8_t *row = (uint8_t *)(vcache->d + (size_t)(gi * G + r) * RWV) +
+                       (size_t)(hk * DH * vb) / 8;
+        for (int d = 0; d < DH; ++d) {
+            int c = 0;
+            if (vsf > 0.0f) {
+                float x = (vcf[d] != 0.0f) ? Tmat[(size_t)r * DH + d] / vcf[d] : 0.0f;
+                c = kerna_kaxis_round_aff((x - vzf) * invvs, maxvb);
+            }
+            kerna_kvarn_put(row, vb, d, c);
+        }
+    }
+}
+
+#if KERNA_HAS_AVX512
+/* unpack 16 unsigned codes (bits = 2, 4 or 8) into 16 bytes */
+static inline __m128i kerna_kvarn_unpack16(const uint8_t *p, int bits) {
+    if (bits == 8) return _mm_loadu_si128((const __m128i *)(const void *)p);
+    if (bits == 4) return kerna_i4_unpack16_u(p);
+    uint32_t w;
+    memcpy(&w, p, 4);
+    __m128i x = _mm_cvtsi32_si128((int)w);
+    __m128i m = _mm_set1_epi8(3);
+    __m128i a = _mm_and_si128(x, m);
+    __m128i b = _mm_and_si128(_mm_srli_epi16(x, 2), m);
+    __m128i c = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+    __m128i d = _mm_and_si128(_mm_srli_epi16(x, 6), m);
+    __m128i ab = _mm_unpacklo_epi8(a, b);
+    __m128i cd = _mm_unpacklo_epi8(c, d);
+    return _mm_unpacklo_epi16(ab, cd);
+}
+
+/* unpack 8 unsigned codes (bits = 2, 4 or 8) into the low 8 bytes */
+static inline __m128i kerna_kvarn_unpack8(const uint8_t *p, int bits) {
+    if (bits == 8) return _mm_loadl_epi64((const __m128i *)(const void *)p);
+    if (bits == 4) return kerna_pc4_unpack8_u(p);
+    uint16_t w16;
+    memcpy(&w16, p, 2);
+    __m128i x = _mm_cvtsi32_si128((int)w16);
+    __m128i m = _mm_set1_epi8(3);
+    __m128i a = _mm_and_si128(x, m);
+    __m128i b = _mm_and_si128(_mm_srli_epi16(x, 2), m);
+    __m128i c = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+    __m128i d = _mm_and_si128(_mm_srli_epi16(x, 6), m);
+    __m128i ab = _mm_unpacklo_epi8(a, b);
+    __m128i cd = _mm_unpacklo_epi8(c, d);
+    return _mm_unpacklo_epi16(ab, cd);
+}
+
+static inline float kerna_kvarn_dot16_avx512(const uint8_t *codes, int bits,
+                                             const float *qs, int d0) {
+    __m128i b = kerna_kvarn_unpack16(codes + ((size_t)d0 * bits) / 8, bits);
+    __m512 vf = _mm512_cvtepu8_epi32(b);
+    __m512 p = _mm512_mul_ps(_mm512_cvtepi32_ps(vf), _mm512_loadu_ps(qs + d0));
+    return _mm512_reduce_add_ps(p);
+}
+
+static inline float kerna_kvarn_dot8_avx512(const uint8_t *codes, int bits, const float *qs) {
+    __m128i b = kerna_kvarn_unpack8(codes, bits);
+    __m256 vf = _mm256_cvtepu8_epi32(b);
+    __m256 p = _mm256_mul_ps(_mm256_cvtepi32_ps(vf), _mm256_loadu_ps(qs));
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+}
+#endif
+
+static void kerna_flash_attn_decode_kvarn(KernaCtx *ctx, KernaTensor *out,
+                                          const KernaTensor *q, const KernaTensor *k,
+                                          const KernaTensor *v,
+                                          KernaTensor *kcache, KernaTensor *vcache,
+                                          KernaTensor *kaux, KernaTensor *vaux,
+                                          KernaTensor *kstage, KernaTensor *vstage,
+                                          int32_t pos, int32_t period, float scale,
+                                          int32_t hq, int32_t tile,
+                                          int32_t k_bits, int32_t v_bits,
+                                          int32_t rotate) {
+    (void)ctx;
+    int DQ = q->cols;
+    int HQ = hq > 0 ? (int)hq : 1;
+    if (HQ < 1 || DQ % HQ != 0 || (DQ & 1) != 0)
+        kerna_fatal("flash_attn_decode_kvarn: invalid query shape / head count");
+    int DH = DQ / HQ;
+    int DKV = k->cols;
+    int CAP = kcache->rows;
+    if (q->rows != 1 || k->rows != 1 || v->rows != 1 || v->cols != DKV ||
+        vcache->rows != CAP || (DH & 1) != 0 || DKV % DH != 0)
+        kerna_fatal("flash_attn_decode_kvarn: invalid shapes");
+    int HKV = DKV / DH;
+    if (HKV < 1 || HQ % HKV != 0)
+        kerna_fatal("flash_attn_decode_kvarn: query head count must be a multiple of kv head count");
+    int G = (int)tile;
+    if (G < 1) kerna_fatal("flash_attn_decode_kvarn: tile must be >= 1");
+    if (G > CAP) kerna_fatal("flash_attn_decode_kvarn: tile exceeds the cache capacity");
+    int kb = (int)k_bits, vb = (int)v_bits;
+    if (!(kb == 2 || kb == 4 || kb == 8) || !(vb == 2 || vb == 4 || vb == 8))
+        kerna_fatal("flash_attn_decode_kvarn: k_bits / v_bits must be 2, 4 or 8");
+    if (((DH * kb) & 7) != 0 || ((DKV * kb) & 31) != 0 ||
+        ((DH * vb) & 7) != 0 || ((DKV * vb) & 31) != 0)
+        kerna_fatal("flash_attn_decode_kvarn: bit packing requires dh*bits and Dkv*bits "
+                    "byte/f32-word aligned");
+    int RWK = DKV * kb / 32;
+    int RWV = DKV * vb / 32;
+    if (kcache->cols != RWK || vcache->cols != RWV)
+        kerna_fatal("flash_attn_decode_kvarn: cache width must be K: Dkv*k_bits/32 words, "
+                    "V: Dkv*v_bits/32 words");
+    int nkrw = (G + 1) / 2, nvcw = (DH + 1) / 2;
+    int RKA = HKV * (DH + nkrw);
+    int RVA = HKV * (G + nvcw);
+    int groups = (CAP + G - 1) / G;
+    if (kaux->rows < groups || kaux->cols != RKA)
+        kerna_fatal("flash_attn_decode_kvarn: kaux must be [ceil(CAP/tile), "
+                    "Hkv*(dh + ceil(tile/2))]");
+    if (vaux->rows < groups || vaux->cols != RVA)
+        kerna_fatal("flash_attn_decode_kvarn: vaux must be [ceil(CAP/tile), "
+                    "Hkv*(tile + ceil(dh/2))]");
+    if (kstage->rows < G || kstage->cols != DKV || vstage->rows < G || vstage->cols != DKV)
+        kerna_fatal("flash_attn_decode_kvarn: kstage/vstage must be [tile, Dkv]");
+    int HG = HQ / HKV;
+    if (pos < 0 || pos >= CAP) kerna_fatal("flash_attn_decode_kvarn: pos out of cache range");
+    if (period <= 0) period = CAP;
+    if (!(scale > 0.0f)) scale = 1.0f / sqrtf((float)DH);
+    int L = (int)pos + 1;
+    int hw = kerna_f16c_enabled();
+    int use_avx = KERNA_HAS_AVX512 && kerna_simd_enabled();
+    int had = (rotate != 0) && (DH >= 2) && ((DH & (DH - 1)) == 0);
+    int chunk16 = (DH % 16) == 0;
+    int maxkb = (1 << kb) - 1, maxvb = (1 << vb) - 1;
+
+    /* scratch (in floats): Lc[DH] Lr[G] as doubles first (2*(DH+G) floats) |
+     * scores[L] | qrot[HQ*DH] | krot[HKV*DH] | Tmat[G*DH] |
+     * Sc[DH] Sr[G] vcol[DH] vrow[G] ec[DH] er[G] krf[G] vcf[DH] vs[DH] vz[DH] */
+    size_t off = KERNA_FA_ALIGN16((size_t)L);
+    size_t n_q = (size_t)HQ * DH, n_k = (size_t)HKV * DH;
+    size_t nd_f = 2 * ((size_t)DH + (size_t)G);
+    float *scr0 = kerna_v9_reserve(nd_f + off + n_q + n_k + (size_t)G * DH +
+                                       7 * (size_t)DH + 5 * (size_t)G + 16,
+                                   "could not allocate kvarn decode scratch");
+    double *Lc = (double *)(void *)scr0;
+    double *Lr = Lc + DH;
+    float *scr = scr0 + nd_f;
+    float *scores = scr;
+    float *qrot = scr + off;
+    float *krot = qrot + n_q;
+    float *Tmat = krot + n_k;
+    float *Sc = Tmat + (size_t)G * DH;
+    float *Sr = Sc + DH;
+    float *vcol = Sr + G;
+    float *vrow = vcol + DH;
+    float *ec = vrow + G;
+    float *er = ec + DH;
+    float *krf = er + G;
+    float *vcf = krf + G;
+    float *vs = vcf + DH;
+    float *vz = vs + DH;
+
+    /* ---- RoPE on q and k (+ Hadamard rotation), stage exact tile rows ---- */
+    KernaRopeCache *tab = kerna_rope_get_table(period, DH);
+    int ppos = (int)pos % period;
+    const float *cf = tab->fc + (size_t)ppos * DH;
+    const float *sf = tab->fs + (size_t)ppos * DH;
+    for (int h = 0; h < HQ; ++h) {
+        const float *xr = q->d + (size_t)h * DH;
+        float *yr = qrot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+        if (had) kerna_kvarn_fwht(yr, DH);
+    }
+    for (int h = 0; h < HKV; ++h) {
+        const float *xr = k->d + (size_t)h * DH;
+        float *yr = krot + (size_t)h * DH;
+        for (int kk = 0; kk < DH; kk += 2) {
+            float x0 = xr[kk], x1 = xr[kk + 1];
+            yr[kk] = x0 * cf[kk] + x1 * sf[kk];
+            yr[kk + 1] = x0 * cf[kk + 1] + x1 * sf[kk + 1];
+        }
+        if (had) kerna_kvarn_fwht(yr, DH);
+    }
+    int gi = (int)pos / G;
+    int rp = (int)pos - gi * G;
+    {
+        float *ksrow = kstage->d + (size_t)rp * DKV;
+        for (int h = 0; h < HKV; ++h)
+            for (int d = 0; d < DH; ++d)
+                ksrow[(size_t)h * DH + d] = krot[(size_t)h * DH + d];
+        float *vsrow = vstage->d + (size_t)rp * DKV;
+        for (int h = 0; h < HKV; ++h) {
+            const float *xr = v->d + (size_t)h * DH;
+            float *yr = vsrow + (size_t)h * DH;
+            for (int d = 0; d < DH; ++d) yr[d] = xr[d];
+            if (had) kerna_kvarn_fwht(yr, DH);
+        }
+    }
+    int qgroups = gi;
+    int qrows = gi * G;
+    if ((rp + 1 == G) || ((int)pos == CAP - 1)) {
+        int nrow = rp + 1;
+        for (int hk = 0; hk < HKV; ++hk) {
+            kerna_kvarn_quant_k(kstage, kcache, kaux, gi, nrow, G, DKV, DH, hk,
+                                RWK, RKA, kb, maxkb, nkrw, Tmat, Lc, Lr, Sc, Sr,
+                                vcol, vrow, ec, er, krf);
+            kerna_kvarn_quant_v(vstage, vcache, vaux, gi, nrow, G, DKV, DH, hk,
+                                RWV, RVA, vb, maxvb, nvcw, Tmat, Lc, Lr, Sc, Sr,
+                                vcol, vrow, ec, er, vcf);
+        }
+        qgroups = gi + 1;
+        qrows = L;
+    }
+
+    for (int h = 0; h < HQ; ++h) {
+        int hk = h / HG;
+        const float *qh = qrot + (size_t)h * DH;
+        float m = -1.0e30f;
+        /* ---- pass 1: scores (completed tiles fused, open tile exact) ---- */
+        for (int g = 0; g < qgroups; ++g) {
+            const float *kw = kaux->d + (size_t)g * RKA + (size_t)hk * (DH + nkrw);
+            const float *krw = kw + DH;
+            float qkz = 0.0f;
+            for (int d = 0; d < DH; ++d) {
+                uint32_t w;
+                memcpy(&w, &kw[d], sizeof(w));
+                float ks, kz;
+                kerna_pc4_meta_decode(w, hw, &ks, &kz);
+                vs[d] = qh[d] * ks;
+                qkz += qh[d] * kz;
+            }
+            int j0 = g * G, j1 = j0 + G;
+            if (j1 > qrows) j1 = qrows;
+            for (int j = j0; j < j1; ++j) {
+                int rr = j - j0;
+                uint32_t w;
+                memcpy(&w, &krw[rr >> 1], sizeof(w));
+                float kr = kerna_f16_bits_to_f32_hw(
+                    (uint16_t)((rr & 1) ? (w >> 16) : (w & 0xFFFFu)), hw);
+                const uint8_t *codes =
+                    (const uint8_t *)(kcache->d + (size_t)j * RWK) +
+                    (size_t)(hk * DH * kb) / 8;
+                float acc = 0.0f;
+#if KERNA_HAS_AVX512
+                if (use_avx && chunk16) {
+                    for (int d0 = 0; d0 < DH; d0 += 16)
+                        acc += kerna_kvarn_dot16_avx512(codes, kb, vs, d0);
+                } else if (use_avx && DH == 8) {
+                    acc = kerna_kvarn_dot8_avx512(codes, kb, vs);
+                } else
+#endif
+                {
+                    for (int d = 0; d < DH; ++d)
+                        acc += vs[d] * (float)kerna_kvarn_get(codes, kb, d);
+                }
+                float s = kr * ((acc + qkz) * scale);
+                scores[j] = s;
+                if (s > m) m = s;
+            }
+        }
+        for (int j = qrows; j < L; ++j) {
+            const float *kr = kstage->d + (size_t)(j - qrows) * DKV + (size_t)hk * DH;
+            float acc = 0.0f;
+            for (int d = 0; d < DH; ++d) acc += qh[d] * kr[d];
+            float s = acc * scale;
+            scores[j] = s;
+            if (s > m) m = s;
+        }
+        /* ---- pass 2: softmax + fused value accumulation (rotated basis) ---- */
+        float *orow = out->d + (size_t)h * DH;
+        for (int d = 0; d < DH; ++d) orow[d] = 0.0f;
+        double sum = 0.0;
+#if KERNA_HAS_AVX512
+        if (use_avx && chunk16) {
+            int nch = DH / 16;
+            for (int g = 0; g < qgroups; ++g) {
+                const float *vw = vaux->d + (size_t)g * RVA + (size_t)hk * (G + nvcw);
+                const float *vcw = vw + G;
+                for (int d = 0; d < DH; ++d) {
+                    uint32_t w;
+                    memcpy(&w, &vcw[d >> 1], sizeof(w));
+                    vs[d] = kerna_f16_bits_to_f32_hw(
+                        (uint16_t)((d & 1) ? (w >> 16) : (w & 0xFFFFu)), hw);
+                }
+                __m512 accv[16];
+                for (int c = 0; c < nch; ++c) accv[c] = _mm512_setzero_ps();
+                float esumz = 0.0f;
+                int j0 = g * G, j1 = j0 + G;
+                if (j1 > qrows) j1 = qrows;
+                for (int j = j0; j < j1; ++j) {
+                    uint32_t w;
+                    memcpy(&w, &vw[j - j0], sizeof(w));
+                    float vsj = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+                    float vzj = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+                    float x = scores[j] - m;
+                    float e = (x < -88.0f) ? 0.0f : expf(x);
+                    sum += (double)e;
+                    esumz += e * vzj;
+                    const uint8_t *codes =
+                        (const uint8_t *)(vcache->d + (size_t)j * RWV) +
+                        (size_t)(hk * DH * vb) / 8;
+                    __m512 ve = _mm512_set1_ps(e * vsj);
+                    for (int c = 0; c < nch; ++c) {
+                        __m128i b = kerna_kvarn_unpack16(
+                            codes + ((size_t)c * 16 * vb) / 8, vb);
+                        __m512 vf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b));
+                        accv[c] = _mm512_fmadd_ps(ve, vf, accv[c]);
+                    }
+                }
+                __m512 zsum = _mm512_set1_ps(esumz);
+                for (int c = 0; c < nch; ++c) {
+                    __m512 vc = _mm512_loadu_ps(vs + c * 16);
+                    __m512 o = _mm512_loadu_ps(orow + c * 16);
+                    o = _mm512_fmadd_ps(vc, _mm512_add_ps(accv[c], zsum), o);
+                    _mm512_storeu_ps(orow + c * 16, o);
+                }
+            }
+        } else if (use_avx && DH == 8) {
+            for (int g = 0; g < qgroups; ++g) {
+                const float *vw = vaux->d + (size_t)g * RVA + (size_t)hk * (G + nvcw);
+                const float *vcw = vw + G;
+                uint32_t w0;
+                memcpy(&w0, &vcw[0], sizeof(w0));
+                for (int d = 0; d < DH; ++d)
+                    vs[d] = kerna_f16_bits_to_f32_hw(
+                        (uint16_t)((d & 1) ? (w0 >> 16) : (w0 & 0xFFFFu)), hw);
+                __m256 accv = _mm256_setzero_ps();
+                float esumz = 0.0f;
+                int j0 = g * G, j1 = j0 + G;
+                if (j1 > qrows) j1 = qrows;
+                for (int j = j0; j < j1; ++j) {
+                    uint32_t w;
+                    memcpy(&w, &vw[j - j0], sizeof(w));
+                    float vsj = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+                    float vzj = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+                    float x = scores[j] - m;
+                    float e = (x < -88.0f) ? 0.0f : expf(x);
+                    sum += (double)e;
+                    esumz += e * vzj;
+                    const uint8_t *codes =
+                        (const uint8_t *)(vcache->d + (size_t)j * RWV) +
+                        (size_t)(hk * DH * vb) / 8;
+                    __m128i b = kerna_kvarn_unpack8(codes, vb);
+                    __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+                    accv = _mm256_fmadd_ps(_mm256_set1_ps(e * vsj), vf, accv);
+                }
+                __m256 accz = _mm256_add_ps(accv, _mm256_set1_ps(esumz));
+                __m256 o = _mm256_loadu_ps(orow);
+                o = _mm256_fmadd_ps(_mm256_loadu_ps(vs), accz, o);
+                _mm256_storeu_ps(orow, o);
+            }
+        } else
+#endif
+        {
+            for (int g = 0; g < qgroups; ++g) {
+                const float *vw = vaux->d + (size_t)g * RVA + (size_t)hk * (G + nvcw);
+                const float *vcw = vw + G;
+                for (int d = 0; d < DH; ++d) {
+                    uint32_t w;
+                    memcpy(&w, &vcw[d >> 1], sizeof(w));
+                    vcf[d] = kerna_f16_bits_to_f32_hw(
+                        (uint16_t)((d & 1) ? (w >> 16) : (w & 0xFFFFu)), hw);
+                    vs[d] = 0.0f; /* accumulator over codes */
+                }
+                float esumz = 0.0f;
+                int j0 = g * G, j1 = j0 + G;
+                if (j1 > qrows) j1 = qrows;
+                for (int j = j0; j < j1; ++j) {
+                    uint32_t w;
+                    memcpy(&w, &vw[j - j0], sizeof(w));
+                    float vsj = kerna_f16_bits_to_f32_hw((uint16_t)(w & 0xFFFFu), hw);
+                    float vzj = kerna_f16_bits_to_f32_hw((uint16_t)(w >> 16), hw);
+                    float x = scores[j] - m;
+                    float e = (x < -88.0f) ? 0.0f : expf(x);
+                    sum += (double)e;
+                    esumz += e * vzj;
+                    float we = e * vsj;
+                    const uint8_t *codes =
+                        (const uint8_t *)(vcache->d + (size_t)j * RWV) +
+                        (size_t)(hk * DH * vb) / 8;
+                    for (int d = 0; d < DH; ++d)
+                        vs[d] += we * (float)kerna_kvarn_get(codes, vb, d);
+                }
+                for (int d = 0; d < DH; ++d)
+                    orow[d] += vcf[d] * (vs[d] + esumz);
+            }
+        }
+        for (int j = qrows; j < L; ++j) {
+            float x = scores[j] - m;
+            float e = (x < -88.0f) ? 0.0f : expf(x);
+            sum += (double)e;
+            const float *vr = vstage->d + (size_t)(j - qrows) * DKV + (size_t)hk * DH;
+            for (int d = 0; d < DH; ++d) orow[d] += e * vr[d];
+        }
+        if (had) kerna_kvarn_fwht(orow, DH);
+        float inv = (float)(1.0 / sum);
+        for (int d = 0; d < DH; ++d) orow[d] *= inv;
+    }
+}
+
+
 /* ------------------------------------------------------------------------- */
 /* Utilities used by generated code                                          */
 /* ------------------------------------------------------------------------- */

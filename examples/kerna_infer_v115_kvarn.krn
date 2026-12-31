@@ -1,0 +1,98 @@
+// v1.15.0 example: streaming single-token KV decode with
+// flash_attn_decode_kvarn (KVarN — tile variance-normalized asymmetric KV
+// cache, K4/V2 preset, tile=16) next to the f32 cache and the v1.10.0 pc4
+// 4-bit cache on identical inputs.  GQA 4:2, dh=16, DKV=32, CAP=32, tile=16,
+// 32-token replay (2 completed tiles -> every row is served from the
+// quantized cache at t=31).
+//
+//   KVARN_REL_L2_SQ / PC4_REL_L2_SQ : decode rel L2^2 vs the f32 cache
+//   KVARN_SUM / PC4_SUM / F32_SUM   : output sums
+//   ARENA_PEAK / ARENA_CAP          : runtime arena high-water / slab size
+//
+// Build:  ./kernac build examples/kerna_infer_v115_kvarn.krn -o build/kerna_infer_v115_kvarn
+// Memory: ./kernac check examples/kerna_infer_v115_kvarn.krn --print-mem-plan
+
+fn relsq64(a: Tensor<f32, [64]>, b: Tensor<f32, [64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..64 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn main() -> i32 {
+    arena {
+        let qa: Tensor<f32, [32, 64]> = rand(5101, 0.5);
+        let kb: Tensor<f32, [32, 32]> = rand(5102, 0.4);
+        let vb: Tensor<f32, [32, 32]> = rand(5103, 0.4);
+        let q1: Tensor<f32, [1, 64]> = zeros();
+        let k1: Tensor<f32, [1, 32]> = zeros();
+        let v1: Tensor<f32, [1, 32]> = zeros();
+
+        // f32 decode reference
+        let kf: Tensor<f32, [32, 32]> = zeros();
+        let vf: Tensor<f32, [32, 32]> = zeros();
+        let mut of: Tensor<f32, [64]> = zeros();
+        for t in 0..32 {
+            for d in 0..64 { tensor_set(q1, d, tensor_at(qa, t * 64 + d)); }
+            for d in 0..32 {
+                tensor_set(k1, d, tensor_at(kb, t * 32 + d));
+                tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+            }
+            let o: Tensor<f32, [1, 64]> = flash_attn_decode(q1, k1, v1, kf, vf, t, 32, 0.25, 4);
+            if t == 31 { for d in 0..64 { tensor_set(of, d, tensor_at(o, d)); } }
+        }
+        println("F32_SUM=", tensor_sum(of));
+
+        // kvarn K4/V2, tile 16: kcache [32, 4], vcache [32, 2], kaux/vaux [2, 48],
+        // kstage/vstage [16, 32]
+        arena {
+            let kc: Tensor<f32, [32, 4]> = zeros();
+            let vc: Tensor<f32, [32, 2]> = zeros();
+            let kaux: Tensor<f32, [2, 48]> = zeros();
+            let vaux: Tensor<f32, [2, 48]> = zeros();
+            let kst: Tensor<f32, [16, 32]> = zeros();
+            let vst: Tensor<f32, [16, 32]> = zeros();
+            let mut ok: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(q1, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(k1, d, tensor_at(kb, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_kvarn(q1, k1, v1, kc, vc, kaux, vaux, kst, vst, t, 32, 0.25, 4, 16, 4, 2);
+                if t == 31 { for d in 0..64 { tensor_set(ok, d, tensor_at(o, d)); } }
+            }
+            println("KVARN_SUM=", tensor_sum(ok));
+            println("KVARN_REL_L2_SQ=", relsq64(ok, of));
+        }
+
+        // v1.10.0 pc4 4-bit per-channel affine cache (group 16) for comparison
+        arena {
+            let kcp: Tensor<f32, [32, 4]> = zeros();
+            let vcp: Tensor<f32, [32, 4]> = zeros();
+            let kauxp: Tensor<f32, [2, 32]> = zeros();
+            let vauxp: Tensor<f32, [2, 32]> = zeros();
+            let kstp: Tensor<f32, [16, 32]> = zeros();
+            let vstp: Tensor<f32, [16, 32]> = zeros();
+            let mut op: Tensor<f32, [64]> = zeros();
+            for t in 0..32 {
+                for d in 0..32 {
+                    tensor_set(q1, d, tensor_at(qa, t * 64 + d));
+                    tensor_set(k1, d, tensor_at(kb, t * 32 + d));
+                    tensor_set(v1, d, tensor_at(vb, t * 32 + d));
+                }
+                let o: Tensor<f32, [1, 64]> = flash_attn_decode_gala_pc4(q1, k1, v1, kcp, vcp, kauxp, vauxp, kstp, vstp, t, 32, 0.25, 4, 16);
+                if t == 31 { for d in 0..64 { tensor_set(op, d, tensor_at(o, d)); } }
+            }
+            println("PC4_SUM=", tensor_sum(op));
+            println("PC4_REL_L2_SQ=", relsq64(op, of));
+        }
+    }
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

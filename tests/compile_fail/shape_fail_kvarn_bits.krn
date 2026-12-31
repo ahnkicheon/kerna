@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    let q: Tensor<f32, [1, 64]> = rand(1, 0.3);
+    let k: Tensor<f32, [1, 32]> = rand(2, 0.3);
+    let v: Tensor<f32, [1, 32]> = rand(3, 0.3);
+    let kc: Tensor<f32, [16, 4]> = zeros();
+    let vc: Tensor<f32, [16, 2]> = zeros();
+    let kaux: Tensor<f32, [1, 48]> = zeros();
+    let vaux: Tensor<f32, [1, 48]> = zeros();
+    let kst: Tensor<f32, [16, 32]> = zeros();
+    let vst: Tensor<f32, [16, 32]> = zeros();
+    let o = flash_attn_decode_kvarn(q, k, v, kc, vc, kaux, vaux, kst, vst, 0, 16, 0.25, 4, 16, 3, 2);
+    return 0;
+}

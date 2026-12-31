@@ -103,6 +103,12 @@ edit a prior line; record reversals as new lines with a reason.
 # v1.14.0 release bench: gdn2_scan (Gated DeltaNet-2 channel-wise erase/write/decay gates, scalar vs AVX-512
 #   same binary: G2_D16 / GDN_D16 / G2_D32 / G2_D64) -> benchmarks/v114_release_results.json
 python3 harness/bench_v114.py --threads 1 --trials 9
+
+# v1.15.0: flash_attn_decode_kvarn (KVarN K4/V2) vs pc4 vs f32 streaming decode
+#   (same binary: S64 / L256 / D64 arms, scalar vs AVX-512) -> benchmarks/v115_release_results.json
+python3 harness/bench_v115.py --threads 1 --trials 7
+
+python3 tests/test_v115_parity.py --kernac ./kernac --threads 4
 # v1.14.0 NumPy parity (gdn2_scan channel-wise gates + broadcast-gate collapse to gdn_scan, 23 keys)
 python3 tests/test_v114_parity.py --kernac ./kernac --threads 4
 # v1.13.0 release bench: gdn_verify_tree_i8c AVX-512 head dims (dh 8/16/32/48/64, scalar vs AVX-512 same
