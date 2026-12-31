@@ -32932,7 +32932,7 @@
   "v1_20_0_release_bench": {
     "date_utc": "2026-12-31T14:10:00Z",
     "source": "harness/bench_v120_lut.py",
-    "raw_file": "benchmarks/v120_release_results.json",
+    "raw_file": "benchmarks/v1200_release_results.json",
     "host": {
       "cpu_model": "AMD EPYC 9R45 96-Core Processor",
       "logical_cpus": 4,
