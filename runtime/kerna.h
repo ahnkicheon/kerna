@@ -13146,4 +13146,12 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
     return h;
 }
 
+/* ------------------------------------------------------------------------- */
+/* v1.23.0: TreeWY snapshot-free GDN tree verification (kerna_treewy.h).      */
+/* Included last: it uses KernaTensor, kerna_sigmoidf and the v1.4.0          */
+/* gdn_verify_tree snapshot fallback defined above.  Every entry point is     */
+/* static; KERNA_TREEWY=0|off forces the snapshot path, 1|on forces TreeWY.   */
+/* ------------------------------------------------------------------------- */
+#include "kerna_treewy.h"
+
 #endif /* KERNA_H */

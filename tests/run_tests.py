@@ -236,6 +236,20 @@ Covers:
      explicit kernels with R != layout trows, 4096^2 accounting, runtime slot
      600x70 with partial block group, 4 env modes + NO_PTHREAD).
 
+ 36. v1.23.0 TreeWY snapshot-free GDN tree verification (runtime/kerna_treewy.h,
+     included by runtime/kerna.h): clean-room pure C11 closed form of hf/2608.20961
+     with the G matrix folded on the fly along parent[] chains (no O(N^2) G, no
+     per-node snapshots): (I + diag(b) G) U = R, out_t = g_t S0^T q^_t +
+     sum_{i<=t} ratio (q^_t.k^_i) U_i (RMSNorm, same node math as
+     gdn_verify_tree), commit(accepted_node) state reconstruction from U, f32
+     (runtime) and f64 (reference) instantiations; boundary guard N < dh*(dh-1)
+     falls back to the v1.4.0 snapshot-stack gdn_verify_tree (KERNA_TREEWY=0|off
+     forces snapshot, 1|on forces TreeWY).
+     Tests: tests/test_v123_treewy.c (pure C11: f32/f64 parity vs f64 sequential
+     ref over binary_d5/quad_d3/chain32/binary_d3/forest15 x dh 8/16/32/48/64,
+     commit, guard truth table + dispatcher path, exact byte accounting;
+     5 env modes + NO_PTHREAD).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -325,7 +339,7 @@ def main():
                "v1180": {}, "v1180_nopthread": {}, "v1180_parity": {},
                "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
                "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {},
-               "v1210": {}, "v1210_ops": {}, "v1210_c": {}, "v1220": {}}
+               "v1210": {}, "v1210_ops": {}, "v1210_c": {}, "v1220": {}, "v1230": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -6512,6 +6526,92 @@ def main():
               f"nopthread={v122_info.get('nopthread', {})}")
         if not v122_ok:
             failures.append("v1.22 tiled-only C test")
+
+        # 36) v1.23.0 TreeWY snapshot-free GDN tree verification
+        print("\n== [36/36] v1.23.0: TreeWY snapshot-free GDN tree verification (kerna_treewy.h, f32/f64 parity, commit, guard) ==")
+        v123_ok = False
+        v123_info = {}
+        cc123 = find_compiler(args.cc)
+        if cc123 is not None:
+            c123_src = ROOT / "tests" / "test_v123_treewy.c"
+            c123_bin = td / "test_v123_treewy"
+            c123_cmd = compiler_cmd(cc123) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(c123_src),
+                                              "-o", str(c123_bin), "-lm"]
+            c123c = run(c123_cmd, env=base_env)
+            if c123c.returncode == 0:
+                modes123 = [("default", {}), ("treewy_0", {"KERNA_TREEWY": "0"}),
+                            ("treewy_1", {"KERNA_TREEWY": "1"}),
+                            ("simd_scalar", {"KERNA_SIMD": "scalar"}),
+                            ("threads_1", {"KERNA_THREADS": "1"})]
+                mode_results123 = {}
+                mok123 = True
+                metrics123 = {}
+                for mname, menv in modes123:
+                    e = dict(base_env)
+                    e.update(menv)
+                    r = run([str(c123_bin)], env=e, timeout=600)
+                    kvl = {}
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                    ok_m = (r.returncode == 0 and "V123_TESTS_PASS" in r.stdout
+                            and int(kvl.get("V123_FAILS", "-1")) == 0
+                            and int(kvl.get("V123_TESTS", "0")) > 0)
+                    mode_results123[mname] = {
+                        "passed": ok_m, "tests": int(kvl.get("V123_TESTS", "0")),
+                        "fails": int(kvl.get("V123_FAILS", "-1")),
+                        "path_mode": int(kvl.get("V123_PATH_MODE", "-1")),
+                        "rel_f32": kvl.get("V123_MAX_REL_F32", ""),
+                        "rel_f64": kvl.get("V123_MAX_REL_F64", ""),
+                        "commit_f32": kvl.get("V123_MAX_COMMIT_F32", ""),
+                    }
+                    if mname == "default":
+                        metrics123 = {k: kvl.get(k, "") for k in
+                                      ("V123_MAX_REL_F32", "V123_MAX_REL_F64", "V123_MAX_COMMIT_F32",
+                                       "V123_MAX_COMMIT_F64", "V123_MAX_REL_BASE",
+                                       "V123_MAX_REL_F32_VS_BASE", "V123_MAX_REL_TINY_DECAY",
+                                       "V123_DISPATCH_MAX_REL", "V123_MEM_RATIO_D8",
+                                       "V123_MEM_RATIO_D16", "V123_MEM_RATIO_D32", "V123_MEM_RATIO_D64")}
+                    if not ok_m:
+                        mok123 = False
+                        print(r.stdout[-1500:])
+                c123n_bin = td / "test_v123_treewy_nopthread"
+                c123n_cmd = compiler_cmd(cc123) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                   "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(c123_src), "-o", str(c123n_bin), "-lm"]
+                c123nc = run(c123n_cmd, env=base_env)
+                npt123_ok = False
+                npt123_tests = 0
+                if c123nc.returncode == 0:
+                    rn = run([str(c123n_bin)], env=base_env, timeout=600)
+                    kvn = {}
+                    for ln in rn.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvn[k.strip()] = v.strip()
+                    npt123_ok = (rn.returncode == 0 and "V123_TESTS_PASS" in rn.stdout
+                                 and int(kvn.get("V123_FAILS", "-1")) == 0)
+                    npt123_tests = int(kvn.get("V123_TESTS", "0"))
+                else:
+                    print(c123nc.stderr[-1500:])
+                v123_ok = mok123 and npt123_ok
+                v123_info = {"modes": mode_results123, "metrics": metrics123,
+                             "nopthread": {"passed": npt123_ok, "tests": npt123_tests}}
+            else:
+                print(c123c.stderr[-1500:])
+        results["v1230"] = {"passed": v123_ok, **v123_info}
+        print(f"{'PASS' if v123_ok else 'FAIL'}  test_v123_treewy.c (C11: TreeWY f32/f64 parity, commit, guard; 5 env modes + NO_PTHREAD): "
+              f"tests={v123_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+              f"fails={v123_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+              f"rel_f32={v123_info.get('metrics', {}).get('V123_MAX_REL_F32', '')} "
+              f"rel_f64={v123_info.get('metrics', {}).get('V123_MAX_REL_F64', '')} "
+              f"commit_f32={v123_info.get('metrics', {}).get('V123_MAX_COMMIT_F32', '')} "
+              f"modes_ok={all(m['passed'] for m in v123_info.get('modes', {}).values()) if v123_info.get('modes') else False} "
+              f"nopthread={v123_info.get('nopthread', {})}")
+        if not v123_ok:
+            failures.append("v1.23 TreeWY C test")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

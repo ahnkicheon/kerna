@@ -19,7 +19,7 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 
 | What | Verified result | Baseline / shape · caveat |
 |---|---|---|
-| Test suite (v1.22.0) | **35/35** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **61/61**; v1.16 full-output parity **18/18 shapes**; v1.17 gradient parity **8/8 shapes** + float64 finite differences **4 shapes / 5 rows**; v1.18 wide-head parity re-run **9/9 shapes** (dh=32/48/64, worst rel L2² **3.84e-12**); v1.19 ops 54 keys + `kerna_kv_block_hash` **29/29** checks; v1.20 ops **40 keys / 19 checks** + `test_v120_lut_mm.c` **50/50** checks (5 env modes + NO_PTHREAD); v1.21 ops **13/13** checks (`test_v121_ops.krn`, 7 env modes + non-VNNI build) + `test_v121_lut_compact.c` **25/25** checks (v1.22.0 semantics: single tiled container, env ignored, gate) + v1.22 `test_v122_tiled_only.c` **20/20** checks (4 env modes + NO_PTHREAD) | includes finite-difference gradient checks (`grad_ops_v117` + `grad_ops_v118`: 20 fixtures / 70 `@grad` fns); verify-grad fixtures build concurrently (bounded by `--threads`); PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
+| Test suite (v1.23.0) | **36/36** sections `ALL_TESTS_PASSED`; compile-fail shape/mutability **61/61**; v1.16 full-output parity **18/18 shapes**; v1.17 gradient parity **8/8 shapes** + float64 finite differences **4 shapes / 5 rows**; v1.18 wide-head parity re-run **9/9 shapes** (dh=32/48/64, worst rel L2² **3.84e-12**); v1.19 ops 54 keys + `kerna_kv_block_hash` **29/29** checks; v1.20 ops **40 keys / 19 checks** + `test_v120_lut_mm.c` **50/50** checks (5 env modes + NO_PTHREAD); v1.21 ops **13/13** checks (`test_v121_ops.krn`, 7 env modes + non-VNNI build) + `test_v121_lut_compact.c` **25/25** checks (v1.22.0 semantics: single tiled container, env ignored, gate) + v1.22 `test_v122_tiled_only.c` **20/20** checks (4 env modes + NO_PTHREAD) + v1.23 `test_v123_treewy.c` **27/27** checks (5 env modes + NO_PTHREAD) | includes finite-difference gradient checks (`grad_ops_v117` + `grad_ops_v118`: 20 fixtures / 70 `@grad` fns); verify-grad fixtures build concurrently (bounded by `--threads`); PyTorch parity where torch is available; `python3 tests/run_tests.py --threads 4` |
 | PyTorch numerical parity | max loss diff **4.84e-08**, max gradient-sum diff **5.96e-08** | v0.1.0 MLP, identical seed/init, 20 AdamW steps |
 | Cold start & footprint | cold start **0.95 ms** vs 1305 ms (`import torch`); peak RSS **14.3 MB** vs ~299 MB (PyTorch Eager); `mlp_b32` **0.5328 ms/step = 1.94×** PyTorch Eager | v0.1.0, 4 threads, CPU; small/medium f32 models only |
 | Dense f32 GEMM (AVX-512) | GEMM 512: 0.4138 ms / **648.7 GFLOP/s (2.24×)**; 1024: 2.8305 ms / **758.7 GFLOP/s (2.42×)** | vs PyTorch 2.16.0+cpu MKL/oneDNN, v0.4.0, interleaved 9 trials min, shared host loadavg 4.46→6.01 |
@@ -35,6 +35,8 @@ All numbers below were actually compiled and run on one shared 4-vCPU host (load
 | Ternary 1.600 b/w LUT matmul (v1.20.0) | `ternary_matmul(x, w)` = `lut_mm` v0.3 port (AVX-512 VBMI `VPERMI2B` radix-32, tiled `wt`, 1.600 b/w ternary weights; W8A8 int8 fallback): decode T=1 vs the same-binary W8A8 int8 path / v1.19.0 baseline **×1.42 (512²), ×2.29 (1024²), ×3.36 (4096×1024), ×3.30 (4096²), ×3.34 (8192×2048)** (563–678 vs 192–298 Gop/s); token gate T ≤ 6 (LUT ×2.07/×2.04 at T=4/6; int8 ×1.68–1.72 faster at T=8/16/64); small-shape dense rule (D1x4096 / D64x4096 = int8) and 256² borderline tie (×1.09) | paired A/B, 1T, 7 trials, loadavg 1.08–1.23; weights: LUT 1.602 b/w (w only) / 3.203 b/w (with tiled `wt`) vs int8 1 B/w vs f32 4 B/w; **not** a claim over f32 GEMM (memory win; T=1 f32 `matmul` is the unpacked small-M path); ternary weights only; 33/33 tests |
 | LUT compact mode & thread-aware gate (v1.21.0) | **`KERNA_LUT_COMPACT=1`** skips the tiled mirror `wt`: container **1.6016 b/w** (4096²: 3,358,720 B + 16,384 B scales = **3,375,104 B**, **4.98× smaller than dense int8** 16,793,600 B; 2.49× for tiled; RSS delta 3,300 KB vs 6,584 KB), output bit-identical, speed cost only **0.4–3.5 %** vs tiled on this host (S4096 ×1.024, S8192x2048 ×1.033, S16384x512 ×1.035). **Thread-aware token gate** `T ≤ max(7, 4·nth)` + ragged int8 edge clause: boundaries 1T **7**, 2T **8**, 4T **16** (+ 4T T=21–23); LUT scales **~3.6× at 4T** (1024² T=16: 33.8 vs int8 37.9 µs; T=8 17.3 vs 38.0 ×2.2) while int8 only parallelises once its 8-row blocks fill the pool; `auto` on all 19 boundary T at 1T/2T/4T: worst **1.051×** of the best forced path (2T T=17), 1T max 1.006, 4T max 1.030 (values <1 are separate-run noise) | paired A/B same binary 4 env modes × 1/2/4 threads, 7 trials, shared 4-vCPU EPYC 9R14 host loadavg 1m 1.33–3.73 (1T/2T parts under 3.4–4.8); decode LUT vs int8: 1024² ×1.56, 4096×1024 ×1.83, 4096² ×2.35, 8192×2048 ×2.28, 16384×512 ×1.27 (new), 4096×256 tie leaning int8 ×0.98 (roofline picks LUT → auto +2…+8 % borderline); prefill T=64 int8 ×1.49–1.54; **not** comparable in absolute µs to the v1.20.0 9R45 table (host ~2× slower); default stays tiled (compact is the memory opt-in); 34/34 tests |
 | LUT tiled-only single layout (v1.22.0) | the packed container `w` itself is stored in the row-tile order the VBMI kernel streams (group b0 of 32 blocks → row tile r0 (`trows = 64·auto_row_block(M)`) → block g < gc → trows rows): the second `wt` copy is gone → **one 1.600 b/w buffer with the linear tile stream**. 4096² container **3,375,104 B = 3.375 MB** (3,358,720 packed + 16,384 scales; **6,733,824 → 3,375,104 = ×1.995 memory**, **4.98× smaller than dense int8** 16,793,600 B; RSS delta **3,348 vs 6,584 KB**). Speed vs v1.21.0 tiled w+wt (same `.krn` built against both runtimes, `KERNA_LUT_MAX_T=0`, 7 trials): 1T decode ratios **0.966–1.006**, all T=1..128 arms 1T **0.966–1.025** (median 1.002), 2T **0.964–1.046** (median 1.012); kernel-only A/B **0.96–1.02** (median ~0.99); output bit-identical (checksums v1.21 == v1.22 on all 26 arms) | paired A/B same `.krn` built against v1.21.0 baseline export and v1.22.0 tree, 1T/2T/4T, 7 trials, shared 4-vCPU EPYC 9R14 loadavg 1m 1.20–2.23 (mean 1.84), ±3–4 % run noise floor; 4T T>1 arms load-contaminated (not claimed); `KERNA_LUT_COMPACT` obsolete/ignored; 35/35 tests |
+
+| TreeWY snapshot-free GDN tree verification (v1.23.0) | clean-room pure C11 `runtime/kerna_treewy.h` (included by `runtime/kerna.h`): closed-form GDN tree verification with the O(N²) G matrix folded on the fly along `parent[]` chains (no G storage, no per-node snapshots), f32 runtime + f64 reference instantiations, `commit(accepted_node)` state reconstruction from U, guard `N < dh·(dh−1)` → v1.4.0 snapshot-stack `gdn_verify_tree` (`KERNA_TREEWY=0\|1`). Parity vs f64 sequential ref: f32 rel L2 **6.06e-8** (25 shape×dh), f64 **4.1e-16**, commit f32 **5.1e-8**. Exact bytes vs store-all snapshot: **3.56× (d=8) … 31.51× (d=64)** (`binary_d5` N=63 H=4 d=64: 4,128,768 → **131,040 B**; the deleted full-G matrix would be 63,504 B); vs the existing TreeStack slots **3.00×** (binary_d5 d=64) / **3.71×** (quad_d3 d=64) but **0.11–0.98×** on chains (TreeStack needs 0 slots) and 0.72–0.89× at d=16 — honest. CPU latency (median of 15, H=4): TreeWY is **0.54–0.70×** of the AVX-512 snapshot path at **dh=32/48/64 branching trees** (binary_d5 d=64 212 vs 325 µs; quad_d3 d=64 273 vs 487 µs), **1.33–4.28× slower at dh=8/16** and 1.16–1.44× on chain32; commit 0.25–49.8 µs | CPU S0-tiny, shared 4-vCPU EPYC 9R14 loadavg 1m 2.12–2.16; `tests/test_v123_treewy.c` 27/27; guard is memory-derived (R16), NOT latency-derived — dh=16 passes the guard but loses latency to the register-resident AVX-512 dh=16 snapshot kernel; 36/36 tests |
 
 | KVarN tile-norm KV decode (v1.15.0) | `flash_attn_decode_kvarn`: at dh=16 the K4/V2 preset **loses to pc4** (rel L2² **0.0989 vs 0.00345** at 48.0 B/tok = same bytes); K4/V4 `rotate=0` **beats pc4** (0.00243 vs 0.00345, 56.0 vs 48.0 B/tok); bytes win only at larger dh (dh=64 tile=128: 114.0 vs 136.0 B/tok = **1.19× smaller**, still V2-bound accuracy); latency **1.31–2.67× slower than pc4**, 2.26–5.17× slower than f32 | honest verdict **keep as option (conditional)**; GQA 4:2, paired median of 7 trials, loadavg 3.46; K8V2 == K4V2 (V2 is the bottleneck), Hadamard widens RTN min/max range on i.i.d. fixtures |
 
@@ -74,11 +76,13 @@ KERNA_THREADS=4 ./build/mlp_train                          # 200 AdamW steps, st
 # static memory plan without running anything (prints the arena peak)
 ./kernac check examples/kerna_infer_v115_kvarn.krn --print-mem-plan   # v1.15.0 KVarN KV example → peak arena 31,488 B
 
-# full test suite (35 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
+# full test suite (36 sections; add TORCH_PYTHON=/path/to/python-with-torch for PyTorch parity)
 python3 tests/run_tests.py --threads 4
 ```
 
-**Latest — v1.22.0 (Phase 32):** **tiled-only single LUT layout** — the ternary-weight packed container `w` is stored directly in the row-tile order the VBMI kernel traverses (group b0 of 32 blocks → row tile r0 (`trows = 64·auto_row_block(M)` rows) → block g < gc → trows rows), so the v1.20/v1.21 tiled mirror `wt` (**a 2× copy of `w`**) is deleted while keeping the linear tile stream. One buffer = **1.600 b/w**: 4096² → 3,358,720 B + 16,384 B scales = **3,375,104 B (3.375 MB)** vs v1.21 tiled 6,733,824 B (**×1.995 smaller**, RSS delta 3,348 vs 6,584 KB) vs dense int8 16,793,600 B (**4.98× smaller**); 1024² 214,016 vs 423,936 B; 16384×512 1,679,872 vs 3,357,696 B; 2048×8192 3,391,488 vs 6,750,208 B. Every kernel, the scalar oracle and `lut_mat_unpack` read the same layout through the container tile height `trows` (explicit kernels with a different R still correct via per-chunk base pointers; the auto kernel is the linear path). `KERNA_LUT_COMPACT` is obsolete and ignored. **Speed vs v1.21.0 tiled** (same `benchmarks/v122_lut.krn` built against a v1.21.0 export and the v1.22.0 tree, `KERNA_LUT_MAX_T=0`, 7 trials, loadavg 1m 1.20–2.23 mean 1.84): 1T decode ×1.001 (512²), 1.001 (1024²), 1.000 (4096×1024), 1.005 (4096²), 0.966 (8192×2048), 0.998 (16384×512), 1.006 (4096×256); T=1..128 sweep 1T **0.966–1.025** (median 1.002), 2T **0.964–1.046** (median 1.012); kernel-only A/B (`lut_mm_vbmi`, 8 shapes 512²…1024×32768, 3 alternating runs) **0.96–1.02** (median ~0.99); output bit-identical (26-arm checksums v1.21 == v1.22). 4T decode T=1 arms 0.983–1.020; 4T T>1 arms were taken under neighbour load and are not claimed. New `tests/test_v122_tiled_only.c` (20 checks), `benchmarks/v122_lut.krn` + `harness/bench_v122_lut.py` + `harness/memprobe_v122.c`, `benchmarks/v1220_release_results.json`, run_tests **[35/35]**. **35/35 tests**. Details: [v1.22.0 results](#v1220--phase-32-tiled-only-single-lut-layout-no-wt-mirror-1600-bw-with-linear-tile-stream--memory-half-speed-parity-3535-tests-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+**Latest — v1.23.0 (Phase 33):** **TreeWY snapshot-free GDN tree verification** — new clean-room pure C11 header `runtime/kerna_treewy.h` (included last by `runtime/kerna.h`, v1.22.0 runtime and `kerna_lut_mm.h` untouched): closed-form tree verification of the gated delta rule from `hf/2608.20961` (R16 clean-room probe), with the strictly-lower-triangular G matrix **deleted**: both the forward substitution `(I + diag(b) G) U = R` and the output read walk `parent[t] → root` on the ancestor chain, so the kernel stores only `U` (N·H·dh f32) + `khat` (N·H·dh f32) + `g` (N·H f64) instead of an N×N G matrix. Same node math as `gdn_verify_tree` (per-head q/k L2 norm, q/√dh, decay-before-prediction, RMSNorm output), one template instantiated as **f32** (runtime) and **f64** (reference), `kerna_treewy_state_verify` → `kerna_treewy_state_commit(accepted_node)` rebuilds S_a = g_a·S0 + Σ_{i≼a} (g_a/g_i) k̂_i U_iᵀ from U. **Boundary guard** `N < dh·(dh−1)` (R16 crossover): smaller dh / larger trees (e.g. dh=8, N=63: 63 ≥ 56) automatically fall back to the v1.4.0 snapshot-stack `gdn_verify_tree` via `kerna_gdn_verify_tree_wy`; `KERNA_TREEWY=0|off` forces snapshot, `KERNA_TREEWY=1|on` forces TreeWY. **Parity** vs float64 sequential per-node reference over binary_d5/quad_d3/chain32/binary_d3/forest15 × dh {8,16,32,48,64}, H=4, non-zero state0: f32 max rel L2 **6.06e-8**, f64 **4.1e-16**, f32 commit **5.1e-8**, f64 commit **4.4e-16**, tiny-decay chain (α≈0.0067, g₃₁≈1e-68, f64 g prevents float underflow) **6.1e-8**; runtime `gdn_verify_tree` vs the same ref **1.95e-7**; guarded dispatcher **1.42e-7**. **Memory (exact bytes, `binary_d5` N=63 H=4)**: d=8 64,512 → 18,144 B (**3.56×**), d=16 258,048 → 34,272 B (**7.53×**), d=32 1,032,192 → 66,528 B (**15.52×**), d=48 → 98,784 B, d=64 4,128,768 → **131,040 B (31.51×)** vs the store-all snapshot baseline (R16 full-G total was 129,024 B = 32.0×; the deleted full-G matrix is 63,504 B). **Honest**: against the runtime's *actual* existing baseline `gdn_verify_tree` (Ershov-Last TreeStack, 1+slots states), TreeWY is 3.00× smaller at binary_d5 d=64 and 3.71× at quad_d3 d=64, but 0.72×/0.89× at d=16 and 0.11–0.98× on chains (TreeStack needs 0 snapshot slots on a chain). **CPU latency** (median of 15 trials, H=4, shared 4-vCPU EPYC 9R14 loadavg 1m 2.12–2.16): TreeWY is **0.54–0.70×** of the AVX-512 snapshot path on branching trees at **dh=32/48/64** (binary_d5 d=64 212.4 vs 324.8 µs; quad_d3 d=64 272.5 vs 487.2 µs; binary_d3 d=64 46.9 vs 77.6 µs), **1.33–4.28× slower at dh=8/16**, and 1.16–1.44× on chain32; commit 0.25–49.8 µs; dispatcher auto picks snapshot for d=8 N≥56 (14.2 ≈ 14.2 µs, 19.5 ≈ 19.5 µs). New `tests/test_v123_treewy.c` **27/27** checks (5 env modes + NO_PTHREAD), `harness/bench_v123_treewy.c` + `harness/bench_v123_treewy.py`, `benchmarks/v1230_release_results.json`, run_tests **[36/36]** (chunks 1–9, 10–16, 17–25, 26–32, 33–36), compile-fail **61/61**. **36/36 tests**. Details: [v1.23.0 results](#v1230--phase-33-treewy-snapshot-free-gdn-tree-verification-kerna_treewyh--3636-tests-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
+
+**v1.22.0 (Phase 32):** **tiled-only single LUT layout** — the ternary-weight packed container `w` is stored directly in the row-tile order the VBMI kernel traverses (group b0 of 32 blocks → row tile r0 (`trows = 64·auto_row_block(M)` rows) → block g < gc → trows rows), so the v1.20/v1.21 tiled mirror `wt` (**a 2× copy of `w`**) is deleted while keeping the linear tile stream. One buffer = **1.600 b/w**: 4096² → 3,358,720 B + 16,384 B scales = **3,375,104 B (3.375 MB)** vs v1.21 tiled 6,733,824 B (**×1.995 smaller**, RSS delta 3,348 vs 6,584 KB) vs dense int8 16,793,600 B (**4.98× smaller**); 1024² 214,016 vs 423,936 B; 16384×512 1,679,872 vs 3,357,696 B; 2048×8192 3,391,488 vs 6,750,208 B. Every kernel, the scalar oracle and `lut_mat_unpack` read the same layout through the container tile height `trows` (explicit kernels with a different R still correct via per-chunk base pointers; the auto kernel is the linear path). `KERNA_LUT_COMPACT` is obsolete and ignored. **Speed vs v1.21.0 tiled** (same `benchmarks/v122_lut.krn` built against a v1.21.0 export and the v1.22.0 tree, `KERNA_LUT_MAX_T=0`, 7 trials, loadavg 1m 1.20–2.23 mean 1.84): 1T decode ×1.001 (512²), 1.001 (1024²), 1.000 (4096×1024), 1.005 (4096²), 0.966 (8192×2048), 0.998 (16384×512), 1.006 (4096×256); T=1..128 sweep 1T **0.966–1.025** (median 1.002), 2T **0.964–1.046** (median 1.012); kernel-only A/B (`lut_mm_vbmi`, 8 shapes 512²…1024×32768, 3 alternating runs) **0.96–1.02** (median ~0.99); output bit-identical (26-arm checksums v1.21 == v1.22). 4T decode T=1 arms 0.983–1.020; 4T T>1 arms were taken under neighbour load and are not claimed. New `tests/test_v122_tiled_only.c` (20 checks), `benchmarks/v122_lut.krn` + `harness/bench_v122_lut.py` + `harness/memprobe_v122.c`, `benchmarks/v1220_release_results.json`, run_tests **[35/35]**. **35/35 tests**. Details: [v1.22.0 results](#v1220--phase-32-tiled-only-single-lut-layout-no-wt-mirror-1600-bw-with-linear-tile-stream--memory-half-speed-parity-3535-tests-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
 
 **v1.21.0 (Phase 31):** **`KERNA_LUT_COMPACT=1`** (no tiled mirror `wt` → block-major **1.6016 b/w** container, **4.98× smaller than dense int8**, RSS delta 3.30 vs 6.58 MB at 4096², bit-identical output, **0.4–3.5 %** slower than tiled here) + **thread-aware token gate** (`kerna_lut_use(M,N,K,nth)`: default `T ≤ max(7, 4·nth)` → 1T **7**, 2T **8**, 4T **16**, plus ragged int8 edge clause `T%8 ≥ 5` with fewer 8-row blocks than threads → 4T T=21–23; `KERNA_LUT_MAX_T=N` fixed override, `0` = no gate, gate only against the VNNI int8 path). Boundary & scaling (K=N=1024, 1024×1024 matrix, 7 trials, same binary 4 env modes × 1/2/4 threads, shared EPYC 9R14 host loadavg 1m 1.33–3.73): 1T LUT wins T≤7 (T=7 55.5 vs 70.8 µs ×1.27) and int8 wins T≥8 (×1.25–1.71); 2T boundary 8; 4T boundary 16 (LUT 17.3 µs at T=8 vs int8 38.0 = ×2.2; LUT 4-thread scaling **~3.6×**, int8 needs ≥3–4 of its 8-row blocks); `auto` on all 19 boundary T at each thread count: worst 1.051× of the best forced path (2T T=17), 1T max 1.006, 4T max 1.030 (sub-1 = separate-run noise). Decode LUT vs int8: ×1.56 (1024²), ×1.83 (4096×1024), ×2.35 (4096²), ×2.28 (8192×2048), ×1.27 (16384×512, new), 4096×256 tie leaning int8 ×0.98 (borderline roofline mispick, auto +2–8 %); prefill T=64 int8 ×1.49–1.54. New `tests/test_v121_ops.krn` (13 checks), `tests/test_v121_lut_compact.c` (26/26), `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`, run_tests section **[34/34]**. **34/34 tests**. Details: [v1.21.0 results](#v1210--phase-31-kerna_lut_compact1-1600-bw-no-mirror-lut-mode-thread-aware-token-gate-1t-7--2t-8--4t-16--ragged-int8-edge-clause-t-boundary--1t2t4t-scaling-16384512--4096256-shapes-cpu-s0-tiny) · [cumulative evolution table](#kerna-v010--v1160--cumulative-evolution) · [release notes](#release-notes-v1160--v020).
 
@@ -130,6 +134,7 @@ python3 tests/run_tests.py --threads 4
 | **v1.19.0** | Transposed-carry (column-major state) wide-head `gdn2_scan` backward: fused single-pass column-major forward recompute; column-major reverse sweep with paired `kerna_red2_512` reductions (`dh/2` reduces/token instead of `4·dh`); vectorised per-channel epilogue; zero extra arena bytes. `kerna_kv_block_hash(tokens, n, lookahead_tokens)` MTP/EAGLE speculative lookahead guard (`tests/test_v119_kvhash.c`); `test_v119_ops.krn`, `benchmarks/v119_gdn2_grad_wide.krn` + `harness/bench_v119.py`; 32/32 tests & tag `v1.19.0` | Paired A/B vs the v1.18.0 runtime (same .krn built twice, 1T, 15 trials, clean-pair median, loadavg 1.37): `@grad` call **dh32 ×1.32/1.29/1.27**, **dh48 ×1.29/1.27/1.21**, **dh64 ×1.23/1.22/1.18** (T=32/64/128); `bwd~` est ×1.18–1.40; kernel-only ×1.33–1.45; dh16 unchanged ×0.99–1.03; v1.18 parity re-run 9/9 worst rel L2² 3.84e-12; kvhash 29/29 |
 | **v1.20.0** | Ternary-weight 1.600 b/w LUT matmul builtin `ternary_matmul(x, w)` (`runtime/kerna_lut_mm.h` = single-header static port of lut_mm v0.3: 5 trits/byte + tiled mirror `wt` + radix-32 `VPERMI2B` AVX-512 VBMI + VPERMI2W/scalar fallbacks + per-token absmax int8 quantizer + roofline `lut_mm_auto_pick`); `KERNA_LUT_MM=0|off`, `KERNA_SIMD=scalar`, dense-shape rule and measured token gate `KERNA_LUT_MAX_T=6` → W8A8 int8 fallback; `KernaQ8Slot`/`KernaLutSlot` content fingerprint (stale arena-address slot rebuild); memplan LUT heap line; `tests/test_v120_ops.krn`, `tests/test_v120_lut_mm.c`, `benchmarks/v120_lut.krn` + `harness/bench_v120_lut.py`; 33/33 tests & tag `v1.20.0` | Decode T=1 paired A/B vs int8/v1.19.0: **×1.42 / ×2.29 / ×3.36 / ×3.30 / ×3.34** (512², 1024², 4096×1024, 4096², 8192×2048; 563–678 Gop/s vs 192–298); T=4/6 ×2.07/×2.04; T=8/16/64 gate → int8 (×1.68–1.72 faster than forced LUT); checksums 0 (int8 fallback) / ≤1.2e-5 rel (LUT); C11 test 50/50; LUT 1.602 b/w w-only / 3.203 b/w with `wt` vs int8 1 B/w vs f32 4 B/w |
 | **v1.22.0** | Tiled-only single LUT layout: `w` itself stored in row-tile order (no `wt` mirror), `lut_mat_t.trows = 64·auto_row_block(M)`, `lut_mat_off` helper for scalar oracle/unpack, layout-aware addressing in all VBMI/VBMI16/VPERMI2W/prefetch kernels (explicit R != trows still correct), `KERNA_LUT_COMPACT`/`lut_mm_compact`/`lut_mat_make_tiled` removed, `packed_bytes = nb·Mpad`, memplan LUT heap halved (`nb·mpad + 4N`), `compiler/__init__.py` 1.22.0; `tests/test_v122_tiled_only.c` (20 checks, 4 env modes + NO_PTHREAD), updated `test_v120_lut_mm.c` / `test_v121_lut_compact.c`, run_tests **[35/35]**, `benchmarks/v122_lut.krn` + `harness/bench_v122_lut.py` + `harness/memprobe_v122.c` (v1.21.0 export baseline build), `benchmarks/v1220_release_results.json`; 35/35 tests & tag `v1.22.0` | 4096² container **3,375,104 B (3.375 MB, 1.6016 b/w)** vs v1.21 tiled 6,733,824 B (**×1.995**), int8 16,793,600 B (**4.98×**); RSS delta 3,348 vs 6,584 KB; speed vs v1.21 tiled 1T decode 0.966–1.006, T=1..128 1T 0.966–1.025 (median 1.002), 2T 0.964–1.046 (median 1.012), kernel-only 0.96–1.02 (median ~0.99); checksums v1.21 == v1.22; loadavg 1m 1.20–2.23 |
+| **v1.23.0** | TreeWY snapshot-free GDN tree verification `runtime/kerna_treewy.h` (included by `runtime/kerna.h`, v1.22 runtime untouched): closed-form GDN tree verify + `commit(accepted_node)` state reconstruction, G matrix folded on the fly along `parent[]` chains, f32 runtime + f64 reference instantiations, guard `N < dh·(dh−1)` → snapshot-stack fallback (`KERNA_TREEWY=0\|1`); `tests/test_v123_treewy.c` (27 checks, 5 env modes + NO_PTHREAD), `harness/bench_v123_treewy.c` + `harness/bench_v123_treewy.py` + `benchmarks/v1230_release_results.json`, run_tests **[36/36]**, `compiler/__init__.py` 1.23.0; 36/36 tests & tag `v1.23.0` | Parity f32 **6.06e-8** / f64 **4.1e-16** / commit f32 **5.1e-8** vs f64 sequential ref (25 shape×dh); memory vs store-all snapshot **3.56×–31.51×** (binary_d5 d=64 4,128,768 → 131,040 B), vs TreeStack slots **3.00×** (binary_d5 d=64) / **3.71×** (quad_d3 d=64) but 0.11–0.98× on chains and 0.72–0.89× at d=16; latency **0.54–0.70×** vs the AVX-512 snapshot path at dh=32/48/64 branching trees, **1.33–4.28× slower** at dh=8/16, 1.16–1.44× on chain32; commit 0.25–49.8 µs; loadavg 1m 2.12–2.16 |
 | **v1.21.0** | `KERNA_LUT_COMPACT=1` (no tiled mirror `wt` → block-major `w` only, 1.600 b/w; `lut_mat_make_tiled` early return, `lut_mm_compact()` read at build time) + thread-aware token gate `kerna_lut_use(M,N,K,nth)`: default `M ≤ max(7, 4·nth)` (1T 7, 2T 8, 4T 16) + ragged int8 edge clause (`M%8 ≥ 5` and fewer 8-row blocks than threads → LUT; 4T T=21–23), `KERNA_LUT_MAX_T=N` fixed override, `KERNA_LUT_COMPACT` docs; tests `test_v121_ops.krn` + `test_v121_lut_compact.c`, run_tests **[34/34]** (+ non-VNNI `-mno-avx512vnni` rebuild check), `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`, `benchmarks/v1210_release_results.json`; GitHub comparison: NITRO transposed243 (no license, concept only) → next candidate tiled-only single layout, llama.cpp #35395 PTQ1_0 table-free AVX2/AVX-512VNNI decode (MIT) → next candidate for non-VBMI hosts; 34/34 tests & tag `v1.21.0` | Compact container **1.6016 b/w**: 4096² 3,358,720 B + 16,384 scales = 3,375,104 B vs tiled 6,733,824 → **4.98× vs int8** (RSS delta 3,300 vs 6,584 KB), bit-identical, **0.4–3.5 %** slower than tiled on this host; gate boundaries 1T 7 / 2T 8 / 4T 16 (+4T T=21–23 ragged clause), `auto` on all 19 boundary T at 1/2/4T: worst 1.051× of best forced (2T T=17), 1T max 1.006, 4T max 1.030; LUT 4T scaling ~3.6× (T=8 17.3 vs int8 38.0 µs ×2.2); decode LUT/int8 ×1.56 1024², ×1.83 4096×1024, ×2.35 4096², ×2.28 8192×2048, ×1.27 16384×512, 4096×256 ×0.98 tie; prefill T=64 int8 ×1.49–1.54; loadavg 1m 1.33–3.73 (1T/2T parts 3.4–4.8) |
 | **v1.2.0** | GQA-batched `flash_attn_rope` dispatch + `dh=8`/`dh=16` AVX-512 microkernels + work stealing, `flash_attn_decode_i8` INT8 KV decode, fused `top_k_idx`/`argmax`, 1T/2T/4T scaling, 15/15 tests & tag `v1.2.0` | Paired 1T v1.1.0→v1.2.0: **GQA_8to2 1.46× / 1.53× / 1.42×** ms/step & **1.67× / 1.79× / 1.62×** infer at T=512/1024/2048 (kernel fwd **1.99–2.05×**, bwd **1.75–1.82×**), GQA_4to2 1.10–1.23×, MHA 0.99–1.10×; INT8 KV cache **3.20× / 2.67×** smaller than f32 GQA (**−84.4% / −90.6%** vs MHA), error vs f32 **max 1.39e-03 / 1.52e-03, rel L2 0.351% / 0.325%**, decode latency +9–12% (dh16) / −2–5% (dh8); `top_k_idx` **1.34–4.68×** faster than scalar insertion, `argmax` **52–65×**; 2T scaling 1.65–1.82× (eff 0.83–0.91), 4T noisy |
 
@@ -2236,6 +2241,151 @@ seeds → −0.25σ on 5 seeds; `ls_0p2`: −1.04σ → −0.47σ; `swiglu ×1.5
 ---
 
 <a id="v1200-results"></a>
+
+## v1.23.0 — Phase 33: TreeWY snapshot-free GDN tree verification (`kerna_treewy.h`) — 36/36 tests (CPU S0-tiny)
+
+**What it is.** Track-C port of the R16 clean-room probe (`hf/2608.20961` TreeWY;
+predecessor Twig `arXiv:2608.01651`) into a pure C11 runtime header. TreeWY
+verifies the gated delta rule over a draft tree in closed form instead of
+replaying the recurrence per node:
+
+```
+g_t = Π_{root..t} a  (cumulative decay)        ratio(t,i) = g_t / g_i
+G[t,i] = ratio(t,i) (k̂_t·k̂_i) 1[i ≺ t]
+(I + diag(b) G) U = R ,   R_t = b_t v_t − b_t g_t (S0ᵀ k̂_t)
+O_t = g_t S0ᵀ q̂_t + Σ_{i≼t} ratio(t,i) (q̂_t·k̂_i) U_i        out_t = RMSNorm(O_t)
+commit(a): S_a = g_a S0 + Σ_{i≼a} (g_a/g_i) k̂_i U_iᵀ
+```
+
+Same node math as the v1.4.0 `gdn_verify_tree` (per-head q/k L2 norm, q/√dh,
+decay-before-prediction, RMSNorm output). **G matrix deleted**: in topological
+order G is strictly lower triangular, so row `t` of the unit-lower-triangular
+solve touches only strict ancestors of `t`; both the forward substitution and
+the output read walk the ancestor chain `parent[t] → root`. Nothing O(N²) is
+stored and no per-node state snapshot is taken. The stored state is only `U`
+(N·H·dh f32) + `khat` (N·H·dh f32) + `g` (N·H f64). One kernel template is
+instantiated twice: **f32** (runtime storage, double accumulation) and **f64**
+(reference / high-accuracy verification). `kerna_treewy_state_verify` fills
+the state, `kerna_treewy_state_commit(accepted_node)` rebuilds the state at the
+accepted node from U alone.
+
+**Boundary guard.** `N < dh·(dh−1)` (R16 crossover, store-all snapshot vs
+TreeWY). The guarded entry point `kerna_gdn_verify_tree_wy` (same arguments as
+`gdn_verify_tree`) runs TreeWY inside the guard and automatically falls back to
+the v1.4.0 snapshot-stack `gdn_verify_tree` outside it (e.g. dh=8 N=63: 63 ≥ 56 →
+snapshot; dh=8 chain32 N=32 → TreeWY; dh=16 N=63 → TreeWY). `KERNA_TREEWY=0|off`
+forces the snapshot path, `KERNA_TREEWY=1|on` forces TreeWY past the guard
+(same-binary A/B and tests), unset/auto follows the guard.
+
+### What changed in v1.23.0
+
+| Change (v1.23.0) | What it does | Verified |
+|---|---|---|
+| `runtime/kerna_treewy.h` (new, pure C11) | TreeWY f32/f64 kernel template (verify + commit), guarded dispatcher `kerna_gdn_verify_tree_wy`, `kerna_treewy_guard/use/mode`, exact byte accounting `kerna_treewy_mem_accounting`, working states `KernaTreeWYState` / `KernaTreeWYStateF64`. Single-TU static; no pthread use; `-DKERNA_NO_PTHREAD` clean | `tests/test_v123_treewy.c` 27/27 (5 env modes + NO_PTHREAD) |
+| `runtime/kerna.h` | one `#include "kerna_treewy.h"` at the end (uses `KernaTensor`, `kerna_sigmoidf`, `gdn_verify_tree`); **v1.22.0 runtime and `kerna_lut_mm.h` untouched** | sections 33–35 unchanged and passing |
+| tests | new `tests/test_v123_treewy.c` (27 checks: P1–P5 parity over binary_d5/quad_d3/chain32/binary_d3/forest15 × dh 8/16/32/48/64 vs f64 sequential ref, P6 tiny-decay chain, C1/C2 commit at root/mid/leaf both state0 modes, G1 guard truth table, G2 dispatcher path + output, G3 concrete guard cases, M1/M2 exact bytes); `run_tests.py` section **[36/36]** | 36/36 sections `ALL_TESTS_PASSED` (chunks 1–9, 10–16, 17–25, 26–32, 33–36; no section missing), compile-fail **61/61** |
+| bench | `harness/bench_v123_treewy.c` (raw C bench, one JSON object) + `harness/bench_v123_treewy.py` (compiler lookup, metadata) → `benchmarks/v1230_release_results.json` (20 memory rows, 20 latency arms, 15 trials, loadavg per arm) | see tables below |
+| version | `compiler/__init__.py` `1.23.0`; README/SPEC | — |
+
+### Parity (vs float64 sequential per-node reference, H=4, non-zero random state0, 5 shapes × 5 dh)
+
+| check | max rel L2 | bound |
+|---|---|---|
+| TreeWY f32 (runtime) × 25 shape·dh | **6.06e-8** | ≤ 1e-6 |
+| TreeWY f64 kernel × 25 | **4.11e-16** | ≤ 1e-6 |
+| TreeWY f32 zero state0 × 25 | 6.28e-8 | ≤ 1e-6 |
+| TreeWY f32 commit (root/mid/leaf, both state0) | **5.11e-8** | ≤ 1e-6 |
+| TreeWY f64 commit | 4.44e-16 | ≤ 1e-6 |
+| `gdn_verify_tree` (v1.4.0 snapshot baseline) | 1.95e-7 | control |
+| TreeWY f32 vs `gdn_verify_tree` | 2.01e-7 | ≤ 1e-6 |
+| tiny-decay chain (α≈0.0067 → g₃₁≈1e-68; f64 `g`) | 6.11e-8 | ≤ 1e-6 |
+| guarded dispatcher, all 25 shape·dh | 1.42e-7 | ≤ 1e-6 |
+
+### Memory — exact bytes, store-all snapshot vs TreeWY (and the actual runtime baseline: v1.4.0 TreeStack slots)
+
+| shape (N) | dh | snapshot-all B | TreeWY U+khat+g B | snap/TreeWY | TreeStack (1+slots)·H·d²·4 B (slots) | TreeStack/TreeWY | guard (auto) |
+|---|---|---|---|---|---|---|---|
+| chain32 (32) | 8 | 32,768 | 9,216 | 3.56× | 1,024 (0) | 0.11× | ✓ TreeWY |
+| chain32 | 16 | 131,072 | 17,408 | 7.53× | 4,096 (0) | 0.24× | ✓ TreeWY |
+| chain32 | 32 | 524,288 | 33,792 | 15.52× | 16,384 (0) | 0.48× | ✓ TreeWY |
+| chain32 | 64 | 2,097,152 | 66,560 | 31.51× | 65,536 (0) | 0.98× | ✓ TreeWY |
+| binary_d3 (15) | 16 | 61,440 | 8,160 | 7.53× | 16,384 (3) | 2.01× | ✓ TreeWY |
+| binary_d3 | 64 | 983,040 | 31,200 | 31.51× | 262,144 (3) | 8.40× | ✓ TreeWY |
+| binary_d5 (63) | 8 | 64,512 | 18,144 | 3.56× | 6,144 (5) | 0.34× | ✗ snapshot |
+| binary_d5 | 16 | 258,048 | 34,272 | 7.53× | 24,576 (5) | 0.72× | ✓ TreeWY |
+| binary_d5 | 32 | 1,032,192 | 66,528 | 15.52× | 98,304 (5) | 1.48× | ✓ TreeWY |
+| binary_d5 | 64 | 4,128,768 | **131,040** | **31.51×** | 393,216 (5) | **3.00×** | ✓ TreeWY |
+| quad_d3 (85) | 8 | 87,040 | 24,480 | 3.56× | 10,240 (9) | 0.42× | ✗ snapshot |
+| quad_d3 | 16 | 348,160 | 46,240 | 7.53× | 40,960 (9) | 0.89× | ✓ TreeWY |
+| quad_d3 | 32 | 1,392,640 | 89,760 | 15.52× | 163,840 (9) | 1.82× | ✓ TreeWY |
+| quad_d3 | 64 | 5,570,560 | 176,800 | 31.51× | 655,360 (9) | **3.71×** | ✓ TreeWY |
+
+* ratio `snapshot-all / TreeWY = dh² / (2·dh + 2)` (g is f64 = 2 float units):
+  3.56× (d=8) · 7.53× (d=16) · 15.52× (d=32) · 31.51× (d=64). R16's full-G total
+  at binary_d5 d=64 was 129,024 B (32.0×) — the on-the-fly solve deletes the
+  63,504 B G matrix and adds khat (64,512 B) for commit.
+* **Honest baseline**: the runtime already had TreeStack (v1.4.0) with
+  Ershov-Last snapshot slots (O(log N) on binary trees, **0 slots on a chain**).
+  TreeWY beats it only when the tree branches and dh is large (binary_d5 d=64
+  3.00×, quad_d3 d=64 3.71×); on chains TreeStack is 2–9× smaller, at dh=16
+  binary_d5/quad_d3 TreeStack is still 0.72–0.89× of TreeWY. The R16 guard stays
+  as the conservative contract (and legacy guard is memory-derived only).
+
+### CPU latency — median of 15 trials, H=4, 1 thread, shared 4-vCPU EPYC 9R14 (loadavg 1m 2.12–2.16)
+
+| shape (N) | dh | TreeWY verify µs | snapshot-stack µs | TreeWY/snap | commit µs | dispatcher auto µs |
+|---|---|---|---|---|---|---|
+| chain32 (32) | 8 | 24.02 | 5.97 | 4.03× | 2.02 | 23.85 |
+| chain32 | 16 | 38.67 | 9.03 | 4.28× | 4.80 | 39.51 |
+| chain32 | 32 | 68.35 | 47.37 | 1.44× | 14.36 | 67.02 |
+| chain32 | 48 | 121.38 | 84.99 | 1.43× | 29.64 | 117.23 |
+| chain32 | 64 | 156.41 | 135.29 | 1.16× | 49.81 | 156.44 |
+| binary_d3 (15) | 8 | 4.88 | 3.65 | 1.33× | 0.26 | 5.04 |
+| binary_d3 | 16 | 8.39 | 4.87 | 1.73× | 0.70 | 8.38 |
+| binary_d3 | 32 | 16.66 | 26.70 | **0.62×** | 2.16 | 16.60 |
+| binary_d3 | 48 | 30.80 | 50.22 | **0.61×** | 4.89 | 30.95 |
+| binary_d3 | 64 | 46.94 | 77.61 | **0.60×** | 9.68 | 49.18 |
+| binary_d5 (63) | 8 | 24.54 | 14.20 | 1.73× | 0.37 | 14.22 (snapshot) |
+| binary_d5 | 16 | 40.63 | 20.68 | 1.97× | 1.06 | 40.66 |
+| binary_d5 | 32 | 77.67 | 110.71 | **0.70×** | 3.12 | 78.09 |
+| binary_d5 | 48 | 145.85 | 213.94 | **0.68×** | 6.70 | 145.23 |
+| binary_d5 | 64 | 212.38 | 324.82 | **0.65×** | 12.01 | 210.59 |
+| quad_d3 (85) | 8 | 28.74 | 19.54 | 1.47× | 0.25 | 19.45 (snapshot) |
+| quad_d3 | 16 | 48.41 | 29.11 | 1.66× | 0.71 | 49.16 |
+| quad_d3 | 32 | 96.70 | 158.43 | **0.61×** | 2.16 | 95.85 |
+| quad_d3 | 48 | 178.58 | 331.27 | **0.54×** | 5.06 | 186.85 |
+| quad_d3 | 64 | 272.52 | 487.20 | **0.56×** | 9.03 | 297.52 |
+
+* **Where TreeWY wins**: dh=32/48/64 on branching trees, **0.54–0.70×** of the
+  AVX-512 snapshot-stack `gdn_verify_tree` (1.4–1.9× faster) — the per-node
+  S0ᵀk / S0ᵀq pass is one axpy-form sweep (auto-vectorised double FMA) and the
+  ancestor walk is O(depth·dh).
+* **Where TreeWY loses**: dh=8/16 (1.33–4.28× slower — the snapshot path's
+  dh=16 step is register-resident AVX-512) and chains (1.16–1.44×; depth ≈ N
+  makes the ancestor walk O(N²·dh) and TreeStack needs 0 snapshots).
+* commit cost is paid once per accepted node: 0.25–49.8 µs (chain32 d=64
+  worst); dispatcher auto = TreeWY + one malloc/free (guard false arms fall
+  back: 14.22 ≈ 14.20 µs, 19.45 ≈ 19.54 µs).
+
+### Honest limits
+
+* The guard `N < dh·(dh−1)` is **memory-derived** (R16 store-all crossover), not
+  latency-derived: at dh=16 all these trees pass the guard yet TreeWY is
+  1.66–4.28× slower than the snapshot path and TreeStack is smaller. A
+  latency-aware guard (e.g. dh ≥ 32 for the auto path) is the obvious v1.24
+  refinement, kept out of v1.23.0 to match the specified R16 contract.
+* The snapshot baseline here is the runtime's own AVX-512 TreeStack
+  `gdn_verify_tree`, not the naive Python loop R16 measured against; the
+  R16 "2–16× faster" number does not carry over to C.
+* Memory comparison is storage-only (U + khat + g vs snapshot tensors); stack
+  temporaries and the caller's output tensor are excluded from both sides.
+* Fixed point inputs (random fixtures, H=4, toy trees ≤ 85 nodes, dh ≤ 64); no
+  trained-model logits or real draft trees were evaluated.
+* `commit` is an O(depth·dh²) single call after acceptance; chains cost the
+  most (49.8 µs at d=64, ~32 % of the 156 µs verify).
+* f64 variant is for reference/high-accuracy verification (double out buffers);
+  the runtime path is the f32 kernel.
+* PII/secret/absolute-path grep on the changed and new files: 0.
 
 ## v1.22.0 — Phase 32: tiled-only single LUT layout (no `wt` mirror, 1.600 b/w with linear tile stream) — memory half, speed parity, 35/35 tests (CPU S0-tiny)
 
