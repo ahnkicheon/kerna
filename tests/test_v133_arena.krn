@@ -1,0 +1,44 @@
+// v1.33.0 arena probe: the GDN underflow bound guard adds no arena bytes.
+//
+// Runs gdn2_scan + gdn_scan at dh=16 (H=4, T=16) and dh=32 (H=2, T=8) and
+// prints arena_peak().  run_tests.py section [46/46] compares the printed
+// peak with `kernac check --print-mem-plan` ("peak arena usage (static sim)")
+// and with the same probe built against the v1.32.0 runtime header: the
+// delta must be 0 (the guard's S0 copy is a lazy thread-local heap buffer and
+// the FP64 fallback a transient heap block, both outside the arena).
+//
+// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).
+
+fn main() -> i32 {
+    println("V133_ARENA_SIMD=", simd_level());
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(9301, 0.4);
+        let k: Tensor<f32, [16, 64]> = rand(9302, 0.4);
+        let v: Tensor<f32, [16, 64]> = rand(9303, 0.4);
+        let eb: Tensor<f32, [16, 64]> = rand(9304, 0.5);
+        let ww: Tensor<f32, [16, 64]> = rand(9305, 0.5);
+        let wd: Tensor<f32, [16, 64]> = rand(9306, 0.5);
+        let wb: Tensor<f32, [16, 4]> = rand(9307, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(9308, 0.5);
+        let o2 = gdn2_scan(q, k, v, eb, ww, wd, 4);
+        let o1 = gdn_scan(q, k, v, wb, wa);
+        println("V133_ARENA_SUM2=", tensor_sum(o2));
+        println("V133_ARENA_SUM1=", tensor_sum(o1));
+        println("V133_ARENA_PEAK16=", arena_peak());
+
+        let q32: Tensor<f32, [8, 64]> = rand(9311, 0.4);
+        let k32: Tensor<f32, [8, 64]> = rand(9312, 0.4);
+        let v32: Tensor<f32, [8, 64]> = rand(9313, 0.4);
+        let eb32: Tensor<f32, [8, 64]> = rand(9314, 0.5);
+        let ww32: Tensor<f32, [8, 64]> = rand(9315, 0.5);
+        let wd32: Tensor<f32, [8, 64]> = rand(9316, 0.5);
+        let wb32: Tensor<f32, [8, 2]> = rand(9317, 0.5);
+        let wa32: Tensor<f32, [8, 2]> = rand(9318, 0.5);
+        let o232 = gdn2_scan(q32, k32, v32, eb32, ww32, wd32, 2);
+        let o132 = gdn_scan(q32, k32, v32, wb32, wa32);
+        println("V133_ARENA_SUM232=", tensor_sum(o232));
+        println("V133_ARENA_SUM132=", tensor_sum(o132));
+        println("V133_ARENA_PEAK=", arena_peak());
+    }
+    return 0;
+}

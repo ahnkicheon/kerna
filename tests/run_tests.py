@@ -8115,6 +8115,199 @@ def main():
         if not v132_ok:
             failures.append("v1.32.0 section")
 
+        # 46) v1.33.0 — GDN underflow error-bound guard + conditional FP64
+        #     fallback (onnxruntime#34852 principle: take the FP64 path only
+        #     when the lost term can show) + chunk buffer slimming
+        #     (basalt#5494 principle: no dh-wide AA broadcast copy in
+        #     gdn_scan, no 16-row padding in the dh>32 chunk buffers)
+        print("\n== [46/46] v1.33.0: GDN underflow bound guard + conditional FP64 fallback + chunk buffer slimming ===")
+        v133_ok = True
+        v133_info = {}
+        cc133 = find_compiler(args.cc)
+        if cc133 is None:
+            print("FAIL  no C compiler for v1.33.0 section")
+            v133_ok = False
+            failures.append("v1.33.0 section (no C compiler)")
+        else:
+            p133_src = ROOT / "tests" / "test_v133_gdn_guard.c"
+            p133_bin = td / "test_v133_gdn_guard"
+            p133_cmd = compiler_cmd(cc133) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(p133_src),
+                                              "-o", str(p133_bin), "-lm"]
+            p133c = run(p133_cmd, env=base_env)
+            v133_modes = {}
+            v133_metrics = {}
+            v133_adv = []
+            v133_bench_rows = []
+            v133_default_out = ""
+            v133_ok_c = (p133c.returncode == 0)
+
+            def _v133_parse(out):
+                kv = {}
+                adv = []
+                bench = []
+                for ln in out.splitlines():
+                    if ln.startswith("V133_ADV "):
+                        adv.append(ln.strip())
+                        continue
+                    if ln.startswith("V133_BENCH "):
+                        bench.append(ln.strip())
+                        continue
+                    if ln.startswith("V133_BENCH_COLUMNS"):
+                        continue
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return kv, adv, bench
+
+            v133_runs = [("default", {}, False),
+                         ("threads_1", {"KERNA_THREADS": "1", "V133_QUICK": "1"}, True),
+                         ("simd_scalar", {"KERNA_SIMD": "scalar", "KERNA_THREADS": "1", "V133_QUICK": "1"}, True)]
+            for mname, menv, quick in v133_runs:
+                kv = {}
+                r = None
+                if v133_ok_c:
+                    e = dict(base_env)
+                    e.pop("KERNA_SIMD", None)
+                    e.update(menv)
+                    e.setdefault("KERNA_THREADS", str(args.threads))
+                    r = run([str(p133_bin)], env=e, timeout=1800)
+                    kv, adv, bench = _v133_parse(r.stdout)
+                ok_m = (v133_ok_c and r is not None and r.returncode == 0
+                        and "V133_GUARD_TESTS_PASS" in r.stdout
+                        and int(kv.get("V133_FAILS", "-1")) == 0
+                        and int(kv.get("V133_TESTS", "0")) >= (40 if quick else 100)
+                        and int(kv.get("V133_T1_DIFF_BYTES", "1")) == 0
+                        and int(kv.get("V133_T1_TRIGGERS", "1")) == 0
+                        and float(kv.get("V133_T1_G2_MAX_REL", "1")) <= 2.0e-5
+                        and float(kv.get("V133_T1_G1_MAX_REL", "1")) <= 2.0e-5
+                        and re.search(r"V133_ARENA .*unchanged=1", r.stdout) is not None)
+                v133_modes[mname] = {"passed": ok_m, "tests": int(kv.get("V133_TESTS", "0") or 0),
+                                     "fails": int(kv.get("V133_FAILS", "-1") or -1)}
+                if not ok_m:
+                    if r is not None:
+                        print(r.stdout[-2500:])
+                    else:
+                        print(p133c.stderr[-1500:])
+                if mname == "default":
+                    v133_metrics = kv
+                    v133_adv = adv
+                    v133_bench_rows = bench
+                    v133_default_out = r.stdout if r is not None else ""
+            if not all(m["passed"] for m in v133_modes.values()):
+                v133_ok = False
+                print(f"FAIL  v1.33.0 guard test modes: {v133_modes}")
+                failures.append("v1.33.0 guard C test")
+
+            # NO_PTHREAD build (quick mode) must also pass
+            p133n_bin = td / "test_v133_gdn_guard_nopthread"
+            p133n_cmd = compiler_cmd(cc133) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                               "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                               str(p133_src), "-o", str(p133n_bin), "-lm"]
+            p133nc = run(p133n_cmd, env=base_env)
+            v133_npt_ok = False
+            v133_npt_tests = 0
+            if p133nc.returncode == 0:
+                en = dict(base_env)
+                en["KERNA_THREADS"] = "1"
+                en["V133_QUICK"] = "1"
+                rn = run([str(p133n_bin)], env=en, timeout=1800)
+                kvn, _, _ = _v133_parse(rn.stdout)
+                v133_npt_ok = (rn.returncode == 0 and "V133_GUARD_TESTS_PASS" in rn.stdout
+                               and int(kvn.get("V133_FAILS", "-1")) == 0)
+                v133_npt_tests = int(kvn.get("V133_TESTS", "0"))
+            else:
+                print(p133nc.stderr[-1500:])
+            if not v133_npt_ok:
+                v133_ok = False
+                failures.append("v1.33.0 guard C test NO_PTHREAD")
+
+            # summary assertions on the default-mode benchmark keys
+            def _f133(k, dflt="nan"):
+                try:
+                    return float(v133_metrics.get(k, dflt))
+                except Exception:
+                    return float("nan")
+            v133_bench_ok = (
+                int(_f133("V133_SUM_FAST_GATED_TRIGGER_PCT_X10", "-1")) == 0
+                if False else
+                (v133_metrics.get("V133_SUM_FAST_GATED_TRIGGER_PCT_X10") == "0"
+                 and int(_f133("V133_SUM_FAST_GATED_CHUNKS", "0")) > 0
+                 and int(_f133("V133_SUM_FAST_EAGER_TRIGGER_PCT_X10", "0")) > 0
+                 and _f133("V133_SUM_SPEEDUP_ALWAYS_OVER_GATED_FAST_MAX", "0") >= 2.0
+                 and _f133("V133_SUM_GATED_OVERHEAD_VS_FP32_SLOW_MAX", "9") <= 1.05
+                 and _f133("V133_SUM_GATED_OVERHEAD_VS_FP32_FAST_MAX", "9") <= 1.50))
+            v133_checks = {
+                "modes": v133_modes,
+                "nopthread": {"passed": v133_npt_ok, "tests": v133_npt_tests},
+                "bench": v133_bench_ok,
+                "fast_gated_trigger_pct_x10": v133_metrics.get("V133_SUM_FAST_GATED_TRIGGER_PCT_X10", ""),
+                "fast_gated_chunks": v133_metrics.get("V133_SUM_FAST_GATED_CHUNKS", ""),
+                "fast_eager_trigger_pct_x10": v133_metrics.get("V133_SUM_FAST_EAGER_TRIGGER_PCT_X10", ""),
+                "speedup_always_over_gated_fast_max": v133_metrics.get("V133_SUM_SPEEDUP_ALWAYS_OVER_GATED_FAST_MAX", ""),
+                "gated_overhead_vs_fp32_slow_max": v133_metrics.get("V133_SUM_GATED_OVERHEAD_VS_FP32_SLOW_MAX", ""),
+                "gated_overhead_vs_fp32_fast_max": v133_metrics.get("V133_SUM_GATED_OVERHEAD_VS_FP32_FAST_MAX", ""),
+                "t1_diff_bytes": v133_metrics.get("V133_T1_DIFF_BYTES", ""),
+                "t1_triggers": v133_metrics.get("V133_T1_TRIGGERS", ""),
+                "t1_g2_max_rel": v133_metrics.get("V133_T1_G2_MAX_REL", ""),
+                "t1_g1_max_rel": v133_metrics.get("V133_T1_G1_MAX_REL", ""),
+                "arena": (re.search(r"V133_ARENA .*", v133_default_out) or [""])[0] if re.search(r"V133_ARENA .*", v133_default_out) else "",
+                "chunkbuf": v133_metrics.get("V133_CHUNKBUF", ""),
+            }
+            if not v133_bench_ok:
+                v133_ok = False
+                print(f"FAIL  v1.33.0 benchmark assertions: {v133_metrics}")
+                failures.append("v1.33.0 benchmark keys")
+            v133_info = {"passed": v133_ok, "checks": v133_checks, "adversarial": v133_adv,
+                         "bench": v133_bench_rows, "metrics": v133_metrics}
+            results["v1330"] = v133_info
+            print(f"{'PASS' if v133_ok else 'FAIL'}  v1.33.0 guard test (gdn2_scan + gdn_scan): modes={v133_modes} nopthread={v133_npt_ok} "
+                  f"T1 diff={v133_checks['t1_diff_bytes']} B triggers={v133_checks['t1_triggers']} rel g2={v133_checks['t1_g2_max_rel']} g1={v133_checks['t1_g1_max_rel']} "
+                  f"arena=[{v133_checks['arena']}] chunkbuf=[{v133_checks['chunkbuf']}]")
+            for ln in v133_adv:
+                print("      " + ln)
+            for ln in v133_bench_rows:
+                print("      " + ln)
+
+            # 46b) arena probe: arena_peak() == --print-mem-plan, unchanged by v1.33.0
+            arena_src = ROOT / "tests" / "test_v133_arena.krn"
+            mp133 = run([KERNAC, "check", str(arena_src), "--print-mem-plan"], env=base_env, timeout=120)
+            mm133 = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mp133.stdout)
+            v133_plan = int(mm133.group(1).replace(",", "")) if mm133 else -1
+            a133_bin = td / "test_v133_arena"
+            ab133 = run([KERNAC, "build", str(arena_src), "-o", str(a133_bin)], env=base_env, timeout=600)
+            a133_kv = {}
+            a133_runs = False
+            if ab133.returncode == 0:
+                e = dict(base_env)
+                e["KERNA_THREADS"] = str(args.threads)
+                ra = run([str(a133_bin)], env=e, timeout=300)
+                a133_runs = (ra.returncode == 0 and "V133_ARENA_PEAK=" in ra.stdout)
+                for ln in ra.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        a133_kv[k.strip()] = v.strip()
+            else:
+                print(ab133.stderr[-1500:])
+            try:
+                peak_actual = int(a133_kv.get("V133_ARENA_PEAK", "-1"))
+            except Exception:
+                peak_actual = -1
+            v133_arena_ok = (a133_runs and v133_plan > 0 and peak_actual == v133_plan
+                             and int(a133_kv.get("V133_ARENA_PEAK16", "-1") or -1) > 0)
+            v133_info["arena"] = {"passed": v133_arena_ok, "plan_peak": v133_plan,
+                                  "arena_peak": peak_actual, "keys": a133_kv}
+            print(f"{'PASS' if v133_arena_ok else 'FAIL'}  v1.33.0 arena probe (test_v133_arena.krn): plan={v133_plan} B "
+                  f"arena_peak={peak_actual} B peak16={a133_kv.get('V133_ARENA_PEAK16')} (v1.32.0 reference 49,792 B)")
+            if not v133_arena_ok:
+                v133_ok = False
+                failures.append("v1.33.0 arena probe")
+
+        results["v1330"] = {"passed": v133_ok, **v133_info}
+        print(f"{'PASS' if v133_ok else 'FAIL'}  v1.33.0 section (GDN underflow bound guard + conditional FP64 fallback + chunk buffer slimming)")
+        if not v133_ok:
+            failures.append("v1.33.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
