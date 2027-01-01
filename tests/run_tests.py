@@ -9955,6 +9955,252 @@ def main():
         if not v139_ok:
             failures.append("v1.39.0 section")
 
+        # ==================================================================
+        # 53) v1.40.0 — EchoQuant (arXiv:2612.48228) low-bit anchor reuse:
+        #     anchor Y^(a) = W X^(a), loop step Y^(t) = Y^(a) + W_hi (X^(t)-X^(a))
+        #     with kerna_echo_anchor_* (INT8 / INT4 / TRIT5 / F32 W_hi)
+        # ==================================================================
+        v140_ok = True
+        v140_info = {}
+        cc140 = find_compiler(args.cc)
+
+        # 53a) tests/test_v140_echoquant.c — API guards, X^(t)==X^(a) exact 0,
+        #      W_hi==W rel L2 < 1e-6, int8-W INT4/TRIT5 echo vs naive error,
+        #      honest byte accounting + n=1/n=32 break-even, 4T==1T, arena Δ 0
+        v140c_ok = False
+        v140c_info = {}
+        if cc140 is None:
+            v140_ok = False
+            failures.append("v1.40 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.40.0 section")
+        else:
+            src140 = ROOT / "tests" / "test_v140_echoquant.c"
+            bin140 = td / "test_v140_echoquant"
+            cmd140 = compiler_cmd(cc140) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src140), "-o", str(bin140), "-lm"]
+            pb140 = run(cmd140, env=base_env, timeout=600)
+            if pb140.returncode != 0:
+                v140_ok = False
+                failures.append("v1.40 echoquant C test build")
+                print(pb140.stderr[-2500:])
+            else:
+                e140 = dict(base_env)
+                e140["KERNA_THREADS"] = "1"
+                r140 = run([str(bin140)], env=e140, timeout=900)
+                gk = {}
+                for ln in r140.stdout.splitlines():
+                    if ln.startswith("V140_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok and tok.startswith("V140_"):
+                                k, v = tok.split("=", 1)
+                                gk[k.strip()] = v
+                def _f140(k, d="nan"):
+                    try:
+                        return float(gk.get(k, d))
+                    except Exception:
+                        return float(d)
+                def _i140(k, d="-1"):
+                    try:
+                        return int(float(gk.get(k, d)))
+                    except Exception:
+                        return int(d)
+                c_echo_ok = True
+                for m in ("INT4", "TRIT5"):
+                    for ek in ("01", "05", "10"):
+                        if not (_f140(f"V140_{m}_EPS{ek}_ECHO") < _f140(f"V140_{m}_EPS{ek}_NAIVE")):
+                            c_echo_ok = False
+                    if not (_f140(f"V140_{m}_EPS05_ECHO") <= 0.30 * _f140(f"V140_{m}_EPS05_NAIVE")):
+                        c_echo_ok = False
+                checks140c = {
+                    "rc_zero": r140.returncode == 0 and "V140_ECHO_TESTS_PASS" in r140.stdout,
+                    "fails_zero": _i140("V140_FAILS") == 0,
+                    "tests_ge_240": _i140("V140_TESTS", "0") >= 240,
+                    "xeq_exact_zero": (_i140("V140_XEQ_BITDIFF") == 0
+                                       and _f140("V140_XEQ_MAXABS", "-1") == 0.0
+                                       and _i140("V140_XEQ_ELEMS", "0") == 1536),
+                    "f32_whi_eq_w_rel_lt_1e6": (_f140("V140_F32_REUSE_REL_MAX") < 1.0e-6
+                                                 and _f140("V140_F32_REUSE_REL_MAX_512") < 1.0e-6),
+                    "int8_w_exact_recon": (_f140("V140_INT8_WRECON_MAXABS", "-1") == 0.0
+                                           and _f140("V140_INT8_WISINT8_REUSE_REL") < 1.0e-6),
+                    "int4_trit5_echo_beats_naive": c_echo_ok,
+                    "trit5_naive_worse_than_int4": _f140("V140_TRIT5_EPS05_NAIVE") > _f140("V140_INT4_EPS05_NAIVE"),
+                    "recon_order_int8_int4_trit5": (_f140("V140_RECON_INT8_REL") < _f140("V140_RECON_INT4_REL")
+                                                    < _f140("V140_RECON_TRIT5_REL")),
+                    "whi_bytes": (_i140("V140_WHI_INT8_BYTES") == 264192
+                                  and _i140("V140_WHI_INT4_BYTES") == 133120
+                                  and _i140("V140_WHI_TRIT5_BYTES") == 54784),
+                    "byte_accounting_n1_int8": (_i140("V140_BYTES_N1_INT8_ANCHOR") == 1318912
+                                                and _i140("V140_BYTES_N1_INT8_STEP") == 272384
+                                                and _i140("V140_BYTES_N1_INT8_NAIVE") == 1052672
+                                                and _i140("V140_BYTES_N1_INT8_WHIONLY") == 268288),
+                    "byte_accounting_n32_int8": (_i140("V140_BYTES_N32_INT8_ANCHOR") == 1509376
+                                                 and _i140("V140_BYTES_N32_INT8_STEP") == 526336
+                                                 and _i140("V140_BYTES_N32_INT8_NAIVE") == 1179648),
+                    "breakeven_n1": (_i140("V140_BE_N1_INT8") == 2 and _i140("V140_BE_N1_INT4") == 2
+                                     and _i140("V140_BE_N1_TRIT5") == 2),
+                    "breakeven_n32": (_i140("V140_BE_N32_INT8") == 3 and _i140("V140_BE_N32_INT4") == 2
+                                      and _i140("V140_BE_N32_TRIT5") == 2),
+                    "pool_4t_bitexact": (_i140("V140_POOL_THREADS", "0") == 4
+                                         and _i140("V140_POOL_DIFF_ELEMS") == 0
+                                         and _i140("V140_POOL_DIFF_ELEMS_N1") == 0),
+                    "arena_delta_zero": _i140("V140_ARENA_DELTA") == 0,
+                }
+                v140c_ok = all(checks140c.values())
+                v140c_info = {
+                    "passed": bool(v140c_ok), "checks": checks140c,
+                    "tests": _i140("V140_TESTS", "0"), "fails": _i140("V140_FAILS"),
+                    "xeq_bitdiff": _i140("V140_XEQ_BITDIFF"), "xeq_maxabs": _f140("V140_XEQ_MAXABS"),
+                    "f32_reuse_rel_max": _f140("V140_F32_REUSE_REL_MAX"),
+                    "f32_reuse_rel_max_512": _f140("V140_F32_REUSE_REL_MAX_512"),
+                    "f32_cancel_1em6_rel": _f140("V140_F32_CANCEL_1EM6_REL"),
+                    "int8_recon_maxabs": _f140("V140_INT8_WRECON_MAXABS"),
+                    "int8_wisint8_reuse_rel": _f140("V140_INT8_WISINT8_REUSE_REL"),
+                    "int4_eps05_echo": _f140("V140_INT4_EPS05_ECHO"),
+                    "int4_eps05_naive": _f140("V140_INT4_EPS05_NAIVE"),
+                    "trit5_eps05_echo": _f140("V140_TRIT5_EPS05_ECHO"),
+                    "trit5_eps05_naive": _f140("V140_TRIT5_EPS05_NAIVE"),
+                    "int4_eps01_echo": _f140("V140_INT4_EPS01_ECHO"),
+                    "int4_eps01_naive": _f140("V140_INT4_EPS01_NAIVE"),
+                    "trit5_eps01_echo": _f140("V140_TRIT5_EPS01_ECHO"),
+                    "trit5_eps01_naive": _f140("V140_TRIT5_EPS01_NAIVE"),
+                    "recon_int8": _f140("V140_RECON_INT8_REL"),
+                    "recon_int4": _f140("V140_RECON_INT4_REL"),
+                    "recon_trit5": _f140("V140_RECON_TRIT5_REL"),
+                    "whi_int8_bytes": _i140("V140_WHI_INT8_BYTES"),
+                    "whi_int4_bytes": _i140("V140_WHI_INT4_BYTES"),
+                    "whi_trit5_bytes": _i140("V140_WHI_TRIT5_BYTES"),
+                    "be_n1": {"INT8": _i140("V140_BE_N1_INT8"), "INT4": _i140("V140_BE_N1_INT4"),
+                              "TRIT5": _i140("V140_BE_N1_TRIT5")},
+                    "be_n32": {"INT8": _i140("V140_BE_N32_INT8"), "INT4": _i140("V140_BE_N32_INT4"),
+                               "TRIT5": _i140("V140_BE_N32_TRIT5")},
+                    "bytes_n1_int8": {"anchor": _i140("V140_BYTES_N1_INT8_ANCHOR"),
+                                      "step": _i140("V140_BYTES_N1_INT8_STEP"),
+                                      "naive": _i140("V140_BYTES_N1_INT8_NAIVE"),
+                                      "whionly": _i140("V140_BYTES_N1_INT8_WHIONLY")},
+                    "bytes_n32_int8": {"anchor": _i140("V140_BYTES_N32_INT8_ANCHOR"),
+                                       "step": _i140("V140_BYTES_N32_INT8_STEP"),
+                                       "naive": _i140("V140_BYTES_N32_INT8_NAIVE"),
+                                       "whionly": _i140("V140_BYTES_N32_INT8_WHIONLY")},
+                    "pool_threads": _i140("V140_POOL_THREADS", "0"),
+                    "pool_diff_elems": _i140("V140_POOL_DIFF_ELEMS"),
+                    "pool_diff_elems_n1": _i140("V140_POOL_DIFF_ELEMS_N1"),
+                    "arena_delta": _i140("V140_ARENA_DELTA"),
+                }
+                if not v140c_ok:
+                    v140_ok = False
+                    failures.append("v1.40 echoquant C test")
+                    print(r140.stdout[-2500:])
+                    print("v140c checks:", checks140c)
+                print(f"{'PASS' if v140c_ok else 'FAIL'}  test_v140_echoquant.c: {v140c_info['tests']} checks, "
+                      f"X^(t)==X^(a) bitdiff {v140c_info['xeq_bitdiff']} / maxabs {v140c_info['xeq_maxabs']}, "
+                      f"W_hi==W rel L2 max {v140c_info['f32_reuse_rel_max']:.2e} (512 {v140c_info['f32_reuse_rel_max_512']:.2e}), "
+                      f"int8-W echo/naive INT4 {v140c_info['int4_eps05_echo']:.2e}/{v140c_info['int4_eps05_naive']:.2e}, "
+                      f"TRIT5 {v140c_info['trit5_eps05_echo']:.2e}/{v140c_info['trit5_eps05_naive']:.2e}, "
+                      f"W_hi bytes INT8/INT4/TRIT5 {v140c_info['whi_int8_bytes']}/{v140c_info['whi_int4_bytes']}/"
+                      f"{v140c_info['whi_trit5_bytes']}, break-even n=1 {v140c_info['be_n1']} n=32 {v140c_info['be_n32']}, "
+                      f"4T==1T diff {v140c_info['pool_diff_elems']}/{v140c_info['pool_diff_elems_n1']}, "
+                      f"arena Δ {v140c_info['arena_delta']}")
+                results["v1400_echoquant_c"] = v140c_info
+
+        # 53b) .krn dogfood: tests/test_v140_echoquant.krn (no new .krn builtin —
+        #      the EchoQuant formula is expressed with existing matmul / sub / add
+        #      and lut_mm_gsearch as the 5-trit W_hi path)
+        v140k_ok = False
+        v140k_info = {}
+        v140k_src = ROOT / "tests" / "test_v140_echoquant.krn"
+        v140k_bin = td / "test_v140_echoquant_krn"
+        pk140 = run([KERNAC, "build", str(v140k_src), "-o", str(v140k_bin), "--cc", cc140] if cc140 else
+                    [KERNAC, "build", str(v140k_src), "-o", str(v140k_bin)], env=base_env, timeout=600)
+        if pk140.returncode != 0:
+            v140_ok = False
+            failures.append("v1.40 .krn echoquant test build")
+            print(pk140.stderr[-2500:])
+        else:
+            def _run140k(extra_env):
+                e = dict(base_env)
+                e["KERNA_THREADS"] = "1"
+                e["KERNA_LUT_MAX_T"] = "0"
+                e.update(extra_env)
+                rr = run([str(v140k_bin)], env=e, timeout=600)
+                kv = {}
+                for ln in rr.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        try:
+                            kv[k.strip()] = float(v.strip())
+                        except ValueError:
+                            kv[k.strip()] = v.strip()
+                return rr.returncode, kv
+            rc_1t, kv_1t = _run140k({})
+            rc_4t, kv_4t = _run140k({"KERNA_THREADS": "4"})
+            rc_l0, kv_l0 = _run140k({"KERNA_LUT_MM": "0"})
+            rc_sc, kv_sc = _run140k({"KERNA_SIMD": "scalar"})
+            mp140 = run([KERNAC, "check", str(v140k_src), "--print-mem-plan"], env=base_env, timeout=300)
+            m_lut140 = re.search(r"LUT ternary packed weights.*?: ([0-9,]+) B .*?([0-9]+) ternary tensor\(s\)", mp140.stdout)
+            m_pk140 = re.search(r"peak arena usage \(static sim\)\s*: ([0-9,]+) B", mp140.stdout)
+            plan_lut140 = int(m_lut140.group(1).replace(",", "")) if m_lut140 else -1
+            plan_nt140 = int(m_lut140.group(2)) if m_lut140 else -1
+            plan_pk140 = int(m_pk140.group(1).replace(",", "")) if m_pk140 else -1
+            same_4t140 = all(kv_4t.get(k) == v for k, v in kv_1t.items()
+                             if k != "SIMD_LEVEL" and isinstance(v, float))
+            checks140k = {
+                "default_rc0": rc_1t == 0 and rc_4t == 0 and rc_l0 == 0 and rc_sc == 0,
+                "e1_xeq_exact_zero": kv_1t.get("V140_E1_XEQ_SS") == 0.0,
+                "e1_whi_eq_w_rel2_lt_1e-12": 0.0 <= kv_1t.get("V140_E1_WREUSE_REL2", 1e300) < 1.0e-12,
+                "e2_echo_beats_naive": (0.0 <= kv_1t.get("V140_E2_ECHO_REL2", 1e300)
+                                        < 0.10 * kv_1t.get("V140_E2_NAIVE_REL2", 0.0)),
+                "e2_echo_naive_nontrivial": kv_1t.get("V140_E2_NAIVE_REL2", 0.0) > 1.0e-2,
+                "e2_xeq_exact_zero": kv_1t.get("V140_E2_XEQ_SS") == 0.0,
+                "lut_path_active": 0.0 < kv_1t.get("V140_E2_LUT_MSD", 0.0) < 1.0,
+                "lamp0_fallback_exact": rc_l0 == 0 and kv_l0.get("V140_E2_LUT_MSD") == 0.0,
+                "scalar_fallback_exact": (rc_sc == 0 and kv_sc.get("SIMD_LEVEL") == 0.0
+                                          and kv_sc.get("V140_E2_LUT_MSD") == 0.0),
+                "threads4_eq_threads1_bitexact": rc_4t == 0 and same_4t140,
+                "memplan_lut_line": (m_lut140 is not None and plan_nt140 == 1
+                                     and plan_lut140 == 54784),
+                "arena_peak_matches_memplan": (plan_pk140 > 0
+                                               and int(kv_1t.get("ARENA_PEAK", -1)) == plan_pk140
+                                               and int(kv_4t.get("ARENA_PEAK", -1)) == plan_pk140
+                                               and int(kv_l0.get("ARENA_PEAK", -1)) == plan_pk140),
+            }
+            v140k_ok = all(checks140k.values())
+            v140k_info = {
+                "passed": bool(v140k_ok), "checks": checks140k,
+                "e1_xeq_ss": kv_1t.get("V140_E1_XEQ_SS"),
+                "e1_wreuse_rel2": kv_1t.get("V140_E1_WREUSE_REL2"),
+                "e2_echo_rel2": kv_1t.get("V140_E2_ECHO_REL2"),
+                "e2_naive_rel2": kv_1t.get("V140_E2_NAIVE_REL2"),
+                "e2_lut_msd": kv_1t.get("V140_E2_LUT_MSD"),
+                "e2_xeq_ss": kv_1t.get("V140_E2_XEQ_SS"),
+                "lamp0_lut_msd": kv_l0.get("V140_E2_LUT_MSD"),
+                "scalar_lut_msd": kv_sc.get("V140_E2_LUT_MSD"),
+                "memplan_lut_bytes": plan_lut140, "memplan_lut_tensors": plan_nt140,
+                "arena_peak": kv_1t.get("ARENA_PEAK"), "memplan_peak": plan_pk140,
+            }
+            if not v140k_ok:
+                v140_ok = False
+                failures.append("v1.40 .krn echoquant test")
+                print("v140k:", checks140k)
+                print("1t:", kv_1t)
+                print("4t:", kv_4t)
+            print(f"{'PASS' if v140k_ok else 'FAIL'}  test_v140_echoquant.krn (.krn dogfood, EchoQuant formula + lut_mm_gsearch W_hi): "
+                  f"E1 Xeq SS {v140k_info['e1_xeq_ss']:.1f}, W_hi==W rel2 {v140k_info['e1_wreuse_rel2']:.3e}, "
+                  f"E2 echo rel2 {v140k_info['e2_echo_rel2']:.3e} vs naive {v140k_info['e2_naive_rel2']:.3e}, "
+                  f"LUT-vs-int8 MSD {v140k_info['e2_lut_msd']:.4f}, lamp0/scalar MSD "
+                  f"{v140k_info['lamp0_lut_msd']:.1f}/{v140k_info['scalar_lut_msd']:.1f}, "
+                  f"4T==1T bit-exact, memplan LUT {v140k_info['memplan_lut_bytes']} B / "
+                  f"{v140k_info['memplan_lut_tensors']} tensors, "
+                  f"arena_peak {v140k_info['arena_peak']:.0f} == plan {plan_pk140}")
+            results["v1400_krn_echoquant"] = v140k_info
+
+        v140_ok = v140_ok and v140c_ok and v140k_ok
+        v140_info = {"echoquant_c": v140c_info, "krn_echoquant": v140k_info}
+        results["v1400"] = {"passed": bool(v140_ok), **v140_info}
+        print(f"{'PASS' if v140_ok else 'FAIL'}  v1.40.0 section (EchoQuant low-bit anchor reuse: Y^(t)=Y^(a)+W_hi(X^(t)-X^(a)), INT8/INT4/TRIT5/F32, R45-R49 reports)")
+        if not v140_ok:
+            failures.append("v1.40.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

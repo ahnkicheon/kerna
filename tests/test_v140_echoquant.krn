@@ -1,0 +1,95 @@
+// v1.40.0 (.krn end-to-end dogfood): EchoQuant (arXiv:2612.48228) anchor-reuse
+// formula expressed with EXISTING .krn builtins (no new builtin, no compiler
+// change — minimal surface):
+//
+//   anchor step a:  Y^(a) = W X^(a)                  (exact matmul)
+//   loop step t:    Y^(t) = Y^(a) + W_hi (X^(t) - X^(a))
+//
+//   E1  [4, 64] x [64, 64]  W_hi == W (exact `matmul` as the high-bit path):
+//       X^(t) == X^(a) -> Y^(t) == Y^(a) exactly (SS diff 0.0);
+//       arbitrary X^(t) -> Y^(a) + W (X^(t) - X^(a)) == W X^(t) (rel L2^2).
+//   E2  [2, 512] x [512, 512]  W_hi = 5-trit G-search via `lut_mm_gsearch`:
+//       echo   = Y^(a)_exact + lut_mm_gsearch(X^(t) - X^(a), W)
+//       naive  = lut_mm_gsearch(X^(t), W)            (no correction reuse)
+//       exact  = matmul(X^(t), W)
+//       the echo error must be strictly smaller than the naive W_hi error;
+//       X^(t) == X^(a) gives exact 0.0; LUT-vs-int8 MSD confirms the LUT path
+//       is live (and collapses to 0 under KERNA_LUT_MM=0 / KERNA_SIMD=scalar).
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- E1: exact anchor-reuse identity (W_hi == W) ----
+    arena {
+        let xa: Tensor<f32, [4, 64]> = rand(14001, 1.0);
+        let wex: Tensor<f32, [64, 64]> = rand(14002, 0.5);
+        let ya = matmul(xa, wex);
+
+        // Xt == Xa: correction term is exactly zero -> Y == Y^(a)
+        let dz = sub(xa, xa);
+        let cz = matmul(dz, wex);
+        let yz = add(ya, cz);
+        let dzz = sub(yz, ya);
+        println("V140_E1_XEQ_SS=", tensor_sum(mul(dzz, dzz)));
+
+        // arbitrary Xt: Y^(a) + W (Xt - Xa) == W Xt
+        let xt: Tensor<f32, [4, 64]> = rand(14003, 1.0);
+        let dx = sub(xt, xa);
+        let corr = matmul(dx, wex);
+        let yech = add(matmul(xa, wex), corr);
+        let yex = matmul(xt, wex);
+        let e = sub(yech, yex);
+        let ee = tensor_sum(mul(e, e));
+        let nn = tensor_sum(mul(yex, yex));
+        println("V140_E1_WREUSE_REL2=", ee / (nn + 1.0e-30));
+        println("V140_E1_YECH_YSUM=", tensor_sum(yech));
+        println("V140_E1_YECH_Y2=", tensor_sum(mul(yech, yech)));
+    }
+
+    // ---- E2: 5-trit W_hi via existing lut_mm_gsearch (LUT path) ----
+    arena {
+        let xa: Tensor<f32, [2, 512]> = rand(14011, 1.0);
+        let w: Tensor<f32, [512, 512]> = rand(14012, 0.5);
+        let pert: Tensor<f32, [2, 512]> = rand(14013, 0.05);
+        let xt = add(xa, pert);
+
+        let ya = matmul(xa, w);
+        let yex = matmul(xt, w);
+
+        // echo: anchor + 5-trit high-bit weight applied to the delta
+        let dx = sub(xt, xa);
+        let corr = lut_mm_gsearch(dx, w);
+        let yech = add(ya, corr);
+
+        // naive: 5-trit high-bit weight applied to the full Xt (no reuse)
+        let ynv = lut_mm_gsearch(xt, w);
+
+        // int8 reference (LUT path live check)
+        let yi = int8_quant_eval(xt, w);
+
+        let de = sub(yech, yex);
+        let dee = tensor_sum(mul(de, de));
+        let nex = tensor_sum(mul(yex, yex));
+        let dn = sub(ynv, yex);
+        let dnn = tensor_sum(mul(dn, dn));
+        let di = sub(ynv, yi);
+        let dii = tensor_sum(mul(di, di));
+        let yii = tensor_sum(mul(yi, yi));
+
+        println("V140_E2_ECHO_REL2=", dee / (nex + 1.0e-30));
+        println("V140_E2_NAIVE_REL2=", dnn / (nex + 1.0e-30));
+        println("V140_E2_LUT_MSD=", dii / (yii + 1.0e-30));
+        println("V140_E2_YECH_YSUM=", tensor_sum(yech));
+        println("V140_E2_YECH_Y2=", tensor_sum(mul(yech, yech)));
+
+        // Xt == Xa in the echo path: Y^(a) + W_hi * 0 == Y^(a)
+        let dz = sub(xa, xa);
+        let cz = lut_mm_gsearch(dz, w);
+        let yz = add(ya, cz);
+        let dzz = sub(yz, ya);
+        println("V140_E2_XEQ_SS=", tensor_sum(mul(dzz, dzz)));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

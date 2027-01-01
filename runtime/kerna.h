@@ -6935,6 +6935,258 @@ static void kerna_lut_matmul_gsearch_idelta_f16(KernaCtx *ctx, KernaTensor *out,
 }
 
 /* ------------------------------------------------------------------------- */
+/* v1.40.0: EchoQuant (arXiv:2612.48228) — low-bit anchor reuse helper      */
+/*                                                                           */
+/*   Anchor step a:  Y^(a) = W X^(a)   (exact W, double accumulation)        */
+/*   Loop step t:    Y^(t) = Y^(a) + W_hi (X^(t) - X^(a))                    */
+/*                                                                           */
+/*   The anchor pair (X^(a), Y^(a)) is cached once; later loop steps only    */
+/*   read the compact high-bit weight W_hi (INT8 / INT4 / 5-trit G-search,   */
+/*   or exact F32 for validation) instead of re-reading the full weight W.   */
+/*   Shapes: W [K, N], X [n, K], Y [n, N] (row-major, Y = X @ W).             */
+/*   All buffers are heap (malloc) -> arena_peak() delta 0.                  */
+/*                                                                           */
+/*   API:                                                                    */
+/*     kerna_echo_anchor_init(e, K, N, hi_mode)                              */
+/*     kerna_echo_anchor_set(e, W, Xa, n)    anchor Y^(a)=W X^(a) + W_hi     */
+/*     kerna_echo_anchor_reuse_step(e, Xt, n, Yt)        1-thread, exact     */
+/*     kerna_echo_anchor_reuse_step_pool(ctx, e, Xt, n, Yt)  pool columns    */
+/*     kerna_echo_anchor_whi_matmul(e, X, n, Y)   naive W_hi X (baseline)     */
+/*     kerna_echo_anchor_breakeven(e, n_batch)    steps vs full-W f32 GEMM    */
+/*     kerna_echo_anchor_free(e)                                             */
+/*                                                                           */
+/*   Honest byte model (f32 tensors = 4 B/element, W_hi = e->whi.bytes):     */
+/*     anchor(n) = 4KN (W read once, fused) + 4nK (Xa read) + 4nK (Xa cache  */
+/*                 write) + 4nN (Ya write) + whi.bytes (W_hi write)          */
+/*     step(n)   = 4nK (Xt read) + 4nK (Xa read) + 4nN (Ya read)             */
+/*                 + 4nN (Yt write) + whi.bytes (W_hi read)                  */
+/*     naive W_hi only, per step = 4nK + whi.bytes + 4nN                     */
+/*     naive full W f32, per step = 4nK + 4KN + 4nN                          */
+/*   Break-even = smallest t with anchor + t*step <= t*naive_full.           */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int K, N;                  /* W [K, N]; X [n, K] -> Y [n, N]               */
+    int n;                     /* anchor batch rows                           */
+    int hi_mode;               /* kerna_echo_hi_mode_t                        */
+    int ready;                 /* 1 = anchor cached                           */
+    const float *W;            /* non-owned full-precision weight             */
+    kerna_echo_whi_t whi;      /* compact W_hi (INT8/INT4/TRIT5) or W (F32)   */
+    float *Xa;                 /* [n, K] cached anchor input                  */
+    float *Ya;                 /* [n, N] cached anchor output                 */
+    uint64_t anchor_bytes;     /* one-time anchor traffic                     */
+    uint64_t step_bytes;       /* per reuse-step traffic                      */
+    uint64_t whi_only_bytes;   /* per-step naive W_hi X^(t) traffic           */
+    uint64_t naive_full_bytes; /* per-step full-precision W X^(t) traffic     */
+    uint64_t reuse_steps;      /* reuse_step calls (accounting)               */
+} kerna_echo_anchor;
+
+static int kerna_echo_anchor_init(kerna_echo_anchor *e, int K, int N, int hi_mode)
+{
+    if (!e) return -1;
+    memset(e, 0, sizeof(*e));
+    if (K <= 0 || N <= 0) return -1;
+    if (hi_mode != KERNA_ECHO_HI_INT8 && hi_mode != KERNA_ECHO_HI_INT4 &&
+        hi_mode != KERNA_ECHO_HI_TRIT5 && hi_mode != KERNA_ECHO_HI_F32) return -1;
+    e->K = K; e->N = N; e->hi_mode = hi_mode;
+    return 0;
+}
+
+/* Free the per-anchor buffers but keep K, N, hi_mode (re-set support). */
+static void kerna_echo_anchor_release(kerna_echo_anchor *e)
+{
+    if (!e) return;
+    free(e->Xa); e->Xa = NULL;
+    free(e->Ya); e->Ya = NULL;
+    kerna_echo_whi_free(&e->whi);
+    e->W = NULL; e->n = 0; e->ready = 0;
+    e->anchor_bytes = e->step_bytes = 0;
+    e->whi_only_bytes = e->naive_full_bytes = 0;
+    e->reuse_steps = 0;
+}
+
+/* kerna_echo_anchor_set: build W_hi from W and cache the anchor pair
+ * (X^(a), Y^(a) = W X^(a)).  W is read ONCE (fused column pass: gather
+ * column j, quantize W_hi column j, accumulate Y^(a)[i][j] for all n anchor
+ * rows).  Returns 0 on success, -1 on bad args / allocation failure. */
+static int kerna_echo_anchor_set(kerna_echo_anchor *e, const float *W,
+                                 const float *Xa, int n)
+{
+    if (!e || !W || !Xa || n <= 0 || e->K <= 0 || e->N <= 0) return -1;
+    const int K = e->K, N = e->N;
+    kerna_echo_anchor_release(e);
+    if (kerna_echo_whi_begin(&e->whi, W, K, N, e->hi_mode) != 0) return -1;
+    e->Xa = (float *)malloc(sizeof(float) * (size_t)n * (size_t)K);
+    e->Ya = (float *)malloc(sizeof(float) * (size_t)n * (size_t)N);
+    float *col = (float *)malloc(sizeof(float) * (size_t)K);
+    double *acc = (double *)malloc(sizeof(double) * (size_t)n);
+    if (!e->Xa || !e->Ya || !col || !acc) {
+        free(col); free(acc);
+        kerna_echo_anchor_release(e);
+        return -1;
+    }
+    memcpy(e->Xa, Xa, sizeof(float) * (size_t)n * (size_t)K);
+    for (int j = 0; j < N; j++) {
+        for (int k = 0; k < K; k++) col[k] = W[(size_t)k * (size_t)N + (size_t)j];
+        if (kerna_echo_whi_set_col(&e->whi, j, col) != 0) {
+            free(col); free(acc);
+            kerna_echo_anchor_release(e);
+            return -1;
+        }
+        for (int i = 0; i < n; i++) acc[i] = 0.0;
+        for (int k = 0; k < K; k++) {
+            const double wkj = (double)col[k];
+            for (int i = 0; i < n; i++)
+                acc[i] += (double)e->Xa[(size_t)i * (size_t)K + (size_t)k] * wkj;
+        }
+        for (int i = 0; i < n; i++)
+            e->Ya[(size_t)i * (size_t)N + (size_t)j] = (float)acc[i];
+    }
+    free(col); free(acc);
+    e->W = W; e->n = n; e->ready = 1;
+    const uint64_t K64 = (uint64_t)K, N64 = (uint64_t)N, n64 = (uint64_t)n;
+    const uint64_t whb = e->whi.bytes;
+    e->anchor_bytes = 4u * K64 * N64 + 8u * n64 * K64 + 4u * n64 * N64 + whb;
+    e->step_bytes = 8u * n64 * K64 + 8u * n64 * N64 + whb;
+    e->whi_only_bytes = 4u * n64 * K64 + whb + 4u * n64 * N64;
+    e->naive_full_bytes = 4u * n64 * K64 + 4u * K64 * N64 + 4u * n64 * N64;
+    e->reuse_steps = 0;
+    return 0;
+}
+
+typedef struct {
+    const kerna_echo_anchor *e;
+    const float *dx;      /* [n, K] Xt - Xa          */
+    const uint8_t *zero;  /* [n] 1 = dx row all zero */
+    float *Yt;            /* [n, N]                  */
+} KernaEchoReuseJob;
+
+/* Pool worker: splits output columns j = [j0, j1).  Every element (i, j)
+ * is an independent double accumulation over k = 0..K-1, so any column
+ * partition gives bit-identical output. */
+static void kerna_echo_reuse_worker(void *argp, int tid, int nth)
+{
+    KernaEchoReuseJob *jb = (KernaEchoReuseJob *)argp;
+    const kerna_echo_anchor *e = jb->e;
+    const int n = e->n, K = e->K, N = e->N;
+    int j0, j1;
+    kerna_split_range(N, tid, nth, &j0, &j1);
+    if (j1 <= j0) return;
+    for (int i = 0; i < n; i++) {
+        const float *ya = e->Ya + (size_t)i * (size_t)N;
+        float *yt = jb->Yt + (size_t)i * (size_t)N;
+        if (jb->zero[i]) {   /* X^(t) == X^(a): Y^(t) == Y^(a), bit-exact */
+            memcpy(yt + j0, ya + j0, sizeof(float) * (size_t)(j1 - j0));
+            continue;
+        }
+        const float *dxi = jb->dx + (size_t)i * (size_t)K;
+        for (int j = j0; j < j1; j++) {
+            const double acc = kerna_echo_whi_dot_col(&e->whi, j, dxi);
+            yt[j] = (float)((double)ya[j] + acc);
+        }
+    }
+}
+
+static int kerna_echo_reuse_prepare(const kerna_echo_anchor *e, const float *Xt,
+                                    float **dx_out, uint8_t **zero_out)
+{
+    const int n = e->n, K = e->K;
+    float *dx = (float *)malloc(sizeof(float) * (size_t)n * (size_t)K);
+    uint8_t *zero = (uint8_t *)malloc((size_t)n);
+    if (!dx || !zero) { free(dx); free(zero); return -1; }
+    for (int i = 0; i < n; i++) {
+        const float *xt = Xt + (size_t)i * (size_t)K;
+        const float *xa = e->Xa + (size_t)i * (size_t)K;
+        float *d = dx + (size_t)i * (size_t)K;
+        int z = 1;
+        for (int k = 0; k < K; k++) {
+            d[k] = xt[k] - xa[k];
+            if (xt[k] != xa[k]) z = 0;
+        }
+        zero[i] = (uint8_t)z;
+    }
+    *dx_out = dx;
+    *zero_out = zero;
+    return 0;
+}
+
+/* kerna_echo_anchor_reuse_step: Y^(t) = Y^(a) + W_hi (X^(t) - X^(a)).
+ * n must equal the anchor batch size.  When X^(t)[i] == X^(a)[i] exactly,
+ * row i is copied from Y^(a) -> error 0.0, bit-exact. */
+static int kerna_echo_anchor_reuse_step(kerna_echo_anchor *e, const float *Xt, int n, float *Yt)
+{
+    if (!e || !e->ready || !Xt || !Yt || n != e->n) return -1;
+    float *dx = NULL;
+    uint8_t *zero = NULL;
+    if (kerna_echo_reuse_prepare(e, Xt, &dx, &zero) != 0) return -1;
+    KernaEchoReuseJob jb;
+    jb.e = e; jb.dx = dx; jb.zero = zero; jb.Yt = Yt;
+    kerna_echo_reuse_worker(&jb, 0, 1);
+    free(dx); free(zero);
+    e->reuse_steps++;
+    return 0;
+}
+
+/* Optional pool variant: splits output columns over ctx->pool (bit-exact
+ * with the 1-thread path). */
+static int kerna_echo_anchor_reuse_step_pool(KernaCtx *ctx, kerna_echo_anchor *e,
+                                             const float *Xt, int n, float *Yt)
+{
+    if (!e || !e->ready || !Xt || !Yt || n != e->n) return -1;
+    float *dx = NULL;
+    uint8_t *zero = NULL;
+    if (kerna_echo_reuse_prepare(e, Xt, &dx, &zero) != 0) return -1;
+    KernaEchoReuseJob jb;
+    jb.e = e; jb.dx = dx; jb.zero = zero; jb.Yt = Yt;
+    const long long work = (long long)e->n * (long long)e->K * (long long)e->N;
+    if (ctx && ctx->pool && e->N > 1 && work >= kerna_par_min_work())
+        kerna_pool_run(ctx->pool, kerna_echo_reuse_worker, &jb);
+    else
+        kerna_echo_reuse_worker(&jb, 0, 1);
+    free(dx); free(zero);
+    e->reuse_steps++;
+    return 0;
+}
+
+/* Naive W_hi X (no anchor-correction reuse): the accuracy baseline the echo
+ * path is compared against.  Y [n, N] = X [n, K] @ W_hi. */
+static int kerna_echo_anchor_whi_matmul(const kerna_echo_anchor *e, const float *X,
+                                        int n, float *Y)
+{
+    if (!e || !e->ready || !X || !Y || n <= 0) return -1;
+    kerna_echo_whi_matmul_range(&e->whi, X, n, 0, e->N, Y);
+    return 0;
+}
+
+/* Smallest t >= 1 with anchor(n) + t*step(n) <= t*naive_full(n) bytes;
+ * 0 when the echo step is never cheaper than the full-precision GEMM. */
+static long long kerna_echo_anchor_breakeven(const kerna_echo_anchor *e, int n_batch)
+{
+    if (!e || e->K <= 0 || e->N <= 0 || n_batch <= 0) return -1;
+    const uint64_t K = (uint64_t)e->K, N = (uint64_t)e->N, n = (uint64_t)n_batch;
+    uint64_t whb;
+    if (e->ready) whb = e->whi.bytes;
+    else if (e->hi_mode == KERNA_ECHO_HI_F32) whb = 4u * K * N;
+    else if (e->hi_mode == KERNA_ECHO_HI_INT8) whb = K * N + 4u * N;
+    else if (e->hi_mode == KERNA_ECHO_HI_INT4) whb = ((K + 1u) / 2u) * N + 4u * N;
+    else whb = ((K + 4u) / 5u) * N + 4u * N;
+    const uint64_t anchor = 4u * K * N + 8u * n * K + 4u * n * N + whb;
+    const uint64_t step = 8u * n * K + 8u * n * N + whb;
+    const uint64_t naive = 4u * n * K + 4u * K * N + 4u * n * N;
+    if (step >= naive) return 0;
+    const uint64_t d = naive - step;
+    return (long long)((anchor + d - 1u) / d);
+}
+
+static void kerna_echo_anchor_free(kerna_echo_anchor *e)
+{
+    if (!e) return;
+    kerna_echo_anchor_release(e);
+    e->K = e->N = 0;
+    e->hi_mode = 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* v0.3.0 RSI primitives: Net2Net function-preserving width growth, copy      */
 /* ------------------------------------------------------------------------- */
 

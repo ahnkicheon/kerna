@@ -2383,5 +2383,239 @@ static int lut_mm_e2e_dense_f32(const dense_mat_t *D, int T, int K, const float 
                          const float *wscale, float *Y, lut_mm_ws_t *ws)
 { return lut_mm_e2e_impl(NULL, D, T, K, X, wscale, NULL, Y, ws); }
 
+/* ===================================================================== */
+/* v1.40.0: EchoQuant (arXiv:2612.48228) low-bit anchor-reuse helper      */
+/*                                                                       */
+/*   Anchor step a:  Y^(a) = W X^(a)   (exact W, double accumulation)     */
+/*   Loop step t:    Y^(t) = Y^(a) + W_hi (X^(t) - X^(a))                */
+/*                                                                       */
+/*   W_hi is a compact per-column high-bit approximation of W [K, N]:    */
+/*     INT8  : symmetric int8  code (scale = amax/127)  N*K + 4*N bytes   */
+/*     INT4  : symmetric 4-bit code (scale = amax/7)    N*ceil(K/2)+4N    */
+/*     TRIT5 : 5-trit G-search code (R40 quantizer)     N*ceil(K/5)+4N    */
+/*     F32   : exact W_hi = W (validation path only)    4*K*N bytes       */
+/*                                                                       */
+/*   The payload is column-major: output column j owns one contiguous     */
+/*   slice (K bytes for INT8, ceil(K/2) nibbles for INT4, ceil(K/5)       */
+/*   packed bytes for TRIT5).  Every output element (t, j) is an          */
+/*   independent double accumulation over k = 0..K-1 in ascending order,  */
+/*   so any partition of the output columns is bit-exact.                 */
+/* ===================================================================== */
+typedef enum {
+    KERNA_ECHO_HI_INT8  = 0,   /* symmetric int8 per-column code            */
+    KERNA_ECHO_HI_INT4  = 1,   /* symmetric 4-bit per-column code           */
+    KERNA_ECHO_HI_TRIT5 = 2,   /* 5-trit G-search per-column code (R40)     */
+    KERNA_ECHO_HI_F32   = 3    /* exact W_hi = W (validation path only)     */
+} kerna_echo_hi_mode_t;
+
+typedef struct {
+    int K, N;             /* W is [K, N] row-major (Y = X @ W)               */
+    int mode;             /* kerna_echo_hi_mode_t                            */
+    int nblocks5;         /* ceil(K/5): TRIT5 bytes per column               */
+    const float *wref;    /* F32 mode: W itself (not owned)                  */
+    float *scale;         /* [N] per-column scale (NULL in F32 mode)         */
+    uint8_t *payload;     /* column-major codes (NULL in F32 mode)           */
+    uint64_t bytes;       /* honest stored bytes = payload bytes + 4*N       */
+} kerna_echo_whi_t;
+
+/* round-half-away-from-zero to an int (small helper, no libm call) */
+static long long kerna_echo_round_away(double v)
+{
+    return (v >= 0.0) ? (long long)(v + 0.5) : -(long long)(0.5 - v);
+}
+
+/* Allocate the W_hi container (heap, outside the Kerna arena).  F32 mode
+ * stores no payload: it points at W directly (0 extra bytes, 4*K*N read). */
+static int kerna_echo_whi_begin(kerna_echo_whi_t *wh, const float *W, int K, int N, int mode)
+{
+    if (!wh) return -1;
+    memset(wh, 0, sizeof(*wh));
+    if (!W || K <= 0 || N <= 0) return -1;
+    if (mode != KERNA_ECHO_HI_INT8 && mode != KERNA_ECHO_HI_INT4 &&
+        mode != KERNA_ECHO_HI_TRIT5 && mode != KERNA_ECHO_HI_F32) return -1;
+    wh->K = K; wh->N = N; wh->mode = mode; wh->nblocks5 = (K + 4) / 5;
+    if (mode == KERNA_ECHO_HI_F32) {
+        wh->wref = W;
+        wh->bytes = (uint64_t)K * (uint64_t)N * 4u;
+        return 0;
+    }
+    size_t pbytes;
+    if (mode == KERNA_ECHO_HI_INT8)      pbytes = (size_t)N * (size_t)K;
+    else if (mode == KERNA_ECHO_HI_INT4) pbytes = (size_t)N * ((size_t)(K + 1) / 2u);
+    else                                 pbytes = (size_t)N * (size_t)wh->nblocks5;
+    wh->scale = (float *)malloc(sizeof(float) * (size_t)N);
+    wh->payload = (uint8_t *)calloc(pbytes ? pbytes : 1u, 1u);
+    if (!wh->scale || !wh->payload) {
+        free(wh->scale); free(wh->payload);
+        wh->scale = NULL; wh->payload = NULL;
+        return -1;
+    }
+    wh->bytes = (uint64_t)pbytes + (uint64_t)N * 4u;
+    return 0;
+}
+
+static void kerna_echo_whi_free(kerna_echo_whi_t *wh)
+{
+    if (!wh) return;
+    free(wh->scale);
+    free(wh->payload);
+    memset(wh, 0, sizeof(*wh));
+}
+
+/* Quantize ONE column (length K) of W into column j of the W_hi container.
+ * F32 mode is a no-op (wref already points at W). */
+static int kerna_echo_whi_set_col(kerna_echo_whi_t *wh, int j, const float *col)
+{
+    if (!wh || !col || j < 0 || j >= wh->N) return -1;
+    if (wh->mode == KERNA_ECHO_HI_F32) return 0;
+    const int K = wh->K;
+    float amax = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float a = col[k];
+        uint32_t b;
+        memcpy(&b, &a, 4);
+        b &= 0x7FFFFFFFu;
+        memcpy(&a, &b, 4);
+        if (((b >> 23) & 0xFFu) == 0xFFu) a = 0.0f;   /* NaN/Inf guard (fast-math safe) */
+        if (a > amax) amax = a;
+    }
+    if (wh->mode == KERNA_ECHO_HI_INT8) {
+        wh->scale[j] = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+        const double inv = (amax > 0.0f) ? (127.0 / (double)amax) : 0.0;
+        int8_t *dst = (int8_t *)wh->payload + (size_t)j * (size_t)K;
+        for (int k = 0; k < K; k++) {
+            long long q = kerna_echo_round_away((double)col[k] * inv);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[k] = (int8_t)q;
+        }
+        return 0;
+    }
+    if (wh->mode == KERNA_ECHO_HI_INT4) {
+        wh->scale[j] = (amax > 0.0f) ? (amax / 7.0f) : 1.0f;
+        const double inv = (amax > 0.0f) ? (7.0 / (double)amax) : 0.0;
+        const int nb = (K + 1) / 2;
+        uint8_t *dst = wh->payload + (size_t)j * (size_t)nb;
+        for (int k = 0; k < K; k++) {
+            long long q = kerna_echo_round_away((double)col[k] * inv);
+            if (q > 7) q = 7;
+            if (q < -7) q = -7;
+            const uint8_t nib = (uint8_t)((int)q & 0x0F);
+            if (k & 1) dst[k >> 1] = (uint8_t)(dst[k >> 1] | (nib << 4));
+            else       dst[k >> 1] = (uint8_t)((dst[k >> 1] & 0xF0u) | nib);
+        }
+        return 0;
+    }
+    /* KERNA_ECHO_HI_TRIT5: per-column R40 5-trit G-search quantizer */
+    int8_t *trits = (int8_t *)malloc((size_t)K);
+    if (!trits) return -1;
+    wh->scale[j] = kerna_quant_5trit_gsearch(col, K, trits);
+    uint8_t *dst = wh->payload + (size_t)j * (size_t)wh->nblocks5;
+    for (int b = 0; b < wh->nblocks5; b++) {
+        int8_t t5[5] = {0, 0, 0, 0, 0};
+        for (int r = 0; r < 5; r++) {
+            const int idx = b * 5 + r;
+            if (idx < K) t5[r] = trits[idx];
+        }
+        dst[b] = (uint8_t)lut_encode_trits(t5);
+    }
+    free(trits);
+    return 0;
+}
+
+/* Reconstruct one column j of W_hi as f32 (length K) - diagnostics/tests. */
+static int kerna_echo_whi_col(const kerna_echo_whi_t *wh, int j, float *out)
+{
+    if (!wh || !out || j < 0 || j >= wh->N) return -1;
+    const int K = wh->K, N = wh->N;
+    if (wh->mode == KERNA_ECHO_HI_F32) {
+        for (int k = 0; k < K; k++) out[k] = wh->wref[(size_t)k * (size_t)N + j];
+        return 0;
+    }
+    const double s = (double)wh->scale[j];
+    if (wh->mode == KERNA_ECHO_HI_INT8) {
+        const int8_t *q = (const int8_t *)wh->payload + (size_t)j * (size_t)K;
+        for (int k = 0; k < K; k++) out[k] = (float)((double)q[k] * s);
+        return 0;
+    }
+    if (wh->mode == KERNA_ECHO_HI_INT4) {
+        const int nb = (K + 1) / 2;
+        const uint8_t *q = wh->payload + (size_t)j * (size_t)nb;
+        for (int k = 0; k < K; k++) {
+            const int v0 = (k & 1) ? (q[k >> 1] >> 4) : (q[k >> 1] & 0x0F);
+            const int v = (v0 >= 8) ? (v0 - 16) : v0;
+            out[k] = (float)((double)v * s);
+        }
+        return 0;
+    }
+    const uint8_t *p = wh->payload + (size_t)j * (size_t)wh->nblocks5;
+    int k = 0;
+    for (int b = 0; b < wh->nblocks5; b++) {
+        int8_t t5[5];
+        lut_decode_byte((int8_t)p[b], t5);
+        int lim = K - k;
+        if (lim > 5) lim = 5;
+        for (int r = 0; r < lim; r++) out[k + r] = (float)((double)t5[r] * s);
+        k += 5;
+    }
+    return 0;
+}
+
+/* (W_hi x)[j] - one output element of the high-bit product.  Column j is
+ * accumulated in double over k = 0..K-1 in ascending order; deterministic
+ * and bit-exact under any column partition. */
+static double kerna_echo_whi_dot_col(const kerna_echo_whi_t *wh, int j, const float *x)
+{
+    const int K = wh->K, N = wh->N;
+    double acc = 0.0;
+    if (wh->mode == KERNA_ECHO_HI_F32) {
+        for (int k = 0; k < K; k++)
+            acc += (double)x[k] * (double)wh->wref[(size_t)k * (size_t)N + j];
+        return acc;
+    }
+    if (wh->mode == KERNA_ECHO_HI_INT8) {
+        const int8_t *q = (const int8_t *)wh->payload + (size_t)j * (size_t)K;
+        for (int k = 0; k < K; k++) acc += (double)q[k] * (double)x[k];
+        return acc * (double)wh->scale[j];
+    }
+    if (wh->mode == KERNA_ECHO_HI_INT4) {
+        const int nb = (K + 1) / 2;
+        const uint8_t *q = wh->payload + (size_t)j * (size_t)nb;
+        for (int k = 0; k < K; k++) {
+            const int v0 = (k & 1) ? (q[k >> 1] >> 4) : (q[k >> 1] & 0x0F);
+            const int v = (v0 >= 8) ? (v0 - 16) : v0;
+            acc += (double)v * (double)x[k];
+        }
+        return acc * (double)wh->scale[j];
+    }
+    const uint8_t *p = wh->payload + (size_t)j * (size_t)wh->nblocks5;
+    int k = 0;
+    for (int b = 0; b < wh->nblocks5; b++) {
+        int8_t t5[5];
+        lut_decode_byte((int8_t)p[b], t5);
+        int lim = K - k;
+        if (lim > 5) lim = 5;
+        for (int r = 0; r < lim; r++) acc += (double)t5[r] * (double)x[k + r];
+        k += 5;
+    }
+    return acc * (double)wh->scale[j];
+}
+
+/* Y[t][j] = (W_hi X)[t][j] for output columns j in [j0, j1). */
+static void kerna_echo_whi_matmul_range(const kerna_echo_whi_t *wh, const float *X, int T,
+                                        int j0, int j1, float *Y)
+{
+    if (!wh || !X || !Y || T <= 0) return;
+    const int K = wh->K, N = wh->N;
+    if (j0 < 0) j0 = 0;
+    if (j1 > N) j1 = N;
+    for (int t = 0; t < T; t++) {
+        const float *xt = X + (size_t)t * (size_t)K;
+        float *yt = Y + (size_t)t * (size_t)N;
+        for (int j = j0; j < j1; j++)
+            yt[j] = (float)kerna_echo_whi_dot_col(wh, j, xt);
+    }
+}
+
 
 #endif /* KERNA_LUT_MM_H */
