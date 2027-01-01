@@ -278,6 +278,11 @@ class Codegen:
                 aexpr = self.emit_expr(v.alpha_expr)
                 self.emit(f"float {alpha_c} = (float)({aexpr});")
                 v.alpha_cname = alpha_c
+            if v.op in ("tensor_row", "tensor_col"):
+                idx_c = f"idx{v.id}"
+                iexpr = self.emit_expr(v.index_expr)
+                self.emit(f"int32_t {idx_c} = (int32_t)({iexpr});")
+                v.index_cname = idx_c
             if v.op == "rope":
                 if v.period_expr is not None:
                     pc = f"period{v.id}"
@@ -384,6 +389,10 @@ class Codegen:
                 f"kerna_gdn2_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_gram_cos_loss(ctx, &{out}, &{args[0]}, &{args[1]});")
+        elif op in ("tensor_row", "tensor_col"):
+            self.emit(f"kerna_{op}(ctx, &{out}, &{args[0]}, {v.index_cname});")
+        elif op == "reshape":
+            self.emit(f"kerna_reshape(ctx, &{out}, &{args[0]});")
         else:
             self.error(f"internal: unsupported autodiff op {op}", v.node)
 
@@ -433,6 +442,10 @@ class Codegen:
                 f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_grad_gram_cos(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
+        elif op in ("tensor_row", "tensor_col"):
+            self.emit(f"kerna_grad_{op}(&{adjs[0]}, &{out_adj}, {v.index_cname});")
+        elif op == "reshape":
+            self.emit(f"kerna_grad_reshape(&{adjs[0]}, &{out_adj});")
         else:
             self.error(f"internal: unsupported autodiff backward op {op}", v.node)
 
@@ -847,6 +860,21 @@ class Codegen:
             a = self.emit_expr(args[0])
             idx = self.emit_expr(args[1])
             return f"kerna_tensor_at({self.addr(a)}, (int32_t)({idx}))"
+        if name in ("tensor_row", "tensor_col"):
+            a = self.emit_expr(args[0])
+            idx = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_{name}(ctx, &{tmp}, {self.addr(a)}, (int32_t)({idx}));")
+            return tmp
+        if name == "reshape":
+            a = self.emit_expr(args[0])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_reshape(ctx, &{tmp}, {self.addr(a)});")
+            return tmp
         if name == "swiglu":
             x = self.emit_expr(args[0])
             wg = self.emit_expr(args[1])
@@ -1252,6 +1280,14 @@ class Codegen:
         if name == "isfinite":
             x = self.emit_expr(args[0])
             return f"kerna_isfinite((double)({x}))"
+        if name in ("sqrt", "exp", "log", "pow", "cos", "tanh"):
+            # v1.30.0 scalar libm wrappers: f32 -> <fn>f, f64 -> <fn>.
+            x = self.emit_expr(args[0])
+            cfn = name if expr.type == F64 else (name + "f")
+            if name == "pow":
+                y = self.emit_expr(args[1])
+                return f"{cfn}({x}, {y})"
+            return f"{cfn}({x})"
         if name == "arena_peak":
             return "((int64_t)ctx->arena.peak)"
         if name == "arena_cap":

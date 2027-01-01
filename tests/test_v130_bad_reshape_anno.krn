@@ -1,0 +1,8 @@
+// Expected to FAIL at `kernac check`: reshape target shape not inferable
+// without a tensor type annotation.
+fn main() -> i32 {
+    let x: Tensor<f32, [8, 16]> = rand(1, 0.2);
+    let y = reshape(x);
+    println(tensor_sum(y));
+    return 0;
+}

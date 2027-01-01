@@ -21,6 +21,17 @@ v1.29.0 extensions (P1):
 
 Runaway unroll guards (MAX_GRAD_UNROLL) and clear diagnostics replace the old
 straight-line-only restrictions.
+
+v1.30.0 (P2) extensions:
+  * `tensor_row(x, i)` -- rank-2 row view [M,N] -> [1,N]; reverse rule
+    scatter-adds the [1,N] adjoint into row i of dx;
+  * `tensor_col(x, j)` -- rank-2 column view [M,N] -> [M,1]; reverse rule
+    scatter-adds the [M,1] adjoint into column j of dx;
+  * `reshape(x)` -- shape change with equal element count (static target shape
+    from the type annotation); reverse rule adds the flat adjoint back.
+  The index of a row/col view is an ordinary scalar expression (literal,
+  unrolled loop variable, scalar let or scalar i32 parameter), resolved with
+  the same substitution as the other scalar argument positions.
 """
 
 from .ast import KernaError, Node
@@ -33,6 +44,8 @@ TENSOR_OPS = {
     "gdn_scan", "gdn2_scan", "gram_cos_loss",
     "sigmoid", "silu",
     "flash_attn_rope",
+    # v1.30.0: differentiable rank-2 row / col views + reshape
+    "tensor_row", "tensor_col", "reshape",
 }
 
 SCALAR_PARAM_TYPES = ("f32", "f64", "i32", "i64", "bool")
@@ -53,6 +66,7 @@ class SSAVal:
         self.causal_expr = None          # AST for flash_attn_rope(..., causal)
         self.hq_expr = None              # AST for flash_attn_rope(..., hq)
         self.h_lit = None                # int literal H for gdn2_scan
+        self.index_expr = None           # AST for tensor_row(x, i) / tensor_col(x, j)
         self.arg_types = []
         self.var_cname = f"s{vid}"
         self.adj_cname = f"a{vid}"
@@ -170,7 +184,7 @@ def build_plan(fn, fn_info, sema):
                 err(f"unresolved tensor '{expr.name}' inside @grad function", expr)
             return plan.var_ssa[expr.name]
         if expr.kind != "Call" or getattr(expr, "target_kind", None) != "builtin" or expr.builtin not in TENSOR_OPS:
-            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gdn2_scan, gram_cos_loss, flash_attn_rope) in tensor expressions; int8_quant_eval, int8_gemm_raw, ternary_matmul, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx, argmax, sample_topk_topp, gdn_verify_tree, gdn_verify_tree_i8, gdn_verify_tree_i8c, gdn_tree_slots, matmul_bf16, add_bf16, cast_bf16, bf16_hw_enabled, flash_attn_decode_kaxis, flash_attn_decode_gala_pc4, gdn_step_rebasis, gdn_step_rebasis_i8, gdn_scan_i8, gdn_final_state, gdn_rebasis_i8_unpack gdn_dense_i8_unpack, gdn_step_hybrid_i8 and gdn_hybrid_i8_dense are inference-only; gdn_hybrid_select_mode and gdn_hybrid_i8_from_dense are inference-only; flash_attn_decode_kvarn is inference-only", expr)
+            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, relu, gelu, rmsnorm, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gdn2_scan, gram_cos_loss, flash_attn_rope, tensor_row, tensor_col, reshape) in tensor expressions; int8_quant_eval, int8_gemm_raw, ternary_matmul, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx, argmax, sample_topk_topp, gdn_verify_tree, gdn_verify_tree_i8, gdn_verify_tree_i8c, gdn_tree_slots, matmul_bf16, add_bf16, cast_bf16, bf16_hw_enabled, flash_attn_decode_kaxis, flash_attn_decode_gala_pc4, gdn_step_rebasis, gdn_step_rebasis_i8, gdn_scan_i8, gdn_final_state, gdn_rebasis_i8_unpack, gdn_dense_i8_unpack, gdn_step_hybrid_i8 and gdn_hybrid_i8_dense are inference-only; gdn_hybrid_select_mode and gdn_hybrid_i8_from_dense are inference-only; flash_attn_decode_kvarn is inference-only", expr)
         op = expr.builtin
         # All tensor operands must be simple names or nested tensor builtins.
         tensor_args = list(expr.args)
@@ -180,6 +194,7 @@ def build_plan(fn, fn_info, sema):
         causal_expr = None
         hq_expr = None
         h_lit = None
+        index_expr = None
         if op == "scale":
             tensor_args = [expr.args[0]]
             alpha_expr = subst(expr.args[1])
@@ -203,6 +218,15 @@ def build_plan(fn, fn_info, sema):
             if expr.args[6].kind != "IntLit":
                 err("gdn2_scan head count H must be a positive integer literal inside @grad", expr.args[6])
             h_lit = int(expr.args[6].value)
+        elif op in ("tensor_row", "tensor_col"):
+            # (x, i): one tensor operand + a scalar i32 index expression
+            # (literal, unrolled loop variable, scalar let or scalar param).
+            tensor_args = [expr.args[0]]
+            index_expr = subst(expr.args[1])
+        elif op == "reshape":
+            # (x): the target shape is the SSA value's static type (from the
+            #  caller's type annotation); element count was checked by sema.
+            tensor_args = [expr.args[0]]
         inputs = []
         atypes = []
         for a in tensor_args:
@@ -218,6 +242,7 @@ def build_plan(fn, fn_info, sema):
         v.causal_expr = causal_expr
         v.hq_expr = hq_expr
         v.h_lit = h_lit
+        v.index_expr = index_expr
         v.var_name = None
         return vid
 

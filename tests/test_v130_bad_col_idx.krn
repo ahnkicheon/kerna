@@ -1,0 +1,7 @@
+// Expected to FAIL at `kernac check`: negative literal column index.
+fn main() -> i32 {
+    let x: Tensor<f32, [8, 16]> = rand(1, 0.2);
+    let c = tensor_col(x, -1);
+    println(tensor_sum(c));
+    return 0;
+}

@@ -1,0 +1,75 @@
+// examples/bseg_auto_tieback.krn — v1.30.0
+// Boundary-Sum EMA Gate (R23 BSEG) @grad with the gate vector built INSIDE the
+// graph from tensor views — no extra gate parameters, no hand-written scatter.
+//
+//   gate_vec = W1[0, :] + W2[:, -1]           <-- tensor_row(w1, 0)
+//                                                  + transpose(tensor_col(w2, Dm-1))
+//   score    = h . gate_vec                   <-- matmul(h, transpose(gate))
+//   tau     <- beta * tau + (1-beta) * mean_b(score)
+//   gate     = sigmoid((score - tau) * invT)
+//   h       <- h + (1-beta) * (silu(h W1^T + b1) W2^T + b2) * gate     for j in 0..2
+//   loss     = mse_loss(h, target)
+//
+// In R25 (DOGFOOD_GAPS_V128.md) the W1[0,:] / W2[:,-1] tie-back had to be
+// scattered by hand with tensor_at/tensor_set OUTSIDE @grad.  With v1.30.0
+// tensor_row / tensor_col are differentiable views: the reverse sweep
+// scatter-ADDs the gate gradient into row 0 of W1 and the last column of W2,
+// where it accumulates with the full W1/W2 matmul gradients of the same
+// forward pass.  d_w1 / d_w2 returned below are already the tied gradients.
+//
+// `kernac verify-grad examples/bseg_auto_tieback.krn` checks every tensor
+// gradient by central finite differences (beta / invT are scalar constants).
+
+@grad(w1, b1, w2, b2, z, tau, onesrow, target)
+fn bseg_auto_loss(
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    z: Tensor<f32, [8, 16]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let gate = add(tensor_row(w1, 0), transpose(tensor_col(w2, 7)));  // [1,16]
+    let gt = transpose(gate);                                         // [16,1]
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.125;                 // 1 / B, B = 8
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..2 {
+        let s = matmul(h, gt);                                 // [8,1] boundary-sum score
+        let st = scale(matmul(onesrow, s), invB);              // [1,1] batch mean
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));           // [8,1] gate
+        let p = silu(add(matmul(h, transpose(w1)), b1));       // [8,8]
+        let o = add(matmul(p, transpose(w2)), b2);             // [8,16]
+        let ob = mul(o, a);                                    // broadcast [8,16]*[8,1]
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let z: Tensor<f32, [8, 16]> = rand(1, 0.3);
+    let tau: Tensor<f32, [1, 1]> = rand(8, 0.1);
+    let onesrow: Tensor<f32, [1, 8]> = ones();
+    let w1: Tensor<f32, [8, 16]> = rand(2, 0.3);
+    let b1: Tensor<f32, [8]> = rand(3, 0.2);
+    let w2: Tensor<f32, [16, 8]> = rand(4, 0.3);
+    let b2: Tensor<f32, [16]> = rand(5, 0.2);
+    let t: Tensor<f32, [8, 16]> = rand(6, 0.5);
+    let beta: f32 = 0.9;
+    let T: f32 = 0.3;
+    let gr = bseg_auto_loss_grad(w1, b1, w2, b2, z, tau, onesrow, beta, 1.0 / T, t);
+    // row 0 of d_w1 / last column of d_w2 are the tied entries:
+    let gate = add(tensor_row(w1, 0), transpose(tensor_col(w2, 7)));
+    println("BSEG_AUTO_loss=", gr.loss, " dz=", tensor_sum(gr.d_z), " dtau=", tensor_sum(gr.d_tau),
+            " dw1=", tensor_sum(gr.d_w1), " db1=", tensor_sum(gr.d_b1),
+            " dw2=", tensor_sum(gr.d_w2), " db2=", tensor_sum(gr.d_b2));
+    println("BSEG_AUTO_dw1_row0=", tensor_sum(tensor_row(gr.d_w1, 0)),
+            " BSEG_AUTO_dw2_lastcol=", tensor_sum(transpose(tensor_col(gr.d_w2, 7))),
+            " BSEG_AUTO_gate=", tensor_sum(gate));
+    println("BSEG_AUTO_finite=", tensor_finite(gr.d_w1), " peak=", arena_peak());
+    return 0;
+}

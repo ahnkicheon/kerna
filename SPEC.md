@@ -698,6 +698,12 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > WSMG-style unroll with `i2f(j)` scalar lets, nested 2×3, scalar-param only; `verify-grad` max abs err **2.312e-6**; `arena_peak()` 148,928 B == memplan), `examples/bseg_grad_loop.krn` (5.151e-7), 2 check-time
 > negative fixtures; bonus wide-head 2-pass step partial unroll ×2 **honestly rejected** (dh64 0.93–0.94×). run_tests **[42/42]**, compile-fail 61/61.
 >
+> v1.30.0 adds Phase 40 (dogfood **P2** + bonus P3 ①): **differentiable rank-2 views `tensor_row(x, i)` `[M,N]→[1,N]`, `tensor_col(x, j)` `[M,N]→[M,1]`, `reshape(x)` `[M,N]→[M',N']` (`M·N == M'·N'`, static target shape from the type annotation) + scalar libm wrappers `sqrt/exp/log/pow/cos/tanh` (f32/f64)**.
+> The row/col index is any i32 scalar expression (literal, unrolled loop variable, scalar `let`, scalar `i32` parameter); literal indices are bounds-checked at `kernac check`, dynamic indices by `kerna_fatal` in the kernel. All three are materialised fresh-slab tensors (`kerna_tensor_row/col`, `kerna_reshape`; `reshape` is a flat copy, never an alias) and live in `TENSOR_OPS` /
+> `TENSOR_RESULT_BUILTINS`, so memplan counts them exactly. Reverse rules are **scatter-ADD** (`kerna_grad_tensor_row`: `dx[i,:] += dy`; `kerna_grad_tensor_col`: `dx[:,j] += dy`; `kerna_grad_reshape`: flat `+=`), so a tensor read through several views (and its ordinary uses) accumulates every path in one adjoint slab — the Boundary-Sum gate
+> `add(tensor_row(w1, 0), transpose(tensor_col(w2, 7)))` built **inside `@grad`** now ties `d_w1` row 0 / `d_w2` last column automatically: `bseg_tied_loss` vs `bseg_untied_loss` + manual scatter **max diff 0**, tied−untied delta sum `0.000967468844` == `tensor_sum(d_gvec)` (w2 `0.000967468761`).
+> `tests/test_v130_views.krn` 6 `@grad` fns `verify-grad` worst **6.611e-7** (tied 5.031e-7, untied 4.479e-7, views_rt 2.233e-7, flat 6.386e-7, rowcol 1.464e-7, temp 6.611e-7; gate ≤1e-5), view/reshape forward diffs 0, `arena_peak()` 77,888 B == memplan; `examples/bseg_auto_tieback.krn` 5.031e-7 / 25,536 B == memplan; 5 check-time negative fixtures; run_tests **[43/43]**, compile-fail 61/61.
+>
 > v1.28.0 adds Phase 38 (no new syntax/builtin): **fused batch precompute + WaveFit mixed-length KV-decode split scheduler** — `runtime/kerna.h` replaces the out-of-line generic
 > v1.27 precompute with **dh-specialized single-pass inline** `kerna_gdn_v128_pre2/pre1_{16,32,48,64}` (W compile-time, q/k loaded once, identical v1.27 arithmetic + NaN-preserving
 > clamp), adopted for `gdn2_scan` all dh (dh16 ×1.03, dh32 ×1.00–1.01, dh48 ×1.18, dh64 ×1.19) and `gdn_scan` dh16 (×1.03) with `KERNA_GDN_V127=1` / `kerna_gdn_v127_force()` freezing
@@ -958,6 +964,9 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `relu(x)`, `gelu(x)`, `rmsnorm(x)`, `softmax(x)` | same shape | RMSNorm uses `eps=1e-6`, no gain/bias; GELU exact (erf) |
 | `sigmoid(x)`, `silu(x)` (v0.7.0) | same shape | elementwise `1/(1+exp(-x))` and `x*sigmoid(x)`; AVX-512 16-wide fast-exp, scalar fallback; differentiable (see v0.7.0 builtins) |
 | `transpose(x)` | `[N,M]` | rank 2 |
+| `tensor_row(x, i: i32)`, `tensor_col(x, j: i32)` (v1.30.0) | `[1,N]` / `[M,1]` | rank-2 row / column extraction, contiguous materialised copy (`kerna_tensor_row/col`); i32 index may be literal, loop variable or scalar (`i32` param inside `@grad` too); literal index bounds checked at check time (`tensor_row index 8 out of bounds for Tensor<f32, [8, 16]> (rows 0..7)`), dynamic index checked by the kernel; differentiable scatter-ADD reverse (`dx[i,:] += dy` / `dx[:,j] += dy`) |
+| `reshape(x)` (v1.30.0) | expected tensor type | shape change with equal element count (`M·N == M'·N'`); target shape comes from the context type annotation (like `zeros()`); flat copy into a fresh slab (`kerna_reshape`, never aliases the source); differentiable (flat `dx += dy`) |
+| `sqrt/exp/log/cos/tanh(x)`, `pow(x, y)` (v1.30.0) | f32 or f64 | scalar libm wrappers (`sqrtf`… for f32, double for f64); also folded as compile-time scalar `let` templates inside `@grad`; non-differentiable |
 | `scale(x, alpha: f32)` | same shape | `x*alpha` |
 | `mse_loss(pred, target)` | `[1]` | identical shapes |
 | `cross_entropy(logits, target)` | `[1]` | soft targets allowed: `-mean Σ_j t_ij log softmax(logits)_ij` |
@@ -1100,7 +1109,21 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `kerna_gdn2_grad_head{32,48,64}_avx512` (v1.19.0, column-major rewrite of the v1.18.0 kernels) | `dq, dk, dv, deb, dww, dwd` `[T, D]` accumulated (`+=`) | Same contract / dispatch as v1.18.0 (dh=16 → v1.17.0 kernel, dh=32/48/64 → wide kernels, other dh ≤ 64 → scalar). State stored **column-major**: a state column is W=dh/16 zmm over i blocks (`carry[DH*W]` stack); fused single-pass column-major forward recompute (per column: `A_j`, `pred_j`, `oa_j` via paired `kerna_red2_512`, `err_j`, `o_j`, `S_t[:,j]` → unchanged `Sstore` heap scratch `T·(dh²+2dh+1)` f32/head); column-major reverse sweep (pass DA: `dq̂`, `dk̂`, `derr_j = ⟨k̂, carry_j⟩ + (q̂·k̂) do_j` with dh/2 paired reductions per token; pass B: `dS`, `da`, `dbk`, `carry`); vectorised per-channel epilogue. Zero extra arena bytes. |
 | `kerna_kv_block_hash(const int32_t *tokens, int n, int lookahead_tokens) -> uint64_t` (v1.19.0, pure C11) | 64-bit deterministic block key | Block `tokens[0..n-1]` + speculative lookahead window `tokens[n..n+lookahead-1]`; window length and window tokens domain-separated (FNV-1a seed → `kerna_splitmix64` per slot with position + window marker). Caller provides `n + lookahead_tokens` tokens; negative n/lookahead clamp to 0. lookahead=0 vs 1 keys differ at every block boundary (no cross-convention aliasing; hit rate 0% explicitly). |
 | `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
-| `tests/run_tests.py` verify-grad section (v1.19.0; 21 fixtures since v1.29.0) | test infra | The 21 verify-grad fixtures (v1.29.0 adds `examples/bseg_grad_loop.krn`, 71 `@grad` fns) build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
+| `tests/run_tests.py` verify-grad section (v1.19.0; 22 fixtures since v1.30.0) | test infra | The 22 verify-grad fixtures (v1.30.0 adds `examples/bseg_auto_tieback.krn`, 72 `@grad` fns) build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[43/43]**. |
+
+#### v1.30.0 additions (P2 differentiable `tensor_row` / `tensor_col` views + `reshape` + auto Boundary-Sum tie-back + scalar libm wrappers, `compiler/{sema,autodiff,codegen,memplan}.py`, `runtime/kerna.h`)
+
+| API / symbol (v1.30.0) | kind | Behaviour |
+|---|---|---|
+| `tensor_row(x, i)`, `tensor_col(x, j)` (`compiler/sema.py`, `codegen.py`, `autodiff.py`) | differentiable builtins | rank-2 → `[1,N]` / `[M,1]`; i32 index expression (literal / loop var / scalar let / scalar i32 param); check-time literal bounds error; `TENSOR_RESULT_BUILTINS`; forward slab of the result type in `@grad` |
+| `reshape(x)` | differentiable builtin | `[M,N]` → expected `[M',N']` (or rank-1) with `M·N == M'·N'`; error `reshape element-count mismatch: …` / `cannot infer the target shape for reshape(); add a tensor type annotation`; materialises a fresh slab |
+| `sqrt/exp/log/pow/cos/tanh` | scalar builtins | libm wrappers, f32 (`sqrtf`…) or f64 (double), scalar argument positions and `@grad` scalar `let` templates |
+| `kerna_tensor_row(KernaCtx*, KernaTensor* out, const KernaTensor* a, int32_t i)`, `kerna_tensor_col(..., int32_t j)`, `kerna_reshape(KernaCtx*, KernaTensor* out, const KernaTensor* a)` (`runtime/kerna.h`) | runtime kernels | forward: row memcpy, column gather, flat memcpy; `kerna_fatal` on dynamic index out of range / output shape or size mismatch |
+| `kerna_grad_tensor_row(KernaTensor* dx, const KernaTensor* dy, int32_t i)`, `kerna_grad_tensor_col(..., int32_t j)`, `kerna_grad_reshape(KernaTensor* dx, const KernaTensor* dy)` | reverse kernels | scatter-ADD: `dx[i,:] += dy`, `dx[:,j] += dy`, `dx[k] += dy[k]` — weight tying falls out of accumulation |
+| `tests/test_v130_views.krn` | regression | 6 `@grad` fns (`bseg_tied_loss` 5.031e-7, `bseg_untied_loss` 4.479e-7, `views_rt_loss` 2.233e-7, `flat_loss` 6.386e-7, `rowcol_loss` 1.464e-7, `temp_loss` 6.611e-7), tie-back identity max diff 0 on `d_w1`/`d_w2`, forward diffs 0, `arena_peak()` 77,888 B == memplan |
+| `examples/bseg_auto_tieback.krn` | example | Boundary-Sum EMA gate with the gate built from `tensor_row`/`tensor_col` inside `@grad`; verify 5.031e-7; `arena_peak()` 25,536 B == memplan; section-3 target (22 fixtures / 72 `@grad` fns) |
+| `tests/test_v130_bad_row_idx.krn`, `test_v130_bad_col_idx.krn`, `test_v130_bad_reshape.krn`, `test_v130_bad_row_rank.krn`, `test_v130_bad_reshape_anno.krn` | negative fixtures | check-time diagnostics (not in the 61 compile-fail list) |
+| `run_tests.py` sections **[43/43]** (43a runtime + tie-back + memplan, 43b verify-grad, 43c negatives) | suite 43/43 | compile-fail 61/61; `compiler/__init__.py` = 1.30.0 |
 
 #### v1.29.0 additions (P0 loop-assign slab fix + P1 `@grad` static for-unroll / scalar parameters / mutable tensor SSA, `compiler/{codegen,memplan,autodiff,sema}.py`)
 
@@ -1547,6 +1570,14 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
   - **`let mut` tensor bindings with `=` reassignment** are SSA-versioned per
     assignment (`h = add(h, ...)` in a loop appends a new SSA value and updates
     the binding); gradients accumulate through the existing reverse sweep.
+  - **tensor views and reshape (v1.30.0)**: `tensor_row(x, i)` → `[1,N]`,
+    `tensor_col(x, j)` → `[M,1]` and `reshape(x)` (target shape from the type
+    annotation) are differentiable inside `@grad`; the row/col index is
+    substituted like any scalar argument (literal, unrolled loop variable,
+    scalar `let`, scalar `i32` parameter) into an `int32_t idxN` local, and
+    the reverse sweep emits scatter-ADD kernels (`kerna_grad_tensor_row/col`,
+    `kerna_grad_reshape`), so every view of a tensor accumulates into its one
+    adjoint slab.
   - Still rejected (check-time diagnostics; `sema.validate_grad_body` calls the
     planner so `kernac check` and `kernac build` agree): `if`/`while`/
     `break`/`continue`, `return` inside a loop, compound assignment, `mut`
@@ -1554,7 +1585,8 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
 - Tensor expressions may be named variables or nested calls to the differentiable
   builtins: `matmul`, `add`, `sub`, `mul`, `relu`, `gelu`, `rmsnorm`, `softmax`,
   `transpose`, `scale`, `mse_loss`, `cross_entropy`, `swiglu`, `rope`,
-  `engram_lookup`, `gdn_scan`, `gram_cos_loss`. Nested calls are flattened
+  `engram_lookup`, `gdn_scan`, `gdn2_scan`, `gram_cos_loss`, `flash_attn_rope`,
+  `tensor_row`, `tensor_col`, `reshape`. Nested calls are flattened
   into an SSA DAG at compile time. `int8_quant_eval` is inference-only and is
   rejected inside `@grad`. `engram_lookup` accumulates sparse row updates into
   the table adjoint and a dense gradient for the gate; `swiglu` keeps two extra
@@ -1853,8 +1885,12 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 
 - No generics, modules, traits, closures, methods, strings as first-class values,
   dynamic arrays, or file I/O libraries.
-- Tensor rank is limited to 1 or 2; only f32; no slicing, reshape, gather, conv,
-  embedding, or batched >2-D ops. (Token embeddings are done as one-hot matmul;
+- Tensor rank is limited to 1 or 2; only f32; no general slicing, gather, conv,
+  embedding, or batched >2-D ops. Since v1.30.0 single-row / single-column
+  extraction (`tensor_row(x, i)`, `tensor_col(x, j)`) and whole-tensor `reshape`
+  exist (materialised copies, differentiable); arbitrary box slices
+  `x[r0:r1, c0:c1]`, negative indices and strided zero-copy views do not.
+  (Token embeddings are done as one-hot matmul;
   `rope(x, period)` supports the `[B*H*T, d]` head-batched layout on rank 2.)
 - `@grad` has no *differentiable runtime* control flow: since v1.29.0 a
   static-range `for` loop with integer-constant bounds is unrolled at compile
@@ -1862,7 +1898,8 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   are SSA-versioned per assignment. `while`, `if`, runtime loop bounds and
   compound assignment remain rejected. The unrolled loop shares the same weight
   tensors across layers; per-layer distinct parameter tensors inside a loop need
-  slices/arrays (not implemented). Scalar parameters of `@grad` functions are
+  slices/arrays (single-row/column views `tensor_row`/`tensor_col` and `reshape`
+  exist since v1.30.0, per-layer tensor arrays do not). Scalar parameters of `@grad` functions are
   non-differentiable constants. Adaptive early-exit is an inference loop
   (`for it ... { ... if conf >= thr { break; } tensor_copy(...) }`) written in
   Kerna, not a differentiable halting unit.

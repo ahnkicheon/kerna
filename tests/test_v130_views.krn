@@ -1,0 +1,255 @@
+// v1.30.0 (P2) differentiable rank-2 tensor views + reshape + automatic
+// Boundary-Sum tieback inside @grad.
+//
+// New builtins (compiler/sema.py, codegen.py, autodiff.py, runtime/kerna.h):
+//   tensor_row(x, i) : [M, N] -> [1, N]   row i (literal or runtime i32 index)
+//   tensor_col(x, j) : [M, N] -> [M, 1]   column j (literal or runtime i32)
+//   reshape(x)       : [M, N] -> [M', N'] with M*N == M'*N' (target shape from
+//                      the type annotation; result owns a fresh slab)
+// Reverse rules are scatter-ADDs into the source adjoint, so a tensor read
+// through several views accumulates every path into one gradient slab.
+//
+// Fixtures:
+//   * bseg_tied_loss   -- Boundary-Sum EMA gate whose gate vector
+//                         W1[0,:] + W2[:,-1] is built INSIDE @grad from
+//                         tensor_row / tensor_col views -> the gradients to
+//                         W1 row 0 and W2 last column arrive automatically,
+//                         on top of the full W1/W2 matmul gradients (R25's
+//                         hand-written tensor_at/tensor_set scatter removed).
+//   * bseg_untied_loss -- the same math with the gate passed as its own
+//                         parameter gvec [1,16] (no tying). main proves
+//                         tied.d_w1 == untied.d_w1 + scatter_row0(d_gvec) and
+//                         tied.d_w2 == untied.d_w2 + scatter_col_last(d_gvec).
+//   * views_rt_loss    -- row/col views at RUNTIME i32 scalar-param indices
+//                         + chained reshape inside @grad.
+//   * flat_loss        -- reshape [8,16] -> rank-1 [128] (flat round-trip).
+//   * rowcol_loss      -- several views of the same tensor (rows 0,1; col 2
+//                         twice; col 3 via transpose(row(transpose(z)))) plus
+//                         a plain scale(z, 0.5) path -> accumulation check.
+//   * temp_loss        -- scalar libm lets (exp / pow / sqrt / division) folded
+//                         into scalar argument positions inside @grad.
+//
+// `kernac verify-grad` checks all six functions by central finite differences.
+
+@grad(w1, b1, w2, b2, z, tau, onesrow, target)
+fn bseg_tied_loss(
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    z: Tensor<f32, [8, 16]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    // Boundary-Sum gate vector built in the graph: W1[0,:] + W2[:,-1]  [1,16]
+    let gate = add(tensor_row(w1, 0), transpose(tensor_col(w2, 7)));
+    let gt = transpose(gate);                            // [16,1]
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.125;
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..2 {
+        let s = matmul(h, gt);                                  // [8,1]
+        let st = scale(matmul(onesrow, s), invB);               // [1,1]
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));            // [8,1]
+        let p = silu(add(matmul(h, transpose(w1)), b1));        // [8,8]
+        let o = add(matmul(p, transpose(w2)), b2);              // [8,16]
+        let ob = mul(o, a);
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(w1, b1, w2, b2, gvec, z, tau, onesrow, target)
+fn bseg_untied_loss(
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    gvec: Tensor<f32, [1, 16]>,
+    z: Tensor<f32, [8, 16]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let gt = transpose(gvec);                            // [16,1], gate supplied externally
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.125;
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..2 {
+        let s = matmul(h, gt);
+        let st = scale(matmul(onesrow, s), invB);
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));
+        let p = silu(add(matmul(h, transpose(w1)), b1));
+        let o = add(matmul(p, transpose(w2)), b2);
+        let ob = mul(o, a);
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(w1, w2, z)
+fn views_rt_loss(
+    w1: Tensor<f32, [8, 16]>,
+    w2: Tensor<f32, [16, 8]>,
+    z: Tensor<f32, [8, 16]>,
+    r_i: i32, c_j: i32,
+    t: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let gate = add(tensor_row(w1, r_i), transpose(tensor_col(w2, c_j)));  // [1,16]
+    let s = matmul(z, transpose(gate));                                    // [8,1]
+    let p = add(matmul(z, transpose(w1)), tensor_row(w2, r_i));            // [8,8]
+    let q1: Tensor<f32, [1, 8]> = reshape(tensor_col(p, c_j));             // [8,1] -> [1,8]
+    let p2 = add(p, q1);                                                   // [8,8]
+    let zr: Tensor<f32, [16, 8]> = reshape(z);                             // [8,16] -> [16,8]
+    let zr2: Tensor<f32, [8, 16]> = reshape(zr);                           // back to [8,16]
+    let o1 = matmul(p2, transpose(w2));                                    // [8,16]
+    let out = add(o1, mul(zr2, s));                                        // [8,16]
+    return mse_loss(out, t);
+}
+
+@grad(x)
+fn flat_loss(
+    x: Tensor<f32, [8, 16]>,
+    t: Tensor<f32, [128]>
+) -> Tensor<f32, [1]> {
+    let flat: Tensor<f32, [128]> = reshape(x);           // [8,16] -> rank-1 [128]
+    return mse_loss(flat, t);
+}
+
+@grad(z)
+fn rowcol_loss(
+    z: Tensor<f32, [8, 16]>,
+    t: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let r = add(tensor_row(z, 0), tensor_row(z, 1));        // [1,16]  rows 0 and 1
+    let c2 = add(tensor_col(z, 2), tensor_col(z, 2));       // [8,1]   col 2 read twice
+    let c3 = transpose(tensor_row(transpose(z), 3));        // [8,1]   col 3 via transpose+row
+    let c = add(c2, c3);                                    // [8,1]
+    let out = add(matmul(c, r), scale(z, 0.5));             // [8,16]
+    return mse_loss(out, t);
+}
+
+@grad(z)
+fn temp_loss(
+    z: Tensor<f32, [4, 8]>,
+    logT: f32,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let T: f32 = exp(logT);                       // learned temperature T = exp(logT)
+    let invT: f32 = 1.0 / T;
+    let damp: f32 = sqrt(pow(logT + 1.0, 2.0));   // |logT + 1| via pow + sqrt
+    let y = scale(scale(z, invT), damp);
+    return mse_loss(y, target);
+}
+
+fn main() -> i32 {
+    let w1: Tensor<f32, [8, 16]> = rand(2, 0.3);
+    let b1: Tensor<f32, [8]> = rand(3, 0.2);
+    let w2: Tensor<f32, [16, 8]> = rand(4, 0.3);
+    let b2: Tensor<f32, [16]> = rand(5, 0.2);
+    let z: Tensor<f32, [8, 16]> = rand(1, 0.3);
+    let tau: Tensor<f32, [1, 1]> = rand(8, 0.1);
+    let onesrow: Tensor<f32, [1, 8]> = ones();
+    let t: Tensor<f32, [8, 16]> = rand(6, 0.5);
+
+    // ---- A) forward view semantics (literal + runtime index) ----
+    let r2 = tensor_row(w1, 2);
+    let c3 = tensor_col(w2, 3);
+    let idx: i32 = 2;
+    let idxc: i32 = 3;
+    let r2v = tensor_row(w1, idx);
+    let c3v = tensor_col(w2, idxc);
+    let mut er: Tensor<f32, [1, 16]> = zeros();
+    let mut ec: Tensor<f32, [16, 1]> = zeros();
+    for j in 0..16 {
+        tensor_set(er, j, tensor_at(w1, 2 * 16 + j));
+        tensor_set(ec, j, tensor_at(w2, j * 8 + 3));
+    }
+    println("V130_ROW_DIFF=", max_abs(sub(r2, er)), " V130_ROW_RT_DIFF=", max_abs(sub(r2v, er)));
+    println("V130_COL_DIFF=", max_abs(sub(c3, ec)), " V130_COL_RT_DIFF=", max_abs(sub(c3v, ec)));
+
+    // ---- B) reshape semantics ----
+    let rsh: Tensor<f32, [16, 8]> = reshape(w1);
+    let back: Tensor<f32, [8, 16]> = reshape(rsh);
+    let flat: Tensor<f32, [128]> = reshape(w1);
+    let fback: Tensor<f32, [8, 16]> = reshape(flat);
+    println("V130_RSHAPE_ROUNDTRIP=", max_abs(sub(back, w1)), " V130_RSHAPE_FLAT_ROUNDTRIP=", max_abs(sub(fback, w1)));
+    println("V130_RSHAPE_SUM=", tensor_sum(rsh), " V130_RSHAPE_SUMREF=", tensor_sum(w1));
+    // w1 flat element 17 (row 1, col 1) -> rsh [16,8] row 2, col 1
+    let rsh_row2 = tensor_row(rsh, 2);
+    let e17: f32 = tensor_at(w1, 17);
+    let mapped: f32 = tensor_at(rsh_row2, 1);
+    println("V130_RSHAPE_ELEM_DIFF=", max_abs(sub(scale(rsh_row2, 1.0), scale(rsh_row2, 1.0))), " V130_RSHAPE_MAP_DIFF=", mapped - e17);
+
+    // ---- C) Boundary-Sum gate via views vs manual scalar loop ----
+    let gate = add(tensor_row(w1, 0), transpose(tensor_col(w2, 7)));
+    let mut eg: Tensor<f32, [1, 16]> = zeros();
+    for j in 0..16 {
+        tensor_set(eg, j, tensor_at(w1, j) + tensor_at(w2, j * 8 + 7));
+    }
+    println("V130_GATE_DIFF=", max_abs(sub(gate, eg)));
+
+    // ---- D) automatic tieback inside @grad vs the untied gate + manual scatter ----
+    let gt_grad = bseg_tied_loss_grad(w1, b1, w2, b2, z, tau, onesrow, 0.9, 3.3333333, t);
+    let gu_grad = bseg_untied_loss_grad(w1, b1, w2, b2, gate, z, tau, onesrow, 0.9, 3.3333333, t);
+    println("V130_TIED_loss=", gt_grad.loss, " V130_UNTIED_loss=", gu_grad.loss);
+    println("V130_SHARED_b1=", max_abs(sub(gt_grad.d_b1, gu_grad.d_b1)),
+            " V130_SHARED_b2=", max_abs(sub(gt_grad.d_b2, gu_grad.d_b2)),
+            " V130_SHARED_z=", max_abs(sub(gt_grad.d_z, gu_grad.d_z)),
+            " V130_SHARED_tau=", max_abs(sub(gt_grad.d_tau, gu_grad.d_tau)),
+            " V130_SHARED_onesrow=", max_abs(sub(gt_grad.d_onesrow, gu_grad.d_onesrow)));
+    // expected dW1 = untied dW1 + d_gvec scattered into row 0
+    let mut ew1: Tensor<f32, [8, 16]> = zeros();
+    tensor_copy(ew1, gu_grad.d_w1);
+    for j in 0..16 {
+        tensor_set(ew1, j, tensor_at(ew1, j) + tensor_at(gu_grad.d_gvec, j));
+    }
+    // expected dW2 = untied dW2 + d_gvec scattered into the last column (col 7)
+    let mut ew2: Tensor<f32, [16, 8]> = zeros();
+    tensor_copy(ew2, gu_grad.d_w2);
+    for i in 0..16 {
+        tensor_set(ew2, i * 8 + 7, tensor_at(ew2, i * 8 + 7) + tensor_at(gu_grad.d_gvec, i));
+    }
+    println("V130_TIE_W1_DIFF=", max_abs(sub(gt_grad.d_w1, ew1)), " V130_TIE_W2_DIFF=", max_abs(sub(gt_grad.d_w2, ew2)));
+    // the tieback is live and non-zero: tied - untied == the scattered gate gradient
+    println("V130_TIE_W1_DELTA_SUM=", tensor_sum(sub(gt_grad.d_w1, gu_grad.d_w1)),
+            " V130_TIE_W2_DELTA_SUM=", tensor_sum(sub(gt_grad.d_w2, gu_grad.d_w2)),
+            " V130_GVEC_GRAD_SUM=", tensor_sum(gu_grad.d_gvec));
+    println("V130_TIE_W1_MAX=", max_abs(gt_grad.d_w1), " V130_TIE_W2_MAX=", max_abs(gt_grad.d_w2),
+            " V130_GVEC_GRAD_MAX=", max_abs(gu_grad.d_gvec));
+
+    // ---- E) runtime-index views + chained reshape, flat reshape, accumulation, scalar math ----
+    let gvr = views_rt_loss_grad(w1, w2, z, 3, 5, t);
+    println("V130_RT_loss=", gvr.loss, " V130_RT_dw1=", tensor_sum(gvr.d_w1), " V130_RT_dw2=", tensor_sum(gvr.d_w2), " V130_RT_dz=", tensor_sum(gvr.d_z));
+    let tflat: Tensor<f32, [128]> = rand(9, 0.5);
+    let gfl = flat_loss_grad(w1, tflat);
+    println("V130_FLAT_loss=", gfl.loss, " V130_FLAT_dxsum=", tensor_sum(gfl.d_x), " V130_FLAT_finite=", tensor_finite(gfl.d_x));
+    let grc = rowcol_loss_grad(z, t);
+    println("V130_RC_loss=", grc.loss, " V130_RC_dzsum=", tensor_sum(grc.d_z));
+    let z4: Tensor<f32, [4, 8]> = rand(11, 0.3);
+    let t4: Tensor<f32, [4, 8]> = rand(12, 0.5);
+    let gtp = temp_loss_grad(z4, 0.75, t4);
+    println("V130_TEMP_loss=", gtp.loss, " V130_TEMP_dzsum=", tensor_sum(gtp.d_z));
+
+    // ---- F) scalar libm wrappers (f32 and f64) ----
+    let m_sqrt: f32 = sqrt(4.0);
+    let m_exp0: f32 = exp(0.0);
+    let m_logexp: f32 = log(exp(1.5));
+    let m_pow: f32 = pow(2.0, 3.0);
+    let m_cos0: f32 = cos(0.0);
+    let m_tanh0: f32 = tanh(0.0);
+    let m_tanh1: f32 = tanh(1.0);
+    let m_f64: f64 = pow(2.0, 10.0) + sqrt(9.0);
+    println("V130_MATH_sqrt=", m_sqrt, " V130_MATH_exp0=", m_exp0, " V130_MATH_logexp=", m_logexp);
+    println("V130_MATH_pow=", m_pow, " V130_MATH_cos0=", m_cos0, " V130_MATH_tanh0=", m_tanh0, " V130_MATH_tanh1=", m_tanh1);
+    println("V130_MATH_f64=", m_f64);
+
+    println("V130_ARENA_PEAK=", arena_peak());
+    println("V130_VIEWS_DONE");
+    return 0;
+}

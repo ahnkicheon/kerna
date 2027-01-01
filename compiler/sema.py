@@ -95,6 +95,10 @@ BUILTIN_NAMES = {
     "flash_attn_decode_kvarn",
     # v1.20 primitives (ternary-weight 1.600 b/w LUT matmul, lut_mm v0.3)
     "ternary_matmul",
+    # v1.30 primitives (rank-2 row/col views + reshape, differentiable)
+    "tensor_row", "tensor_col", "reshape",
+    # v1.30 scalar libm wrappers (f32/f64)
+    "sqrt", "exp", "log", "pow", "cos", "tanh",
 }
 
 
@@ -823,6 +827,57 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return F32
+        # ---- v1.30.0 tensor views: rank-2 row / col extraction + reshape ----
+        if name in ("tensor_row", "tensor_col"):
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], name)
+            if len(a.shape) != 2:
+                self.error(f"{name} requires a rank-2 tensor, got {a}", expr)
+            it = self.infer_expr(args[1], expected=I32)
+            if it != I32:
+                self.error(f"{name} index must be i32, got {it}", args[1])
+            # Literal indices are bounds-checked at compile time; dynamic
+            # indices are bounds-checked by the runtime kernel.
+            lit = None
+            if args[1].kind == "IntLit":
+                lit = int(args[1].value)
+            elif (args[1].kind == "Unary" and args[1].op in ("-", "+")
+                  and args[1].operand.kind == "IntLit"):
+                lit = int(args[1].operand.value) * (-1 if args[1].op == "-" else 1)
+            if lit is not None:
+                limit = a.shape[0] if name == "tensor_row" else a.shape[1]
+                axis = "rows" if name == "tensor_row" else "cols"
+                if lit < 0 or lit >= limit:
+                    self.error(f"{name} index {lit} out of bounds for {a} ({axis} 0..{limit - 1})", args[1])
+            if name == "tensor_row":
+                res = tensor_type((1, a.shape[1]))
+            else:
+                res = tensor_type((a.shape[0], 1))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return res
+        if name == "reshape":
+            self.expect_args(expr, 1, name)
+            a = self.infer_tensor_arg(args[0], "reshape")
+            if expected is None or expected.kind != "tensor":
+                self.error("cannot infer the target shape for reshape(); add a tensor type annotation", expr)
+            n_in = 1
+            for d in a.shape:
+                n_in *= d
+            n_out = 1
+            for d in expected.shape:
+                n_out *= d
+            if n_in != n_out:
+                self.error(
+                    f"reshape element-count mismatch: {shape_str(a.shape)} has {n_in} elements, "
+                    f"target {shape_str(expected.shape)} has {n_out}", expr)
+            expr.type = expected
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return expected
         # ---- v0.2 primitives ----
         if name == "swiglu":
             self.expect_args(expr, 3, name)
@@ -947,6 +1002,23 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return BOOL
+        # ---- v1.30.0 scalar math (clean libm wrappers, f32/f64) ----
+        if name in ("sqrt", "exp", "log", "pow", "cos", "tanh"):
+            self.expect_args(expr, 2 if name == "pow" else 1, name)
+            exp_t = expected if (expected is not None and expected.is_float()) else F32
+            t = self.infer_expr(args[0], expected=exp_t)
+            if not t.is_float():
+                if not self.coerce_literal(args[0], F32):
+                    self.error(f"{name} expects a float value (f32/f64), got {t}", args[0])
+                t = F32
+            if name == "pow":
+                t2 = self.infer_expr(args[1], expected=t)
+                if t2 != t and not self.coerce_literal(args[1], t):
+                    self.error(f"pow exponent type mismatch: expected {t}, got {t2}", args[1])
+            expr.type = t
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return t
         if name == "arena_peak":
             self.expect_args(expr, 0, name)
             expr.type = I64

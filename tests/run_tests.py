@@ -551,6 +551,7 @@ def main():
             ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
             ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
             ("examples/bseg_grad_loop.krn", "v1.29 @grad static for-loop unroll + scalar f32 params (boundary-sum EMA gate)"),
+            ("examples/bseg_auto_tieback.krn", "v1.30 @grad tensor_row/tensor_col views + automatic Boundary-Sum tieback"),
         ]
         from concurrent.futures import ThreadPoolExecutor
         nwrk = max(1, min(int(args.threads), len(grad_targets)))
@@ -7576,6 +7577,134 @@ def main():
         print(f"{'PASS' if v129_ok else 'FAIL'}  v1.29.0 section (P0 slab fix + P1 @grad loops/scalar params): p0={p0_ok} verify_grad={vg_ok} p1_run={g_ok} negatives={neg_ok}")
         if not v129_ok:
             failures.append("v1.29.0 section")
+
+        # 43) v1.30.0 — P2 differentiable rank-2 row/col views + reshape +
+        # automatic Boundary-Sum tieback inside @grad + scalar libm wrappers
+        print("\n== [43/43] v1.30.0: P2 tensor_row / tensor_col / reshape views + @grad auto tieback + scalar math ==")
+        v130_ok = True
+        v130_info = {}
+
+        def _v130_close(a, b, rel=2.0e-5, ab=1.0e-6):
+            return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= max(ab, rel * max(abs(a), abs(b)))
+
+        # 43a) runtime semantics: views, reshape, gate, automatic tieback identity, arena_peak == memplan
+        v130_src = ROOT / "tests" / "test_v130_views.krn"
+        v130_bin = td / "test_v130_views"
+        env_v130 = dict(base_env)
+        env_v130["KERNA_THREADS"] = "1"
+        r130 = run([KERNAC, "build", str(v130_src), "-o", str(v130_bin)], env=base_env, timeout=300)
+        v130v = {}
+        v130_runs = False
+        if r130.returncode == 0:
+            rr = run([str(v130_bin)], env=env_v130, timeout=120)
+            v130_runs = (rr.returncode == 0 and "V130_VIEWS_DONE" in rr.stdout)
+            for ln in rr.stdout.splitlines():
+                if ln.startswith(("emitted", "built:")):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    v130v[m.group(1)] = m.group(2)
+        else:
+            print(r130.stderr[-1500:])
+
+        def _f130(k):
+            try:
+                return float(v130v.get(k, "nan"))
+            except Exception:
+                return float("nan")
+
+        tb_w1_delta = _f130("V130_TIE_W1_DELTA_SUM")
+        tb_gvec_sum = _f130("V130_GVEC_GRAD_SUM")
+        v130_checks = {
+            "runs": v130_runs,
+            "row_col_forward": (v130_runs and all(abs(_f130(k)) <= 1.0e-9 for k in (
+                "V130_ROW_DIFF", "V130_ROW_RT_DIFF", "V130_COL_DIFF", "V130_COL_RT_DIFF"))),
+            "reshape_forward": (v130_runs and abs(_f130("V130_RSHAPE_ROUNDTRIP")) <= 1.0e-9
+                                and abs(_f130("V130_RSHAPE_FLAT_ROUNDTRIP")) <= 1.0e-9
+                                and abs(_f130("V130_RSHAPE_MAP_DIFF")) <= 1.0e-9
+                                and abs(_f130("V130_RSHAPE_SUM") - _f130("V130_RSHAPE_SUMREF")) <= 1.0e-5),
+            "gate_view_eq_loop": v130_runs and abs(_f130("V130_GATE_DIFF")) <= 1.0e-9,
+            "tied_loss_eq_untied": v130_runs and abs(_f130("V130_TIED_loss") - _f130("V130_UNTIED_loss")) <= 1.0e-9,
+            "tied_shared_grads": (v130_runs and all(abs(_f130(k)) <= 1.0e-6 for k in (
+                "V130_SHARED_b1", "V130_SHARED_b2", "V130_SHARED_z", "V130_SHARED_tau", "V130_SHARED_onesrow"))),
+            "auto_tieback_eq_manual_scatter": (v130_runs and abs(_f130("V130_TIE_W1_DIFF")) <= 1.0e-5
+                                               and abs(_f130("V130_TIE_W2_DIFF")) <= 1.0e-5),
+            "tieback_live": (v130_runs and abs(_f130("V130_GVEC_GRAD_MAX")) > 1.0e-5
+                             and abs(tb_w1_delta) > 1.0e-6
+                             and abs(tb_w1_delta - tb_gvec_sum) <= 1.0e-7 * max(1.0, abs(tb_gvec_sum))
+                             and abs(_f130("V130_TIE_W2_DELTA_SUM") - tb_gvec_sum) <= 1.0e-7 * max(1.0, abs(tb_gvec_sum))),
+            "grad_fns_finite": (v130_runs and all(math.isfinite(_f130(k)) and abs(_f130(k)) > 0.0 for k in (
+                "V130_RT_dw1", "V130_RT_dw2", "V130_RT_dz", "V130_FLAT_dxsum", "V130_RC_dzsum", "V130_TEMP_dzsum"))
+                and v130v.get("V130_FLAT_finite") == "true"),
+            "scalar_math": (v130_runs and _v130_close(_f130("V130_MATH_sqrt"), 2.0)
+                            and _v130_close(_f130("V130_MATH_exp0"), 1.0)
+                            and _v130_close(_f130("V130_MATH_logexp"), 1.5)
+                            and _v130_close(_f130("V130_MATH_pow"), 8.0)
+                            and _v130_close(_f130("V130_MATH_cos0"), 1.0)
+                            and abs(_f130("V130_MATH_tanh0")) <= 1.0e-7
+                            and _v130_close(_f130("V130_MATH_tanh1"), 0.761594176, 1.0e-5)
+                            and _v130_close(_f130("V130_MATH_f64"), 1027.0)),
+        }
+        mp130 = run([KERNAC, "check", str(v130_src), "--print-mem-plan"], env=base_env, timeout=120)
+        mm130 = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mp130.stdout)
+        v130_plan = int(mm130.group(1).replace(",", "")) if mm130 else -1
+        v130_checks["arena_plan_eq"] = (v130_plan > 0 and abs(_f130("V130_ARENA_PEAK") - v130_plan) < 0.5)
+        v130a_ok = all(v130_checks.values())
+        v130_info["runtime"] = {"passed": v130a_ok, "checks": v130_checks, "plan_peak": v130_plan,
+                                "arena_peak": _f130("V130_ARENA_PEAK"), "keys": v130v}
+        print(f"{'PASS' if v130a_ok else 'FAIL'}  v1.30 runtime views/reshape/tieback (arena_peak==memplan): {v130_checks} keys={v130v}")
+        if not v130a_ok:
+            v130_ok = False
+            failures.append("v1.30 runtime views/reshape/tieback")
+
+        # 43b) verify-grad (6 @grad fns: tied/untied bseg, runtime-index views, flat reshape, rowcol accum, scalar-math lets)
+        v130_vg_bin = td / "test_v130_views_vgrad"
+        rg130 = run([KERNAC, "verify-grad", str(v130_src), "-o", str(v130_vg_bin)], env=env_v130, timeout=2400)
+        v130_vgrads = {}
+        for ln in rg130.stdout.splitlines():
+            if ln.startswith("VERIFY_GRAD"):
+                mv = re.search(r"VERIFY_GRAD (\S+) max_abs_err=([0-9.eE+-]+).* (PASS|FAIL)$", ln)
+                if mv:
+                    v130_vgrads[mv.group(1)] = {"max_abs_err": float(mv.group(2)), "pass": mv.group(3) == "PASS"}
+        want130 = {"bseg_tied_loss", "bseg_untied_loss", "views_rt_loss", "flat_loss", "rowcol_loss", "temp_loss"}
+        worst130 = max((x["max_abs_err"] for x in v130_vgrads.values()), default=float("inf"))
+        v130_vg_ok = (rg130.returncode == 0 and "ALL_GRAD_CHECKS_PASSED" in rg130.stdout
+                      and set(v130_vgrads) == want130
+                      and all(x["pass"] and x["max_abs_err"] <= 1.0e-5 for x in v130_vgrads.values()))
+        print(f"{'PASS' if v130_vg_ok else 'FAIL'}  v1.30 @grad verify-grad (6 fns: tied/untied bseg, runtime-index views, flat reshape, rowcol accum, scalar-math lets): {len(v130_vgrads)}/6 max_abs_err={worst130:.3e} (gate <=1e-5) {v130_vgrads}")
+        if not v130_vg_ok:
+            v130_ok = False
+            failures.append("v1.30 @grad verify-grad")
+            print(rg130.stdout[-2500:])
+            print(rg130.stderr[-1500:])
+        v130_info["verify_grad"] = {"passed": v130_vg_ok, "worst_abs_err": worst130, "fns": v130_vgrads}
+
+        # 43c) negatives: check-time diagnostics (out-of-range literal row/col, reshape count, rank-1 row view, missing reshape annotation)
+        v130_neg_specs = [
+            ("test_v130_bad_row_idx.krn", "tensor_row index 8 out of bounds", ":4:"),
+            ("test_v130_bad_col_idx.krn", "tensor_col index -1 out of bounds", ":4:"),
+            ("test_v130_bad_reshape.krn", "reshape element-count mismatch", ":4:"),
+            ("test_v130_bad_row_rank.krn", "tensor_row requires a rank-2 tensor", ":4:"),
+            ("test_v130_bad_reshape_anno.krn", "cannot infer the target shape for reshape()", ":5:"),
+        ]
+        v130_neg = {}
+        v130_neg_ok = True
+        for fname, needle, loc in v130_neg_specs:
+            rn = run([KERNAC, "check", str(ROOT / "tests" / fname)], env=base_env, timeout=120)
+            okn = (rn.returncode != 0 and needle in (rn.stderr or "") and loc in (rn.stderr or ""))
+            v130_neg[fname] = {"passed": okn, "diagnostic": (rn.stderr or "").strip()}
+            if not okn:
+                v130_neg_ok = False
+        v130_info["negatives"] = {"passed": v130_neg_ok, "cases": v130_neg}
+        print(f"{'PASS' if v130_neg_ok else 'FAIL'}  v1.30 view/reshape check-time diagnostics ({len(v130_neg_specs)} negatives): {v130_neg}")
+        if not v130_neg_ok:
+            v130_ok = False
+            failures.append("v1.30 view/reshape negative diagnostics")
+
+        v130_ok = v130_ok and v130a_ok and v130_vg_ok and v130_neg_ok
+        results["v1300"] = {"passed": v130_ok, **v130_info}
+        print(f"{'PASS' if v130_ok else 'FAIL'}  v1.30.0 section (P2 row/col/reshape views + auto tieback + scalar math): runtime={v130a_ok} verify_grad={v130_vg_ok} negatives={v130_neg_ok}")
+        if not v130_ok:
+            failures.append("v1.30.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

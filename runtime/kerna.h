@@ -1674,6 +1674,38 @@ static void kerna_scale(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, f
 }
 
 /* ------------------------------------------------------------------------- */
+/* v1.30.0: rank-2 row / col extraction + reshape (materialized results)     */
+/* ------------------------------------------------------------------------- */
+/* tensor_row(x, i): [M, N] -> [1, N]  (row i, contiguous copy)
+ * tensor_col(x, j): [M, N] -> [M, 1]  (column j, gathered copy)
+ * reshape(x):       [M, N] -> [M', N'] with M*N == M'*N' (flat copy into the
+ *                   caller's slab: the result never aliases its source, so a
+ *                   later `mut` assignment can not write through the view).
+ * The kernels re-check the static shapes the compiler already proved and
+ * kerna_fatal() on a dynamic index outside 0..limit-1. */
+static void kerna_tensor_row(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, int32_t i) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("tensor_row on an empty tensor");
+    if (i < 0 || i >= a->rows) kerna_fatal("tensor_row index out of range");
+    if (out->rows != 1 || out->cols != a->cols) kerna_fatal("tensor_row output shape mismatch");
+    memcpy(out->d, a->d + (size_t)i * (size_t)a->cols, (size_t)a->cols * sizeof(float));
+}
+
+static void kerna_tensor_col(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, int32_t j) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("tensor_col on an empty tensor");
+    if (j < 0 || j >= a->cols) kerna_fatal("tensor_col index out of range");
+    if (out->rows != a->rows || out->cols != 1) kerna_fatal("tensor_col output shape mismatch");
+    for (int i = 0; i < a->rows; ++i) out->d[i] = a->d[(size_t)i * (size_t)a->cols + (size_t)j];
+}
+
+static void kerna_reshape(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    if (out->size != a->size) kerna_fatal("reshape element-count mismatch");
+    memcpy(out->d, a->d, (size_t)a->size * sizeof(float));
+}
+
+/* ------------------------------------------------------------------------- */
 /* Losses                                                                    */
 /* ------------------------------------------------------------------------- */
 
@@ -1955,6 +1987,25 @@ static void kerna_grad_transpose(KernaTensor *dx, const KernaTensor *dy) {
 
 static void kerna_grad_scale(KernaTensor *dx, const KernaTensor *dy, float alpha) {
     for (int i = 0; i < dx->size; ++i) dx->d[i] += dy->d[i] * alpha;
+}
+
+/* v1.30.0: row / col / reshape reverse rules.  Every update is a scatter-ADD:
+ * a tensor read through several views (e.g. the Boundary-Sum gate
+ * W1[0,:] + W2[:,-1] tied to the full W1 / W2 matmuls) accumulates every path
+ * into the one adjoint slab - automatic weight tying, no manual scatter. */
+static void kerna_grad_tensor_row(KernaTensor *dx, const KernaTensor *dy, int32_t i) {
+    if (i < 0 || i >= dx->rows) kerna_fatal("tensor_row grad index out of range");
+    float *row = dx->d + (size_t)i * (size_t)dx->cols;
+    for (int j = 0; j < dx->cols; ++j) row[j] += dy->d[j];
+}
+
+static void kerna_grad_tensor_col(KernaTensor *dx, const KernaTensor *dy, int32_t j) {
+    if (j < 0 || j >= dx->cols) kerna_fatal("tensor_col grad index out of range");
+    for (int i = 0; i < dx->rows; ++i) dx->d[(size_t)i * (size_t)dx->cols + (size_t)j] += dy->d[i];
+}
+
+static void kerna_grad_reshape(KernaTensor *dx, const KernaTensor *dy) {
+    for (int k = 0; k < dx->size; ++k) dx->d[k] += dy->d[k];
 }
 
 static void kerna_grad_mse(KernaTensor *da, KernaTensor *db,

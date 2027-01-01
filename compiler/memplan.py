@@ -46,6 +46,8 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_hybrid_i8_from_dense", "gdn2_scan",
     # v1.20 ternary-weight LUT matmul
     "ternary_matmul",
+    # v1.30 row/col views + reshape (materialized: each owns a fresh slab)
+    "tensor_row", "tensor_col", "reshape",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in

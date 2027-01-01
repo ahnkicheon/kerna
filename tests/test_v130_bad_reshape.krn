@@ -1,0 +1,7 @@
+// Expected to FAIL at `kernac check`: reshape target has a different element count.
+fn main() -> i32 {
+    let x: Tensor<f32, [8, 16]> = rand(1, 0.2);
+    let y: Tensor<f32, [8, 4]> = reshape(x);
+    println(tensor_sum(y));
+    return 0;
+}

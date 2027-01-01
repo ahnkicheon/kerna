@@ -1,0 +1,7 @@
+// Expected to FAIL at `kernac check`: tensor_row needs a rank-2 tensor.
+fn main() -> i32 {
+    let v: Tensor<f32, [16]> = rand(1, 0.2);
+    let r = tensor_row(v, 0);
+    println(tensor_sum(r));
+    return 0;
+}

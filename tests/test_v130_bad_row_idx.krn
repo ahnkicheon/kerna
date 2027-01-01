@@ -1,0 +1,7 @@
+// Expected to FAIL at `kernac check`: literal row index out of bounds.
+fn main() -> i32 {
+    let x: Tensor<f32, [8, 16]> = rand(1, 0.2);
+    let r = tensor_row(x, 8);
+    println(tensor_sum(r));
+    return 0;
+}
