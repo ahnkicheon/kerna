@@ -1,0 +1,145 @@
+{
+ "peak_accounting_cartridge_256x64": {
+  "F": 256,
+  "d": 64,
+  "baseline_fp32_bytes": 65536,
+  "schemes": {
+   "fp16": {
+    "stored_bytes": 32768,
+    "compression_vs_fp32": 2.0,
+    "streaming_peaks": {
+     "1": {
+      "decode_buffer_bytes": 0,
+      "peak_bytes": 32768,
+      "peak_over_baseline": 0.5,
+      "inversion": false
+     },
+     "8": {
+      "decode_buffer_bytes": 0,
+      "peak_bytes": 32768,
+      "peak_over_baseline": 0.5,
+      "inversion": false
+     },
+     "32": {
+      "decode_buffer_bytes": 0,
+      "peak_bytes": 32768,
+      "peak_over_baseline": 0.5,
+      "inversion": false
+     }
+    },
+    "naive_materialize_peak_bytes": 32768,
+    "naive_inversion": false,
+    "streaming_inversions": 0
+   },
+   "int4_stream": {
+    "stored_bytes": 8704,
+    "compression_vs_fp32": 7.529,
+    "streaming_peaks": {
+     "1": {
+      "decode_buffer_bytes": 256,
+      "peak_bytes": 8960,
+      "peak_over_baseline": 0.1367,
+      "inversion": false
+     },
+     "8": {
+      "decode_buffer_bytes": 2048,
+      "peak_bytes": 10752,
+      "peak_over_baseline": 0.1641,
+      "inversion": false
+     },
+     "32": {
+      "decode_buffer_bytes": 8192,
+      "peak_bytes": 16896,
+      "peak_over_baseline": 0.2578,
+      "inversion": false
+     }
+    },
+    "naive_materialize_peak_bytes": 74240,
+    "naive_inversion": true,
+    "streaming_inversions": 0
+   },
+   "trit5_stream": {
+    "stored_bytes": 3840,
+    "compression_vs_fp32": 17.067,
+    "streaming_peaks": {
+     "1": {
+      "decode_buffer_bytes": 256,
+      "peak_bytes": 4096,
+      "peak_over_baseline": 0.0625,
+      "inversion": false
+     },
+     "8": {
+      "decode_buffer_bytes": 2048,
+      "peak_bytes": 5888,
+      "peak_over_baseline": 0.0898,
+      "inversion": false
+     },
+     "32": {
+      "decode_buffer_bytes": 8192,
+      "peak_bytes": 12032,
+      "peak_over_baseline": 0.1836,
+      "inversion": false
+     }
+    },
+    "naive_materialize_peak_bytes": 69376,
+    "naive_inversion": true,
+    "streaming_inversions": 0
+   }
+  },
+  "total_streaming_inversions": 0,
+  "naive_inversion_count": 2
+ },
+ "accuracy_vs_cartridge_format": {
+  "checkpoint": "chase_full_s0.pt",
+  "eval_seed": 0,
+  "acc": {
+   "2": {
+    "fp32": {
+     "mixed": 1.0,
+     "rule": 1.0,
+     "lookup": 1.0
+    },
+    "int4_stream": {
+     "mixed": 1.0,
+     "rule": 1.0,
+     "lookup": 1.0
+    },
+    "trit5_stream": {
+     "mixed": 0.93359375,
+     "rule": 1.0,
+     "lookup": 0.85546875
+    }
+   },
+   "8": {
+    "fp32": {
+     "mixed": 1.0,
+     "rule": 1.0,
+     "lookup": 0.99609375
+    },
+    "int4_stream": {
+     "mixed": 1.0,
+     "rule": 1.0,
+     "lookup": 0.98828125
+    },
+    "trit5_stream": {
+     "mixed": 0.68359375,
+     "rule": 1.0,
+     "lookup": 0.3828125
+    }
+   }
+  },
+  "int4_stored_bytes": 8704,
+  "trit5_stored_bytes": 3840,
+  "fp32_stored_bytes": 65536,
+  "trit5_reconstruction_cos_mean": 0.7697244882583618,
+  "int4_reconstruction_cos_mean": 0.9942287802696228
+ },
+ "tier_swap": {
+  "ram_us_per_batch4": 0.9756448998814449,
+  "mmap_us_per_batch4": 1.8967698999404092,
+  "identical_rows": true,
+  "stored_bytes_ram": 65536,
+  "stored_bytes_mmap": 65536,
+  "file": "results/runs/cartridge_tier_test.bin"
+ }
+}

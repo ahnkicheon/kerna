@@ -1,0 +1,15 @@
+# Never commit model weights / checkpoints / cartridges from research runs
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.npz
+*.npy
+*.ckpt
+*.onnx
+*.whl
+*.pyc
+__pycache__/
+results/runs/ckpt/
+*.bin.out

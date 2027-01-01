@@ -1,0 +1,92 @@
+{
+ "total": 17,
+ "pass": 17,
+ "fail": 0,
+ "results": [
+  {
+   "test": "world_mod8_layout_facts_probes",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "world_chase_fresh_tables_and_query_chains",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "world_eval_streams_disjoint_from_training",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "core_forward_shapes_fixed_readout_and_buffer_immutability",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "sandwich_bounds_state_norm_vanilla_does_not",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "sandwich_step_matches_manual_formula_and_latch",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "cartridge_lookup_is_hard_forward_soft_backward",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "no_cartridge_arm_has_no_fact_logits_and_zeros_lookup",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "chase_loss_targets_answer_token_ids",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "training_smoke_loss_decreases_and_eval_runs",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "collision_targets_and_sampler",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "nullify_hook_is_posthoc_untouched_and_shapes_ok",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "five_trit_pack_roundtrip_exact",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "memory_accounting_streaming_zero_inversions_naive_trap",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "cartridge_tier_ram_vs_mmap_identical",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "soft_mtp_plugin_forward_neutral_gradient_visible",
+   "status": "PASS",
+   "msg": ""
+  },
+  {
+   "test": "dume_router_add_remove_zero_forgetting",
+   "status": "PASS",
+   "msg": ""
+  }
+ ]
+}

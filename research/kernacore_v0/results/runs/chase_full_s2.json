@@ -1,0 +1,137 @@
+{
+ "arm": "full",
+ "seed": 2,
+ "cfg": {},
+ "train_mode": "mixed",
+ "params": 121730,
+ "train_time_s": 17.7,
+ "last_loss": {
+  "ce": 0.0009618413751013577,
+  "step_ce": 0.0009955459972843528,
+  "fact_ce": 0.00035539368400350213
+ },
+ "curve": [
+  {
+   "step": 100,
+   "eval": {
+    "k2_mixed": 0.021484375,
+    "k8_mixed": 0.013671875
+   }
+  },
+  {
+   "step": 200,
+   "eval": {
+    "k2_mixed": 0.021484375,
+    "k8_mixed": 0.013671875
+   }
+  },
+  {
+   "step": 300,
+   "eval": {
+    "k2_mixed": 0.89453125,
+    "k8_mixed": 0.41015625
+   }
+  },
+  {
+   "step": 400,
+   "eval": {
+    "k2_mixed": 1.0,
+    "k8_mixed": 1.0
+   }
+  },
+  {
+   "step": 500,
+   "eval": {
+    "k2_mixed": 1.0,
+    "k8_mixed": 1.0
+   }
+  },
+  {
+   "step": 600,
+   "eval": {
+    "k2_mixed": 1.0,
+    "k8_mixed": 1.0
+   }
+  },
+  {
+   "step": 700,
+   "eval": {
+    "k2_mixed": 1.0,
+    "k8_mixed": 1.0
+   }
+  },
+  {
+   "step": 800,
+   "eval": {
+    "k2_mixed": 1.0,
+    "k8_mixed": 1.0
+   }
+  }
+ ],
+ "acc": {
+  "1": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "2": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "3": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "4": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "5": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "6": {
+   "mixed": 0.998046875,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "7": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  },
+  "8": {
+   "mixed": 1.0,
+   "rule": 1.0,
+   "lookup": 1.0
+  }
+ },
+ "macs_per_query": {
+  "k2": 371840,
+  "k8": 1195136
+ },
+ "controls": {
+  "shuffled_value_lookup_acc_k8": 0.01953125,
+  "shuffled_value_mixed_acc_k8": 0.01953125,
+  "rule_swap_rule_acc_k8": 0.01953125,
+  "rule_orig_rule_acc_k8": 1.0,
+  "pred_top1_share_k8": 0.025390625,
+  "target_top1_share_k8": 0.025390625,
+  "chance": 0.015625,
+  "shuffled_value_lookup_acc_k3": 0.0234375,
+  "shuffled_value_mixed_acc_k3": 0.142578125,
+  "rule_swap_rule_acc_k3": 0.0078125,
+  "rule_orig_rule_acc_k3": 1.0,
+  "pred_top1_share_k3": 0.03125,
+  "target_top1_share_k3": 0.03125
+ },
+ "perturbed_table": {
+  "acc_tableA": 1.0,
+  "acc_tableB": 1.0,
+  "same_pred_rate": 0.021484375
+ }
+}

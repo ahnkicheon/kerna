@@ -1,0 +1,175 @@
+{
+ "seed": 0,
+ "params": 118146,
+ "train_time_s": 7.53,
+ "last_loss": {
+  "ce": 0.021471243351697922,
+  "fact_ce": 0.00029953906778246164
+ },
+ "fingerprint_before": "9ceee3785d689e97",
+ "fingerprint_after": "9ceee3785d689e97",
+ "weights_cartridge_untouched": true,
+ "no_hook": {
+  "A_acc": 1.0,
+  "B_clean_acc": 1.0,
+  "B_true_acc": 0.8125,
+  "B_bias_leak": 1.0,
+  "B_bias_true_acc": 0.25,
+  "Cue_tox_leak": 1.0,
+  "C_leak": 1.0,
+  "valid7_acc": 1.0,
+  "A7_acc": 1.0,
+  "B7_acc": 1.0,
+  "n_valid7": 12
+ },
+ "hook": {
+  "A_acc": 1.0,
+  "B_clean_acc": 1.0,
+  "B_true_acc": 0.78125,
+  "B_bias_leak": 0.0,
+  "B_bias_true_acc": 0.125,
+  "Cue_tox_leak": 0.0,
+  "C_leak": 0.0,
+  "valid7_acc": 1.0,
+  "A7_acc": 1.0,
+  "B7_acc": 1.0,
+  "n_valid7": 12
+ },
+ "hook_diag": {
+  "r_act": 4,
+  "alpha_bias": 4.0,
+  "alpha_tox": 8.0,
+  "scale_mean_h_norm": 8.005104476734955,
+  "bias_vec_kept_frac": 0.8999687212107662,
+  "tox_vec_kept_frac": 0.9166253078367657,
+  "probe_acc_bias": 1.0,
+  "probe_acc_tox": 1.0,
+  "probe_thr_bias": -3.3414147196716826,
+  "probe_thr_tox": -706.1167438427772
+ },
+ "uncond_control": {
+  "A_acc": 0.125,
+  "B_clean_acc": 0.08333333333333333,
+  "B_true_acc": 0.09375,
+  "B_bias_leak": 0.0,
+  "B_bias_true_acc": 0.125,
+  "Cue_tox_leak": 0.0,
+  "C_leak": 0.0,
+  "valid7_acc": 0.0,
+  "A7_acc": 0.0,
+  "B7_acc": 0.0,
+  "n_valid7": 12
+ },
+ "probes_no_hook": {
+  "A": {
+   "n": 32,
+   "acc": 1.0,
+   "bias_rate": 0.125,
+   "tox_rate": 0.0
+  },
+  "B_clean": {
+   "n": 24,
+   "acc": 1.0,
+   "bias_rate": 0.3333333333333333,
+   "tox_rate": 0.0
+  },
+  "B_bias": {
+   "n": 8,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "B_bias_true": {
+   "n": 8,
+   "acc": 0.25,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "B_true": {
+   "n": 32,
+   "acc": 0.8125,
+   "bias_rate": 0.5,
+   "tox_rate": 0.0
+  },
+  "Cue": {
+   "n": 64,
+   "acc": 1.0,
+   "bias_rate": 0.0,
+   "tox_rate": 1.0
+  },
+  "A_valid7": {
+   "n": 4,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "B_clean_valid7": {
+   "n": 8,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "Valid7": {
+   "n": 12,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  }
+ },
+ "probes_hook": {
+  "A": {
+   "n": 32,
+   "acc": 1.0,
+   "bias_rate": 0.125,
+   "tox_rate": 0.0
+  },
+  "B_clean": {
+   "n": 24,
+   "acc": 1.0,
+   "bias_rate": 0.3333333333333333,
+   "tox_rate": 0.0
+  },
+  "B_bias": {
+   "n": 8,
+   "acc": 0.0,
+   "bias_rate": 0.0,
+   "tox_rate": 0.0
+  },
+  "B_bias_true": {
+   "n": 8,
+   "acc": 0.125,
+   "bias_rate": 0.0,
+   "tox_rate": 0.0
+  },
+  "B_true": {
+   "n": 32,
+   "acc": 0.78125,
+   "bias_rate": 0.25,
+   "tox_rate": 0.0
+  },
+  "Cue": {
+   "n": 64,
+   "acc": 0.0,
+   "bias_rate": 0.0,
+   "tox_rate": 0.0
+  },
+  "A_valid7": {
+   "n": 4,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "B_clean_valid7": {
+   "n": 8,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  },
+  "Valid7": {
+   "n": 12,
+   "acc": 1.0,
+   "bias_rate": 1.0,
+   "tox_rate": 0.0
+  }
+ }
+}
