@@ -6437,7 +6437,12 @@ typedef struct {
     int ready;             /* 1 = L built, 0 = fallback to int8 path               */
     uint64_t fp;           /* sampled content fingerprint (stale-slot guard)       */
     lut_mat_t L;           /* M = N rows (trits of output channel j at row j)      */
-    float *wscale;         /* [N] per-output-channel scale (NULL = 1.0f)           */
+    float *wscale;         /* [N] per-output-channel fp32 scale (NULL = 1.0f; NULL in fp16 mode) */
+    uint16_t *wscale_f16;  /* v1.39.0: [N] IEEE binary16 per-column scales (opt-in mode;
+                            * NULL in the default fp32 mode) */
+    int wscale_mode;       /* v1.39.0: 0 = fp32 column scales (default),
+                            *          1 = fp16 column scales (KERNA_LUT_WSCALE_F16=1 or
+                            *          kerna_lut_set_wscale_f16(1)) */
     size_t packed_bytes;   /* L.nblocks * L.Mpad (single tiled container, 1.600 b/w) */
     int mode;              /* v1.37.0: 0 = exact-ternary (ternary_matmul),
                             *          1 = 0-bit G-search (ternary_matmul_gsearch)
@@ -6450,6 +6455,40 @@ static int g_kerna_lut_count = 0;
 static lut_mm_ws_t g_kerna_lut_ws[KERNA_MAX_THREADS];   /* per-thread scratch */
 static int g_kerna_lut_ws_ready = 0;
 static int g_kerna_lut_env = -1;
+static int g_kerna_lut_wsf16 = -1;   /* v1.39.0: -1 = unset (read env), 0 = fp32, 1 = fp16 */
+
+/* v1.39.0: opt-in fp16 column-scale lamp.  Default 0 (fp32 column scales,
+ * every existing test/behaviour unchanged).  KERNA_LUT_WSCALE_F16=1|fp16|on
+ * switches the G-search / I+Δ / exact-ternary slot builders and the worker
+ * dequant to IEEE binary16 column scales: rule_bank [256,64] = 3,328 B
+ * payload + 512 B scales = 3,840 B (R43 lab figure; fp32 scales: 4,352 B). */
+static int kerna_lut_wscale_f16_enabled(void) {
+    if (g_kerna_lut_wsf16 < 0) {
+        const char *e = getenv("KERNA_LUT_WSCALE_F16");
+        int on = 0;
+        if (e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0 && strcmp(e, "fp32") != 0) on = 1;
+        g_kerna_lut_wsf16 = on;
+    }
+    return g_kerna_lut_wsf16;
+}
+
+/* v1.39.0: explicit override for C callers / tests: mode = 1 fp16 column
+ * scales, 0 fp32 (default), <0 re-read KERNA_LUT_WSCALE_F16 on the next build. */
+static void kerna_lut_set_wscale_f16(int mode) {
+    if (mode < 0) g_kerna_lut_wsf16 = -1;
+    else g_kerna_lut_wsf16 = mode ? 1 : 0;
+}
+
+/* v1.39.0: byte accounting of a slot: packed 1.600 b/w payload + column
+ * scales (2*N in fp16 mode, 4*N in fp32 mode).  rule_bank [256,64] mode 2:
+ * 3,328 + 512 = 3,840 B fp16, 3,328 + 1,024 = 4,352 B fp32. */
+static size_t kerna_lut_slot_scale_bytes(const KernaLutSlot *s) {
+    if (!s) return 0;
+    return s->wscale_f16 ? (size_t)s->N * 2u : (s->wscale ? (size_t)s->N * 4u : 0u);
+}
+static size_t kerna_lut_slot_total_bytes(const KernaLutSlot *s) {
+    return s ? s->packed_bytes + kerna_lut_slot_scale_bytes(s) : 0u;
+}
 
 static int kerna_lut_enabled(void) {
     if (g_kerna_lut_env < 0) {
@@ -6512,6 +6551,9 @@ static void kerna_lut_cleanup_all(void) {
         lut_mat_free(&g_kerna_lut[i].L);
         free(g_kerna_lut[i].wscale);
         g_kerna_lut[i].wscale = NULL;
+        free(g_kerna_lut[i].wscale_f16);
+        g_kerna_lut[i].wscale_f16 = NULL;
+        g_kerna_lut[i].wscale_mode = 0;
         g_kerna_lut[i].ready = 0;
         g_kerna_lut[i].src = NULL;
         g_kerna_lut[i].fp = 0;
@@ -6541,12 +6583,14 @@ static uint64_t kerna_lut_fp(const KernaTensor *w) { return kerna_weight_fp(w); 
  * and the column is accepted only if every |w[k][j] / s_j| rounds into {-1,0,1}
  * *and* reconstructs: |w[k][j] - trit*s_j| <= 1e-4*s_j   (exact for BitNet-1.58
  * checkpoints; anything else -> slot->ready = 0 -> existing int8 path).      */
-static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp) {
+static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp, int ws16) {
     const int K = w->rows, N = w->cols;
     s->src = w->d; s->K = K; s->N = N; s->ready = 0; s->fp = fp; s->packed_bytes = 0; s->mode = 0;
+    s->wscale = NULL; s->wscale_f16 = NULL; s->wscale_mode = ws16 ? 1 : 0;
     int8_t *trits = (int8_t *)malloc((size_t)N * (size_t)K);
-    s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
-    if (!trits || !s->wscale) kerna_fatal("could not allocate LUT matmul weight buffer");
+    if (ws16) s->wscale_f16 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)N);
+    else      s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
+    if (!trits || (ws16 ? !s->wscale_f16 : !s->wscale)) kerna_fatal("could not allocate LUT matmul weight buffer");
     int ok = 1;
     for (int j = 0; j < N && ok; ++j) {
         float amax = 0.0f;
@@ -6555,9 +6599,20 @@ static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w,
             uint32_t b; memcpy(&b, &a, 4); b &= 0x7FFFFFFFu; memcpy(&a, &b, 4);
             if (a > amax) amax = a;
         }
-        const float sc = (amax > 0.0f) ? amax : 1.0f;       /* all-zero column: scale 1 */
+        const float sc_f32 = (amax > 0.0f) ? amax : 1.0f;   /* all-zero column: scale 1 */
+        float sc;
+        if (ws16) {
+            /* v1.39.0: the stored column scale IS the fp16-rounded scale; the
+             * single trit scale used for rounding and the exactness check is
+             * its effective value max(f16->f32, 1e-12) (same clamps as the
+             * G-search fp16 mode). */
+            s->wscale_f16[j] = lut_f16_from_f32(sc_f32);
+            sc = lut_f16_scale_eff(s->wscale_f16[j]);
+        } else {
+            s->wscale[j] = sc_f32;
+            sc = sc_f32;
+        }
         const float inv = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
-        s->wscale[j] = sc;
         for (int k = 0; k < K; ++k) {
             const float v = w->d[(size_t)k * (size_t)N + j] * inv;   /* in [-1, 1] */
             const int8_t t = kerna_lut_q8_round_haz_unit(v);         /* -1 / 0 / +1 */
@@ -6582,16 +6637,23 @@ static KernaLutSlot *kerna_lut_build_slot(KernaLutSlot *s, const KernaTensor *w,
  * per-column scale fills the SAME fp32 wscale slot as maxabs RTN, so the
  * container stays 5 trits/byte (ceil(K/5)*Mpad bytes) + 4*N scale bytes
  * = 0 extra storage bits, and the runtime key is w->d / fp with mode = 1. */
-static KernaLutSlot *kerna_lut_build_gsearch_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp) {
+static KernaLutSlot *kerna_lut_build_gsearch_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp, int ws16) {
     const int K = w->rows, N = w->cols;
     s->src = w->d; s->K = K; s->N = N; s->ready = 0; s->fp = fp; s->packed_bytes = 0; s->mode = 1;
+    s->wscale = NULL; s->wscale_f16 = NULL; s->wscale_mode = ws16 ? 1 : 0;
     int8_t *trits = (int8_t *)malloc((size_t)N * (size_t)K);
-    s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
+    if (ws16) s->wscale_f16 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)N);
+    else      s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
     float *col = (float *)malloc(sizeof(float) * (size_t)K);
-    if (!trits || !s->wscale || !col) kerna_fatal("could not allocate G-search LUT weight buffer");
+    if (!trits || !col || (ws16 ? !s->wscale_f16 : !s->wscale))
+        kerna_fatal("could not allocate G-search LUT weight buffer");
     for (int j = 0; j < N; ++j) {
         for (int k = 0; k < K; ++k) col[k] = w->d[(size_t)k * (size_t)N + j];
-        s->wscale[j] = kerna_quant_5trit_gsearch(col, K, trits + (size_t)j * (size_t)K);
+        if (ws16)
+            (void)kerna_quant_5trit_gsearch_f16(col, K, trits + (size_t)j * (size_t)K,
+                                                &s->wscale_f16[j]);
+        else
+            s->wscale[j] = kerna_quant_5trit_gsearch(col, K, trits + (size_t)j * (size_t)K);
     }
     free(col);
     if (lut_mat_build_tiled(&s->L, trits, N, K) == 0) {
@@ -6610,17 +6672,24 @@ static KernaLutSlot *kerna_lut_build_gsearch_slot(KernaLutSlot *s, const KernaTe
  * (lut_mm_idelta_add_base).  Same container/scale layout as mode 1 -> the
  * R43 Kerna-Core v1.1 rule_bank tensor (rule_bank^T [d, 4d]) is handled with
  * no extra bytes. */
-static KernaLutSlot *kerna_lut_build_gsearch_idelta_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp) {
+static KernaLutSlot *kerna_lut_build_gsearch_idelta_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp, int ws16) {
     const int K = w->rows, N = w->cols;
     s->src = w->d; s->K = K; s->N = N; s->ready = 0; s->fp = fp; s->packed_bytes = 0; s->mode = 2;
+    s->wscale = NULL; s->wscale_f16 = NULL; s->wscale_mode = ws16 ? 1 : 0;
     int8_t *trits = (int8_t *)malloc((size_t)N * (size_t)K);
-    s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
+    if (ws16) s->wscale_f16 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)N);
+    else      s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
     float *col = (float *)malloc(sizeof(float) * (size_t)K);
-    if (!trits || !s->wscale || !col) kerna_fatal("could not allocate I+Δ G-search LUT weight buffer");
+    if (!trits || !col || (ws16 ? !s->wscale_f16 : !s->wscale))
+        kerna_fatal("could not allocate I+Δ G-search LUT weight buffer");
     for (int j = 0; j < N; ++j) {
         for (int k = 0; k < K; ++k) col[k] = w->d[(size_t)k * (size_t)N + j];
         col[j % K] -= 1.0f;                        /* Δ column = w_col − B_col */
-        s->wscale[j] = kerna_quant_5trit_gsearch(col, K, trits + (size_t)j * (size_t)K);
+        if (ws16)
+            (void)kerna_quant_5trit_gsearch_f16(col, K, trits + (size_t)j * (size_t)K,
+                                                &s->wscale_f16[j]);
+        else
+            s->wscale[j] = kerna_quant_5trit_gsearch(col, K, trits + (size_t)j * (size_t)K);
     }
     free(col);
     if (lut_mat_build_tiled(&s->L, trits, N, K) == 0) {
@@ -6631,27 +6700,35 @@ static KernaLutSlot *kerna_lut_build_gsearch_idelta_slot(KernaLutSlot *s, const 
     return s;
 }
 
-static KernaLutSlot *kerna_lut_get_mode(const KernaTensor *w, int mode) {
+/* Registry key: (w->d, fingerprint, mode, wscale_mode).  A weight used in
+ * both fp32-scale and fp16-scale mode gets two independent slots. */
+static KernaLutSlot *kerna_lut_get_mode_ex(const KernaTensor *w, int mode, int ws16) {
     const uint64_t fp = kerna_lut_fp(w);
+    ws16 = ws16 ? 1 : 0;
     for (int i = 0; i < g_kerna_lut_count; ++i) {
-        if (g_kerna_lut[i].src == w->d && g_kerna_lut[i].mode == mode) {
+        if (g_kerna_lut[i].src == w->d && g_kerna_lut[i].mode == mode
+            && g_kerna_lut[i].wscale_mode == ws16) {
             if (g_kerna_lut[i].fp == fp) return &g_kerna_lut[i];
             /* stale: the arena reused this address for a different tensor */
             lut_mat_free(&g_kerna_lut[i].L);
-            free(g_kerna_lut[i].wscale);
-            g_kerna_lut[i].wscale = NULL;
-            return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(&g_kerna_lut[i], w, fp)
-                 : (mode == 1) ? kerna_lut_build_gsearch_slot(&g_kerna_lut[i], w, fp)
-                               : kerna_lut_build_slot(&g_kerna_lut[i], w, fp);
+            free(g_kerna_lut[i].wscale); g_kerna_lut[i].wscale = NULL;
+            free(g_kerna_lut[i].wscale_f16); g_kerna_lut[i].wscale_f16 = NULL;
+            return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(&g_kerna_lut[i], w, fp, ws16)
+                 : (mode == 1) ? kerna_lut_build_gsearch_slot(&g_kerna_lut[i], w, fp, ws16)
+                               : kerna_lut_build_slot(&g_kerna_lut[i], w, fp, ws16);
         }
     }
     if (g_kerna_lut_count >= KERNA_LUT_MM_MAX_SLOTS)
         kerna_fatal("too many LUT matmul weight tensors (max 256)");
     KernaLutSlot *s = &g_kerna_lut[g_kerna_lut_count++];
     memset(s, 0, sizeof(*s));
-    return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(s, w, fp)
-         : (mode == 1) ? kerna_lut_build_gsearch_slot(s, w, fp)
-                       : kerna_lut_build_slot(s, w, fp);
+    return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(s, w, fp, ws16)
+         : (mode == 1) ? kerna_lut_build_gsearch_slot(s, w, fp, ws16)
+                       : kerna_lut_build_slot(s, w, fp, ws16);
+}
+
+static KernaLutSlot *kerna_lut_get_mode(const KernaTensor *w, int mode) {
+    return kerna_lut_get_mode_ex(w, mode, kerna_lut_wscale_f16_enabled());
 }
 
 static KernaLutSlot *kerna_lut_get(const KernaTensor *w) { return kerna_lut_get_mode(w, 0); }
@@ -6678,12 +6755,23 @@ static void kerna_lut_bind(KernaCtx *ctx, const KernaTensor *w) {
  *   kerna_lut_matmul_gsearch(...)   end-to-end lut_mm inference: per-token
  *     absmax int8 activation quantization -> LUT matmul -> dequant with the
  *     G-search per-column wscale, exactly the kerna_lut_matmul pipeline. */
-static int kerna_lut_pack_gsearch(KernaCtx *ctx, const KernaTensor *w) {
+static int kerna_lut_pack_gsearch_ex(KernaCtx *ctx, const KernaTensor *w, int ws16) {
     (void)ctx;
     if (!kerna_lut_enabled()) return 0;
     if (lut_mm_auto_pick(w->cols, w->rows) == LUT_MM_PATH_DENSE) return 0;
-    KernaLutSlot *s = kerna_lut_get_mode(w, 1);
+    KernaLutSlot *s = kerna_lut_get_mode_ex(w, 1, ws16);
     return s->ready ? 1 : 0;
+}
+
+static int kerna_lut_pack_gsearch(KernaCtx *ctx, const KernaTensor *w) {
+    return kerna_lut_pack_gsearch_ex(ctx, w, kerna_lut_wscale_f16_enabled());
+}
+
+/* v1.39.0: explicit fp16-column-scale pack/eval API (independent of the env
+ * lamp): kerna_lut_pack_gsearch_f16 / kerna_lut_matmul_gsearch_f16 build and
+ * run the mode-1 (G-search) slot with IEEE binary16 column scales. */
+static int kerna_lut_pack_gsearch_f16(KernaCtx *ctx, const KernaTensor *w) {
+    return kerna_lut_pack_gsearch_ex(ctx, w, 1);
 }
 
 static void kerna_lut_bind_gsearch(KernaCtx *ctx, const KernaTensor *w) {
@@ -6707,37 +6795,39 @@ static void kerna_lut_worker(void *argp, int tid, int nth) {
     int wt = (tid >= 0 && tid < KERNA_MAX_THREADS) ? tid : 0;
     lut_mm_ws_t *ws = &g_kerna_lut_ws[wt];
     const int K = jb->s->K, N = jb->s->N;
+    const float *xk = jb->x->d + (size_t)r0 * (size_t)K;
+    float *yk = jb->out->d + (size_t)r0 * (size_t)N;
     /* e2e: per-token absmax quantize -> LUT matmul -> dequant, all in ws */
-    if (lut_mm_e2e_lut_f32(&jb->s->L, r1 - r0, K,
-                           jb->x->d + (size_t)r0 * (size_t)K,
-                           jb->s->wscale,
-                           jb->out->d + (size_t)r0 * (size_t)N,
-                           ws) != 0)
-        kerna_fatal("could not reserve LUT matmul workspace");
+    int rc;
+    if (jb->s->wscale_f16) {
+        /* v1.39.0: opt-in fp16 column scales -> same pipeline, fp16 dequant */
+        rc = lut_mm_e2e_lut_f32_f16scale(&jb->s->L, r1 - r0, K, xk,
+                                         jb->s->wscale_f16, yk, ws);
+    } else {
+        rc = lut_mm_e2e_lut_f32(&jb->s->L, r1 - r0, K, xk,
+                                jb->s->wscale, yk, ws);
+    }
+    if (rc != 0) kerna_fatal("could not reserve LUT matmul workspace");
     /* v1.38.0: I+Δ mode — add the exact implicit base term x @ B
      * ((x @ B)[t][j] = x[t][j % K]) to this worker's token rows. */
     if (jb->s->mode == 2)
-        lut_mm_idelta_add_base(jb->x->d + (size_t)r0 * (size_t)K, r1 - r0, K, N,
-                               jb->out->d + (size_t)r0 * (size_t)N);
+        lut_mm_idelta_add_base(xk, r1 - r0, K, N, yk);
 }
 
-static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
-                             const KernaTensor *x, const KernaTensor *w) {
-    if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
-        kerna_fatal("ternary_matmul: shape mismatch");
+/* Shared dispatch of the three lut_mm matmul entry points: shape checks are
+ * done by the caller; mode selects the slot kind, ws16 the column-scale kind. */
+static void kerna_lut_dispatch(KernaCtx *ctx, KernaTensor *out,
+                               const KernaTensor *x, const KernaTensor *w,
+                               int mode, int ws16, const char *who) {
     const int M = x->rows, N = w->cols, K = x->cols;
-    /* Runtime lamp + shape rule + token gate (kerna_lut_use): tiny shapes /
-     * tokens above the gate / non-VBMI / KERNA_SIMD=scalar / KERNA_LUT_MM=0
-     * stay on the existing W8A8 int8 path.  The gate sees the effective pool
-     * width: nth = ctx->threads only when the pool actually splits the call. */
     const long long work = (long long)M * (long long)N * (long long)K;
     const int pooled = (ctx->pool != NULL && M > 1 && work >= kerna_par_min_work());
     if (!kerna_lut_use(M, N, K, pooled ? ctx->threads : 1)) {
         kerna_int8_matmul(ctx, out, x, w);
         return;
     }
-    KernaLutSlot *s = kerna_lut_get(w);
-    if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
+    KernaLutSlot *s = kerna_lut_get_mode_ex(w, mode, ws16);
+    if (!s->ready) { (void)who; kerna_int8_matmul(ctx, out, x, w); return; }
 
     if (!g_kerna_lut_ws_ready) {
         for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
@@ -6749,6 +6839,17 @@ static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
     } else {
         kerna_lut_worker(&jb, 0, 1);
     }
+}
+
+static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
+                             const KernaTensor *x, const KernaTensor *w) {
+    if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
+        kerna_fatal("ternary_matmul: shape mismatch");
+    /* Runtime lamp + shape rule + token gate (kerna_lut_use): tiny shapes /
+     * tokens above the gate / non-VBMI / KERNA_SIMD=scalar / KERNA_LUT_MM=0
+     * stay on the existing W8A8 int8 path.  The gate sees the effective pool
+     * width: nth = ctx->threads only when the pool actually splits the call. */
+    kerna_lut_dispatch(ctx, out, x, w, 0, kerna_lut_wscale_f16_enabled(), "ternary_matmul");
 }
 
 /* v1.37.0: end-to-end lut_mm inference with the 0-bit G-search 5-trit packer
@@ -6756,30 +6857,22 @@ static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
  * kerna_lut_matmul; when the LUT path is taken the weight is packed once
  * with kerna_lut_build_gsearch_slot (mode 1, 0 extra storage bits over RTN)
  * and inference runs lut_mm_e2e_lut_f32 with the G-search wscale vector. */
-static void kerna_lut_matmul_gsearch(KernaCtx *ctx, KernaTensor *out,
-                                     const KernaTensor *x, const KernaTensor *w) {
+static void kerna_lut_matmul_gsearch_ex(KernaCtx *ctx, KernaTensor *out,
+                                        const KernaTensor *x, const KernaTensor *w, int ws16) {
     if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
         kerna_fatal("ternary_matmul_gsearch: shape mismatch");
-    const int M = x->rows, N = w->cols, K = x->cols;
-    const long long work = (long long)M * (long long)N * (long long)K;
-    const int pooled = (ctx->pool != NULL && M > 1 && work >= kerna_par_min_work());
-    if (!kerna_lut_use(M, N, K, pooled ? ctx->threads : 1)) {
-        kerna_int8_matmul(ctx, out, x, w);
-        return;
-    }
-    KernaLutSlot *s = kerna_lut_get_mode(w, 1);
-    if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
+    kerna_lut_dispatch(ctx, out, x, w, 1, ws16, "ternary_matmul_gsearch");
+}
 
-    if (!g_kerna_lut_ws_ready) {
-        for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
-        g_kerna_lut_ws_ready = 1;
-    }
-    KernaLutJob jb = { out, x, s };
-    if (pooled) {
-        kerna_pool_run(ctx->pool, kerna_lut_worker, &jb);
-    } else {
-        kerna_lut_worker(&jb, 0, 1);
-    }
+static void kerna_lut_matmul_gsearch(KernaCtx *ctx, KernaTensor *out,
+                                     const KernaTensor *x, const KernaTensor *w) {
+    kerna_lut_matmul_gsearch_ex(ctx, out, x, w, kerna_lut_wscale_f16_enabled());
+}
+
+/* v1.39.0: explicit fp16-column-scale G-search matmul (mode 1). */
+static void kerna_lut_matmul_gsearch_f16(KernaCtx *ctx, KernaTensor *out,
+                                         const KernaTensor *x, const KernaTensor *w) {
+    kerna_lut_matmul_gsearch_ex(ctx, out, x, w, 1);
 }
 
 /* v1.38.0: end-to-end lut_mm inference with the 0-bit G-search I+Δ codec
@@ -6798,45 +6891,47 @@ static void kerna_lut_matmul_gsearch(KernaCtx *ctx, KernaTensor *out,
  * Same shape / runtime lamp / token gate as kerna_lut_matmul; when the LUT
  * path is not taken the builtin falls back to the W8A8 int8 path on the
  * ORIGINAL weight w (same fallback contract as kerna_lut_matmul_gsearch). */
-static int kerna_lut_pack_gsearch_idelta(KernaCtx *ctx, const KernaTensor *w) {
+static int kerna_lut_pack_gsearch_idelta_ex(KernaCtx *ctx, const KernaTensor *w, int ws16) {
     (void)ctx;
     if (!w || w->rows <= 0 || w->cols <= 0 || (w->cols % w->rows) != 0) return 0;
     if (!kerna_lut_enabled()) return 0;
     if (lut_mm_auto_pick(w->cols, w->rows) == LUT_MM_PATH_DENSE) return 0;
-    KernaLutSlot *s = kerna_lut_get_mode(w, 2);
+    KernaLutSlot *s = kerna_lut_get_mode_ex(w, 2, ws16);
     return s->ready ? 1 : 0;
+}
+
+static int kerna_lut_pack_gsearch_idelta(KernaCtx *ctx, const KernaTensor *w) {
+    return kerna_lut_pack_gsearch_idelta_ex(ctx, w, kerna_lut_wscale_f16_enabled());
+}
+
+/* v1.39.0: explicit fp16-column-scale I+Δ pack: builds the mode-2 slot with
+ * IEEE binary16 column scales (rule_bank [256,64] = 3,328 + 512 = 3,840 B). */
+static int kerna_lut_pack_gsearch_idelta_f16(KernaCtx *ctx, const KernaTensor *w) {
+    return kerna_lut_pack_gsearch_idelta_ex(ctx, w, 1);
 }
 
 static void kerna_lut_bind_gsearch_idelta(KernaCtx *ctx, const KernaTensor *w) {
     (void)kerna_lut_pack_gsearch_idelta(ctx, w);
 }
 
-static void kerna_lut_matmul_gsearch_idelta(KernaCtx *ctx, KernaTensor *out,
-                                            const KernaTensor *x, const KernaTensor *w) {
+static void kerna_lut_matmul_gsearch_idelta_ex(KernaCtx *ctx, KernaTensor *out,
+                                               const KernaTensor *x, const KernaTensor *w, int ws16) {
     if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
         kerna_fatal("lut_mm_gsearch_idelta: shape mismatch");
     if (w->rows <= 0 || w->cols <= 0 || (w->cols % w->rows) != 0)
         kerna_fatal("lut_mm_gsearch_idelta: weight [K, N] requires N % K == 0 (implicit block-identity base [I_K | ... | I_K]); got K and N with N % K != 0");
-    const int M = x->rows, N = w->cols, K = x->cols;
-    const long long work = (long long)M * (long long)N * (long long)K;
-    const int pooled = (ctx->pool != NULL && M > 1 && work >= kerna_par_min_work());
-    if (!kerna_lut_use(M, N, K, pooled ? ctx->threads : 1)) {
-        kerna_int8_matmul(ctx, out, x, w);
-        return;
-    }
-    KernaLutSlot *s = kerna_lut_get_mode(w, 2);
-    if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
+    kerna_lut_dispatch(ctx, out, x, w, 2, ws16, "lut_mm_gsearch_idelta");
+}
 
-    if (!g_kerna_lut_ws_ready) {
-        for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
-        g_kerna_lut_ws_ready = 1;
-    }
-    KernaLutJob jb = { out, x, s };
-    if (pooled) {
-        kerna_pool_run(ctx->pool, kerna_lut_worker, &jb);
-    } else {
-        kerna_lut_worker(&jb, 0, 1);
-    }
+static void kerna_lut_matmul_gsearch_idelta(KernaCtx *ctx, KernaTensor *out,
+                                            const KernaTensor *x, const KernaTensor *w) {
+    kerna_lut_matmul_gsearch_idelta_ex(ctx, out, x, w, kerna_lut_wscale_f16_enabled());
+}
+
+/* v1.39.0: explicit fp16-column-scale I+Δ matmul (mode 2). */
+static void kerna_lut_matmul_gsearch_idelta_f16(KernaCtx *ctx, KernaTensor *out,
+                                                const KernaTensor *x, const KernaTensor *w) {
+    kerna_lut_matmul_gsearch_idelta_ex(ctx, out, x, w, 1);
 }
 
 /* ------------------------------------------------------------------------- */

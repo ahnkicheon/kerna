@@ -1,0 +1,123 @@
+// v1.39.0 (.krn end-to-end dogfood): the EXISTING lut_mm_gsearch_idelta and
+// lut_mm_gsearch builtins run unchanged under the opt-in fp16 column-scale
+// lamp KERNA_LUT_WSCALE_F16=1 (no new .krn builtin — minimal surface).
+// The same binary is run twice: default (fp32 column scales) and
+// KERNA_LUT_WSCALE_F16=1 (IEEE binary16 column scales, R43 lab byte figure).
+// Every fixture prints aggregate invariants that the test runner compares
+// between the two runs (rel diff < 1e-3, cos >= 0.9999 via YSUM/Y2/DOT/samples,
+// and "fp16 actually engaged" = at least one key differs), plus 4T==1T and
+// the int8 fallback / arena invariants.
+//
+//   C1  T=3  K=64  N=256  rule_bank shape, w = rand (idelta, 1 block)
+//   C2  T=8  K=512 N=512  w = I + noise (idelta), Δ built in .krn
+//   C3  T=3  K=512 N=512  arbitrary Gaussian weight (gsearch mode 1)
+//   C4  T=1  K=512 N=1024 single-token decode, 2 blocks (idelta)
+//
+// Per fixture: YSUM = sum(y), Y2 = sum(y*y), DOT = sum(y * c) with a fixed
+// deterministic c = rand(seed, 1.0), MAXABS = max_abs(y), P0/P1/P2 = samples,
+// and INT8_MSD = ||y - int8_quant_eval(x,w)||² / ||int8||² (LUT path live).
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- C1: rule_bank shape K=64 N=256 (idelta) ----
+    arena {
+        let x: Tensor<f32, [3, 64]> = rand(13901, 1.0);
+        let w1: Tensor<f32, [64, 256]> = rand(13902, 0.6);
+        let c: Tensor<f32, [3, 256]> = rand(13911, 1.0);
+        let y = lut_mm_gsearch_idelta(x, w1);
+        let yi = int8_quant_eval(x, w1);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        let y2 = tensor_sum(mul(y, y));
+        let dot = tensor_sum(mul(y, c));
+        println("V139_C1_YSUM=", tensor_sum(y));
+        println("V139_C1_Y2=", y2);
+        println("V139_C1_DOT=", dot);
+        println("V139_C1_MAXABS=", max_abs(y));
+        println("V139_C1_P0=", tensor_at(y, 0));
+        println("V139_C1_P1=", tensor_at(y, 378));
+        println("V139_C1_P2=", tensor_at(y, 767));
+        println("V139_C1_INT8_MSD=", dd / (zz + 1.0e-30));
+    }
+
+    // ---- C2: K=512 N=512 w = I + noise (idelta, Δ built in .krn), T=8 ----
+    // (T=8 x 512 x 512 = 2.1M >= par_min_work -> with KERNA_THREADS=4 the pool
+    //  splits the token rows; KERNA_LUT_MAX_T=0 lifts the token gate for 1T)
+    arena {
+        let x: Tensor<f32, [8, 512]> = rand(13903, 1.0);
+        let d2: Tensor<f32, [512, 512]> = rand(13904, 0.05);
+        for i in 0..512 {
+            tensor_set(d2, i * 512 + i, 0.0);
+        }
+        let w2: Tensor<f32, [512, 512]> = zeros();
+        tensor_copy(w2, d2);
+        for i in 0..512 {
+            tensor_set(w2, i * 512 + i, 1.0);
+        }
+        let c: Tensor<f32, [8, 512]> = rand(13912, 1.0);
+        let y = lut_mm_gsearch_idelta(x, w2);
+        let yi = int8_quant_eval(x, w2);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        let y2 = tensor_sum(mul(y, y));
+        let dot = tensor_sum(mul(y, c));
+        println("V139_C2_YSUM=", tensor_sum(y));
+        println("V139_C2_Y2=", y2);
+        println("V139_C2_DOT=", dot);
+        println("V139_C2_MAXABS=", max_abs(y));
+        println("V139_C2_P0=", tensor_at(y, 0));
+        println("V139_C2_P1=", tensor_at(y, 2047));
+        println("V139_C2_P2=", tensor_at(y, 4095));
+        println("V139_C2_INT8_MSD=", dd / (zz + 1.0e-30));
+    }
+
+    // ---- C3: K=512 N=512 arbitrary Gaussian weight (gsearch mode 1) ----
+    arena {
+        let x: Tensor<f32, [3, 512]> = rand(13905, 1.0);
+        let w3: Tensor<f32, [512, 512]> = rand(13906, 0.7);
+        let c: Tensor<f32, [3, 512]> = rand(13913, 1.0);
+        let y = lut_mm_gsearch(x, w3);
+        let yi = int8_quant_eval(x, w3);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        let y2 = tensor_sum(mul(y, y));
+        let dot = tensor_sum(mul(y, c));
+        println("V139_C3_YSUM=", tensor_sum(y));
+        println("V139_C3_Y2=", y2);
+        println("V139_C3_DOT=", dot);
+        println("V139_C3_MAXABS=", max_abs(y));
+        println("V139_C3_P0=", tensor_at(y, 0));
+        println("V139_C3_P1=", tensor_at(y, 767));
+        println("V139_C3_P2=", tensor_at(y, 1535));
+        println("V139_C3_INT8_MSD=", dd / (zz + 1.0e-30));
+    }
+
+    // ---- C4: T=1 K=512 N=1024 single-token decode, 2 blocks (idelta) ----
+    arena {
+        let x: Tensor<f32, [1, 512]> = rand(13907, 1.0);
+        let w4: Tensor<f32, [512, 1024]> = rand(13908, 0.7);
+        let c: Tensor<f32, [1, 1024]> = rand(13914, 1.0);
+        let y = lut_mm_gsearch_idelta(x, w4);
+        let yi = int8_quant_eval(x, w4);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        let y2 = tensor_sum(mul(y, y));
+        let dot = tensor_sum(mul(y, c));
+        println("V139_C4_YSUM=", tensor_sum(y));
+        println("V139_C4_Y2=", y2);
+        println("V139_C4_DOT=", dot);
+        println("V139_C4_MAXABS=", max_abs(y));
+        println("V139_C4_P0=", tensor_at(y, 0));
+        println("V139_C4_P1=", tensor_at(y, 511));
+        println("V139_C4_P2=", tensor_at(y, 1023));
+        println("V139_C4_INT8_MSD=", dd / (zz + 1.0e-30));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

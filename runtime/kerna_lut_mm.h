@@ -314,6 +314,33 @@ static int   kerna_lut_gsearch_idelta_build(lut_mat_t *L, const float *W, int M,
                                             int K, float *wscale);
 static void  lut_mm_idelta_add_base(const float *X, int T, int K, int N, float *Y);
 
+/* v1.39.0: opt-in IEEE-754 binary16 column scales (`wscale_f16`) — the R43 lab
+ * `rule_bank [256,64]` byte figure 3,840 B = 3,328 B payload + 256 x 2 B fp16
+ * scales (fp32 scales: 4,352 B).  The fp32 path stays the default; these
+ * helpers are used only when the runtime slot was built in fp16-scale mode.
+ * Safe conversion (zero NaN/Inf/subnormal traps):
+ *   - f32 -> f16: round-to-nearest-even; finite |f| >= 65504 saturates to the
+ *     max finite half +-65504 (0x7BFF / 0xFBFF) instead of rounding to +-Inf,
+ *     NaN -> quiet NaN; subnormal results keep the IEEE value (never flushed).
+ *   - f16 -> f32: exact for every non-NaN bit pattern (all 65,536 patterns
+ *     verified in tests/test_v139_fp16scale.c; bit-identical to the v1.5.0
+ *     kerna_f16_bits_to_f32_hw converter for finite halves).
+ *   - effective scale = max(f16_to_f32(h), 1e-12) in both the encoder search
+ *     and the dequant (mirrors the R43 lab `max(s16.float(), 1e-12)` rule);
+ *     an underflowed/zero half therefore never zeroes or poisons a column. */
+static inline uint16_t lut_f16_from_f32(float f);
+static inline float    lut_f16_to_f32(uint16_t h);
+static float kerna_quant_5trit_gsearch_f16(const float *w, int K, int8_t *trits,
+                                           uint16_t *scale16_out);
+static float kerna_quant_5trit_gsearch_idelta_f16(const float *w, int K, int diag,
+                                                  int8_t *trits, uint16_t *scale16_out);
+static int   kerna_lut_gsearch_f16_build(lut_mat_t *L, const float *W, int M, int K,
+                                         uint16_t *wscale16);
+static int   kerna_lut_gsearch_idelta_f16_build(lut_mat_t *L, const float *W, int M,
+                                                int K, uint16_t *wscale16);
+static void  lut_mm_dequant_i32_to_f32_f16(const int32_t *y, int M,
+                                           const uint16_t *wscale16, float sx, float *out);
+
 /* Dequantize: out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f)
  * (same float op order in the scalar and AVX-512 paths -> bit-exact). */
 static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
@@ -334,6 +361,9 @@ static int lut_mm_e2e_lut_f32  (const lut_mat_t *L, int T, int K, const float *X
                          const float *wscale, float *Y, lut_mm_ws_t *ws);
 static int lut_mm_e2e_dense_f32(const dense_mat_t *D, int T, int K, const float *X,
                          const float *wscale, float *Y, lut_mm_ws_t *ws);
+/* v1.39.0: same fused pipeline with per-column IEEE binary16 scales. */
+static int lut_mm_e2e_lut_f32_f16scale(const lut_mat_t *L, int T, int K, const float *X,
+                         const uint16_t *wscale16, float *Y, lut_mm_ws_t *ws);
 
 /* ------------------------------------------------------------------ */
 /* Roofline auto-dispatch (lut_mm v0.2)                                */
@@ -2103,6 +2133,154 @@ static int kerna_lut_gsearch_idelta_build(lut_mat_t *L, const float *W, int M,
     return rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* v1.39.0: opt-in fp16 column scales (R43 lab 3,840 B rule_bank figure) */
+/* ------------------------------------------------------------------ */
+/* IEEE-754 binary16 round-to-nearest-even (ties to even).  Unlike a bare
+ * float->half cast this SATURATES finite overflow (|f| >= 65504 -> +-65504,
+ * never +-Inf) and never produces a NaN from a finite input, so a huge
+ * column scale can never turn the dequant multiply into inf*0 = NaN. */
+static inline uint16_t lut_f16_from_f32(float f)
+{
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
+    const uint32_t ax = x & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) return (uint16_t)(sign | 0x7E00u);  /* NaN -> quiet NaN */
+    if (ax >= 0x477FE000u) return (uint16_t)(sign | 0x7BFFu); /* >= 65504 (incl. +-Inf) -> max finite */
+    const int e = (int)(ax >> 23) - 127;
+    const uint32_t m = ax & 0x007FFFFFu;
+    uint32_t h;
+    if (e > -15) {
+        int he = e + 15;
+        uint32_t hm = m >> 13;
+        const uint32_t rem = m & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
+            hm++;
+            if (hm == 0x400u) { hm = 0; he++; }
+        }
+        h = ((uint32_t)he << 10) | hm;
+    } else {
+        /* subnormal half (or rounds to zero): 24-bit significand, RNE */
+        const uint32_t m2 = m | 0x00800000u;
+        const int sh = (-14 - e) + 13;
+        if (sh > 24) {
+            h = 0;
+        } else {
+            uint32_t hm = m2 >> sh;
+            const uint32_t rem = m2 & ((1u << sh) - 1u);
+            const uint32_t half = 1u << (sh - 1);
+            if (rem > half || (rem == half && (hm & 1u))) hm++;
+            h = hm;
+        }
+    }
+    return (uint16_t)(sign | (uint16_t)h);
+}
+
+/* IEEE binary16 -> binary32, exact for every non-NaN pattern (subnormals
+ * decoded with the same math as kerna_f16_bits_to_f32_hw). */
+static inline float lut_f16_to_f32(uint16_t h)
+{
+    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    const uint32_t e = ((uint32_t)h >> 10) & 0x1Fu;
+    uint32_t m = (uint32_t)h & 0x3FFu;
+    uint32_t x;
+    if (e >= 1u && e <= 30u) {
+        x = sign | ((e + 112u) << 23) | (m << 13);
+    } else if (e == 0u) {
+        if (m == 0u) {
+            x = sign;
+        } else {
+            int sh = 0;
+            while (!(m & 0x400u)) { m <<= 1; sh++; }
+            m &= 0x3FFu;
+            x = sign | ((uint32_t)(113 - sh) << 23) | (m << 13);
+        }
+    } else {
+        x = sign | 0x7F800000u | (m << 13);
+        if (m != 0u) x |= 0x00400000u;   /* f16 NaN -> quiet NaN (same as F16C _cvtsh_ss) */
+    }
+    float f;
+    memcpy(&f, &x, 4);
+    return f;
+}
+
+/* Effective fp16 column scale: max(f16->f32, 1e-12), matching the R43 lab
+ * `np.maximum(s16.astype(np.float32), 1e-12)` clamp used by both the encoder
+ * and the decoder (a zero/underflowed half becomes the 1e-12 floor, never 0). */
+static inline float lut_f16_scale_eff(uint16_t h)
+{
+    const float s = lut_f16_to_f32(h);
+    return (s < 1.0e-12f) ? 1.0e-12f : s;
+}
+
+/* fp16-scale G-search quantizer: the quantizer decision is the SAME as the
+ * fp32-scale G-search (same 16 active candidates, same double SSE, same trits
+ * computed against the chosen f32 scale) — ONLY the stored per-column scale
+ * field is narrowed to IEEE binary16 (saturating, RNE).  The decoder uses
+ * effective scale = max(f16_to_f32(h), 1e-12), so the e2e result differs from
+ * the fp32-scale slot only by the <= 2^-11 relative scale rounding
+ * (rel L2 ~2e-4 < 1e-3, cos >= 0.9999; tests/test_v139_fp16scale.c T4).
+ * The R43 lab codec recomputes its trits against the fp16-rounded scale (a
+ * different, equally-optimal codec); that alternative moves borderline trits
+ * and shifts the rel-L2 vs the fp32 slot to ~1e-2, so the runtime keeps the
+ * fp32-quantizer trits and narrows only the scale field (byte total identical
+ * to the lab: payload ceil(K/5)*Mpad + 2*N scale bytes).  Returns the
+ * effective f32 scale and stores the raw half bits in *scale16_out. */
+static float kerna_quant_5trit_gsearch_f16(const float *w, int K, int8_t *trits,
+                                           uint16_t *scale16_out)
+{
+    if (!w || !trits || K <= 0) { if (scale16_out) *scale16_out = 0; return 0.0f; }
+    const float s32 = kerna_quant_5trit_gsearch(w, K, trits);
+    const uint16_t h = lut_f16_from_f32(s32);   /* safe: saturates, never Inf/NaN from finite */
+    const float seff = lut_f16_scale_eff(h);
+    if (scale16_out) *scale16_out = h;
+    return seff;
+}
+
+static float kerna_quant_5trit_gsearch_idelta_f16(const float *w, int K, int diag,
+                                                  int8_t *trits, uint16_t *scale16_out)
+{
+    if (!w || !trits || K <= 0) { if (scale16_out) *scale16_out = 0; return 0.0f; }
+    float *d = (float *)malloc(sizeof(float) * (size_t)K);
+    if (!d) { if (scale16_out) *scale16_out = 0; return 0.0f; }
+    for (int k = 0; k < K; k++) d[k] = w[k];
+    if (diag >= 0 && diag < K) d[diag] -= 1.0f;          /* Δ = W − B (f32) */
+    const float s = kerna_quant_5trit_gsearch_f16(d, K, trits, scale16_out);
+    free(d);
+    return s;
+}
+
+/* Row-major M x K f32 -> tiled container L + fp16 row scales[M] (row form). */
+static int kerna_lut_gsearch_f16_build(lut_mat_t *L, const float *W, int M, int K,
+                                       uint16_t *wscale16)
+{
+    if (!L || !W || !wscale16 || M <= 0 || K <= 0) return -1;
+    int8_t *trits = (int8_t *)malloc((size_t)M * (size_t)K);
+    if (!trits) return -1;
+    for (int r = 0; r < M; r++)
+        (void)kerna_quant_5trit_gsearch_f16(W + (size_t)r * (size_t)K, K,
+                                            trits + (size_t)r * (size_t)K, &wscale16[r]);
+    const int rc = lut_mat_build_tiled(L, trits, M, K);
+    free(trits);
+    return rc;
+}
+
+static int kerna_lut_gsearch_idelta_f16_build(lut_mat_t *L, const float *W, int M,
+                                              int K, uint16_t *wscale16)
+{
+    if (!L || !W || !wscale16 || M <= 0 || K <= 0) return -1;
+    int8_t *trits = (int8_t *)malloc((size_t)M * (size_t)K);
+    if (!trits) return -1;
+    for (int r = 0; r < M; r++)
+        (void)kerna_quant_5trit_gsearch_idelta_f16(W + (size_t)r * (size_t)K, K,
+                                                   lut_5trit_idelta_diag(K, r),
+                                                   trits + (size_t)r * (size_t)K, &wscale16[r]);
+    const int rc = lut_mat_build_tiled(L, trits, M, K);
+    free(trits);
+    return rc;
+}
+
 /* Add the implicit base term x @ B to Y: (x @ B)[t][j] = x[t][j % K] for a
  * [T, K] input and [T, N] output with N % K == 0.  Exact f32 add (0 bits). */
 static void lut_mm_idelta_add_base(const float *X, int T, int K, int N, float *Y)
@@ -2138,8 +2316,20 @@ static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wsca
         out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f);
 }
 
-static int lut_mm_e2e_f32(const lut_mat_t *L, const dense_mat_t *D, int T, int K,
-                   const float *X, const float *wscale, float *Y, lut_mm_ws_t *ws)
+/* v1.39.0: dequant with per-column IEEE binary16 scales (effective scale =
+ * max(f16_to_f32(h), 1e-12), the same clamp as the encoder; NULL -> 1.0f). */
+static void lut_mm_dequant_i32_to_f32_f16(const int32_t *y, int M,
+                                           const uint16_t *wscale16, float sx, float *out)
+{
+    for (int m = 0; m < M; m++) {
+        const float w = wscale16 ? lut_f16_scale_eff(wscale16[m]) : 1.0f;
+        out[m] = ((float)y[m] * sx) * w;
+    }
+}
+
+static int lut_mm_e2e_impl(const lut_mat_t *L, const dense_mat_t *D, int T, int K,
+                   const float *X, const float *wscale, const uint16_t *wscale16,
+                   float *Y, lut_mm_ws_t *ws)
 {
     if (!ws || !X || !Y || T <= 0 || K <= 0 || (!L && !D)) return -1;
     const int M = L ? L->M : D->M;
@@ -2167,19 +2357,31 @@ static int lut_mm_e2e_f32(const lut_mat_t *L, const dense_mat_t *D, int T, int K
         if (path == 0)      vpdpbusd_dense_ws(D, qt, acc, ws);
         else if (path == 1) lut_mm_vbmi_ws(L, qt, acc, ws);
         else                lut_mm_avx512_ws(L, qt, acc, ws);
-        lut_mm_dequant_i32_to_f32(acc, M, wscale, ws->sx[t],
-                                  Y + (size_t)t * (size_t)M);
+        if (wscale16)
+            lut_mm_dequant_i32_to_f32_f16(acc, M, wscale16, ws->sx[t],
+                                          Y + (size_t)t * (size_t)M);
+        else
+            lut_mm_dequant_i32_to_f32(acc, M, wscale, ws->sx[t],
+                                      Y + (size_t)t * (size_t)M);
     }
     return 0;
 }
 
+static int lut_mm_e2e_f32(const lut_mat_t *L, const dense_mat_t *D, int T, int K,
+                   const float *X, const float *wscale, float *Y, lut_mm_ws_t *ws)
+{ return lut_mm_e2e_impl(L, D, T, K, X, wscale, NULL, Y, ws); }
+
 static int lut_mm_e2e_lut_f32(const lut_mat_t *L, int T, int K, const float *X,
                        const float *wscale, float *Y, lut_mm_ws_t *ws)
-{ return lut_mm_e2e_f32(L, NULL, T, K, X, wscale, Y, ws); }
+{ return lut_mm_e2e_impl(L, NULL, T, K, X, wscale, NULL, Y, ws); }
+
+static int lut_mm_e2e_lut_f32_f16scale(const lut_mat_t *L, int T, int K, const float *X,
+                       const uint16_t *wscale16, float *Y, lut_mm_ws_t *ws)
+{ return lut_mm_e2e_impl(L, NULL, T, K, X, NULL, wscale16, Y, ws); }
 
 static int lut_mm_e2e_dense_f32(const dense_mat_t *D, int T, int K, const float *X,
                          const float *wscale, float *Y, lut_mm_ws_t *ws)
-{ return lut_mm_e2e_f32(NULL, D, T, K, X, wscale, Y, ws); }
+{ return lut_mm_e2e_impl(NULL, D, T, K, X, wscale, NULL, Y, ws); }
 
 
 #endif /* KERNA_LUT_MM_H */

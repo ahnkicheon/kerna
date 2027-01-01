@@ -1,4 +1,4 @@
-# Kerna research — verified experiment reports (`R29`–`R43`, 2027-01-01)
+# Kerna research — verified experiment reports (`R29`–`R44`, 2027-01-01)
 
 > **License:** GNU AGPL-3.0-only + “No Anthropic” restriction (see [`../../LICENSE`](../../LICENSE) and
 > [`../../NOTICE.md`](../../NOTICE.md)). **AI-generated** research — feedback very welcome.
@@ -26,6 +26,8 @@ honest limits) and an explicit verdict for every hypothesis — **`ADOPT-eligibl
 | R40 | 5-trit Block-0 shield · STE QAT · MTP drafter sensitivity (G-search → `runtime/kerna_lut_mm.h` v1.36.0) | [`R40_5trit_Block0_Shield_and_QAT_2027-01-01.md`](R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
 | R41 | `Kerna-Core v1` — R38 + R40 0-bit G-search 5-trit + input/latch/first-recurrent-block shield + 200-step STE QAT (ADOPT 81,800 B; `rule_bank` limit → R43) | [`R41_Kerna_Core_v1_2027-01-01.md`](R41_Kerna_Core_v1_2027-01-01.md) |
 | R43 | `Kerna-Core v1.1` — `rule_bank` `I + Δ` (`trit5_g_idelta`, 0-bit identity base) + frozen-scale G-search QAT (ADOPT **76,936 B**, 24,576 queries 0 errors; → `lut_mm_gsearch_idelta` v1.38.0) | [`R43_Kerna_Core_v1_1_2027-01-01.md`](R43_Kerna_Core_v1_1_2027-01-01.md) |
+| R42 | Real-entropy distillation crossover (`N* ≈ 50,000` sequences on an HMM with true entropy 0.923 nats) · AR vs AR + 2-step masked-diffusion refinement head (quality REJECT, speed-only 4.55× fewer FLOPs/token) | [`R42_Real_Entropy_Distillation_and_AR_Diffusion_Ceiling_2027-01-01.md`](R42_Real_Entropy_Distillation_and_AR_Diffusion_Ceiling_2027-01-01.md) |
+| R44 | `Auto-RSI v1` — fully autonomous growth/rollback closed loop (LACE + NORACL + NAGN → Gate-Zero → replay 50% → harness gate → PROMOTE/ROLLBACK + MILO): loop works (12 runs unattended, 15/15 alarms precise, step-0 bit-exact), **`auto_rsi_v1` performance REJECT (v1)** 0.860±0.130 worst 0.735 vs **`periodic_grow` 0.995±0.008 worst 0.986**; 73/73 tests | [`R44_Auto_RSI_v1_2027-01-01.md`](R44_Auto_RSI_v1_2027-01-01.md) |
 
 The curated index with the headline verdicts is in [`../README.md`](../README.md).
 

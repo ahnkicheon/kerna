@@ -15,14 +15,14 @@ AGPL-3.0-only + No Anthropic.
 | Folder | Contents |
 |---|---|
 | [`architecture/`](architecture/) | [`BLUEPRINT_5T_1T_EQUIV.md`](architecture/BLUEPRINT_5T_1T_EQUIV.md) — the `Kerna-5T` blueprint (5T parameters, ≤1T-class active compute, 1.00 TB at 5-trit 1.6016 b/w) |
-| [`reports/`](reports/) | Sanitized round reports **R29–R43** (2027-01-01): measurements, self-doubt audits, verdicts |
+| [`reports/`](reports/) | Sanitized round reports **R29–R44** (2027-01-01): measurements, self-doubt audits, verdicts |
 | [`kernacore_v0/`](kernacore_v0/) | `Kerna-Core v0` reference code from **R38** — one runnable architecture, `python3 tests/test_core.py` → **17/17 PASS** (`torch 2.16 CPU`, ~4 CPU-s) |
 
 All rounds ran **at zero cost (`₩0`) on local CPU** (torch, 1 thread per process, no network) on
 **synthetic toy worlds**; none of the numbers below is a claim about natural-language LLMs at scale.
 Every report keeps its **negative verdicts** next to its positive ones.
 
-## Milestone index — R29 → R43
+## Milestone index — R29 → R44
 
 | Round | Theme | Headline verified outcome (3 seeds unless noted) |
 |---|---|---|
@@ -40,6 +40,8 @@ Every report keeps its **negative verdicts** next to its positive ones.
 | **R40** | **5-trit Block-0 shield · short STE QAT · MTP drafter sensitivity** | **G-search** per-row 5-trit scale search (`s = maxabs·2^(g/16)`, g=−15..+15, 31 candidates) alone cuts uniform 5-trit ΔCE **+0.2925 → +0.0803 (−73 %) at 0 extra bits** (same per-row fp32 scale); this quantizer is now the C11 `runtime/kerna_lut_mm.h` helper `kerna_quant_5trit_gsearch` (v1.36.0). Block-0 shielding: `shield_b0_qkvproj_5trit_int4` ΔCE **+0.0301±0.0139** (2.29 b/w), `shield_b0_all_5trit_int4` **+0.0214±0.0033** (2.58 b/w, 93 % of uniform loss removed) — NTP only: the MTP drafter loses 52 % of speculative gain (accept len 2.576→1.755), so `mtp_f1.0` 5-trit alone = accept len **−0.711** with ΔNTP CE exactly 0. 200-step STE QAT is the biggest lever: full 5-trit **+0.0190±0.0052** (G-search +0.0127±0.0012), control `fp32_ft` +0.0002. Best Pareto **QAT + `shield_b0_mtp_5tritG_int4`**: 3.23 b/w, ΔCE **+0.0033±0.0016** (worst +0.0051), accept len **2.491** (5.5 % of gain lost), MTP acc 0.350 = base. fp16 shield = INT4/FPoT (no gain). Tests 37/37. · [report](reports/R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
 | **R41** | **`Kerna-Core v1`** — R38 Core + R40 0-bit G-search 5-trit + input / latch / first-recurrent-block shield (int4_stream) + 200-step STE QAT | **`trit5_Gsearch_shield_QAT` ADOPT-eligible**: k=1..8 all slices, 3/3 seeds **1.000 (worst 1.000)**, combined **81,800 B (6.75× vs fp32 552,456 B)**, V_cart 3,840 B (17.07×) — −15.1 % vs `int4_stream_all` (96,392 B, 1.000). Each piece alone fails: G-search only **0.013**, shield PTQ **0.983 (worst 0.961)**, non-shield 200-step QAT **0.9993 (worst 0.998)**; QAT is ternary-forward adaptation (latent fp32 unchanged or worse), lr-sensitive without shield; peak inversion 0; R38 reproduced. Limit: `rule_bank` still needs int4 in this round → R43. 21/21 tests. · [report](reports/R41_Kerna_Core_v1_2027-01-01.md) |
 | **R43** | **`Kerna-Core v1.1`** — `rule_bank` **`I + Δ`** (`trit5_g_idelta`: implicit block-identity base 0 bits, Δ = W − B 5-trit G-search) + **frozen-scale G-search QAT** | **`v11_iD_shield_QAT_K50` ADOPT (v1.1 recommended)**: k=1..8 all slices 3/3 seeds **1.000 (worst 1.000)**, **24,576 queries 0 errors**, combined **76,936 B (7.18×)** = **−4,864 B (−5.95 %)** vs R41; `rule_bank` **8,704 → 3,840 B** and single-layer 0.033 → **1.000** (cos 0.951). Frozen-scale G-search QAT (K50) **1.35× faster train CPU** (5.53 → 4.11 s; G-search calls 60×↓) with 0 accuracy loss; all-5-trit 57,480 B **CONDITIONAL** (k=6/7 lookup dips); deployment frozen-scale caveat. → `runtime/` `lut_mm_gsearch_idelta` (v1.38.0). 25/25 tests. · [report](reports/R43_Kerna_Core_v1_1_2027-01-01.md) |
+| **R42** | **Real-Entropy Distillation Crossover & AR + Diffusion Refinement** — HMM task V=10 K=6 L=16 with true conditional entropy 0.923 nats (teacher 3.84× bigger, KL(teacher‖Bayes) 0.0017) on 3 seeds, exact Bayes ceiling 0.9193 | **P1 ADOPT**: restoring real teacher entropy flips R39's null — best KD (`output_KL T=2`) beats matched-FLOPs `CE_only` at N=500/1.5k/5k/15k (+0.975/+0.142/+0.0085/+0.0011 nats online-matched, 3/3 seeds), reaches parity at **N* ≈ 50,000** (monotone crossover; R39 had none), unlimited −0.00043. **P2 `AR + 2-step diff refine` quality REJECT** (CE 1.0937 vs AR 0.9217, 0/3 seeds; near its restricted Bayes oracle 1.0149 → architectural, intra-block dependence) but **speed ADOPT**: 98,300 vs 447,168 FLOPs/token (4.55× fewer; 1.89× cheaper than KV-cached AR), 12 vs 16 passes. matched-flops gate ALLOW (17 win claims). · [report](reports/R42_Real_Entropy_Distillation_and_AR_Diffusion_Ceiling_2027-01-01.md) |
+| **R44** | **Auto-RSI v1** — fully autonomous growth/rollback closed loop (LACE + NORACL + NAGN → Gate-Zero insertion → replay 50% → `kerna-harness` auto-gate → PROMOTE/ROLLBACK + MILO ledger) on a 3-domain random-permutation stream (depth 1→2→3→4), 3 seeds, matched FLOPs (713.3–713.5 GFLOP) | **mechanism WORKS**: 12 runs unattended, LACE 15/15 alarms inside boundary windows (precision 1.000, FPR 0/1000 steps), NORACL VETO 11 / GROW 4, Gate-Zero step-0 function preserved **max|Δlogit| = 0.0 exact 4/4**, PROMOTE 3 / ROLLBACK 1 → MILO ledger; **`auto_rsi_v1` performance REJECT (v1)**: 0.860±0.130 [worst 0.735] vs **`periodic_grow` 0.995±0.008 [0.986]**, `fixed_small` 0.881±0.095 [0.787], `fixed_large_matched` 0.908±0.113 [0.778] — only L2→L3 once (no re-trigger), short 240-step probation gate near coin-flip; 73/73 tests. · [report](reports/R44_Auto_RSI_v1_2027-01-01.md) |
 
 ## Design rules that survived (and what did not)
 
@@ -93,7 +95,7 @@ Bundled results: `research/kernacore_v0/results/r38_summary_2027-01-01.json`,
 
 ## Scope and what is not here
 
-- R29–R37 and R39–R43 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
+- R29–R37 and R39–R44 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
   verdicts); only R38's core code is in this repository.
 - No model weights, checkpoints or cartridges of any kind. See [`NOTICE.md`](NOTICE.md).
 - All results are synthetic toy-world results (≤ ~0.5M-parameter models, ≤ 16-token sequences).

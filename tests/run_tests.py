@@ -9692,6 +9692,269 @@ def main():
         if not v138_ok:
             failures.append("v1.38.0 section")
 
+        # ==================================================================
+        # 52) v1.39.0 — opt-in fp16 column scales (wscale_f16) for KernaLutSlot
+        #     (R43 lab 3,840 B rule_bank) + safe IEEE-754 half conversion
+        # ==================================================================
+        v139_ok = True
+        v139_info = {}
+        cc139 = find_compiler(args.cc)
+
+        # 52a) tests/test_v139_fp16scale.c — safe half conversion (all 65,536
+        #      patterns + 2M random), 10,000-row quantizer, 3,840 B byte
+        #      accounting, rel L2 < 1e-3 / cos >= 0.9999 parity, 4T==1T, arena Δ 0
+        v139c_ok = False
+        v139c_info = {}
+        if cc139 is None:
+            v139_ok = False
+            failures.append("v1.39 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.39.0 section")
+        else:
+            src139 = ROOT / "tests" / "test_v139_fp16scale.c"
+            bin139 = td / "test_v139_fp16scale"
+            cmd139 = compiler_cmd(cc139) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src139), "-o", str(bin139), "-lm"]
+            pb139 = run(cmd139, env=base_env, timeout=600)
+            if pb139.returncode != 0:
+                v139_ok = False
+                failures.append("v1.39 fp16scale test build")
+                print(pb139.stderr[-2500:])
+            else:
+                e139 = dict(base_env)
+                e139["KERNA_THREADS"] = "1"
+                r139 = run([str(bin139)], env=e139, timeout=900)
+                gk = {}
+                for ln in r139.stdout.splitlines():
+                    if ln.startswith("V139_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok and tok.startswith("V139_"):
+                                k, v = tok.split("=", 1)
+                                gk[k.strip()] = v
+                def _f139(k, d="nan"):
+                    try:
+                        return float(gk.get(k, d))
+                    except Exception:
+                        return float(d)
+                checks139c = {
+                    "rc_zero": r139.returncode == 0 and "V139_FP16_TESTS_PASS" in r139.stdout,
+                    "fails_zero": int(_f139("V139_FAILS", "-1")) == 0,
+                    "tests_ge_48": int(_f139("V139_TESTS", "0")) >= 48,
+                    "f16_decode_exact": (int(_f139("V139_F16_DECODE_MISMATCH", "-1")) == 0
+                                         and int(_f139("V139_F16_DECODE_NAN_MISMATCH", "-1")) == 0
+                                         and int(_f139("V139_F16_ROUNDTRIP_MISMATCH", "-1")) == 0),
+                    "f16_encode_exact": (int(_f139("V139_F16_ENC_RANDOM", "0")) == 2000000
+                                         and int(_f139("V139_F16_ENC_MISMATCH", "-1")) == 0
+                                         and int(_f139("V139_F16_ENC_INF_OUT", "-1")) == 0
+                                         and int(_f139("V139_F16_ENC_NAN_OUT", "-1")) == 0
+                                         and int(_f139("V139_F16_ENC_SAT", "0")) > 500),
+                    "quant_10000_rows": (int(_f139("V139_Q_ROWS", "0")) == 10000
+                                          and int(_f139("V139_Q_TRIT_MISMATCH", "-1")) == 0
+                                          and int(_f139("V139_Q_SCALE_MISMATCH", "-1")) == 0
+                                          and int(_f139("V139_Q_NAN_SCALE", "-1")) == 0
+                                          and int(_f139("V139_Q_INF_SCALE", "-1")) == 0
+                                          and int(_f139("V139_Q_NEG_SCALE", "-1")) == 0
+                                          and _f139("V139_Q_REL_SCALE_MAX") <= 5.0e-4),
+                    "rulebank_3840B": (int(_f139("V139_RULEBANK_F16_PAYLOAD", "-1")) == 3328
+                                       and int(_f139("V139_RULEBANK_F16_SCALE", "-1")) == 512
+                                       and int(_f139("V139_RULEBANK_F16_TOTAL", "-1")) == 3840
+                                       and int(_f139("V139_RULEBANK_F32_TOTAL", "-1")) == 4352
+                                       and int(_f139("V139_RULEBANK_TRIT_MISMATCH", "-1")) == 0
+                                       and int(_f139("V139_RULEBANK_SCALE16_MISMATCH", "-1")) == 0),
+                    "gauss_bytes": (int(_f139("V139_GAUSS_F16_PACKED", "-1")) == 52736
+                                    and int(_f139("V139_GAUSS_F16_SCALE", "-1")) == 1024
+                                    and int(_f139("V139_GAUSS_F16_TOTAL", "-1")) == 53760
+                                    and int(_f139("V139_GAUSS_F32_TOTAL", "-1")) == 54784),
+                    "gauss_parity": (_f139("V139_GAUSS_WQ_REL") < 1.0e-3
+                                     and _f139("V139_GAUSS_WQ_COS") >= 0.9999
+                                     and _f139("V139_GAUSS_E2E_REL") < 1.0e-3
+                                     and _f139("V139_GAUSS_E2E_COS") >= 0.9999),
+                    "rulebank_parity": (_f139("V139_RULEBANK_WQ_REL") < 1.0e-3
+                                        and _f139("V139_RULEBANK_WQ_COS") >= 0.9999
+                                        and _f139("V139_RULEBANK_E2E_REL") < 1.0e-3
+                                        and _f139("V139_RULEBANK_E2E_COS") >= 0.9999),
+                    "pool_4t_bitexact": (int(_f139("V139_POOL_THREADS", "0")) == 4
+                                         and int(_f139("V139_POOL_DIFF_ELEMS", "-1")) == 0),
+                    "arena_delta_zero": int(_f139("V139_ARENA_DELTA", "-1")) == 0,
+                }
+                v139c_ok = all(checks139c.values())
+                v139c_info = {
+                    "passed": bool(v139c_ok), "checks": checks139c,
+                    "tests": int(_f139("V139_TESTS", "0")), "fails": int(_f139("V139_FAILS", "-1")),
+                    "f16_decode_mis": int(_f139("V139_F16_DECODE_MISMATCH", "-1")),
+                    "f16_enc_mis": int(_f139("V139_F16_ENC_MISMATCH", "-1")),
+                    "f16_enc_sat": int(_f139("V139_F16_ENC_SAT", "0")),
+                    "q_trit_mis": int(_f139("V139_Q_TRIT_MISMATCH", "-1")),
+                    "q_scale_mis": int(_f139("V139_Q_SCALE_MISMATCH", "-1")),
+                    "q_rel_scale_max": _f139("V139_Q_REL_SCALE_MAX"),
+                    "q_labexact_trit_diff": int(_f139("V139_Q_LABEXACT_TRIT_DIFF", "0")),
+                    "q_labexact_trits": int(_f139("V139_Q_LABEXACT_TRITS", "0")),
+                    "rulebank_payload": int(_f139("V139_RULEBANK_F16_PAYLOAD", "-1")),
+                    "rulebank_scale": int(_f139("V139_RULEBANK_F16_SCALE", "-1")),
+                    "rulebank_total": int(_f139("V139_RULEBANK_F16_TOTAL", "-1")),
+                    "rulebank_f32_total": int(_f139("V139_RULEBANK_F32_TOTAL", "-1")),
+                    "rulebank_labexact_trit_diff": int(_f139("V139_RULEBANK_LABEXACT_TRIT_DIFF", "0")),
+                    "gauss_packed": int(_f139("V139_GAUSS_F16_PACKED", "-1")),
+                    "gauss_scale": int(_f139("V139_GAUSS_F16_SCALE", "-1")),
+                    "gauss_total": int(_f139("V139_GAUSS_F16_TOTAL", "-1")),
+                    "gauss_f32_total": int(_f139("V139_GAUSS_F32_TOTAL", "-1")),
+                    "gauss_wq_rel": _f139("V139_GAUSS_WQ_REL"),
+                    "gauss_wq_cos": _f139("V139_GAUSS_WQ_COS"),
+                    "gauss_e2e_rel": _f139("V139_GAUSS_E2E_REL"),
+                    "gauss_e2e_cos": _f139("V139_GAUSS_E2E_COS"),
+                    "rulebank_wq_rel": _f139("V139_RULEBANK_WQ_REL"),
+                    "rulebank_wq_cos": _f139("V139_RULEBANK_WQ_COS"),
+                    "rulebank_e2e_rel": _f139("V139_RULEBANK_E2E_REL"),
+                    "rulebank_e2e_cos": _f139("V139_RULEBANK_E2E_COS"),
+                    "pool_threads": int(_f139("V139_POOL_THREADS", "0")),
+                    "pool_diff_elems": int(_f139("V139_POOL_DIFF_ELEMS", "-1")),
+                    "arena_delta": int(_f139("V139_ARENA_DELTA", "-1")),
+                }
+                if not v139c_ok:
+                    v139_ok = False
+                    failures.append("v1.39 fp16 column-scale C test")
+                    print(r139.stdout[-2500:])
+                    print("v139c checks:", checks139c)
+                print(f"{'PASS' if v139c_ok else 'FAIL'}  test_v139_fp16scale.c: {v139c_info['tests']} checks, "
+                      f"f16 decode/enc mismatches {v139c_info['f16_decode_mis']}/{v139c_info['f16_enc_mis']} "
+                      f"(sat {v139c_info['f16_enc_sat']}), 10,000-row quant mismatches "
+                      f"{v139c_info['q_trit_mis']}/{v139c_info['q_scale_mis']} (rel scale <= {v139c_info['q_rel_scale_max']:.2e}), "
+                      f"rule_bank fp16 {v139c_info['rulebank_payload']}+{v139c_info['rulebank_scale']}="
+                      f"{v139c_info['rulebank_total']} B (fp32 {v139c_info['rulebank_f32_total']} B), "
+                      f"gauss parity rel/cos {v139c_info['gauss_e2e_rel']:.2e}/{v139c_info['gauss_e2e_cos']:.6f}, "
+                      f"rule_bank parity rel/cos {v139c_info['rulebank_e2e_rel']:.2e}/{v139c_info['rulebank_e2e_cos']:.6f}, "
+                      f"4T==1T diff {v139c_info['pool_diff_elems']}, arena Δ {v139c_info['arena_delta']}")
+                results["v1390_fp16scale_c"] = v139c_info
+
+        # 52b) .krn e2e dogfood: tests/test_v139_fp16scale.krn run with the
+        #      default fp32 scales and with KERNA_LUT_WSCALE_F16=1 (no new .krn
+        #      builtin — the existing lut_mm_gsearch[_idelta] builtins only)
+        v139k_ok = False
+        v139k_info = {}
+        v139k_src = ROOT / "tests" / "test_v139_fp16scale.krn"
+        v139k_bin = td / "test_v139_fp16scale_krn"
+        pk139 = run([KERNAC, "build", str(v139k_src), "-o", str(v139k_bin), "--cc", cc139] if cc139 else
+                    [KERNAC, "build", str(v139k_src), "-o", str(v139k_bin)], env=base_env, timeout=600)
+        if pk139.returncode != 0:
+            v139_ok = False
+            failures.append("v1.39 .krn fp16scale test build")
+            print(pk139.stderr[-2500:])
+        else:
+            def _run139k(extra_env):
+                e = dict(base_env)
+                e["KERNA_THREADS"] = "1"
+                e["KERNA_LUT_MAX_T"] = "0"
+                e.update(extra_env)
+                rr = run([str(v139k_bin)], env=e, timeout=600)
+                kv = {}
+                for ln in rr.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        try:
+                            kv[k.strip()] = float(v.strip())
+                        except ValueError:
+                            kv[k.strip()] = v.strip()
+                return rr.returncode, kv
+            rc_fp32, kv_fp32 = _run139k({})
+            rc_fp16, kv_fp16 = _run139k({"KERNA_LUT_WSCALE_F16": "1"})
+            rc_4t, kv_4t = _run139k({"KERNA_LUT_WSCALE_F16": "1", "KERNA_THREADS": "4"})
+            rc_l0, kv_l0 = _run139k({"KERNA_LUT_WSCALE_F16": "1", "KERNA_LUT_MM": "0"})
+            rc_sc, kv_sc = _run139k({"KERNA_LUT_WSCALE_F16": "1", "KERNA_SIMD": "scalar"})
+            mp139 = run([KERNAC, "check", str(v139k_src), "--print-mem-plan"], env=base_env, timeout=300)
+            m_lut139 = re.search(r"LUT ternary packed weights.*?: ([0-9,]+) B .*?([0-9]+) ternary tensor\(s\)", mp139.stdout)
+            m_pk139 = re.search(r"peak arena usage \(static sim\)\s*: ([0-9,]+) B", mp139.stdout)
+            plan_lut139 = int(m_lut139.group(1).replace(",", "")) if m_lut139 else -1
+            plan_nt139 = int(m_lut139.group(2)) if m_lut139 else -1
+            plan_pk139 = int(m_pk139.group(1).replace(",", "")) if m_pk139 else -1
+            # w1 64x256 idelta + w2 512x512 idelta + w3 512x512 gsearch + w4 512x1024 idelta (fp32 scale profile)
+            lut_expected139 = ((64 + 4) // 5 * 256 + 256 * 4)
+            lut_expected139 += ((512 + 4) // 5 * 512 + 512 * 4) * 2
+            lut_expected139 += ((512 + 4) // 5 * 1024 + 1024 * 4)
+            # fp16 vs fp32 parity: robust aggregates < 1e-3 (YSUM < 2e-3, cancellation-prone)
+            par139 = {}
+            par139_ok = True
+            for c in ("C1", "C2", "C3", "C4"):
+                mx32 = abs(kv_fp32.get(f"V139_{c}_MAXABS", 0.0))
+                row = {"maxabs32": mx32, "changed": False}
+                for m in ("YSUM", "Y2", "DOT", "MAXABS", "INT8_MSD"):
+                    a = kv_fp32.get(f"V139_{c}_{m}", float("nan"))
+                    b = kv_fp16.get(f"V139_{c}_{m}", float("nan"))
+                    if not (math.isfinite(a) and math.isfinite(b)):
+                        par139_ok = False
+                        continue
+                    rel = abs(a - b) / max(abs(a), 1.0e-30)
+                    row[m] = rel
+                    tol = 2.0e-3 if m == "YSUM" else 1.0e-3
+                    if rel > tol:
+                        par139_ok = False
+                    if a != b:
+                        row["changed"] = True
+                for p in ("P0", "P1", "P2"):
+                    a = kv_fp32.get(f"V139_{c}_{p}", float("nan"))
+                    b = kv_fp16.get(f"V139_{c}_{p}", float("nan"))
+                    if not (math.isfinite(a) and math.isfinite(b)):
+                        par139_ok = False
+                        continue
+                    if abs(a - b) > 1.0e-3 * max(mx32, 1.0e-30):
+                        par139_ok = False
+                    if a != b:
+                        row["changed"] = True
+                par139[c] = row
+            same_4t139 = all(abs(v - kv_fp16.get(k, 1e300)) == 0.0 for k, v in kv_fp16.items()
+                             if k != "SIMD_LEVEL" and isinstance(v, float))
+            checks139k = {
+                "default_rc0": rc_fp32 == 0 and rc_fp16 == 0 and rc_4t == 0,
+                "lut_path_active": all(0.0 < kv_fp32.get(f"V139_{c}_INT8_MSD", 0.0) < 1.0
+                                       for c in ("C1", "C2", "C3", "C4"))
+                                    and all(0.0 < kv_fp16.get(f"V139_{c}_INT8_MSD", 0.0) < 1.0
+                                            for c in ("C1", "C2", "C3", "C4")),
+                "fp16_engaged_each_fixture": all(par139[c]["changed"] for c in ("C1", "C2", "C3", "C4")),
+                "fp16_parity_lt_1e_3": par139_ok,
+                "threads4_eq_threads1_bit_exact": rc_4t == 0 and same_4t139,
+                "lamp0_fallback_exact": (rc_l0 == 0 and all(kv_l0.get(f"V139_{c}_INT8_MSD") == 0.0
+                                                           for c in ("C1", "C2", "C3", "C4"))),
+                "scalar_fallback_exact": (rc_sc == 0 and kv_sc.get("SIMD_LEVEL") == 0.0
+                                          and all(kv_sc.get(f"V139_{c}_INT8_MSD") == 0.0
+                                                  for c in ("C1", "C2", "C3", "C4"))),
+                "fallback_same_as_int8": (abs(kv_l0.get("V139_C1_YSUM", 1e300) - kv_sc.get("V139_C1_YSUM", -1e300)) <= 1e-6
+                                          and abs(kv_l0.get("V139_C1_YSUM", 1e300) - kv_l0.get("V139_C1_YSUM", -1e300)) == 0.0
+                                          and abs(kv_l0.get("V139_C2_YSUM", 1e300) - kv_sc.get("V139_C2_YSUM", -1e300)) <= 1e-6),
+                "memplan_lut_line": (m_lut139 is not None and plan_nt139 == 4 and plan_lut139 == lut_expected139),
+                "arena_peak_delta_zero": (plan_pk139 > 0 and int(kv_fp32.get("ARENA_PEAK", -1)) == plan_pk139
+                                          and kv_fp16.get("ARENA_PEAK") == kv_fp32.get("ARENA_PEAK")
+                                          and kv_4t.get("ARENA_PEAK") == kv_fp32.get("ARENA_PEAK")
+                                          and kv_l0.get("ARENA_PEAK") == kv_fp32.get("ARENA_PEAK")),
+            }
+            v139k_ok = all(checks139k.values())
+            v139k_info = {"passed": bool(v139k_ok), "checks": checks139k, "parity": par139,
+                          "c1_int8_msd": kv_fp32.get("V139_C1_INT8_MSD"),
+                          "c2_int8_msd": kv_fp32.get("V139_C2_INT8_MSD"),
+                          "c3_int8_msd": kv_fp32.get("V139_C3_INT8_MSD"),
+                          "c4_int8_msd": kv_fp32.get("V139_C4_INT8_MSD"),
+                          "memplan_lut_bytes": plan_lut139, "memplan_lut_tensors": plan_nt139,
+                          "arena_peak": kv_fp32.get("ARENA_PEAK"), "memplan_peak": plan_pk139}
+            if not v139k_ok:
+                v139_ok = False
+                failures.append("v1.39 .krn fp16scale test")
+                print("v139k:", checks139k)
+                print("fp32:", kv_fp32)
+                print("fp16:", kv_fp16)
+            print(f"{'PASS' if v139k_ok else 'FAIL'}  test_v139_fp16scale.krn (.krn dogfood, KERNA_LUT_WSCALE_F16=1): "
+                  f"LUT-vs-int8 MSD C1 {v139k_info['c1_int8_msd']:.4f} / C2 {v139k_info['c2_int8_msd']:.4f} / "
+                  f"C3 {v139k_info['c3_int8_msd']:.4f} / C4 {v139k_info['c4_int8_msd']:.4f}, "
+                  f"fp16 parity max rel DOT {max(par139[c].get('DOT', 0.0) for c in ('C1','C2','C3','C4')):.2e}, "
+                  f"4T==1T bit-exact, lamp0/scalar int8-exact, "
+                  f"memplan LUT {v139k_info['memplan_lut_bytes']} B / {v139k_info['memplan_lut_tensors']} tensors, "
+                  f"arena_peak {v139k_info['arena_peak']:.0f} == plan {plan_pk139} (Δ0 fp16 vs fp32)")
+            results["v1390_krn_fp16scale"] = v139k_info
+
+        v139_ok = v139_ok and v139c_ok and v139k_ok
+        v139_info = {"fp16scale_c": v139c_info, "krn_fp16scale": v139k_info}
+        results["v1390"] = {"passed": bool(v139_ok), **v139_info}
+        print(f"{'PASS' if v139_ok else 'FAIL'}  v1.39.0 section (opt-in fp16 column scales wscale_f16: 3,840 B rule_bank + safe f16 conversion)")
+        if not v139_ok:
+            failures.append("v1.39.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
