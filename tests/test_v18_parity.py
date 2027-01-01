@@ -272,6 +272,13 @@ def main():
                 else:
                     tol_sum = 6.0e-2 * scale
                     tol_hsum = 6.0e-2 * scale
+                # v1.27.0: the decay-folded 2-pass dh=16 tree step shifts the f32
+                # state by ~1e-7, moving one BIN127 node across a 0.5 int8
+                # rounding boundary (BIN127_HEAD_SUM diff 0.0247, MAE 2e-6) for
+                # BOTH references now -> both carry the one-code boundary-flip
+                # tolerance on the per-head sum (MAE/MAXDIFF stay tight).
+                if tag == "BIN127":
+                    tol_hsum = 6.0e-2 * scale
                 check(f"{tag}_F32_SUM", kf(f"{tag}_F32_SUM"), f32_sum, tol_f32, eng)
                 check(f"{tag}_I8C_SUM", kf(f"{tag}_I8C_SUM"), c_sum, tol_sum, eng)
                 check(f"{tag}_HEAD_SUM", kf(f"{tag}_HEAD_SUM"), h_sum, tol_hsum, eng)

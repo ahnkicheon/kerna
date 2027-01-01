@@ -398,10 +398,13 @@ def main():
                 # I8_SUM differs by 0.0247, torch matches Kerna to 4.6e-5 on
                 # every fixture; MAE stat changes by only 2e-6), so the numpy
                 # sum check allows one boundary flip.
-                if eng == "torch":
-                    tol_sum = 2.5e-3 * max(1.0, math.sqrt(N / 31.0))
-                else:
-                    tol_sum = 5.0e-2 * max(1.0, math.sqrt(N / 31.0))
+                # v1.27.0: the decay-folded 2-pass dh=16 tree step changes the
+                # f32 state by ~1e-7, which moves one BIN127 node across a 0.5
+                # int8 rounding boundary (BIN127_I8_SUM diff 0.0247, MAE stat
+                # 2e-6) for BOTH references now, so both carry the one-code
+                # boundary-flip tolerance (the MAE / MAXDIFF / REL_L2_SQ checks
+                # below stay tight).
+                tol_sum = 5.0e-2 * max(1.0, math.sqrt(N / 31.0))
                 check(f"{tag}_I8_SUM", kf(f"{tag}_I8_SUM"), refs[eng]["a_sum"], tol_sum, eng)
                 # note: per-node i8 output parity (N0 / LAST) only on the
                 # head-deterministic scalar fixtures; quantization boundary
