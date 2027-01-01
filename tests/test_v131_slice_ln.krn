@@ -1,0 +1,387 @@
+// v1.31.0 (general slice + P3 tensor math) differentiable builtins.
+//
+// New builtins (compiler/sema.py, autodiff.py, codegen.py, memplan.py,
+// runtime/kerna.h):
+//   tensor_slice(x, r0, r1, c0, c1) : [M,N] -> [r1-r0, c1-c0] half-open box
+//                                     (literal bounds folded + checked at
+//                                     `check`; runtime bounds via loop var /
+//                                     scalar let / scalar i32 param take the
+//                                     result shape from the type annotation and
+//                                     are bounds-checked by the kernel)
+//   exp(x), log(x)                  : elementwise tensor exp / log (the scalar
+//                                     f32/f64 libm wrappers stay scalar)
+//   div(a, b)                       : elementwise a / b with mul's broadcast
+//   row_mean(x)                     : [M,N] -> [M,1]  (mean of each row)
+//   col_mean(x)                     : [M,N] -> [1,N]  (mean of each column)
+//   layernorm(x, eps)               : [M,N] -> [M,N]  per-row (x-mean)/
+//                                     sqrt(var+eps), population variance, no
+//                                     affine (apply gamma/beta with mul/add)
+// All six are in TENSOR_OPS with scatter-ADD reverse rules, so a weight stack
+// `ws [N*D, D]` sliced per layer in a `for j in 0..N` unroll collects every
+// layer's gradient in its single adjoint slab (d_ws rows 8j..8j+8).
+//
+// Fixtures:
+//   * stack_loss       -- 4 layers stacked [4*8, 8], `for j in 0..4` slicing
+//                         layer j, LayerNorm + Boundary-Sum row_mean EMA gate +
+//                         silu + col_mean + exp/log/div denominator per layer
+//   * stack_flat_loss  -- the same math with 4 separate weight parameters
+//                         (unrolled); main proves d_ws == stacked(d_w0..d_w3)
+//   * slice_rt_loss    -- runtime slice bounds from scalar i32 params
+//   * slice_overlap_loss -- two overlapping [16,16] slices of a [24,24] stack
+//                         (overlap region accumulates both paths)
+//   * ops_loss         -- direct exp/log/div/row_mean/col_mean/layernorm grads
+//                         with [8,1]/[1,16] broadcast denominators
+//
+// `kernac verify-grad` checks all five functions by central finite differences.
+
+@grad(ws, b, z, tau, target)
+fn stack_loss(
+    ws: Tensor<f32, [32, 8]>,
+    b: Tensor<f32, [8]>,
+    z: Tensor<f32, [4, 8]>,
+    tau: Tensor<f32, [4, 1]>,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    let mut tau_n = tau;
+    for j in 0..4 {
+        // layer j's own weights: rows [8j, 8j+8) of the stacked slab
+        let wj: Tensor<f32, [8, 8]> = tensor_slice(ws, j * 8, j * 8 + 8, 0, 8);
+        let hn = layernorm(h, 1.0e-5);                         // [4,8] R23 BSEG LayerNorm
+        let s = row_mean(h);                                   // [4,1] boundary score = row mean
+        tau_n = add(scale(tau_n, 0.9), scale(s, 0.1));         // EMA tau
+        let a = sigmoid(scale(sub(s, tau_n), 3.3333333));      // [4,1] gate
+        let p = silu(add(matmul(hn, transpose(wj)), b));       // [4,8]
+        let cm = col_mean(p);                                  // [1,8] (no ones@S matmul trick)
+        let den = mul(exp(cm), log(add(exp(cm), exp(scale(cm, -1.0)))));  // [1,8] > 0
+        let pn = div(p, den);                                  // [4,8] / [1,8]
+        let o = mul(pn, a);                                    // [4,8] x [4,1]
+        h = add(h, scale(o, 0.25));
+    }
+    return mse_loss(h, target);
+}
+
+@grad(w0, w1, w2, w3, b, z, tau, target)
+fn stack_flat_loss(
+    w0: Tensor<f32, [8, 8]>, w1: Tensor<f32, [8, 8]>,
+    w2: Tensor<f32, [8, 8]>, w3: Tensor<f32, [8, 8]>,
+    b: Tensor<f32, [8]>,
+    z: Tensor<f32, [4, 8]>,
+    tau: Tensor<f32, [4, 1]>,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    let mut tau_n = tau;
+    // layer 0
+    let hn0 = layernorm(h, 1.0e-5);
+    let s0 = row_mean(h);
+    tau_n = add(scale(tau_n, 0.9), scale(s0, 0.1));
+    let a0 = sigmoid(scale(sub(s0, tau_n), 3.3333333));
+    let p0 = silu(add(matmul(hn0, transpose(w0)), b));
+    let cm0 = col_mean(p0);
+    let den0 = mul(exp(cm0), log(add(exp(cm0), exp(scale(cm0, -1.0)))));
+    let pn0 = div(p0, den0);
+    h = add(h, scale(mul(pn0, a0), 0.25));
+    // layer 1
+    let hn1 = layernorm(h, 1.0e-5);
+    let s1 = row_mean(h);
+    tau_n = add(scale(tau_n, 0.9), scale(s1, 0.1));
+    let a1 = sigmoid(scale(sub(s1, tau_n), 3.3333333));
+    let p1 = silu(add(matmul(hn1, transpose(w1)), b));
+    let cm1 = col_mean(p1);
+    let den1 = mul(exp(cm1), log(add(exp(cm1), exp(scale(cm1, -1.0)))));
+    let pn1 = div(p1, den1);
+    h = add(h, scale(mul(pn1, a1), 0.25));
+    // layer 2
+    let hn2 = layernorm(h, 1.0e-5);
+    let s2 = row_mean(h);
+    tau_n = add(scale(tau_n, 0.9), scale(s2, 0.1));
+    let a2 = sigmoid(scale(sub(s2, tau_n), 3.3333333));
+    let p2 = silu(add(matmul(hn2, transpose(w2)), b));
+    let cm2 = col_mean(p2);
+    let den2 = mul(exp(cm2), log(add(exp(cm2), exp(scale(cm2, -1.0)))));
+    let pn2 = div(p2, den2);
+    h = add(h, scale(mul(pn2, a2), 0.25));
+    // layer 3
+    let hn3 = layernorm(h, 1.0e-5);
+    let s3 = row_mean(h);
+    tau_n = add(scale(tau_n, 0.9), scale(s3, 0.1));
+    let a3 = sigmoid(scale(sub(s3, tau_n), 3.3333333));
+    let p3 = silu(add(matmul(hn3, transpose(w3)), b));
+    let cm3 = col_mean(p3);
+    let den3 = mul(exp(cm3), log(add(exp(cm3), exp(scale(cm3, -1.0)))));
+    let pn3 = div(p3, den3);
+    h = add(h, scale(mul(pn3, a3), 0.25));
+    return mse_loss(h, target);
+}
+
+@grad(ws, target)
+fn slice_rt_loss(ws: Tensor<f32, [32, 16]>, r0: i32, c0: i32, target: Tensor<f32, [8, 8]>) -> Tensor<f32, [1]> {
+    let s: Tensor<f32, [8, 8]> = tensor_slice(ws, r0, r0 + 8, c0, c0 + 8);
+    return mse_loss(s, target);
+}
+
+@grad(ws, target)
+fn slice_overlap_loss(ws: Tensor<f32, [24, 24]>, target: Tensor<f32, [16, 16]>) -> Tensor<f32, [1]> {
+    let a: Tensor<f32, [16, 16]> = tensor_slice(ws, 0, 16, 0, 16);
+    let b: Tensor<f32, [16, 16]> = tensor_slice(ws, 8, 24, 8, 24);
+    let s = add(a, b);
+    return mse_loss(s, target);
+}
+
+@grad(x, target)
+fn ops_loss(x: Tensor<f32, [8, 16]>, eps: f32, target: Tensor<f32, [8, 16]>) -> Tensor<f32, [1]> {
+    let xh = scale(x, 0.5);
+    let e = exp(scale(xh, 0.5));
+    let l = log(add(e, exp(scale(xh, -0.5))));          // log(2 cosh(xh/2)), strictly positive arg
+    let rm = row_mean(xh);                              // [8,1]
+    let cm = col_mean(xh);                              // [1,16]
+    let ln = layernorm(xh, eps);                        // [8,16]
+    let g = div(l, exp(rm));                            // [8,16] / [8,1] broadcast
+    let y1 = add(g, ln);
+    let y2 = add(y1, cm);                               // + [1,16] broadcast
+    let y3 = add(y2, rm);                               // + [8,1] broadcast
+    let y4 = div(y3, exp(scale(cm, 0.5)));              // [8,16] / [1,16] broadcast
+    let y = scale(add(y4, scale(ln, 0.25)), 0.25);
+    return mse_loss(y, target);
+}
+
+@grad(x, target)
+fn rowmean_loss(x: Tensor<f32, [8, 16]>, target: Tensor<f32, [4, 1]>) -> Tensor<f32, [1]> {
+    let r = row_mean(tensor_slice(x, 0, 4, 0, 16));    // [4,1] from a nested slice
+    return mse_loss(r, target);
+}
+
+fn main() -> i32 {
+    let w0: Tensor<f32, [8, 8]> = rand(11, 0.25);
+    let w1: Tensor<f32, [8, 8]> = rand(12, 0.25);
+    let w2: Tensor<f32, [8, 8]> = rand(13, 0.25);
+    let w3: Tensor<f32, [8, 8]> = rand(14, 0.25);
+    let mut ws: Tensor<f32, [32, 8]> = zeros();
+    for i in 0..8 {
+        for j in 0..8 {
+            tensor_set(ws, i * 8 + j, tensor_at(w0, i * 8 + j));
+            tensor_set(ws, (8 + i) * 8 + j, tensor_at(w1, i * 8 + j));
+            tensor_set(ws, (16 + i) * 8 + j, tensor_at(w2, i * 8 + j));
+            tensor_set(ws, (24 + i) * 8 + j, tensor_at(w3, i * 8 + j));
+        }
+    }
+    let b: Tensor<f32, [8]> = rand(15, 0.1);
+    let z: Tensor<f32, [4, 8]> = rand(1, 0.3);
+    let tau: Tensor<f32, [4, 1]> = rand(16, 0.05);
+    let t: Tensor<f32, [4, 8]> = rand(6, 0.05);
+
+    // ---- A) tensor_slice forward: literal, scalar-let and runtime-loop bounds ----
+    let s1: Tensor<f32, [8, 8]> = tensor_slice(ws, 8, 16, 0, 8);
+    println("V131_SLICE_LIT_DIFF=", max_abs(sub(s1, w1)));
+    let r: i32 = 16;
+    let s2: Tensor<f32, [8, 8]> = tensor_slice(ws, r, r + 8, 0, 8);
+    println("V131_SLICE_RT_DIFF=", max_abs(sub(s2, w2)));
+    let mut slice_loop_max: f32 = 0.0;
+    for j in 0..4 {
+        let sj: Tensor<f32, [8, 8]> = tensor_slice(ws, j * 8, j * 8 + 8, 0, 8);
+        let mut ej: Tensor<f32, [8, 8]> = zeros();
+        for i in 0..8 {
+            for k in 0..8 {
+                tensor_set(ej, i * 8 + k, tensor_at(ws, (j * 8 + i) * 8 + k));
+            }
+        }
+        let dj = max_abs(sub(sj, ej));
+        if dj > slice_loop_max { slice_loop_max = dj; }
+    }
+    println("V131_SLICE_LOOP_DIFF=", slice_loop_max);
+    // sub-block slice [8:12, 2:6] of ws
+    let sb: Tensor<f32, [4, 4]> = tensor_slice(ws, 8, 12, 2, 6);
+    let mut esb: Tensor<f32, [4, 4]> = zeros();
+    for i in 0..4 {
+        for k in 0..4 {
+            tensor_set(esb, i * 4 + k, tensor_at(ws, (8 + i) * 8 + (2 + k)));
+        }
+    }
+    println("V131_SLICE_SUB_DIFF=", max_abs(sub(sb, esb)));
+
+    // ---- B) layernorm forward vs manual scalar reference (same f32 formula) ----
+    let ln = layernorm(z, 1.0e-5);
+    let mut eln: Tensor<f32, [4, 8]> = zeros();
+    for i in 0..4 {
+        let mut m: f32 = 0.0;
+        for j in 0..8 { m = m + tensor_at(z, i * 8 + j); }
+        m = m / 8.0;
+        let mut v: f32 = 0.0;
+        for j in 0..8 {
+            let dd: f32 = tensor_at(z, i * 8 + j) - m;
+            v = v + dd * dd;
+        }
+        v = v / 8.0;
+        let inv: f32 = 1.0 / sqrt(v + 1.0e-5);
+        for j in 0..8 {
+            tensor_set(eln, i * 8 + j, (tensor_at(z, i * 8 + j) - m) * inv);
+        }
+    }
+    println("V131_LN_DIFF=", max_abs(sub(ln, eln)));
+
+    // ---- C) row_mean / col_mean forward vs manual loops + ones@S trick ----
+    let rm = row_mean(z);
+    let cm = col_mean(z);
+    let mut erm: Tensor<f32, [4, 1]> = zeros();
+    let mut ecm: Tensor<f32, [1, 8]> = zeros();
+    for i in 0..4 {
+        let mut s: f32 = 0.0;
+        for j in 0..8 { s = s + tensor_at(z, i * 8 + j); }
+        tensor_set(erm, i, s / 8.0);
+    }
+    for j in 0..8 {
+        let mut s: f32 = 0.0;
+        for i in 0..4 { s = s + tensor_at(z, i * 8 + j); }
+        tensor_set(ecm, j, s / 4.0);
+    }
+    println("V131_RM_DIFF=", max_abs(sub(rm, erm)), " V131_CM_DIFF=", max_abs(sub(cm, ecm)));
+    let onesrow: Tensor<f32, [1, 4]> = ones();
+    let cm_trick = scale(matmul(onesrow, z), 0.25);
+    println("V131_CM_TRICK_DIFF=", max_abs(sub(cm, cm_trick)));
+
+    // ---- D) elementwise exp / log / div forward vs manual scalar reference ----
+    let xe: Tensor<f32, [4, 8]> = scale(z, 2.0);
+    let ex = exp(xe);
+    let mut eex: Tensor<f32, [4, 8]> = zeros();
+    for i in 0..32 { tensor_set(eex, i, exp(tensor_at(xe, i))); }
+    println("V131_EXP_DIFF=", max_abs(sub(ex, eex)));
+    let lg = log(add(ex, exp(scale(xe, -1.0))));
+    let mut elg: Tensor<f32, [4, 8]> = zeros();
+    for i in 0..32 {
+        let v: f32 = tensor_at(xe, i);
+        tensor_set(elg, i, log(exp(v) + exp(-v)));
+    }
+    println("V131_LOG_DIFF=", max_abs(sub(lg, elg)));
+    let half: Tensor<f32, [4, 8]> = full(0.5);
+    let dv = div(ex, add(ex, ex));
+    println("V131_DIV_DIFF=", max_abs(sub(dv, half)));
+    let dvb = div(rm, cm);                     // [4,1] / [1,8] -> [4,8] broadcast
+    let mut edvb: Tensor<f32, [4, 8]> = zeros();
+    for i in 0..4 {
+        for j in 0..8 {
+            tensor_set(edvb, i * 8 + j, tensor_at(rm, i) / tensor_at(cm, j));
+        }
+    }
+    println("V131_DIV_BCAST_DIFF=", max_abs(sub(dvb, edvb)));
+
+    // ---- E) stacked-slice @grad == four separate weight params (bit-identical) ----
+    let gs = stack_loss_grad(ws, b, z, tau, t);
+    let gf = stack_flat_loss_grad(w0, w1, w2, w3, b, z, tau, t);
+    println("V131_STACK_loss=", gs.loss, " V131_FLAT_loss=", gf.loss, " V131_LOSS_DIFF=", gs.loss - gf.loss);
+    let mut ews: Tensor<f32, [32, 8]> = zeros();
+    for i in 0..8 {
+        for j in 0..8 {
+            tensor_set(ews, i * 8 + j, tensor_at(gf.d_w0, i * 8 + j));
+            tensor_set(ews, (8 + i) * 8 + j, tensor_at(gf.d_w1, i * 8 + j));
+            tensor_set(ews, (16 + i) * 8 + j, tensor_at(gf.d_w2, i * 8 + j));
+            tensor_set(ews, (24 + i) * 8 + j, tensor_at(gf.d_w3, i * 8 + j));
+        }
+    }
+    println("V131_WS_DIFF=", max_abs(sub(gs.d_ws, ews)));
+    println("V131_SHARED_b=", max_abs(sub(gs.d_b, gf.d_b)), " V131_SHARED_z=", max_abs(sub(gs.d_z, gf.d_z)),
+            " V131_SHARED_tau=", max_abs(sub(gs.d_tau, gf.d_tau)), " V131_SHARED_t=", max_abs(sub(gs.d_target, gf.d_target)));
+    // every layer's row band in d_ws is live (non-shared weights: all four bands non-zero)
+    let mut bands_live: i32 = 0;
+    for j in 0..4 {
+        let band: Tensor<f32, [8, 8]> = tensor_slice(gs.d_ws, j * 8, j * 8 + 8, 0, 8);
+        if max_abs(band) > 1.0e-7 { bands_live = bands_live + 1; }
+    }
+    println("V131_WS_BANDS_LIVE=", bands_live, " V131_WS_MAX=", max_abs(gs.d_ws), " V131_WS_SUM=", tensor_sum(gs.d_ws),
+            " V131_WS_FIN=", tensor_finite(gs.d_ws));
+
+    // ---- F) runtime-bounds slice gradient lands in the right window ----
+    let wsx: Tensor<f32, [32, 16]> = rand(21, 0.3);
+    let t8: Tensor<f32, [8, 8]> = rand(22, 0.05);
+    let gr = slice_rt_loss_grad(wsx, 2, 2, t8);
+    let ref_s: Tensor<f32, [8, 8]> = tensor_slice(wsx, 2, 10, 2, 10);
+    let d_rt = sub(ref_s, t8);
+    let ref_loss: f32 = tensor_sum(mul(d_rt, d_rt)) / 64.0;
+    println("V131_RT_loss_diff=", gr.loss - ref_loss);
+    let mut egr: Tensor<f32, [32, 16]> = zeros();
+    let mg: f32 = 2.0 / 64.0;
+    for i in 0..8 {
+        for j in 0..8 {
+            let gv: f32 = (tensor_at(ref_s, i * 8 + j) - tensor_at(t8, i * 8 + j)) * mg;
+            tensor_set(egr, (2 + i) * 16 + (2 + j), gv);
+        }
+    }
+    println("V131_RT_DWS_DIFF=", max_abs(sub(gr.d_ws, egr)), " V131_RT_DWS_SUM=", tensor_sum(gr.d_ws),
+            " V131_RT_DWS_FIN=", tensor_finite(gr.d_ws));
+
+    // ---- G) overlapping slices accumulate both paths in the shared region ----
+    let wso: Tensor<f32, [24, 24]> = rand(23, 0.25);
+    let t16: Tensor<f32, [16, 16]> = rand(24, 0.05);
+    let go = slice_overlap_loss_grad(wso, t16);
+    let oa: Tensor<f32, [16, 16]> = tensor_slice(wso, 0, 16, 0, 16);
+    let ob: Tensor<f32, [16, 16]> = tensor_slice(wso, 8, 24, 8, 24);
+    let ss = add(oa, ob);
+    let dso = sub(ss, t16);
+    let oloss: f32 = tensor_sum(mul(dso, dso)) / 256.0;
+    println("V131_OVL_loss_diff=", go.loss - oloss);
+    let mut eo: Tensor<f32, [24, 24]> = zeros();
+    let og: f32 = 2.0 / 256.0;
+    for i in 0..16 {
+        for j in 0..16 {
+            let gv: f32 = (tensor_at(ss, i * 16 + j) - tensor_at(t16, i * 16 + j)) * og;
+            tensor_set(eo, i * 24 + j, tensor_at(eo, i * 24 + j) + gv);
+            tensor_set(eo, (8 + i) * 24 + (8 + j), tensor_at(eo, (8 + i) * 24 + (8 + j)) + gv);
+        }
+    }
+    println("V131_OVL_DWS_DIFF=", max_abs(sub(go.d_ws, eo)), " V131_OVL_DWS_SUM=", tensor_sum(go.d_ws),
+            " V131_OVL_DWS_FIN=", tensor_finite(go.d_ws));
+    // the overlap region must be exactly the sum of the two paths
+    let ovl_g: Tensor<f32, [8, 16]> = ones();
+    let ovl_a = tensor_slice(go.d_ws, 8, 16, 8, 24);
+    let ovl_b = tensor_slice(go.d_ws, 0, 8, 8, 24);
+    println("V131_OVL_REGION_NZ=", max_abs(mul(ovl_a, ovl_g)), " V131_OVL_BAND_MAX=", max_abs(ovl_b));
+
+    // ---- H) direct P3 op gradients (exp/log/div/row_mean/col_mean/layernorm) ----
+    let x8: Tensor<f32, [8, 16]> = rand(25, 0.3);
+    let t8b: Tensor<f32, [8, 16]> = rand(26, 0.05);
+    let gop = ops_loss_grad(x8, 1.0e-5, t8b);
+    println("V131_OPS_loss=", gop.loss, " V131_OPS_dx_sum=", tensor_sum(gop.d_x),
+            " V131_OPS_dx_max=", max_abs(gop.d_x), " V131_OPS_fin=", tensor_finite(gop.d_x));
+    // row_mean grad check: loss = mse(row_mean(x), target4x1) -> every cell of row i gets g_i / 16
+    let t41: Tensor<f32, [4, 1]> = rand(27, 0.05);
+    let grm = rowmean_loss_grad(x8, t41);
+    println("V131_RMGRAD_loss=", grm.loss, " V131_RMGRAD_dx_sum=", tensor_sum(grm.d_x),
+            " V131_RMGRAD_fin=", tensor_finite(grm.d_x));
+
+    // ---- I) WSMG N=24 non-shared weight stack loop (forward, runtime `for 0..24`) ----
+    let ws24: Tensor<f32, [192, 8]> = rand(31, 0.2);
+    let mut ws24z: Tensor<f32, [192, 8]> = zeros();
+    tensor_copy(ws24z, ws24);
+    for i in 0..8 {
+        for k in 0..8 {
+            tensor_set(ws24z, (17 * 8 + i) * 8 + k, 0.0);
+        }
+    }
+    let mut h1: Tensor<f32, [4, 8]> = rand(32, 0.3);
+    for j in 0..24 {
+        let wj: Tensor<f32, [8, 8]> = tensor_slice(ws24, j * 8, j * 8 + 8, 0, 8);
+        let hn = layernorm(h1, 1.0e-5);
+        let p = silu(add(matmul(hn, transpose(wj)), b));
+        h1 = add(h1, scale(p, 0.04));
+    }
+    let mut h2: Tensor<f32, [4, 8]> = rand(32, 0.3);
+    for j in 0..24 {
+        let wj: Tensor<f32, [8, 8]> = tensor_slice(ws24z, j * 8, j * 8 + 8, 0, 8);
+        let hn = layernorm(h2, 1.0e-5);
+        let p = silu(add(matmul(hn, transpose(wj)), b));
+        h2 = add(h2, scale(p, 0.04));
+    }
+    let mut h3: Tensor<f32, [4, 8]> = rand(32, 0.3);
+    for j in 0..24 {
+        let wj: Tensor<f32, [8, 8]> = tensor_slice(ws24, j * 8, j * 8 + 8, 0, 8);
+        let hn = layernorm(h3, 1.0e-5);
+        let p = silu(add(matmul(hn, transpose(wj)), b));
+        h3 = add(h3, scale(p, 0.04));
+    }
+    println("V131_WSMG24_sum=", tensor_sum(h1), " V131_WSMG24_fin=", tensor_finite(h1),
+            " V131_WSMG24_L17_DIFF=", max_abs(sub(h1, h2)), " V131_WSMG24_DET_DIFF=", max_abs(sub(h1, h3)));
+
+    println("V131_ARENA_PEAK=", arena_peak());
+    println("V131_DONE");
+    return 0;
+}

@@ -1081,7 +1081,8 @@ static void kerna_bin_worker(void *argp, int tid, int nth) {
             float v = 0.0f;
             if (job->op == 0) v = av + bv;
             else if (job->op == 1) v = av - bv;
-            else v = av * bv;
+            else if (job->op == 2) v = av * bv;
+            else v = av / bv; /* v1.31.0: div (broadcast like mul) */
             o->d[(size_t)i * o->cols + j] = v;
         }
     }
@@ -1706,6 +1707,97 @@ static void kerna_reshape(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a)
 }
 
 /* ------------------------------------------------------------------------- */
+/* v1.31.0: general rank-2 slice + P3 tensor math (materialized results)    */
+/* ------------------------------------------------------------------------- */
+/* tensor_slice(x, r0, r1, c0, c1): [M, N] -> [r1-r0, c1-c0], half-open box.
+ * Literal bounds were checked by the compiler at `kernac check`; runtime
+ * bounds (loop variables, scalar lets, scalar i32 params) are checked here,
+ * together with the statically typed result shape.  A slice owns a fresh
+ * slab (never aliases its source). */
+static void kerna_tensor_slice(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a,
+                               int32_t r0, int32_t r1, int32_t c0, int32_t c1) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("tensor_slice on an empty tensor");
+    if (r0 < 0 || c0 < 0 || r1 > a->rows || c1 > a->cols || r0 >= r1 || c0 >= c1)
+        kerna_fatal("tensor_slice range out of bounds");
+    if (out->rows != r1 - r0 || out->cols != c1 - c0) kerna_fatal("tensor_slice output shape mismatch");
+    for (int i = 0; i < out->rows; ++i)
+        memcpy(out->d + (size_t)i * (size_t)out->cols,
+               a->d + (size_t)(r0 + i) * (size_t)a->cols + (size_t)c0,
+               (size_t)out->cols * sizeof(float));
+}
+
+/* Elementwise tensor exp / log (same shape).  exp is NaN/Inf propagating as
+ * libm does; log matches libm on non-positive inputs. */
+static void kerna_exp(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    int n = a->size;
+    for (int i = 0; i < n; ++i) out->d[i] = expf(a->d[i]);
+}
+
+static void kerna_log(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    int n = a->size;
+    for (int i = 0; i < n; ++i) out->d[i] = logf(a->d[i]);
+}
+
+/* div(a, b): elementwise a / b with the same [1,N]/[M,1] broadcast as mul. */
+static void kerna_div(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, const KernaTensor *b) {
+    kerna_binop(ctx, out, a, b, 3);
+}
+
+/* row_mean(x): [M, N] -> [M, 1] (mean of each row, double accumulator).
+ * col_mean(x): [M, N] -> [1, N] (mean of each column, strided walk). */
+static void kerna_row_mean(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("row_mean on an empty tensor");
+    if (out->rows != a->rows || out->cols != 1) kerna_fatal("row_mean output shape mismatch");
+    int D = a->cols;
+    for (int i = 0; i < a->rows; ++i) {
+        const float *x = a->d + (size_t)i * (size_t)D;
+        double s = 0.0;
+        for (int j = 0; j < D; ++j) s += (double)x[j];
+        out->d[i] = (float)(s / (double)D);
+    }
+}
+
+static void kerna_col_mean(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("col_mean on an empty tensor");
+    if (out->rows != 1 || out->cols != a->cols) kerna_fatal("col_mean output shape mismatch");
+    int R = a->rows, C = a->cols;
+    for (int j = 0; j < C; ++j) {
+        double s = 0.0;
+        for (int i = 0; i < R; ++i) s += (double)a->d[(size_t)i * (size_t)C + (size_t)j];
+        out->d[j] = (float)(s / (double)R);
+    }
+}
+
+/* layernorm(x, eps): per-row (x - mean) / sqrt(var + eps) (population variance,
+ * no affine; apply gamma/beta with mul/add outside).  Double accumulators. */
+static void kerna_layernorm(KernaCtx *ctx, KernaTensor *out, const KernaTensor *a, float eps) {
+    (void)ctx;
+    if (a->rows <= 0 || a->cols <= 0) kerna_fatal("layernorm on an empty tensor");
+    if (out->rows != a->rows || out->cols != a->cols) kerna_fatal("layernorm output shape mismatch");
+    int D = a->cols;
+    for (int i = 0; i < a->rows; ++i) {
+        const float *x = a->d + (size_t)i * (size_t)D;
+        float *y = out->d + (size_t)i * (size_t)D;
+        double mean = 0.0;
+        for (int j = 0; j < D; ++j) mean += (double)x[j];
+        mean /= (double)D;
+        double var = 0.0;
+        for (int j = 0; j < D; ++j) {
+            double d = (double)x[j] - mean;
+            var += d * d;
+        }
+        var /= (double)D;
+        double inv = 1.0 / sqrt(var + (double)eps);
+        for (int j = 0; j < D; ++j) y[j] = (float)(((double)x[j] - mean) * inv);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Losses                                                                    */
 /* ------------------------------------------------------------------------- */
 
@@ -2006,6 +2098,107 @@ static void kerna_grad_tensor_col(KernaTensor *dx, const KernaTensor *dy, int32_
 
 static void kerna_grad_reshape(KernaTensor *dx, const KernaTensor *dy) {
     for (int k = 0; k < dx->size; ++k) dx->d[k] += dy->d[k];
+}
+
+/* v1.31.0: slice + P3 tensor math reverse rules.  Every rule accumulates
+ * (`+=`) into the source adjoint, so a weight stack read through several
+ * per-layer slices collects all layer gradients in its one adjoint slab. */
+static void kerna_grad_tensor_slice(KernaTensor *dx, const KernaTensor *dy,
+                                    int32_t r0, int32_t r1, int32_t c0, int32_t c1) {
+    if (r0 < 0 || c0 < 0 || r1 > dx->rows || c1 > dx->cols || r0 >= r1 || c0 >= c1)
+        kerna_fatal("tensor_slice grad range out of bounds");
+    if (dy->rows != r1 - r0 || dy->cols != c1 - c0) kerna_fatal("tensor_slice grad shape mismatch");
+    for (int i = 0; i < dy->rows; ++i) {
+        float *dst = dx->d + (size_t)(r0 + i) * (size_t)dx->cols + (size_t)c0;
+        const float *src = dy->d + (size_t)i * (size_t)dy->cols;
+        for (int j = 0; j < dy->cols; ++j) dst[j] += src[j];
+    }
+}
+
+/* d exp(x) / dx = exp(x) = y (the forward result slab). */
+static void kerna_grad_exp(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *y) {
+    for (int i = 0; i < dx->size; ++i) dx->d[i] += dy->d[i] * y->d[i];
+}
+
+/* d log(x) / dx = 1 / x. */
+static void kerna_grad_log(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *x) {
+    for (int i = 0; i < dx->size; ++i) dx->d[i] += dy->d[i] / x->d[i];
+}
+
+/* d(A/B): dA += dY / B, dB -= dY * A / B^2, with broadcast reduction. */
+static void kerna_grad_div(KernaCtx *ctx, KernaTensor *dA, KernaTensor *dB,
+                           const KernaTensor *dY, const KernaTensor *A, const KernaTensor *B) {
+    (void)ctx;
+    int R = dY->rows, C = dY->cols;
+    for (int i = 0; i < R; ++i) {
+        for (int j = 0; j < C; ++j) {
+            float y = dY->d[(size_t)i * C + j];
+            float av = kerna_bcast_at(A, i, j);
+            float bv = kerna_bcast_at(B, i, j);
+            if (dA) {
+                int ai = (A->rows == 1) ? 0 : i;
+                int aj = (A->cols == 1) ? 0 : j;
+                dA->d[(size_t)ai * A->cols + aj] += y / bv;
+            }
+            if (dB) {
+                int bi = (B->rows == 1) ? 0 : i;
+                int bj = (B->cols == 1) ? 0 : j;
+                dB->d[(size_t)bi * B->cols + bj] -= y * av / (bv * bv);
+            }
+        }
+    }
+}
+
+/* row_mean reverse: every column of row i receives dy[i] / N. */
+static void kerna_grad_row_mean(KernaTensor *dx, const KernaTensor *dy) {
+    int D = dx->cols;
+    for (int i = 0; i < dx->rows; ++i) {
+        float g = dy->d[i] / (float)D;
+        float *row = dx->d + (size_t)i * (size_t)D;
+        for (int j = 0; j < D; ++j) row[j] += g;
+    }
+}
+
+/* col_mean reverse: every row of column j receives dy[j] / M. */
+static void kerna_grad_col_mean(KernaTensor *dx, const KernaTensor *dy) {
+    int R = dx->rows, C = dx->cols;
+    for (int j = 0; j < C; ++j) {
+        float g = dy->d[j] / (float)R;
+        for (int i = 0; i < R; ++i) dx->d[(size_t)i * (size_t)C + (size_t)j] += g;
+    }
+}
+
+/* layernorm reverse (no affine): with inv = 1/sqrt(var+eps), xhat = x - mean,
+ * dx_k += inv*dy_k - inv*sum(dy)/N - inv^3 * xhat_k * sum(dy*xhat)/N. */
+static void kerna_grad_layernorm(KernaTensor *dx, const KernaTensor *dy, const KernaTensor *x, float eps) {
+    int D = x->cols;
+    for (int i = 0; i < x->rows; ++i) {
+        const float *xr = x->d + (size_t)i * (size_t)D;
+        const float *dyr = dy->d + (size_t)i * (size_t)D;
+        float *dxr = dx->d + (size_t)i * (size_t)D;
+        double mean = 0.0;
+        for (int j = 0; j < D; ++j) mean += (double)xr[j];
+        mean /= (double)D;
+        double var = 0.0;
+        for (int j = 0; j < D; ++j) {
+            double d = (double)xr[j] - mean;
+            var += d * d;
+        }
+        var /= (double)D;
+        double inv = 1.0 / sqrt(var + (double)eps);
+        double sum_dy = 0.0, sum_dy_x = 0.0;
+        for (int j = 0; j < D; ++j) {
+            double xhat = (double)xr[j] - mean;
+            sum_dy += (double)dyr[j];
+            sum_dy_x += (double)dyr[j] * xhat;
+        }
+        double c1 = inv * sum_dy / (double)D;
+        double c2 = inv * inv * inv * sum_dy_x / (double)D;
+        for (int j = 0; j < D; ++j) {
+            double xhat = (double)xr[j] - mean;
+            dxr[j] += (float)((double)dyr[j] * inv - c1 - xhat * c2);
+        }
+    }
 }
 
 static void kerna_grad_mse(KernaTensor *da, KernaTensor *db,

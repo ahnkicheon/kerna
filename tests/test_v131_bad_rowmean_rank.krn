@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [8]> = rand(1, 0.5);
+    let y = row_mean(x);
+    return 0;
+}

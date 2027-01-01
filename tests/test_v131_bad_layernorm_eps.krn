@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [4, 8]> = rand(1, 0.5);
+    let e: i32 = 3;
+    let y = layernorm(x, e);
+    return 0;
+}

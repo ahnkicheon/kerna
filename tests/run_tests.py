@@ -552,6 +552,7 @@ def main():
             ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
             ("examples/bseg_grad_loop.krn", "v1.29 @grad static for-loop unroll + scalar f32 params (boundary-sum EMA gate)"),
             ("examples/bseg_auto_tieback.krn", "v1.30 @grad tensor_row/tensor_col views + automatic Boundary-Sum tieback"),
+            ("examples/stack_slice_layernorm.krn", "v1.31 @grad tensor_slice per-layer weight stack + layernorm + row_mean + exp/log/div"),
         ]
         from concurrent.futures import ThreadPoolExecutor
         nwrk = max(1, min(int(args.threads), len(grad_targets)))
@@ -7705,6 +7706,180 @@ def main():
         print(f"{'PASS' if v130_ok else 'FAIL'}  v1.30.0 section (P2 row/col/reshape views + auto tieback + scalar math): runtime={v130a_ok} verify_grad={v130_vg_ok} negatives={v130_neg_ok}")
         if not v130_ok:
             failures.append("v1.30.0 section")
+
+        # 44) v1.31.0 — general rank-2 tensor_slice + P3 tensor math
+        # (exp/log/div, row_mean/col_mean, layernorm) with @grad
+        print("\n== [44/44] v1.31.0: tensor_slice [N*D, D] per-layer stack + P3 exp/log/div/row_mean/col_mean/layernorm ==")
+        v131_ok = True
+        v131_info = {}
+
+        def _v131_close(a, b, rel=2.0e-5, ab=1.0e-6):
+            return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= max(ab, rel * max(abs(a), abs(b)))
+
+        # 44a) runtime: slice forward, layernorm/mean/exp/log/div forward,
+        # stacked-weight @grad == 4 separate weights, overlapping slices,
+        # runtime-bound window grad, WSMG N=24 forward loop, arena_peak == memplan
+        v131_src = ROOT / "tests" / "test_v131_slice_ln.krn"
+        v131_bin = td / "test_v131_slice_ln"
+        env_v131 = dict(base_env)
+        env_v131["KERNA_THREADS"] = "1"
+        r131 = run([KERNAC, "build", str(v131_src), "-o", str(v131_bin)], env=base_env, timeout=300)
+        v131v = {}
+        v131_runs = False
+        if r131.returncode == 0:
+            rr = run([str(v131_bin)], env=env_v131, timeout=180)
+            v131_runs = (rr.returncode == 0 and "V131_DONE" in rr.stdout)
+            for ln in rr.stdout.splitlines():
+                if ln.startswith(("emitted", "built:")):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    v131v[m.group(1)] = m.group(2)
+        else:
+            print(r131.stderr[-1500:])
+
+        def _f131(k):
+            try:
+                return float(v131v.get(k, "nan"))
+            except Exception:
+                return float("nan")
+
+        v131_checks = {
+            "runs": v131_runs,
+            "slice_forward": (v131_runs and all(abs(_f131(k)) <= 1.0e-9 for k in (
+                "V131_SLICE_LIT_DIFF", "V131_SLICE_RT_DIFF", "V131_SLICE_LOOP_DIFF", "V131_SLICE_SUB_DIFF"))),
+            "layernorm_forward": v131_runs and abs(_f131("V131_LN_DIFF")) <= 1.0e-5,
+            "mean_forward": (v131_runs and abs(_f131("V131_RM_DIFF")) <= 1.0e-5
+                             and abs(_f131("V131_CM_DIFF")) <= 1.0e-5
+                             and abs(_f131("V131_CM_TRICK_DIFF")) <= 1.0e-5),
+            "elem_forward": (v131_runs and all(abs(_f131(k)) <= 1.0e-6 for k in (
+                "V131_EXP_DIFF", "V131_LOG_DIFF", "V131_DIV_DIFF", "V131_DIV_BCAST_DIFF"))),
+            "stack_eq_flat": (v131_runs and abs(_f131("V131_LOSS_DIFF")) <= 1.0e-9
+                              and abs(_f131("V131_WS_DIFF")) <= 1.0e-9),
+            "stack_shared_grads": (v131_runs and all(abs(_f131(k)) <= 1.0e-9 for k in (
+                "V131_SHARED_b", "V131_SHARED_z", "V131_SHARED_tau", "V131_SHARED_t"))),
+            "stack_bands_live": (v131_runs and v131v.get("V131_WS_FIN") == "true"
+                                 and abs(_f131("V131_WS_BANDS_LIVE") - 4.0) <= 0.5
+                                 and abs(_f131("V131_WS_MAX")) > 1.0e-4),
+            "rt_window_grad": (v131_runs and abs(_f131("V131_RT_loss_diff")) <= 1.0e-7
+                               and abs(_f131("V131_RT_DWS_DIFF")) <= 1.0e-7
+                               and abs(_f131("V131_RT_DWS_SUM")) > 1.0e-3
+                               and v131v.get("V131_RT_DWS_FIN") == "true"),
+            "overlap_accum": (v131_runs and abs(_f131("V131_OVL_loss_diff")) <= 1.0e-7
+                              and abs(_f131("V131_OVL_DWS_DIFF")) <= 1.0e-7
+                              and abs(_f131("V131_OVL_REGION_NZ")) > 1.0e-4
+                              and abs(_f131("V131_OVL_DWS_SUM")) > 1.0e-2
+                              and v131v.get("V131_OVL_DWS_FIN") == "true"),
+            "p3_op_grads_live": (v131_runs and math.isfinite(_f131("V131_OPS_loss")) and _f131("V131_OPS_loss") > 0.0
+                                 and abs(_f131("V131_OPS_dx_max")) > 1.0e-4 and abs(_f131("V131_OPS_dx_sum")) > 1.0e-6
+                                 and v131v.get("V131_OPS_fin") == "true"
+                                 and math.isfinite(_f131("V131_RMGRAD_loss")) and _f131("V131_RMGRAD_loss") > 0.0
+                                 and abs(_f131("V131_RMGRAD_dx_sum")) > 1.0e-5
+                                 and v131v.get("V131_RMGRAD_fin") == "true"),
+            "wsgm24_non_shared_loop": (v131_runs and v131v.get("V131_WSMG24_fin") == "true"
+                                       and abs(_f131("V131_WSMG24_L17_DIFF")) > 1.0e-3
+                                       and abs(_f131("V131_WSMG24_DET_DIFF")) <= 1.0e-9),
+        }
+        mp131 = run([KERNAC, "check", str(v131_src), "--print-mem-plan"], env=base_env, timeout=120)
+        mm131 = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mp131.stdout)
+        v131_plan = int(mm131.group(1).replace(",", "")) if mm131 else -1
+        v131_checks["arena_plan_eq"] = (v131_plan > 0 and abs(_f131("V131_ARENA_PEAK") - v131_plan) < 0.5)
+        v131a_ok = all(v131_checks.values())
+        v131_info["runtime"] = {"passed": v131a_ok, "checks": v131_checks, "plan_peak": v131_plan,
+                                "arena_peak": _f131("V131_ARENA_PEAK"), "keys": v131v}
+        print(f"{'PASS' if v131a_ok else 'FAIL'}  v1.31 runtime slice/p3 (arena_peak==memplan): {v131_checks} keys={v131v}")
+        if not v131a_ok:
+            v131_ok = False
+            failures.append("v1.31 runtime slice/p3")
+
+        # 44b) verify-grad (6 @grad fns: stacked 4-layer slice stack + flat twin,
+        # runtime-bounds slice, overlapping slices, P3 op chain, row_mean nested slice)
+        v131_vg_bin = td / "test_v131_slice_ln_vgrad"
+        rg131 = run([KERNAC, "verify-grad", str(v131_src), "-o", str(v131_vg_bin)], env=env_v131, timeout=2400)
+        v131_vgrads = {}
+        for ln in rg131.stdout.splitlines():
+            if ln.startswith("VERIFY_GRAD"):
+                mv = re.search(r"VERIFY_GRAD (\S+) max_abs_err=([0-9.eE+-]+).* (PASS|FAIL)$", ln)
+                if mv:
+                    v131_vgrads[mv.group(1)] = {"max_abs_err": float(mv.group(2)), "pass": mv.group(3) == "PASS"}
+        want131 = {"stack_loss", "stack_flat_loss", "slice_rt_loss", "slice_overlap_loss", "ops_loss", "rowmean_loss"}
+        worst131 = max((x["max_abs_err"] for x in v131_vgrads.values()), default=float("inf"))
+        v131_vg_ok = (rg131.returncode == 0 and "ALL_GRAD_CHECKS_PASSED" in rg131.stdout
+                      and set(v131_vgrads) == want131
+                      and all(x["pass"] and x["max_abs_err"] <= 1.0e-5 for x in v131_vgrads.values()))
+        print(f"{'PASS' if v131_vg_ok else 'FAIL'}  v1.31 @grad verify-grad (6 fns: stacked-slice 4-layer, flat twin, runtime-bounds slice, overlap, P3 op chain, nested slice row_mean): {len(v131_vgrads)}/6 max_abs_err={worst131:.3e} (gate <=1e-5) {v131_vgrads}")
+        if not v131_vg_ok:
+            v131_ok = False
+            failures.append("v1.31 @grad verify-grad")
+            print(rg131.stdout[-2500:])
+            print(rg131.stderr[-1500:])
+        v131_info["verify_grad"] = {"passed": v131_vg_ok, "worst_abs_err": worst131, "fns": v131_vgrads}
+
+        # 44c) check-time negatives + kernel-side runtime bounds guard
+        v131_neg_specs = [
+            ("test_v131_bad_slice_oob.krn", "tensor_slice range r[0:9] c[0:8] out of bounds for Tensor<f32, [8, 16]>", ":3:"),
+            ("test_v131_bad_slice_empty.krn", "tensor_slice range r[4:4] c[0:4] out of bounds", ":3:"),
+            ("test_v131_bad_slice_rank.krn", "tensor_slice requires a rank-2 tensor", ":3:"),
+            ("test_v131_bad_slice_noanno.krn", "cannot infer the result shape for tensor_slice()", ":4:"),
+            ("test_v131_bad_slice_anno.krn", "tensor_slice result shape mismatch: slice gives [4, 8]", ":3:"),
+            ("test_v131_bad_layernorm_rank.krn", "layernorm requires a rank-2 tensor", ":3:"),
+            ("test_v131_bad_layernorm_eps.krn", "layernorm eps must be an f32 scalar, got i32", ":4:"),
+            ("test_v131_bad_rowmean_rank.krn", "row_mean requires a rank-2 tensor", ":3:"),
+            ("test_v131_bad_div_bcast.krn", "shape mismatch in div: cannot broadcast [8, 16] with [4, 8]", ":4:"),
+        ]
+        v131_neg = {}
+        v131_neg_ok = True
+        for fname, needle, loc in v131_neg_specs:
+            rn = run([KERNAC, "check", str(ROOT / "tests" / fname)], env=base_env, timeout=120)
+            okn = (rn.returncode != 0 and needle in (rn.stderr or "") and loc in (rn.stderr or ""))
+            v131_neg[fname] = {"passed": okn, "diagnostic": (rn.stderr or "").strip()}
+            if not okn:
+                v131_neg_ok = False
+        # runtime bounds escape the compile-time check -> kernel kerna_fatal
+        v131_oob_bin = td / "test_v131_rt_oob"
+        rob = run([KERNAC, "build", str(ROOT / "tests" / "test_v131_rt_oob.krn"), "-o", str(v131_oob_bin)], env=base_env, timeout=300)
+        rt_oob_ok = False
+        rt_oob_msg = ""
+        if rob.returncode == 0:
+            rro = run([str(v131_oob_bin)], env=env_v131, timeout=60)
+            rt_oob_msg = (rro.stderr or "").strip()
+            rt_oob_ok = (rro.returncode != 0 and "tensor_slice range out of bounds" in rt_oob_msg)
+        v131_neg["test_v131_rt_oob.krn(runtime guard)"] = {"passed": rt_oob_ok, "diagnostic": rt_oob_msg}
+        v131_neg_ok = v131_neg_ok and rt_oob_ok
+        v131_info["negatives"] = {"passed": v131_neg_ok, "cases": v131_neg}
+        print(f"{'PASS' if v131_neg_ok else 'FAIL'}  v1.31 slice/p3 diagnostics ({len(v131_neg_specs)} check-time negatives + kernel runtime bounds guard): {v131_neg}")
+        if not v131_neg_ok:
+            v131_ok = False
+            failures.append("v1.31 slice/p3 negative diagnostics")
+
+        # 44d) example: examples/stack_slice_layernorm.krn runs + arena_peak == memplan
+        v131_ex_bin = td / "v131_example"
+        rex = run([KERNAC, "build", str(ROOT / "examples" / "stack_slice_layernorm.krn"), "-o", str(v131_ex_bin)], env=base_env, timeout=300)
+        exv = {}
+        ex_runs = False
+        if rex.returncode == 0:
+            rrx = run([str(v131_ex_bin)], env=env_v131, timeout=60)
+            ex_runs = (rrx.returncode == 0 and "STACK_SLICE_live_bands=4" in rrx.stdout)
+            for ln in rrx.stdout.splitlines():
+                if ln.startswith(("emitted", "built:")):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    exv[m.group(1)] = m.group(2)
+        mpex = run([KERNAC, "check", str(ROOT / "examples" / "stack_slice_layernorm.krn"), "--print-mem-plan"], env=base_env, timeout=120)
+        mmex = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mpex.stdout)
+        ex_plan = int(mmex.group(1).replace(",", "")) if mmex else -1
+        ex_peak = float(exv.get("peak", "nan"))
+        v131_ex_ok = (ex_runs and exv.get("finite") == "true" and ex_plan > 0 and abs(ex_peak - ex_plan) < 0.5)
+        v131_info["example"] = {"passed": v131_ex_ok, "plan_peak": ex_plan, "arena_peak": ex_peak, "keys": exv}
+        print(f"{'PASS' if v131_ex_ok else 'FAIL'}  v1.31 example examples/stack_slice_layernorm.krn (4-layer stacked slice @grad, arena_peak==memplan {ex_plan} B): {exv}")
+        if not v131_ex_ok:
+            v131_ok = False
+            failures.append("v1.31 example")
+
+        v131_ok = v131_ok and v131a_ok and v131_vg_ok and v131_neg_ok and v131_ex_ok
+        results["v1310"] = {"passed": v131_ok, **v131_info}
+        print(f"{'PASS' if v131_ok else 'FAIL'}  v1.31.0 section (slice + P3 tensor math): runtime={v131a_ok} verify_grad={v131_vg_ok} negatives={v131_neg_ok} example={v131_ex_ok}")
+        if not v131_ok:
+            failures.append("v1.31.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

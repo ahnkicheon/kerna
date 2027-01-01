@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let x: Tensor<f32, [8]> = rand(1, 0.5);
+    let s: Tensor<f32, [8, 8]> = tensor_slice(x, 0, 8, 0, 8);
+    return 0;
+}

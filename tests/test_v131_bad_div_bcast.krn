@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let a: Tensor<f32, [8, 16]> = rand(1, 0.5);
+    let b: Tensor<f32, [4, 8]> = rand(2, 0.5);
+    let c = div(a, b);
+    return 0;
+}

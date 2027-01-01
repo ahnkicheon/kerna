@@ -99,6 +99,8 @@ BUILTIN_NAMES = {
     "tensor_row", "tensor_col", "reshape",
     # v1.30 scalar libm wrappers (f32/f64)
     "sqrt", "exp", "log", "pow", "cos", "tanh",
+    # v1.31 primitives (general rank-2 slice + P3 tensor math, differentiable)
+    "tensor_slice", "div", "row_mean", "col_mean", "layernorm",
 }
 
 
@@ -610,6 +612,28 @@ class Sema:
         expr.type = lt
         return lt
 
+    def const_i32(self, e):
+        """v1.31.0: fold a literal-only i32 expression (IntLit, unary +/-, binary
+        + - *) to a Python int, or None when it depends on a runtime value."""
+        if e.kind == "IntLit":
+            return int(e.value)
+        if e.kind == "Unary" and e.op in ("-", "+"):
+            v = self.const_i32(e.operand)
+            if v is None:
+                return None
+            return -v if e.op == "-" else v
+        if e.kind == "Binary" and e.op in ("+", "-", "*"):
+            a = self.const_i32(e.left)
+            b = self.const_i32(e.right)
+            if a is None or b is None:
+                return None
+            if e.op == "+":
+                return a + b
+            if e.op == "-":
+                return a - b
+            return a * b
+        return None
+
     def expect_args(self, expr, n, name):
         if len(expr.args) != n:
             self.error(f"'{name}' expects {n} argument(s), got {len(expr.args)}", expr)
@@ -729,7 +753,7 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type = a, b
             return res
-        if name in ("add", "sub", "mul", "mse_loss", "cross_entropy"):
+        if name in ("add", "sub", "mul", "div", "mse_loss", "cross_entropy"):
             self.expect_args(expr, 2, name)
             a = self.infer_tensor_arg(args[0], name)
             b = self.infer_tensor_arg(args[1], name)
@@ -878,6 +902,87 @@ class Sema:
             expr.builtin = name
             expr.a_type = a
             return expected
+        # ---- v1.31.0: general rank-2 slice + P3 tensor math ----
+        if name == "tensor_slice":
+            self.expect_args(expr, 5, name)
+            a = self.infer_tensor_arg(args[0], "tensor_slice")
+            if len(a.shape) != 2:
+                self.error(f"tensor_slice requires a rank-2 tensor, got {a}", expr)
+            bounds = []
+            for k, label in zip(range(1, 5), ("r0", "r1", "c0", "c1")):
+                it = self.infer_expr(args[k], expected=I32)
+                if it != I32:
+                    self.error(f"tensor_slice {label} must be i32, got {it}", args[k])
+                bounds.append(self.const_i32(args[k]))
+            M, N = a.shape
+            if all(v is not None for v in bounds):
+                r0, r1, c0, c1 = bounds
+                if r0 < 0 or c0 < 0 or r1 > M or c1 > N or r0 >= r1 or c0 >= c1:
+                    self.error(
+                        f"tensor_slice range r[{r0}:{r1}] c[{c0}:{c1}] out of bounds for {a} "
+                        f"(rows 0..{M}, cols 0..{N}; a non-empty half-open box is required)", expr)
+                res = tensor_type((r1 - r0, c1 - c0))
+                if expected is not None and expected.kind == "tensor" and tuple(expected.shape) != tuple(res.shape):
+                    self.error(
+                        f"tensor_slice result shape mismatch: slice gives {shape_str(res.shape)} "
+                        f"but the annotation is {shape_str(expected.shape)}", expr)
+            else:
+                if expected is None or expected.kind != "tensor":
+                    self.error("cannot infer the result shape for tensor_slice() with runtime bounds; "
+                               "add a tensor type annotation (or use integer-literal bounds)", expr)
+                if len(expected.shape) != 2 or expected.shape[0] <= 0 or expected.shape[1] <= 0:
+                    self.error(f"tensor_slice result annotation must be a positive rank-2 tensor, got {expected}", expr)
+                res = expected
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return res
+        if name in ("exp", "log"):
+            # Overloaded on the argument type: tensor -> elementwise tensor op
+            # (differentiable); scalar f32/f64 -> libm wrapper (v1.30.0).
+            self.expect_args(expr, 1, name)
+            exp_t = expected if (expected is not None and expected.is_float()) else F32
+            t = self.infer_expr(args[0], expected=exp_t)
+            if t.kind == "tensor":
+                expr.type = t
+                expr.target_kind = "builtin"
+                expr.builtin = name
+                expr.a_type = t
+                return t
+            if not t.is_float():
+                if not self.coerce_literal(args[0], F32):
+                    self.error(f"{name} expects a float scalar or a tensor, got {t}", args[0])
+                t = F32
+            expr.type = t
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return t
+        if name in ("row_mean", "col_mean"):
+            self.expect_args(expr, 1, name)
+            a = self.infer_tensor_arg(args[0], name)
+            if len(a.shape) != 2:
+                self.error(f"{name} requires a rank-2 tensor, got {a}", expr)
+            res = tensor_type((a.shape[0], 1)) if name == "row_mean" else tensor_type((1, a.shape[1]))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return res
+        if name == "layernorm":
+            self.expect_args(expr, 2, name)
+            a = self.infer_tensor_arg(args[0], "layernorm")
+            if len(a.shape) != 2:
+                self.error(f"layernorm requires a rank-2 tensor, got {a}", expr)
+            et = self.infer_expr(args[1], expected=F32)
+            if not et.is_float():
+                if not self.coerce_literal(args[1], F32):
+                    self.error(f"layernorm eps must be an f32 scalar, got {et}", args[1])
+            expr.type = a
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            expr.a_type = a
+            return a
         # ---- v0.2 primitives ----
         if name == "swiglu":
             self.expect_args(expr, 3, name)
@@ -1003,7 +1108,8 @@ class Sema:
             expr.builtin = name
             return BOOL
         # ---- v1.30.0 scalar math (clean libm wrappers, f32/f64) ----
-        if name in ("sqrt", "exp", "log", "pow", "cos", "tanh"):
+        # (exp/log were moved to the tensor-dispatching branch above in v1.31.0.)
+        if name in ("sqrt", "pow", "cos", "tanh"):
             self.expect_args(expr, 2 if name == "pow" else 1, name)
             exp_t = expected if (expected is not None and expected.is_float()) else F32
             t = self.infer_expr(args[0], expected=exp_t)

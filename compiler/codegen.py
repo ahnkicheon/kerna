@@ -283,6 +283,16 @@ class Codegen:
                 iexpr = self.emit_expr(v.index_expr)
                 self.emit(f"int32_t {idx_c} = (int32_t)({iexpr});")
                 v.index_cname = idx_c
+            if v.op == "tensor_slice":
+                for tag, aexpr in zip(("r0", "r1", "c0", "c1"), v.slice_exprs):
+                    bc = f"{tag}_{v.id}"
+                    self.emit(f"int32_t {bc} = (int32_t)({self.emit_expr(aexpr)});")
+                    setattr(v, f"{tag}_cname", bc)
+            if v.op == "layernorm":
+                ec = f"eps{v.id}"
+                eexpr = self.emit_expr(v.eps_expr)
+                self.emit(f"float {ec} = (float)({eexpr});")
+                v.eps_cname = ec
             if v.op == "rope":
                 if v.period_expr is not None:
                     pc = f"period{v.id}"
@@ -393,6 +403,14 @@ class Codegen:
             self.emit(f"kerna_{op}(ctx, &{out}, &{args[0]}, {v.index_cname});")
         elif op == "reshape":
             self.emit(f"kerna_reshape(ctx, &{out}, &{args[0]});")
+        elif op == "tensor_slice":
+            self.emit(f"kerna_tensor_slice(ctx, &{out}, &{args[0]}, {v.r0_cname}, {v.r1_cname}, {v.c0_cname}, {v.c1_cname});")
+        elif op in ("exp", "log", "row_mean", "col_mean"):
+            self.emit(f"kerna_{op}(ctx, &{out}, &{args[0]});")
+        elif op == "div":
+            self.emit(f"kerna_div(ctx, &{out}, &{args[0]}, &{args[1]});")
+        elif op == "layernorm":
+            self.emit(f"kerna_layernorm(ctx, &{out}, &{args[0]}, {v.eps_cname});")
         else:
             self.error(f"internal: unsupported autodiff op {op}", v.node)
 
@@ -446,6 +464,18 @@ class Codegen:
             self.emit(f"kerna_grad_{op}(&{adjs[0]}, &{out_adj}, {v.index_cname});")
         elif op == "reshape":
             self.emit(f"kerna_grad_reshape(&{adjs[0]}, &{out_adj});")
+        elif op == "tensor_slice":
+            self.emit(f"kerna_grad_tensor_slice(&{adjs[0]}, &{out_adj}, {v.r0_cname}, {v.r1_cname}, {v.c0_cname}, {v.c1_cname});")
+        elif op == "exp":
+            self.emit(f"kerna_grad_exp(&{adjs[0]}, &{out_adj}, &{v.var_cname});")
+        elif op == "log":
+            self.emit(f"kerna_grad_log(&{adjs[0]}, &{out_adj}, &{args[0]});")
+        elif op == "div":
+            self.emit(f"kerna_grad_div(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
+        elif op in ("row_mean", "col_mean"):
+            self.emit(f"kerna_grad_{op}(&{adjs[0]}, &{out_adj});")
+        elif op == "layernorm":
+            self.emit(f"kerna_grad_layernorm(&{adjs[0]}, &{out_adj}, &{args[0]}, {v.eps_cname});")
         else:
             self.error(f"internal: unsupported autodiff backward op {op}", v.node)
 
@@ -812,7 +842,7 @@ class Codegen:
             return tmp
         if name == "bf16_hw_enabled":
             return "kerna_bf16_path_avx512()"
-        if name in ("matmul", "add", "sub", "mul", "mse_loss", "cross_entropy"):
+        if name in ("matmul", "add", "sub", "mul", "div", "mse_loss", "cross_entropy"):
             a = self.emit_expr(args[0])
             b = self.emit_expr(args[1])
             rows, cols = self.tdims(expr.type)
@@ -827,6 +857,36 @@ class Codegen:
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_{name}(ctx, &{tmp}, {self.addr(a)});")
+            return tmp
+        if name in ("exp", "log", "row_mean", "col_mean") and expr.type.kind == "tensor":
+            # v1.31.0: tensor exp/log (scalar exp/log stay on the libm path
+            # below) + axis means; each materialises a fresh slab.
+            a = self.emit_expr(args[0])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_{name}(ctx, &{tmp}, {self.addr(a)});")
+            return tmp
+        if name == "layernorm":
+            a = self.emit_expr(args[0])
+            eps = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_layernorm(ctx, &{tmp}, {self.addr(a)}, (float)({eps}));")
+            return tmp
+        if name == "tensor_slice":
+            a = self.emit_expr(args[0])
+            r0 = self.emit_expr(args[1])
+            r1 = self.emit_expr(args[2])
+            c0 = self.emit_expr(args[3])
+            c1 = self.emit_expr(args[4])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(
+                f"kerna_tensor_slice(ctx, &{tmp}, {self.addr(a)}, (int32_t)({r0}), (int32_t)({r1}), "
+                f"(int32_t)({c0}), (int32_t)({c1}));")
             return tmp
         if name == "scale":
             a = self.emit_expr(args[0])
@@ -1282,6 +1342,7 @@ class Codegen:
             return f"kerna_isfinite((double)({x}))"
         if name in ("sqrt", "exp", "log", "pow", "cos", "tanh"):
             # v1.30.0 scalar libm wrappers: f32 -> <fn>f, f64 -> <fn>.
+            # (tensor exp/log were handled earlier in the tensor branch.)
             x = self.emit_expr(args[0])
             cfn = name if expr.type == F64 else (name + "f")
             if name == "pow":

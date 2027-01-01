@@ -1,0 +1,65 @@
+// examples/stack_slice_layernorm.krn — v1.31.0
+// Per-layer weights held in ONE [N*D, D] stack and sliced with tensor_slice
+// inside `for j in 0..N` of a @grad function: R25's "loops still reuse one
+// tensor" wall is gone (N=4 layers, D=8 -> ws [32, 8], layer j = rows [8j, 8j+8)).
+//
+// Per layer (P3 tensor math, all differentiable):
+//   hn  = layernorm(h, 1e-5)                              [B,D]  (R23 BSEG LayerNorm)
+//   s   = row_mean(h)                                     [B,1]  boundary score (no ones@S trick)
+//   tau <- 0.9*tau + 0.1*s
+//   a   = sigmoid((s - tau) * (1/T))                      [B,1]
+//   p   = silu(hn @ Wj^T + b)                             [B,D]
+//   cm  = col_mean(p)                                     [1,D]
+//   den = exp(cm) * log(exp(cm) + exp(-cm))               [1,D]  positive (== 2*cosh(cm))
+//   pn  = div(p, den)                                     [B,D] / [1,D]
+//   h  <- h + 0.25 * (pn * a)                             [B,D] x [B,1]
+//   loss = mse_loss(h, target)
+//
+// `kernac verify-grad examples/stack_slice_layernorm.krn` checks the gradients
+// (d_ws rows 8j..8j+8 receive layer j's gradient via scatter-ADD).
+
+@grad(ws, b, z, tau, target)
+fn stack_slice_loss(
+    ws: Tensor<f32, [32, 8]>,
+    b: Tensor<f32, [8]>,
+    z: Tensor<f32, [4, 8]>,
+    tau: Tensor<f32, [4, 1]>,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    let mut tau_n = tau;
+    for j in 0..4 {
+        let wj: Tensor<f32, [8, 8]> = tensor_slice(ws, j * 8, j * 8 + 8, 0, 8);
+        let hn = layernorm(h, 1.0e-5);
+        let s = row_mean(h);
+        tau_n = add(scale(tau_n, 0.9), scale(s, 0.1));
+        let a = sigmoid(scale(sub(s, tau_n), 3.3333333));
+        let p = silu(add(matmul(hn, transpose(wj)), b));
+        let cm = col_mean(p);
+        let den = mul(exp(cm), log(add(exp(cm), exp(scale(cm, -1.0)))));
+        let pn = div(p, den);
+        let o = mul(pn, a);
+        h = add(h, scale(o, 0.25));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let ws: Tensor<f32, [32, 8]> = rand(1, 0.25);
+    let b: Tensor<f32, [8]> = rand(2, 0.1);
+    let z: Tensor<f32, [4, 8]> = rand(3, 0.3);
+    let tau: Tensor<f32, [4, 1]> = rand(4, 0.05);
+    let t: Tensor<f32, [4, 8]> = rand(5, 0.05);
+    let g = stack_slice_loss_grad(ws, b, z, tau, t);
+    println("STACK_SLICE_loss=", g.loss, " dws=", tensor_sum(g.d_ws), " db=", tensor_sum(g.d_b),
+            " dz=", tensor_sum(g.d_z), " dtau=", tensor_sum(g.d_tau));
+    // per-layer gradient bands of the one stacked adjoint slab
+    let mut live: i32 = 0;
+    for j in 0..4 {
+        let band: Tensor<f32, [8, 8]> = tensor_slice(g.d_ws, j * 8, j * 8 + 8, 0, 8);
+        if max_abs(band) > 1.0e-7 { live = live + 1; }
+    }
+    println("STACK_SLICE_live_bands=", live, " finite=", tensor_finite(g.d_ws), " peak=", arena_peak());
+    return 0;
+}

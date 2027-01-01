@@ -48,6 +48,11 @@ TENSOR_RESULT_BUILTINS = {
     "ternary_matmul",
     # v1.30 row/col views + reshape (materialized: each owns a fresh slab)
     "tensor_row", "tensor_col", "reshape",
+    # v1.31 general slice + P3 tensor math (materialized: each owns a fresh slab;
+    # exp/log are tensor results only when the call returns a tensor - guarded in
+    # expr_alloc, since the scalar libm wrappers share the name)
+    "tensor_slice", "exp", "log", "div",
+    "row_mean", "col_mean", "layernorm",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -81,7 +86,10 @@ def init_is_fresh_tensor(expr):
         return False
     if getattr(expr, "target_kind", None) != "builtin":
         return False
-    return getattr(expr, "builtin", None) in TENSOR_RESULT_BUILTINS
+    if getattr(expr, "builtin", None) not in TENSOR_RESULT_BUILTINS:
+        return False
+    ty = getattr(expr, "type", None)
+    return ty is not None and getattr(ty, "kind", None) == "tensor"
 
 
 # v0.9.0 auto-sized static arena: compiled default = static peak + small
@@ -251,7 +259,7 @@ class MemPlan:
                 pk = max(pk, tot + cp)
                 return tot + ct, pk
             name = getattr(e, "builtin", None)
-            if name in TENSOR_RESULT_BUILTINS:
+            if name in TENSOR_RESULT_BUILTINS and getattr(e.type, "kind", None) == "tensor":
                 size = tensor_arena_bytes(e.type)
                 pk = max(pk, tot + size)
                 return tot + size, pk
