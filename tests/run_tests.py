@@ -324,6 +324,17 @@ Covers:
      arms: gdn2_scan + gdn_scan on the release grid + tails vs NumPy float64,
      default vs scalar vs legacy).
 
+ 49. v1.36.0 5-trit G-search quantizer (R40) + cfdn_scan @grad backward
+     speedup: `kerna_quant_5trit_gsearch` / `kerna_lut_gsearch_pack_row` /
+     `kerna_lut_gsearch_build` (runtime/kerna_lut_mm.h: per-row scale search
+     s = maxabs*2^(g/16), g=-15..+15, first strict min SSE, same fp32 scale
+     slot -> 0 extra bits; 243/243 byte codec, exact NumPy/torch parity,
+     MSE reduction ~62-64% on Gaussian K=72/144/512, 34% Student-t, 15%
+     outlier-10x, never worse than RTN); `kerna_grad_cfdn_scan` AVX-512
+     double hot loops + 8-lane double sigmoid (Cody-Waite + deg-10 Taylor +
+     vscalefpd) + cached gates + double state log + ping-pong carry (pool vs
+     1T bit-identical 0.0, arena delta 0, verify-grad max abs err <= 1e-4).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -8926,6 +8937,261 @@ def main():
         print(f"{'PASS' if v135_ok else 'FAIL'}  v1.35.0 section (cfdn_scan: inline fused precompute + FP64 underflow guard + @grad backward)")
         if not v135_ok:
             failures.append("v1.35.0 section")
+
+        # 49) v1.36.0: 5-trit G-search quantizer (R40) + cfdn_scan @grad
+        #     backward speedup (AVX-512 double hot loops, vectorised sigmoid)
+        print("\n== [49/49] v1.36.0: 5-trit G-search per-row scale quantizer (R40) + cfdn_scan @grad AVX-512 double backward ==")
+        v136_ok = True
+        v136_info = {}
+        cc136 = find_compiler(args.cc)
+
+        # 49a) tests/test_v136_gsearch.c — codec bijection, R40 reference
+        #      parity, MSE win vs maxabs RTN, pack/build/storage accounting,
+        #      e2e matmul, edge cases
+        v136c_ok = False
+        v136c_info = {}
+        if cc136 is None:
+            v136_ok = False
+            failures.append("v1.36 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.36.0 section")
+        else:
+            src136 = ROOT / "tests" / "test_v136_gsearch.c"
+            bin136 = td / "test_v136_gsearch"
+            cmd136 = compiler_cmd(cc136) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                            "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                            str(src136), "-o", str(bin136), "-lm"]
+            pb136 = run(cmd136, env=base_env, timeout=600)
+            if pb136.returncode != 0:
+                v136_ok = False
+                failures.append("v1.36 G-search test build")
+                print(pb136.stderr[-2500:])
+            else:
+                kv = {}
+                dist = {}
+                r136 = run([str(bin136)], env=base_env, timeout=900)
+                for ln in r136.stdout.splitlines():
+                    if ln.startswith("V136_GS_DIST "):
+                        row = {}
+                        for tok in ln.split()[2:]:
+                            k, v = tok.split("=", 1)
+                            try:
+                                row[k] = float(v)
+                            except ValueError:
+                                row[k] = v
+                        dist[ln.split()[1]] = row
+                    elif ln.startswith("V136_"):
+                        for tok in ln.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                kv[k.strip()] = v
+
+                def _f136g(k, d="nan"):
+                    try:
+                        return float(kv.get(k, d))
+                    except Exception:
+                        return float(d)
+
+                checks136a = {
+                    "rc_zero": r136.returncode == 0 and "V136_GS_TESTS_PASS" in r136.stdout,
+                    "fails_zero": int(_f136g("V136_FAILS", "-1")) == 0,
+                    "tests_ge_30": int(_f136g("V136_TESTS", "0")) >= 30,
+                    "ref_mismatch_zero": (int(_f136g("V136_GS_MISMATCH", "-1")) == 0
+                                          and int(_f136g("V136_GS_SCALE_MISMATCH", "-1")) == 0),
+                    "never_worse_than_rtn": int(_f136g("V136_GS_NEGATIVE_ROWS", "-1")) == 0,
+                    "gauss_win_ge_55pct": (_f136g("V136_GS_GAUSS_K72_MEAN_RED_PCT") >= 55.0
+                                           and _f136g("V136_GS_GAUSS_K144_MEAN_RED_PCT") >= 55.0
+                                           and _f136g("V136_GS_GAUSS_K512_MEAN_RED_PCT") >= 55.0),
+                    "heavy_tail_win": (_f136g("V136_GS_T3_MEAN_RED_PCT") >= 25.0
+                                       and _f136g("V136_GS_OUTLIER_MEAN_RED_PCT") >= 10.0),
+                    "payload_bpw": 1.55 < _f136g("V136_PAYLOAD_BPW_K144") < 1.62,
+                    "zero_extra_bytes": int(_f136g("V136_STORAGE_EXTRA_BYTES", "-1")) == 0,
+                    "build_unpack": int(_f136g("V136_BUILD_UNPACK_BAD", "-1")) == 0,
+                    "matmul_gain": (_f136g("V136_MATMUL_REL_G") < _f136g("V136_MATMUL_REL_RTN")
+                                    and _f136g("V136_MATMUL_REL_GAIN_PCT") >= 20.0),
+                }
+                v136c_ok = all(checks136a.values())
+                v136c_info = {
+                    "passed": bool(v136c_ok), "checks": checks136a,
+                    "tests": int(_f136g("V136_TESTS", "0")), "fails": int(_f136g("V136_FAILS", "-1")),
+                    "trit_mismatch": int(_f136g("V136_GS_MISMATCH", "-1")),
+                    "gauss_k72_mean_red_pct": _f136g("V136_GS_GAUSS_K72_MEAN_RED_PCT"),
+                    "gauss_k144_mean_red_pct": _f136g("V136_GS_GAUSS_K144_MEAN_RED_PCT"),
+                    "gauss_k512_mean_red_pct": _f136g("V136_GS_GAUSS_K512_MEAN_RED_PCT"),
+                    "t3_mean_red_pct": _f136g("V136_GS_T3_MEAN_RED_PCT"),
+                    "outlier_mean_red_pct": _f136g("V136_GS_OUTLIER_MEAN_RED_PCT"),
+                    "payload_bpw_k144": _f136g("V136_PAYLOAD_BPW_K144"),
+                    "matmul_rel_g": _f136g("V136_MATMUL_REL_G"),
+                    "matmul_rel_rtn": _f136g("V136_MATMUL_REL_RTN"),
+                    "matmul_gain_pct": _f136g("V136_MATMUL_REL_GAIN_PCT"),
+                    "dist": dist,
+                }
+                if not v136c_ok:
+                    v136_ok = False
+                    failures.append("v1.36 G-search test")
+                    print(r136.stdout[-2500:])
+                print(f"{'PASS' if v136c_ok else 'FAIL'}  test_v136_gsearch.c: {v136c_info['tests']} checks, "
+                      f"trit mism {v136c_info['trit_mismatch']}, Gauss MSE reduction "
+                      f"{v136c_info['gauss_k72_mean_red_pct']:.1f}/{v136c_info['gauss_k144_mean_red_pct']:.1f}/"
+                      f"{v136c_info['gauss_k512_mean_red_pct']:.1f}% (K72/144/512), t3 {v136c_info['t3_mean_red_pct']:.1f}%, "
+                      f"outlier {v136c_info['outlier_mean_red_pct']:.1f}%, K144 {v136c_info['payload_bpw_k144']:.4f} b/w, "
+                      f"matmul rel {v136c_info['matmul_rel_g']:.3f} vs RTN {v136c_info['matmul_rel_rtn']:.3f} "
+                      f"(-{v136c_info['matmul_gain_pct']:.1f}%)")
+                results["v1360_gsearch"] = v136c_info
+
+        # 49b) NumPy/torch parity (exact trits/scale/pack vs R40 reference)
+        v136_parity_ok = False
+        v136_parity_info = {}
+        py136 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                py136 = cand
+                break
+        if py136:
+            pj136 = td / "v136_parity.json"
+            cmd = [py136, str(ROOT / "tests" / "test_v136_parity.py"), "--json-out", str(pj136)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            rp136 = run(cmd, env=base_env, timeout=900)
+            v136_parity_ok = (rp136.returncode == 0 and "V136_PARITY_PASS" in rp136.stdout)
+            if pj136.exists():
+                try:
+                    pjd136 = json.loads(pj136.read_text())
+                    v136_parity_info = {
+                        "passed": bool(v136_parity_ok),
+                        "total_trits": pjd136.get("total_trits"),
+                        "trit_mismatch": pjd136.get("trit_mismatch"),
+                        "scale_mismatch": pjd136.get("scale_mismatch"),
+                        "pack_mismatch": pjd136.get("pack_mismatch"),
+                        "negative_rows": pjd136.get("negative_rows"),
+                        "torch_available": pjd136.get("torch_available"),
+                        "torch_trit_mismatch": pjd136.get("torch_trit_mismatch"),
+                        "fixtures": len(pjd136.get("rows", [])),
+                    }
+                except Exception:
+                    v136_parity_info = {}
+            if not v136_parity_ok:
+                v136_ok = False
+                failures.append("v1.36 parity")
+                print(rp136.stdout[-2500:])
+                print(rp136.stderr[-1500:])
+            print(f"{'PASS' if v136_parity_ok else 'FAIL'}  v1.36 NumPy/torch parity (5-trit G-search, exact trits/scale/pack): "
+                  f"{v136_parity_info.get('total_trits')} trits, mismatches trit {v136_parity_info.get('trit_mismatch')} / "
+                  f"scale {v136_parity_info.get('scale_mismatch')} / pack {v136_parity_info.get('pack_mismatch')}, "
+                  f"torch mism {v136_parity_info.get('torch_trit_mismatch')}")
+        else:
+            print("SKIP: python/numpy not available for v1.36 parity")
+            v136_ok = False
+            failures.append("v1.36 parity (numpy unavailable)")
+        results["v1360_parity"] = v136_parity_info
+
+        # 49c) tests/test_v136_cfdn_grad.c — vectorised sigmoid accuracy,
+        #      pool-vs-1T bit-identical grad, f64 directional derivative,
+        #      in-process bench
+        v136g_ok = False
+        v136g_info = {}
+        if cc136 is not None:
+            src136g = ROOT / "tests" / "test_v136_cfdn_grad.c"
+            bin136g = td / "test_v136_cfdn_grad"
+            cmd136g = compiler_cmd(cc136) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src136g), "-o", str(bin136g), "-lm"]
+            pb136g = run(cmd136g, env=base_env, timeout=600)
+            if pb136g.returncode != 0:
+                v136_ok = False
+                failures.append("v1.36 grad test build")
+                print(pb136g.stderr[-2500:])
+            else:
+                e136 = dict(base_env)
+                e136.pop("KERNA_SIMD", None)
+                e136["KERNA_THREADS"] = "1"
+                r136g = run([str(bin136g)], env=e136, timeout=900)
+                gkv = {}
+                bench = []
+                for ln in r136g.stdout.splitlines():
+                    if ln.startswith("V136G_BENCH "):
+                        row = {}
+                        for tok in ln.split()[1:]:
+                            k, v = tok.split("=", 1)
+                            try:
+                                row[k] = float(v)
+                            except ValueError:
+                                row[k] = v
+                        bench.append(row)
+                    elif ln.startswith("V136G_"):
+                        for tok in ln.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                gkv[k.strip()] = v
+
+                def _fg136(k, d="nan"):
+                    try:
+                        return float(gkv.get(k, d))
+                    except Exception:
+                        return float(d)
+
+                checks136c = {
+                    "rc_zero": r136g.returncode == 0 and "V136G_GRAD_TESTS_PASS" in r136g.stdout,
+                    "fails_zero": int(_fg136("V136G_FAILS", "-1")) == 0,
+                    "tests_ge_17": int(_fg136("V136G_TESTS", "0")) >= 17,
+                    "sig_err_le_1e_12": 0.0 <= _fg136("V136G_SIG_MAX_ABS_ERR") <= 1.0e-12,
+                    "arena_delta_zero": int(_fg136("V136G_ARENA_DELTA", "-1")) == 0,
+                    "pool_bit_identical": _fg136("V136G_POOL_REL", "9") == 0.0,
+                    "dir_deriv_ok": 0.0 <= _fg136("V136G_DIR_MAX_REL_ERR") <= 2.0e-4,
+                    "bench_rows": len(bench) == 7 and all(0.0 < x.get("median_us", 0.0) < 5.0e6 for x in bench[:6]),
+                }
+                v136g_ok = all(checks136c.values())
+                v136g_info = {
+                    "passed": bool(v136g_ok), "checks": checks136c,
+                    "tests": int(_fg136("V136G_TESTS", "0")), "fails": int(_fg136("V136G_FAILS", "-1")),
+                    "sig_max_abs_err": _fg136("V136G_SIG_MAX_ABS_ERR"),
+                    "pool_rel": _fg136("V136G_POOL_REL"),
+                    "dir_max_rel_err": _fg136("V136G_DIR_MAX_REL_ERR"),
+                    "arena_delta": int(_fg136("V136G_ARENA_DELTA", "-1")),
+                    "bench": bench,
+                }
+                if not v136g_ok:
+                    v136_ok = False
+                    failures.append("v1.36 grad test")
+                    print(r136g.stdout[-2500:])
+                print(f"{'PASS' if v136g_ok else 'FAIL'}  test_v136_cfdn_grad.c: {v136g_info['tests']} checks, "
+                      f"sig max err {v136g_info['sig_max_abs_err']:.2e}, pool-vs-1T rel {v136g_info['pool_rel']:.1e}, "
+                      f"dir-deriv rel {v136g_info['dir_max_rel_err']:.2e}, bench " +
+                      ", ".join(f"{x.get('arm')}:{x.get('median_us', 0.0):.1f}us" for x in bench[:6]))
+                results["v1360_grad"] = v136g_info
+
+        # 49d) verify-grad grad_ops_v135.krn: v1.36.0 backward keeps exact
+        #      finite-difference parity (max abs err <= 1e-4, stricter than
+        #      the fixture's 1e-3 gate)
+        vg136_bin = td / "verify_grad_ops_v135_v136"
+        rvg136 = run([KERNAC, "verify-grad", str(ROOT / "tests" / "grad_ops_v135.krn"),
+                      "-o", str(vg136_bin), "--threads", "1"], env=base_env, timeout=900)
+        vg136_lines = [ln for ln in rvg136.stdout.splitlines() if ln.startswith("VERIFY_GRAD")]
+        vg136_errs = []
+        for _ln in vg136_lines:
+            _m = re.search(r"max_abs_err=([0-9.eE+-]+)", _ln)
+            if _m:
+                vg136_errs.append(float(_m.group(1)))
+        vg136_max = max(vg136_errs) if vg136_errs else None
+        vg136_ok = (rvg136.returncode == 0
+                    and "ALL_GRAD_CHECKS_PASSED" in rvg136.stdout
+                    and len(vg136_lines) >= 6
+                    and all("PASS" in _ln for _ln in vg136_lines)
+                    and vg136_max is not None and vg136_max <= 1.0e-4)
+        if not vg136_ok:
+            v136_ok = False
+            failures.append("v1.36 verify-grad parity")
+            print(rvg136.stdout[-2500:])
+        print(f"{'PASS' if vg136_ok else 'FAIL'}  v1.36 verify-grad (cfdn_scan @grad, gate <= 1e-4): "
+              f"{len(vg136_lines)} fns, max_abs_err={vg136_max:.3e}" if vg136_max is not None
+              else f"{'PASS' if vg136_ok else 'FAIL'}  v1.36 verify-grad: no lines")
+        v136_info = {"gsearch": v136c_info, "parity": v136_parity_info, "grad": v136g_info,
+                     "verify_grad": {"passed": bool(vg136_ok), "functions": len(vg136_lines),
+                                     "max_abs_err": vg136_max}}
+        v136_ok = v136_ok and v136c_ok and v136_parity_ok and v136g_ok and vg136_ok
+        results["v1360"] = {"passed": bool(v136_ok), **v136_info}
+        print(f"{'PASS' if v136_ok else 'FAIL'}  v1.36.0 section (5-trit G-search quantizer + cfdn_scan @grad AVX-512 double backward)")
+        if not v136_ok:
+            failures.append("v1.36.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

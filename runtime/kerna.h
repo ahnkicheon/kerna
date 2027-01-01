@@ -12579,14 +12579,21 @@ static void kerna_grad_gdn2_scan(KernaCtx *ctx, KernaTensor *dq, KernaTensor *dk
 
 /* ------------------------------------------------------------------------- */
 /* v1.35.0: cfdn_scan static reverse-mode AD kernel                          */
+/* v1.36.0: AVX-512 double hot loops + vectorised sigmoid + gate cache       */
 /*                                                                           */
 /*   cfdn_scan(q, k, v, eb, ww, wd, theta, u, H) -> [T, H*dh]  (forward)      */
 /*   reverse: dy [T, H*dh] -> dq, dk, dv, deb, dww, dwd, dtheta, du           */
 /*                                                                           */
 /*   One head: double forward recompute (paper recurrence, clamped theta so  */
-/*   the FP64 model matches the FP32 kernel's sigmoid clamp), saving float   */
-/*   S_t [dh*dh], o_t [dh], r_t, delta_t [dh], drem_t [dh], m_t [dh] per      */
-/*   token (same heap scratch policy as gdn2_scan grad; arena untouched).    */
+/*   the FP64 model matches the FP32 kernel's sigmoid clamp), saving double  */
+/*   S_t [dh*dh], o_t [dh], r_t, delta_t [dh], drem_t [dh], m_t [dh] and the */
+/*   three gate sigmoids b/a/w [3*dh] per token in heap scratch (same policy */
+/*   as gdn2_scan grad; arena untouched).  v1.36.0 stores the forward state  */
+/*   directly in the per-token double log (the state update writes S_t from  */
+/*   S_{t-1} in one fused pass, no S stack buffer + memcpy), caches the gate */
+/*   sigmoids from the forward pass so the reverse sweep never recomputes    */
+/*   them, and evaluates sigmoid 8-wide in AVX-512 double (Cody-Waite range  */
+/*   reduction + degree-10 Taylor + vscalefpd, max abs err vs libm <= 1e-13).*/
 /*   Reverse sweep in double: RMSNorm -> o (oa, rc, cs, mnew) -> mnew (cinv, */
 /*   delta) -> drem (fr, delta) -> delta (wv, pred, cb m) -> state update    */
 /*   (a_i S, upd_i drem) -> oa/pred (qr_i / bk_i vs S_{t-1}) -> bk (b, adr,  */
@@ -12595,6 +12602,10 @@ static void kerna_grad_gdn2_scan(KernaCtx *ctx, KernaTensor *dq, KernaTensor *dk
 /*   theta = rho (1 - 8 rho) drho, u -> mu = u/(8 sqrt(1+|u|^2)) Jacobian -> */
 /*   q/k per-head L2-normalise chain rule and sigmoid gate derivatives.      */
 /*   Adjoint tensors are float and accumulated with += (zeroed by codegen).  */
+/*   The O(dh^2) state matvec / state update / state-adjoint / outer-product */
+/*   loops and the state log stores use explicit AVX-512 double (8 lanes)    */
+/*   when dh % 8 == 0, with the original scalar double loops as fallback;    */
+/*   the state-adjoint carry ping-pongs two buffers (no per-token memcpy).   */
 /* ------------------------------------------------------------------------- */
 typedef struct {
     KernaTensor *dq, *dk, *dv, *deb, *dww, *dwd, *dtheta, *du;
@@ -12603,6 +12614,211 @@ typedef struct {
     float *scratch;
     size_t per;
 } KernaCfdnGradJob;
+
+#if KERNA_HAS_AVX512
+/* v1.36.0: 8-lane double sigmoid for the grad recompute:
+ *   sigmoid(x) = 1 / (1 + exp(-x))
+ *   exp(z): n = round(z log2 e), r = z - n ln2 (hi+lo), exp(r) = degree-10
+ *   Taylor on |r| <= ln2/2 (error ~6e-14), 2^n via _mm512_scalef_pd. */
+static inline __m512 kerna_cfdn_sig_pd8(__m512 x)
+{
+    const __m512 one = _mm512_set1_pd(1.0);
+    const __m512 negx = _mm512_sub_pd(_mm512_setzero_pd(), x);
+    const __m512 t = _mm512_mul_pd(negx, _mm512_set1_pd(1.4426950408889634073599246810018921));
+    const __m512 n = _mm512_roundscale_pd(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_pd(n, _mm512_set1_pd(6.93147180369123816490e-01), negx);
+    r = _mm512_fnmadd_pd(n, _mm512_set1_pd(1.90821492927058770002e-10), r);
+    __m512 p = _mm512_set1_pd(1.0 / 3628800.0);
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 362880.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 40320.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 5040.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 720.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 120.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 24.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 6.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(0.5));
+    p = _mm512_fmadd_pd(p, r, one);
+    p = _mm512_fmadd_pd(p, r, one);
+    const __m512 e = _mm512_scalef_pd(p, n);
+    return _mm512_div_pd(one, _mm512_add_pd(one, e));
+}
+#endif
+
+/* dst[i] = sigmoid(src[i]) in double; src is float (the gate tensors). */
+static void kerna_cfdn_sig_row(const float *src, int n, double *dst)
+{
+    int i = 0;
+#if KERNA_HAS_AVX512
+    for (; i + 8 <= n; i += 8) {
+        const __m512 x = _mm512_cvtps_pd(_mm256_loadu_ps(src + i));
+        _mm512_storeu_pd(dst + i, kerna_cfdn_sig_pd8(x));
+    }
+#endif
+    for (; i < n; i++) dst[i] = kerna_gdn_dsig((double)src[i]);
+}
+
+/* forward: pred[j] = sum_i bk[i] S[i][j];  oa[j] = sum_i qr[i] S[i][j] */
+static void kerna_cfdn_grad_fwd_mv2(const double *S, const double *bk,
+                                    const double *qr, int dh, double *pred, double *oa)
+{
+#if KERNA_HAS_AVX512
+    if ((dh & 7) == 0) {
+        for (int j0 = 0; j0 < dh; j0 += 8) {
+            __m512 ap = _mm512_setzero_pd(), ao = _mm512_setzero_pd();
+            for (int i = 0; i < dh; ++i) {
+                const __m512 s = _mm512_loadu_pd(S + (size_t)i * dh + j0);
+                ap = _mm512_fmadd_pd(_mm512_set1_pd(bk[i]), s, ap);
+                ao = _mm512_fmadd_pd(_mm512_set1_pd(qr[i]), s, ao);
+            }
+            _mm512_storeu_pd(pred + j0, ap);
+            _mm512_storeu_pd(oa + j0, ao);
+        }
+        return;
+    }
+#endif
+    for (int j = 0; j < dh; ++j) { pred[j] = 0.0; oa[j] = 0.0; }
+    for (int i = 0; i < dh; ++i) {
+        const double bi = bk[i], qi = qr[i];
+        const double *srow = S + (size_t)i * dh;
+        for (int j = 0; j < dh; ++j) {
+            pred[j] += bi * srow[j];
+            oa[j] += qi * srow[j];
+        }
+    }
+}
+
+/* forward state update: dst[i][j] = a[i] * prev[i][j] + upd[i] * drem[j]
+ * (prev may be NULL = zero state; dst may equal prev) */
+static void kerna_cfdn_grad_fwd_state(double *dst, const double *prev, const double *a,
+                                      const double *upd, const double *drem, int dh)
+{
+#if KERNA_HAS_AVX512
+    if ((dh & 7) == 0 && prev != NULL && prev != dst) {
+        for (int i = 0; i < dh; ++i) {
+            const __m512 ai = _mm512_set1_pd(a[i]);
+            const __m512 ui = _mm512_set1_pd(upd[i]);
+            const double *pr = prev + (size_t)i * dh;
+            double *dr = dst + (size_t)i * dh;
+            for (int j = 0; j < dh; j += 8) {
+                const __m512 pv = _mm512_loadu_pd(pr + j);
+                _mm512_storeu_pd(dr + j, _mm512_fmadd_pd(ui, _mm512_loadu_pd(drem + j),
+                                                         _mm512_mul_pd(ai, pv)));
+            }
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < dh; ++i) {
+        const double ai = a[i], ui = upd[i];
+        double *dr = dst + (size_t)i * dh;
+        if (prev) {
+            const double *pr = prev + (size_t)i * dh;
+            for (int j = 0; j < dh; ++j) dr[j] = ai * pr[j] + ui * drem[j];
+        } else {
+            for (int j = 0; j < dh; ++j) dr[j] = ui * drem[j];
+        }
+    }
+}
+
+/* reverse state-adjoint pass:
+ *   da[i] = sum_j carryS[i][j] Sprev[i][j]
+ *   dupd[i] = sum_j carryS[i][j] drt[j]
+ *   ddrem_state[j] += sum_i upd[i] carryS[i][j]
+ *   dSprev[i][j] = aa[i] carryS[i][j] */
+static void kerna_cfdn_grad_rev_state(const double *carryS, const double *Sprev,
+                                      const double *drt, const double *upd,
+                                      const double *aa, double *dSprev,
+                                      double *ddrem_state, double *da, double *dupd, int dh)
+{
+    for (int j = 0; j < dh; ++j) ddrem_state[j] = 0.0;
+#if KERNA_HAS_AVX512
+    if ((dh & 7) == 0) {
+        for (int i = 0; i < dh; ++i) {
+            const double *csr = carryS + (size_t)i * dh;
+            const double *sp = Sprev + (size_t)i * dh;
+            double *dsp = dSprev + (size_t)i * dh;
+            const __m512 aa_i = _mm512_set1_pd(aa[i]);
+            const __m512 upd_i = _mm512_set1_pd(upd[i]);
+            __m512 adai = _mm512_setzero_pd(), adup = _mm512_setzero_pd();
+            for (int j = 0; j < dh; j += 8) {
+                const __m512 st = _mm512_loadu_pd(csr + j);
+                adai = _mm512_fmadd_pd(st, _mm512_loadu_pd(sp + j), adai);
+                adup = _mm512_fmadd_pd(st, _mm512_loadu_pd(drt + j), adup);
+                const __m512 dd = _mm512_fmadd_pd(upd_i, st, _mm512_loadu_pd(ddrem_state + j));
+                _mm512_storeu_pd(ddrem_state + j, dd);
+                _mm512_storeu_pd(dsp + j, _mm512_mul_pd(aa_i, st));
+            }
+            da[i] = _mm512_reduce_add_pd(adai);
+            dupd[i] = _mm512_reduce_add_pd(adup);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < dh; ++i) {
+        const double *csr = carryS + (size_t)i * dh;
+        const double *sp = Sprev + (size_t)i * dh;
+        double *dsp = dSprev + (size_t)i * dh;
+        double dai = 0.0, dup = 0.0;
+        const double ai = aa[i], ui = upd[i];
+        for (int j = 0; j < dh; ++j) {
+            const double st = csr[j];
+            dai += st * sp[j];
+            dup += st * drt[j];
+            ddrem_state[j] += ui * st;
+            dsp[j] = ai * st;
+        }
+        da[i] = dai;
+        dupd[i] = dup;
+    }
+}
+
+/* reverse step 5: dSprev[i][j] += qr[i]*g[j] - bk[i]*ddelta[j] (row-major,
+ * i outer so the j loop is contiguous);
+ *   dqr[i] = sum_j g[j] Sprev[i][j];  dbk[i] = -sum_j ddelta[j] Sprev[i][j] */
+static void kerna_cfdn_grad_rev_outer(double *dSprev, const double *Sprev,
+                                      const double *qr, const double *bk,
+                                      const double *g, const double *ddelta,
+                                      int dh, double *dqr, double *dbk)
+{
+#if KERNA_HAS_AVX512
+    if ((dh & 7) == 0) {
+        for (int i = 0; i < dh; ++i) {
+            const __m512 qi = _mm512_set1_pd(qr[i]);
+            const __m512 bi = _mm512_set1_pd(bk[i]);
+            const double *sp = Sprev + (size_t)i * dh;
+            double *dsp = dSprev + (size_t)i * dh;
+            __m512 ar = _mm512_setzero_pd(), ab = _mm512_setzero_pd();
+            for (int j = 0; j < dh; j += 8) {
+                const __m512 gv = _mm512_loadu_pd(g + j);
+                const __m512 dv = _mm512_loadu_pd(ddelta + j);
+                const __m512 sv = _mm512_loadu_pd(sp + j);
+                __m512 dp = _mm512_loadu_pd(dsp + j);
+                dp = _mm512_fmadd_pd(qi, gv, dp);
+                dp = _mm512_fnmadd_pd(bi, dv, dp);
+                _mm512_storeu_pd(dsp + j, dp);
+                ar = _mm512_fmadd_pd(gv, sv, ar);
+                ab = _mm512_fmadd_pd(dv, sv, ab);
+            }
+            dqr[i] = _mm512_reduce_add_pd(ar);
+            dbk[i] = -_mm512_reduce_add_pd(ab);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < dh; ++i) {
+        const double *sp = Sprev + (size_t)i * dh;
+        double *dsp = dSprev + (size_t)i * dh;
+        const double qi = qr[i], bi = bk[i];
+        double accr = 0.0, accb = 0.0;
+        for (int j = 0; j < dh; ++j) {
+            dsp[j] += qi * g[j] - bi * ddelta[j];
+            accr += g[j] * sp[j];
+            accb -= ddelta[j] * sp[j];
+        }
+        dqr[i] = accr;
+        dbk[i] = accb;
+    }
+}
 
 static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
     const int T = j->T, D = j->D, dh = j->dh;
@@ -12618,12 +12834,28 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
     const double eps = (double)KERNA_GDN_L2_EPS;
     const double rms_eps = (double)KERNA_RMS_EPS;
     const double scale = 1.0 / sqrt((double)dh);
-    float *Sstore = scratch;                            /* [T][nn]        */
-    float *ostore = Sstore + (size_t)T * nn;            /* [T][dh]        */
-    float *rstore = ostore + (size_t)T * dh;            /* [T]            */
-    float *dstore = rstore + T;                         /* [T][dh] delta  */
-    float *dremstore = dstore + (size_t)T * dh;         /* [T][dh]        */
-    float *mstore = dremstore + (size_t)T * dh;         /* [T][dh] m_t    */
+
+    /* double scratch layout (v1.36.0):
+     *   Sstore [T][nn] | ostore [T][dh] | rstore [T] | dstore [T][dh] |
+     *   dremstore [T][dh] | mstore [T][dh] | gstore [T][3*dh] | zeroS [nn] |
+     *   zeroV [dh] | carry buffers A,B [nn] each
+     * gstore holds the forward pass's gate sigmoids b/a/w (double) for one
+     * token back-to-back; the reverse sweep reads them instead of calling
+     * exp() again.  The two carry buffers ping-pong (no per-token memcpy). */
+    double *sd = (double *)scratch;
+    double *Sstore = sd;
+    double *ostore = Sstore + (size_t)T * nn;
+    double *rstore = ostore + (size_t)T * dh;
+    double *dstore = rstore + T;
+    double *dremstore = dstore + (size_t)T * dh;
+    double *mstore = dremstore + (size_t)T * dh;
+    double *gstore = mstore + (size_t)T * dh;
+    double *zeroS = gstore + (size_t)T * 3 * dh;
+    double *zeroV = zeroS + nn;
+    double *bufA = zeroV + dh;
+    double *bufB = bufA + nn;
+    memset(zeroS, 0, (size_t)nn * sizeof(double));
+    memset(zeroV, 0, (size_t)dh * sizeof(double));
 
     double mu0[KERNA_GDN2_MAX_DH];
     double rho, sr, cs, mu2;
@@ -12631,22 +12863,16 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
     const float *u_h = u + (size_t)h * dh;
     kerna_cfdn_dparams(theta_h, u_h, dh, mu0, &rho, &sr, &cs, &mu2);
 
-    double Sbuf[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
-    double mbuf[KERNA_GDN2_MAX_DH];
-    double carryS[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
-    double carryM[KERNA_GDN2_MAX_DH];
     double dmu_acc[KERNA_GDN2_MAX_DH];
     double dtheta_acc = 0.0;
 
     /* ---- double forward recompute, saving per-token state --------------- */
     {
-        double S[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
         double m[KERNA_GDN2_MAX_DH];
         double qd[KERNA_GDN2_MAX_DH], adr[KERNA_GDN2_MAX_DH], bk[KERNA_GDN2_MAX_DH];
         double qr[KERNA_GDN2_MAX_DH], wv[KERNA_GDN2_MAX_DH], upd[KERNA_GDN2_MAX_DH];
         double pred[KERNA_GDN2_MAX_DH], oa[KERNA_GDN2_MAX_DH], drem[KERNA_GDN2_MAX_DH];
         double o[KERNA_GDN2_MAX_DH], mnew[KERNA_GDN2_MAX_DH], delta[KERNA_GDN2_MAX_DH];
-        memset(S, 0, (size_t)nn * sizeof(double));
         memset(m, 0, (size_t)dh * sizeof(double));
         for (int t = 0; t < T; ++t) {
             const size_t row = (size_t)t * D + (size_t)h * dh;
@@ -12659,11 +12885,16 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
             if (nq < eps) nq = eps;
             if (nk < eps) nk = eps;
             const double qs = 1.0 / nq, ks = 1.0 / nk;
+            double *gt = gstore + (size_t)t * 3 * dh;
+            double *bbd = gt, *aad = gt + dh, *wwd = gt + 2 * dh;
+            kerna_cfdn_sig_row(eb + row, dh, bbd);
+            kerna_cfdn_sig_row(wd + row, dh, aad);
+            kerna_cfdn_sig_row(ww + row, dh, wwd);
             for (int i = 0; i < dh; ++i) {
                 const double qi = (double)q[row + i] * qs, ki = (double)k[row + i] * ks;
-                const double b = kerna_gdn_dsig((double)eb[row + i]);
-                const double a = kerna_gdn_dsig((double)wd[row + i]);
-                const double w = kerna_gdn_dsig((double)ww[row + i]);
+                const double b = bbd[i];
+                const double a = aad[i];
+                const double w = wwd[i];
                 qd[i] = qi - mu0[i];
                 adr[i] = sr * (ki - mu0[i]);
                 bk[i] = b * adr[i] * a;
@@ -12679,15 +12910,9 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
             const double rc = sr * aqd * invk;
             const double fr = 1.0 - cs * cs * beta * invk;
             for (int i = 0; i < dh; ++i) upd[i] *= invk;
-            for (int j = 0; j < dh; ++j) { pred[j] = 0.0; oa[j] = 0.0; }
-            for (int i = 0; i < dh; ++i) {
-                const double bi = bk[i], qi = qr[i];
-                const double *srow = S + (size_t)i * dh;
-                for (int j = 0; j < dh; ++j) {
-                    pred[j] += bi * srow[j];
-                    oa[j] += qi * srow[j];
-                }
-            }
+            const double *Sprev = (t > 0) ? Sstore + (size_t)(t - 1) * nn : zeroS;
+            double *Scur = Sstore + (size_t)t * nn;
+            kerna_cfdn_grad_fwd_mv2(Sprev, bk, qr, dh, pred, oa);
             double ms = 0.0;
             for (int j = 0; j < dh; ++j) {
                 const double dj = wv[j] - pred[j] - cb * m[j];
@@ -12699,221 +12924,175 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
             }
             ms = ms / (double)dh + rms_eps;
             const double r = 1.0 / sqrt(ms);
-            for (int i = 0; i < dh; ++i) {
-                const double ai = kerna_gdn_dsig((double)wd[row + i]);
-                const double ui = upd[i];
-                double *srow = S + (size_t)i * dh;
-                for (int j = 0; j < dh; ++j) srow[j] = ai * srow[j] + ui * drem[j];
-            }
+            kerna_cfdn_grad_fwd_state(Scur, (t > 0) ? Sprev : NULL, aad, upd, drem, dh);
             for (int j = 0; j < dh; ++j) m[j] = mnew[j];
-            for (int q2 = 0; q2 < nn; ++q2) Sstore[(size_t)t * nn + q2] = (float)S[q2];
             for (int j = 0; j < dh; ++j) {
-                ostore[(size_t)t * dh + j] = (float)o[j];
-                dstore[(size_t)t * dh + j] = (float)delta[j];
-                dremstore[(size_t)t * dh + j] = (float)drem[j];
-                mstore[(size_t)t * dh + j] = (float)mnew[j];
+                ostore[(size_t)t * dh + j] = o[j];
+                dstore[(size_t)t * dh + j] = delta[j];
+                dremstore[(size_t)t * dh + j] = drem[j];
+                mstore[(size_t)t * dh + j] = mnew[j];
             }
-            rstore[t] = (float)r;
+            rstore[t] = r;
         }
     }
 
     /* ---- reverse sweep (double) ----------------------------------------- */
-    memset(carryS, 0, (size_t)nn * sizeof(double));
-    memset(carryM, 0, (size_t)dh * sizeof(double));
-    memset(dmu_acc, 0, (size_t)dh * sizeof(double));
-    for (int t = T - 1; t >= 0; --t) {
-        const size_t row = (size_t)t * D + (size_t)h * dh;
-        double qhat[KERNA_GDN2_MAX_DH], khat[KERNA_GDN2_MAX_DH], bb[64], aa[64], wwv[64];
-        double qd[KERNA_GDN2_MAX_DH], adr[KERNA_GDN2_MAX_DH], bk[KERNA_GDN2_MAX_DH];
-        double qr[KERNA_GDN2_MAX_DH], upd[KERNA_GDN2_MAX_DH], wv[64];
-        double Sprev[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
-        double mprev[KERNA_GDN2_MAX_DH], mnew[KERNA_GDN2_MAX_DH];
-        double ot[KERNA_GDN2_MAX_DH], dt[KERNA_GDN2_MAX_DH], drt[KERNA_GDN2_MAX_DH];
-        double dSprev[KERNA_GDN2_MAX_DH * KERNA_GDN2_MAX_DH];
-        double db[64], da[64], dw[64], dbk[64], dqr[64], dupd[64], dadr[64], dqd[64];
-        double dqhat[64], dkhat[64], dmu[64];
-        double g[64], ddelta[64], ddrem[64], dmnew[64], ddelta_w[64];
-        double nqraw = 0.0, nkraw = 0.0;
-        for (int i = 0; i < dh; ++i) {
-            nqraw += (double)q[row + i] * (double)q[row + i];
-            nkraw += (double)k[row + i] * (double)k[row + i];
-        }
-        nqraw = sqrt(nqraw); nkraw = sqrt(nkraw);
-        const double nq = (nqraw < eps) ? eps : nqraw;
-        const double nk = (nkraw < eps) ? eps : nkraw;
-        const double qs = 1.0 / nq, ks = 1.0 / nk;
-        double bsum = 0.0, km = 0.0, aqd = 0.0;
-        for (int i = 0; i < dh; ++i) {
-            qhat[i] = (double)q[row + i] * qs;
-            khat[i] = (double)k[row + i] * ks;
-            bb[i] = kerna_gdn_dsig((double)eb[row + i]);
-            aa[i] = kerna_gdn_dsig((double)wd[row + i]);
-            wwv[i] = kerna_gdn_dsig((double)ww[row + i]);
-            qd[i] = qhat[i] - mu0[i];
-            adr[i] = sr * (khat[i] - mu0[i]);
-            bk[i] = bb[i] * adr[i] * aa[i];
-            qr[i] = sr * aa[i] * qd[i];
-            wv[i] = wwv[i] * (double)v[row + i];
-            bsum += bb[i]; km += khat[i] * mu0[i]; aqd += adr[i] * qd[i];
-        }
-        const double beta = bsum / (double)dh;
-        const double kappa = 1.0 + (1.0 - rho) * (mu2 - 2.0 * km);
-        const double invk = 1.0 / kappa;
-        const double cb = cs * beta, cinv = cs * invk;
-        const double rc = sr * aqd * invk;
-        const double fr = 1.0 - cs * cs * beta * invk;
-        for (int i = 0; i < dh; ++i) upd[i] = adr[i] * invk;
-        const double rt = (double)rstore[t];
-        for (int j = 0; j < dh; ++j) {
-            ot[j] = (double)ostore[(size_t)t * dh + j];
-            dt[j] = (double)dstore[(size_t)t * dh + j];
-            drt[j] = (double)dremstore[(size_t)t * dh + j];
-            mnew[j] = (double)mstore[(size_t)t * dh + j];
-            if (t > 0) {
-                mprev[j] = (double)mstore[(size_t)(t - 1) * dh + j];
+    {
+        double *carryS = bufA, *dSprev = bufB;
+        double carryM[KERNA_GDN2_MAX_DH];
+        memset(carryS, 0, (size_t)nn * sizeof(double));
+        memset(carryM, 0, (size_t)dh * sizeof(double));
+        memset(dmu_acc, 0, (size_t)dh * sizeof(double));
+        for (int t = T - 1; t >= 0; --t) {
+            const size_t row = (size_t)t * D + (size_t)h * dh;
+            double qhat[KERNA_GDN2_MAX_DH], khat[KERNA_GDN2_MAX_DH];
+            double qd[KERNA_GDN2_MAX_DH], adr[KERNA_GDN2_MAX_DH], bk[KERNA_GDN2_MAX_DH];
+            double qr[KERNA_GDN2_MAX_DH], upd[KERNA_GDN2_MAX_DH];
+            double db[64], da[64], dw[64], dbk[64], dqr[64], dupd[64], dadr[64], dqd[64];
+            double dqhat[64], dkhat[64], dmu[64];
+            double g[64], ddelta[64], ddrem[64], dmnew[64];
+            const double *Sprev = (t > 0) ? Sstore + (size_t)(t - 1) * nn : zeroS;
+            const double *mprev = (t > 0) ? mstore + (size_t)(t - 1) * dh : zeroV;
+            const double *mnew = mstore + (size_t)t * dh;
+            const double *ot = ostore + (size_t)t * dh;
+            const double *dt = dstore + (size_t)t * dh;
+            const double *drt = dremstore + (size_t)t * dh;
+            const double *gt = gstore + (size_t)t * 3 * dh;
+            const double *bb = gt, *aa = gt + dh, *wwv = gt + 2 * dh;
+            double nqraw = 0.0, nkraw = 0.0;
+            for (int i = 0; i < dh; ++i) {
+                nqraw += (double)q[row + i] * (double)q[row + i];
+                nkraw += (double)k[row + i] * (double)k[row + i];
+            }
+            nqraw = sqrt(nqraw); nkraw = sqrt(nkraw);
+            const double nq = (nqraw < eps) ? eps : nqraw;
+            const double nk = (nkraw < eps) ? eps : nkraw;
+            const double qs = 1.0 / nq, ks = 1.0 / nk;
+            double bsum = 0.0, km = 0.0, aqd = 0.0;
+            for (int i = 0; i < dh; ++i) {
+                qhat[i] = (double)q[row + i] * qs;
+                khat[i] = (double)k[row + i] * ks;
+                qd[i] = qhat[i] - mu0[i];
+                adr[i] = sr * (khat[i] - mu0[i]);
+                bk[i] = bb[i] * adr[i] * aa[i];
+                qr[i] = sr * aa[i] * qd[i];
+                bsum += bb[i]; km += khat[i] * mu0[i]; aqd += adr[i] * qd[i];
+            }
+            const double beta = bsum / (double)dh;
+            const double kappa = 1.0 + (1.0 - rho) * (mu2 - 2.0 * km);
+            const double invk = 1.0 / kappa;
+            const double cb = cs * beta, cinv = cs * invk;
+            const double rc = sr * aqd * invk;
+            const double fr = 1.0 - cs * cs * beta * invk;
+            for (int i = 0; i < dh; ++i) upd[i] = adr[i] * invk;
+            const double rt = rstore[t];
+            /* 1) RMSNorm backward: y = r o, r = rstore */
+            double doty = 0.0;
+            for (int j = 0; j < dh; ++j) doty += (double)dy[row + j] * (rt * ot[j]);
+            for (int j = 0; j < dh; ++j)
+                g[j] = scale * (rt * (double)dy[row + j] - (rt * rt * ot[j] / (double)dh) * doty);
+
+            /* 2) state-update adjoints (dSt = carryS) */
+            double drc = 0.0, dcs = 0.0, dcb = 0.0, dcinv = 0.0, dfr = 0.0;
+            double dinvk = 0.0, dsr = 0.0;
+            double ddrem_state[64];
+            kerna_cfdn_grad_rev_state(carryS, Sprev, drt, upd, aa, dSprev,
+                                      ddrem_state, da, dupd, dh);
+            /* 3) output o = scale (oa + rc drem + cs mnew) */
+            for (int j = 0; j < dh; ++j) {
+                drc += g[j] * drt[j];
+                dcs += g[j] * mnew[j];
+                ddrem[j] = g[j] * rc + ddrem_state[j];
+                dmnew[j] = carryM[j] + g[j] * cs;
+            }
+            /* 4) mnew = m + cinv delta ; delta = wv - pred - cb mprev ; drem = fr delta */
+            for (int j = 0; j < dh; ++j) {
+                ddelta[j] = cinv * dmnew[j];
+                dcinv += dmnew[j] * dt[j];
+                dfr += ddrem[j] * dt[j];
+                ddelta[j] += fr * ddrem[j];
+                dw[j] = ddelta[j] * (double)v[row + j];
+                dcb -= ddelta[j] * mprev[j];
+                /* carryM for token t-1 */
+                carryM[j] = dmnew[j] - cb * ddelta[j];
+            }
+            /* 5) oa / pred adjoints through Sprev + dSprev update */
+            kerna_cfdn_grad_rev_outer(dSprev, Sprev, qr, bk, g, ddelta, dh, dqr, dbk);
+            { double *tmp = carryS; carryS = dSprev; dSprev = tmp; }
+
+            /* 6) per-channel adjoints bk, qr, upd, adr, qd */
+            for (int i = 0; i < dh; ++i) {
+                db[i] = dbk[i] * adr[i] * aa[i];
+                dadr[i] = dbk[i] * bb[i] * aa[i] + dupd[i] * invk;
+                da[i] += dbk[i] * bb[i] * adr[i] + dqr[i] * sr * qd[i];
+                dqd[i] = dqr[i] * sr * aa[i];
+                dsr += dqr[i] * aa[i] * qd[i];
+                dinvk += dupd[i] * adr[i];
+            }
+            /* 7) scalar chain */
+            /* cb = cs beta: dcs += dcb beta ; dbeta = dcb cs */
+            dcs += dcb * beta;
+            double dbeta = dcb * cs;
+            /* cinv = cs invk */
+            dcs += dcinv * invk;
+            dinvk += dcinv * cs;
+            /* fr = 1 - cs^2 beta invk */
+            dcs += dfr * (-2.0 * cs * beta * invk);
+            dbeta += dfr * (-cs * cs * invk);
+            dinvk += dfr * (-cs * cs * beta);
+            /* rc = sr aqd invk */
+            double daqd = drc * sr * invk;
+            dsr += drc * aqd * invk;
+            dinvk += drc * sr * aqd;
+            /* invk -> kappa = 1 + (1-rho)(mu2 - 2 km) */
+            const double dkappa = -dinvk * invk * invk;
+            double drho = -dkappa * (mu2 - 2.0 * km);
+            const double dmu2 = dkappa * (1.0 - rho);
+            const double dkm = -2.0 * dkappa * (1.0 - rho);
+            for (int i = 0; i < dh; ++i)
+                db[i] += dbeta / (double)dh;
+            /* adr -> sr*(khat-mu), qd = qhat-mu, km = khat.mu, aqd = adr.qd */
+            for (int i = 0; i < dh; ++i) {
+                dadr[i] += daqd * qd[i];
+                dqd[i] += daqd * adr[i];
+            }
+            for (int i = 0; i < dh; ++i) {
+                dsr += dadr[i] * (khat[i] - mu0[i]);
+                dkhat[i] = dadr[i] * sr + dkm * mu0[i];
+                dmu[i] = -dadr[i] * sr - dqd[i] + dkm * khat[i] + 2.0 * dmu2 * mu0[i];
+                dqhat[i] = dqd[i];
+                dmu_acc[i] += dmu[i];
+            }
+            /* rho from sr = sqrt(1-rho), cs = sqrt(rho):
+             * dsr/drho = -1/(2 sr), dcs/drho = 1/(2 cs) */
+            drho += -dsr / (2.0 * sr);
+            drho += dcs / (2.0 * cs);
+            if (theta_h >= -88.0f && theta_h <= 88.0f)
+                dtheta_acc += drho * rho * (1.0 - 8.0 * rho);
+            /* dense gradient outputs */
+            for (int i = 0; i < dh; ++i) {
+                deb[row + i] += (float)(db[i] * bb[i] * (1.0 - bb[i]));
+                dwd[row + i] += (float)(da[i] * aa[i] * (1.0 - aa[i]));
+                dww[row + i] += (float)(dw[i] * wwv[i] * (1.0 - wwv[i]));
+                dv[row + i] += (float)(ddelta[i] * wwv[i]);
+            }
+            /* q/k L2-normalise chain rule */
+            if (nqraw >= eps) {
+                double dotq = 0.0;
+                for (int i = 0; i < dh; ++i) dotq += dqhat[i] * qhat[i];
                 for (int i = 0; i < dh; ++i)
-                    Sprev[(size_t)i * dh + j] = (double)Sstore[(size_t)(t - 1) * nn + (size_t)i * dh + j];
+                    dq[row + i] += (float)((dqhat[i] - qhat[i] * dotq) / nq);
             } else {
-                mprev[j] = 0.0;
-                for (int i = 0; i < dh; ++i) Sprev[(size_t)i * dh + j] = 0.0;
+                for (int i = 0; i < dh; ++i) dq[row + i] += (float)(dqhat[i] / eps);
             }
-        }
-        /* 1) RMSNorm backward: y = r o, r = rstore */
-        double doty = 0.0;
-        for (int j = 0; j < dh; ++j) doty += (double)dy[row + j] * (rt * ot[j]);
-        for (int j = 0; j < dh; ++j)
-            g[j] = scale * (rt * (double)dy[row + j] - (rt * rt * ot[j] / (double)dh) * doty);
-
-        /* 2) state-update adjoints (dSt = carryS) */
-        double drc = 0.0, dcs = 0.0, dcb = 0.0, dcinv = 0.0, dfr = 0.0;
-        double dinvk = 0.0, dsr = 0.0;
-        double ddrem_state[64];
-        for (int j = 0; j < dh; ++j) ddrem_state[j] = 0.0;
-        for (int i = 0; i < dh; ++i) {
-            const double *csr = carryS + (size_t)i * dh;
-            const double *sp = Sprev + (size_t)i * dh;
-            double dai = 0.0, dup = 0.0;
-            double *dsp = dSprev + (size_t)i * dh;
-            for (int j = 0; j < dh; ++j) {
-                const double st = csr[j];
-                dai += st * sp[j];
-                dup += st * drt[j];
-                ddrem_state[j] += upd[i] * st;
-                dsp[j] = aa[i] * st;
+            if (nkraw >= eps) {
+                double dotk = 0.0;
+                for (int i = 0; i < dh; ++i) dotk += dkhat[i] * khat[i];
+                for (int i = 0; i < dh; ++i)
+                    dk[row + i] += (float)((dkhat[i] - khat[i] * dotk) / nk);
+            } else {
+                for (int i = 0; i < dh; ++i) dk[row + i] += (float)(dkhat[i] / eps);
             }
-            da[i] = dai;               /* state decay contribution; bk/qr add later */
-            dupd[i] = dup;
-        }
-        /* 3) output o = scale (oa + rc drem + cs mnew) */
-        for (int j = 0; j < dh; ++j) {
-            drc += g[j] * drt[j];
-            dcs += g[j] * mnew[j];
-            ddrem[j] = g[j] * rc + ddrem_state[j];
-            dmnew[j] = carryM[j] + g[j] * cs;
-        }
-        /* 4) mnew = m + cinv delta ; delta = wv - pred - cb mprev ; drem = fr delta */
-        double dinvk_scalar = dinvk; /* placeholder; real dinvk from upd below */
-        (void)dinvk_scalar;
-        for (int j = 0; j < dh; ++j) {
-            ddelta[j] = cinv * dmnew[j];
-            dcinv += dmnew[j] * dt[j];
-            dfr += ddrem[j] * dt[j];
-            ddelta[j] += fr * ddrem[j];
-            dw[j] = ddelta[j] * (double)v[row + j];
-            dcb -= ddelta[j] * mprev[j];
-            /* carryM for token t-1 */
-            carryM[j] = dmnew[j] - cb * ddelta[j];
-        }
-        /* 5) oa / pred adjoints through Sprev */
-        for (int j = 0; j < dh; ++j) {
-            const double gj = g[j], ddj = ddelta[j];
-            for (int i = 0; i < dh; ++i)
-                dSprev[(size_t)i * dh + j] += qr[i] * gj - bk[i] * ddj;
-        }
-        for (int i = 0; i < dh; ++i) {
-            const double *sp = Sprev + (size_t)i * dh;
-            double accr = 0.0, accb = 0.0;
-            for (int j = 0; j < dh; ++j) {
-                accr += g[j] * sp[j];
-                accb -= ddelta[j] * sp[j];
-            }
-            dqr[i] = accr;
-            dbk[i] = accb;
-        }
-        memcpy(carryS, dSprev, (size_t)nn * sizeof(double));
-
-        /* 6) per-channel adjoints bk, qr, upd, adr, qd */
-        for (int i = 0; i < dh; ++i) {
-            db[i] = dbk[i] * adr[i] * aa[i];
-            dadr[i] = dbk[i] * bb[i] * aa[i] + dupd[i] * invk;
-            da[i] += dbk[i] * bb[i] * adr[i] + dqr[i] * sr * qd[i];
-            dqd[i] = dqr[i] * sr * aa[i];
-            dsr += dqr[i] * aa[i] * qd[i];
-            dinvk += dupd[i] * adr[i];
-        }
-        /* 7) scalar chain */
-        /* cb = cs beta: dcs += dcb beta ; dbeta = dcb cs */
-        dcs += dcb * beta;
-        double dbeta = dcb * cs;
-        /* cinv = cs invk */
-        dcs += dcinv * invk;
-        dinvk += dcinv * cs;
-        /* fr = 1 - cs^2 beta invk */
-        dcs += dfr * (-2.0 * cs * beta * invk);
-        dbeta += dfr * (-cs * cs * invk);
-        dinvk += dfr * (-cs * cs * beta);
-        /* rc = sr aqd invk */
-        double daqd = drc * sr * invk;
-        dsr += drc * aqd * invk;
-        dinvk += drc * sr * aqd;
-        /* invk -> kappa = 1 + (1-rho)(mu2 - 2 km) */
-        const double dkappa = -dinvk * invk * invk;
-        double drho = -dkappa * (mu2 - 2.0 * km);
-        const double dmu2 = dkappa * (1.0 - rho);
-        const double dkm = -2.0 * dkappa * (1.0 - rho);
-        for (int i = 0; i < dh; ++i)
-            db[i] += dbeta / (double)dh;
-        /* adr -> sr*(khat-mu), qd = qhat-mu, km = khat.mu, aqd = adr.qd */
-        for (int i = 0; i < dh; ++i) {
-            dadr[i] += daqd * qd[i];
-            dqd[i] += daqd * adr[i];
-        }
-        for (int i = 0; i < dh; ++i) {
-            dsr += dadr[i] * (khat[i] - mu0[i]);
-            dkhat[i] = dadr[i] * sr + dkm * mu0[i];
-            dmu[i] = -dadr[i] * sr - dqd[i] + dkm * khat[i] + 2.0 * dmu2 * mu0[i];
-            dqhat[i] = dqd[i];
-            dmu_acc[i] += dmu[i];
-        }
-        /* rho from sr = sqrt(1-rho), cs = sqrt(rho):
-         * dsr/drho = -1/(2 sr), dcs/drho = 1/(2 cs) */
-        drho += -dsr / (2.0 * sr);
-        drho += dcs / (2.0 * cs);
-        if (theta_h >= -88.0f && theta_h <= 88.0f)
-            dtheta_acc += drho * rho * (1.0 - 8.0 * rho);
-        /* dense gradient outputs */
-        for (int i = 0; i < dh; ++i) {
-            deb[row + i] += (float)(db[i] * bb[i] * (1.0 - bb[i]));
-            dwd[row + i] += (float)(da[i] * aa[i] * (1.0 - aa[i]));
-            dww[row + i] += (float)(dw[i] * wwv[i] * (1.0 - wwv[i]));
-            dv[row + i] += (float)(ddelta[i] * wwv[i]);
-        }
-        /* q/k L2-normalise chain rule */
-        if (nqraw >= eps) {
-            double dotq = 0.0;
-            for (int i = 0; i < dh; ++i) dotq += dqhat[i] * qhat[i];
-            for (int i = 0; i < dh; ++i)
-                dq[row + i] += (float)((dqhat[i] - qhat[i] * dotq) / nq);
-        } else {
-            for (int i = 0; i < dh; ++i) dq[row + i] += (float)(dqhat[i] / eps);
-        }
-        if (nkraw >= eps) {
-            double dotk = 0.0;
-            for (int i = 0; i < dh; ++i) dotk += dkhat[i] * khat[i];
-            for (int i = 0; i < dh; ++i)
-                dk[row + i] += (float)((dkhat[i] - khat[i] * dotk) / nk);
-        } else {
-            for (int i = 0; i < dh; ++i) dk[row + i] += (float)(dkhat[i] / eps);
         }
     }
     /* ---- theta and u gradients ------------------------------------------ */
@@ -12927,7 +13106,6 @@ static void kerna_cfdn_grad_head(KernaCfdnGradJob *j, int h, float *scratch) {
         for (int i = 0; i < dh; ++i)
             du[(size_t)h * dh + i] += (float)(invd * dmu_acc[i] + coef * (double)u_h[i] * dot);
     }
-    (void)Sbuf; (void)mbuf;
 }
 
 static void kerna_cfdn_grad_worker(void *argp, int tid, int nth) {
@@ -12947,7 +13125,10 @@ static void kerna_grad_cfdn_scan(KernaCtx *ctx,
     int T = q->rows, D = q->cols, dh = D / H;
     if (H < 1 || D % H != 0 || dh < 1 || dh > KERNA_GDN2_MAX_DH)
         kerna_fatal("cfdn_scan grad: invalid head geometry");
-    size_t per = (size_t)T * ((size_t)dh * dh + 4 * (size_t)dh + 1);
+    /* v1.36.0: double log + gate cache + zero buffers (see head scratch map);
+     * per is in FLOATS (even -> 16-byte aligned per-thread slice). */
+    size_t per = ((size_t)T * ((size_t)dh * dh + 7 * (size_t)dh + 1)
+                  + 3 * (size_t)dh * dh + (size_t)dh) * 2;
     long long work = (long long)T * H * dh * dh;
     int use_pool = (ctx->pool && H > 1 && work >= 200000LL);
     int nth = use_pool ? ctx->threads : 1;

@@ -15,14 +15,14 @@ AGPL-3.0-only + No Anthropic.
 | Folder | Contents |
 |---|---|
 | [`architecture/`](architecture/) | [`BLUEPRINT_5T_1T_EQUIV.md`](architecture/BLUEPRINT_5T_1T_EQUIV.md) — the `Kerna-5T` blueprint (5T parameters, ≤1T-class active compute, 1.00 TB at 5-trit 1.6016 b/w) |
-| [`reports/`](reports/) | Sanitized round reports **R29–R38** (2027-01-01): measurements, self-doubt audits, verdicts |
+| [`reports/`](reports/) | Sanitized round reports **R29–R40** (2027-01-01): measurements, self-doubt audits, verdicts |
 | [`kernacore_v0/`](kernacore_v0/) | `Kerna-Core v0` reference code from **R38** — one runnable architecture, `python3 tests/test_core.py` → **17/17 PASS** (`torch 2.16 CPU`, ~4 CPU-s) |
 
 All rounds ran **at zero cost (`₩0`) on local CPU** (torch, 1 thread per process, no network) on
 **synthetic toy worlds**; none of the numbers below is a claim about natural-language LLMs at scale.
 Every report keeps its **negative verdicts** next to its positive ones.
 
-## Milestone index — R29 → R38
+## Milestone index — R29 → R40
 
 | Round | Theme | Headline verified outcome (3 seeds unless noted) |
 |---|---|---|
@@ -36,6 +36,7 @@ Every report keeps its **negative verdicts** next to its positive ones.
 | **R36** | **OPRD-Bridge & Matched-FLOPs Audit** — cross-architecture distillation (OPRD-Bridge, SimOPD, RED eRank, CKA) | **Matched-FLOPs audit is the headline**: plain `CE_only` at 1495 steps (2.30× steps) reaches **0.9999 ± 0.0002** and beats every KD method (≤ 0.917 mean at 650 steps) → cross-architecture distillation was **not FLOP-efficient** at this scale. OPRD-Bridge weak positive at best (Regime A ≈ null; scrambled-vocab B +0.051, 3/3). SimOPD: best CKA, **no accuracy gain** (A −0.015, B −0.077). output-KL aligns most but lowers accuracy (−0.042, 0/3). RED **eRank-drop → collapse not reproduced** (accuracy falls as eRank rises, r = −0.77). CKA–accuracy r = 0.94 within a run, −0.10 across final models. · [report](reports/R36_OPRD_Bridge_and_Matched_FLOPs_Audit_2027-01-01.md) |
 | **R37** | **Soft-MTP / TST / FPoT** — innovation beyond combination | **P1 Soft-MTP**: the 1-line `sg(h)−h` KL gradient identity is verified (2e−18, float64) and drafter agreement improves (0.527 → 0.568), but NTP val CE is **worse** than standard on 3/3 seeds (+0.0051) → small-scale NTP gain not reproduced (negative). **P2 byte LM + TST**: wins at equal step (BPB 1.048 vs 1.106, 3/3) but **not** at equal bytes (1.134 vs 1.106) → the gain is optimizer-step efficiency. **P3 FPoT(base-√2) vs Kerna 5-trit**: grid ordering reproduced (0.0130 < INT4 0.0140 < 0.0298 PoT) but downstream CE indistinguishable; Kerna 5-trit collapses (+0.293 CE, acc 0.351 → 0.277). 22/22 tests. · [report](reports/R37_Soft_MTP_TST_FPoT_2027-01-01.md) |
 | **R38** | **Kerna-Core v0 — Unified System** (`research/kernacore_v0/`) | R29–R35 winners merged into one runnable `KernaCoreV0`: fixed orthonormal value space `E_val` + read-only K-Cartridge + `reinject_sandwich` loop + straight-through symbolic latch. Trained at **k=2 only**, evaluated k=1..8: **k=8 mixed 1.000** (3/3 seeds, worst 1.000), rule 1.000, lookup 0.999. −sandwich → **0.041**; −K-Cartridge → rule 1.000 / lookup **0.020**; −latch → rule **0.038** (discovered interaction: latch + √d value scale are mandatory). Nullify-ActSteer (ctx, `[h;ctx_q]` probe): 3/3 leak 0.000, valid7 1.000, weights/cartridge fingerprint unchanged. CFDN beats GDN2 (k8 worst 0.994 vs 0.965) but `attn` still wins this task. `int4_stream` 7.53× at k8 1.000; 5-trit cartridge values **REJECT** (cos 0.770 → lookup 0.383). **17/17 unit tests**. · [report](reports/R38_Kerna_Core_v0_2027-01-01.md) |
+| **R40** | **5-trit Block-0 shield · short STE QAT · MTP drafter sensitivity** | **G-search** per-row 5-trit scale search (`s = maxabs·2^(g/16)`, g=−15..+15, 31 candidates) alone cuts uniform 5-trit ΔCE **+0.2925 → +0.0803 (−73 %) at 0 extra bits** (same per-row fp32 scale); this quantizer is now the C11 `runtime/kerna_lut_mm.h` helper `kerna_quant_5trit_gsearch` (v1.36.0). Block-0 shielding: `shield_b0_qkvproj_5trit_int4` ΔCE **+0.0301±0.0139** (2.29 b/w), `shield_b0_all_5trit_int4` **+0.0214±0.0033** (2.58 b/w, 93 % of uniform loss removed) — NTP only: the MTP drafter loses 52 % of speculative gain (accept len 2.576→1.755), so `mtp_f1.0` 5-trit alone = accept len **−0.711** with ΔNTP CE exactly 0. 200-step STE QAT is the biggest lever: full 5-trit **+0.0190±0.0052** (G-search +0.0127±0.0012), control `fp32_ft` +0.0002. Best Pareto **QAT + `shield_b0_mtp_5tritG_int4`**: 3.23 b/w, ΔCE **+0.0033±0.0016** (worst +0.0051), accept len **2.491** (5.5 % of gain lost), MTP acc 0.350 = base. fp16 shield = INT4/FPoT (no gain). Tests 37/37. · [report](reports/R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
 
 ## Design rules that survived (and what did not)
 
@@ -54,6 +55,10 @@ ADOPT-eligible across rounds and visible in the R38 unified core:
   orthogonalisation when tokens collide exactly; the context gate is essential.
 - **Memory:** judge low-bit KV / cartridges by `stored + decode-buffer` peak (streaming int4, 7.53×).
   **Distillation:** judge it by matched FLOPs — at this toy scale plain CE trained longer won.
+- **5-trit row scale (R40)** — before blaming ternary, search the per-row scale (`maxabs·2^(g/16)`, g=−15..+15, MSE min; the
+  scale replaces the existing fp32 row scale → 0 extra bits): −73 % ΔCE on the same packing. 5-trit QAT (200 STE steps)
+  recovers 93 % of the remaining loss; shield Block-0 **and** the MTP drafter linears — NTP-invisible `mtp_f*` layers
+  dominate drafter collapse.
 
 Kept negatives (same reports, same tables): Parcae contraction gate, Gibbs 1/E² trajectory weighting,
 output-KL/SimOPD accuracy gains, the RED `eRank`-drop collapse story, raw-logit ternary cartridges,

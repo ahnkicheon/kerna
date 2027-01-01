@@ -22,6 +22,7 @@ honest limits) and an explicit verdict for every hypothesis — **`ADOPT-eligibl
 | R36 | OPRD-Bridge / SimOPD / RED eRank / CKA + Matched-FLOPs audit | [`R36_OPRD_Bridge_and_Matched_FLOPs_Audit_2027-01-01.md`](R36_OPRD_Bridge_and_Matched_FLOPs_Audit_2027-01-01.md) |
 | R37 | Soft-MTP / TST / FPoT vs Kerna 5-trit | [`R37_Soft_MTP_TST_FPoT_2027-01-01.md`](R37_Soft_MTP_TST_FPoT_2027-01-01.md) |
 | R38 | Kerna-Core v0 — unified system (`research/kernacore_v0/`) | [`R38_Kerna_Core_v0_2027-01-01.md`](R38_Kerna_Core_v0_2027-01-01.md) |
+| R40 | 5-trit Block-0 shield · STE QAT · MTP drafter sensitivity (G-search → `runtime/kerna_lut_mm.h` v1.36.0) | [`R40_5trit_Block0_Shield_and_QAT_2027-01-01.md`](R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
 
 The curated index with the headline verdicts is in [`../README.md`](../README.md).
 

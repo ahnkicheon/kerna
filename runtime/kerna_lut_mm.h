@@ -242,6 +242,50 @@ static void lut_mm_quant_f32_to_i8   (const float *x, int K, int8_t *q, int Kpad
 static void lut_mm_quant_rows_f32_to_i8(const float *X, int T, int K, int8_t *q, int Kpad, float *scale);
 static void lut_mm_quant_row_scalar  (const float *x, int K, int8_t *q, int Kpad, float *scale);
 
+/* ------------------------------------------------------------------ */
+/* v1.36.0 (R40): 5-trit G-search per-row scale quantizer             */
+/* ------------------------------------------------------------------ */
+/* R40 `quant_5trit_gsearch_code` (projects/kerna-r40-5trit-mp):
+ *   amax = max_k |w[k]|  (clamped to >= 1e-12, as R40 clamp_min(1e-12))
+ *   for g = -15..+15 (31 candidates, 1/16-octave grid):
+ *       s_g   = amax * 2^(g/16)
+ *       q_k   = clamp(round_half_even(w[k] / s_g), -1, +1)   (ternary)
+ *       SSE_g = sum_k (w[k] - q_k * s_g)^2
+ *   pick the FIRST g with the strictly smallest SSE (g = -15 first wins
+ *   ties).  g = 0 is exactly the maxabs RTN candidate, so the G-search
+ *   row SSE is never larger than maxabs RTN's.
+ * The chosen scale replaces the maxabs scale in the SAME per-row fp32
+ * scale slot -> 0 extra storage bits: the payload stays 5 trits/byte
+ * (1.600 b/w) and the scale is the existing 4-byte row scale.
+ *
+ * R40 measured on 3 seeds (TinyLM, PTQ 2.01 b/w): uniform 5-trit delta-CE
+ * +0.2925 -> +0.0803 (-73 %) from this scale search alone. */
+#define LUT_5TRIT_GSEARCH_STEP   16     /* 1/16-octave grid                    */
+#define LUT_5TRIT_GSEARCH_GMAX   15     /* g in [-15, +15]                     */
+#define LUT_5TRIT_GSEARCH_CANDS  (2 * LUT_5TRIT_GSEARCH_GMAX + 1)   /* 31      */
+
+/* float32(2^(g/16)), g = -15..+15 (lut_mm stores scales as fp32, like R40). */
+static const float lut_5trit_gsearch_fac[LUT_5TRIT_GSEARCH_CANDS] = {
+    0.522136867f, 0.545253873f, 0.56939429f,  0.594603539f, 0.620928884f,
+    0.648419797f, 0.677127779f, 0.707106769f, 0.738413095f, 0.771105409f,
+    0.805245161f, 0.840896428f, 0.878126085f, 0.917004049f, 0.957603276f,
+    1.0f,
+    1.04427373f,  1.09050775f,  1.13878858f,  1.18920708f,  1.24185777f,
+    1.29683959f,  1.35425556f,  1.41421354f,  1.47682619f,  1.54221082f,
+    1.61049032f,  1.68179286f,  1.75625217f,  1.8340081f,   1.91520655f
+};
+
+static inline int8_t lut_5trit_round(double x);
+static float lut_5trit_gsearch_best(const float *w, int K, int *best_idx);
+static float kerna_quant_5trit_gsearch(const float *w, int K, int8_t *trits);
+static float kerna_quant_5trit_rtn(const float *w, int K, int8_t *trits);
+static void  kerna_quant_5trit_gsearch_rows(const float *W, int M, int K,
+                                            int8_t *trits, float *wscale);
+static int   kerna_lut_gsearch_pack_row(const float *w, int K, int8_t *packed,
+                                        float *scale_out);
+static int   kerna_lut_gsearch_build(lut_mat_t *L, const float *W, int M, int K,
+                                     float *wscale);
+
 /* Dequantize: out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f)
  * (same float op order in the scalar and AVX-512 paths -> bit-exact). */
 static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
@@ -1805,6 +1849,123 @@ static void lut_mm_quant_rows_f32_to_i8(const float *X, int T, int K, int8_t *q,
     for (int t = 0; t < T; t++)
         lut_mm_quant_f32_to_i8(X + (size_t)t * (size_t)K, K,
                                q + (size_t)t * (size_t)Kpad, Kpad, scale + t);
+}
+
+/* Ternary rounding shared by G-search and maxabs RTN: equivalent to
+ * torch.clamp(torch.round(w / s), -1, 1) (round-half-to-even): a value is
+ * +-1 iff |w/s| > 0.5.  Ratio is taken in double for a compiler-/fast-math-
+ * independent 0.5 comparison (w and s are exact doubles). */
+static inline int8_t lut_5trit_round(double x)
+{
+    return (int8_t)((x > 0.5) ? 1 : ((x < -0.5) ? -1 : 0));
+}
+
+/* Best candidate index (0..30 -> g = idx - 15) for row w[0..K-1]; returns the
+ * clamped amax.  Row SSE is accumulated in double. */
+static float lut_5trit_gsearch_best(const float *w, int K, int *best_idx)
+{
+    float amax = 0.0f;
+    for (int k = 0; k < K; k++) {
+        const float a = lut_f32_abs(w[k]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax >= 1.0e-12f)) amax = 1.0e-12f;
+    double best = 0.0;
+    int bi = 0;
+    for (int idx = 0; idx < LUT_5TRIT_GSEARCH_CANDS; idx++) {
+        const float sf = amax * lut_5trit_gsearch_fac[idx];
+        const double sd = (double)sf;
+        double mse = 0.0;
+        for (int k = 0; k < K; k++) {
+            const double q = (double)lut_5trit_round((double)w[k] / sd);
+            const double e = (double)w[k] - q * sd;
+            mse += e * e;
+        }
+        if (idx == 0 || mse < best) { best = mse; bi = idx; }
+    }
+    *best_idx = bi;
+    return amax;
+}
+
+/* Quantize one row (K floats) with G-search: trits[0..K-1] in {-1,0,+1} and
+ * returns the chosen per-row fp32 scale. */
+static float kerna_quant_5trit_gsearch(const float *w, int K, int8_t *trits)
+{
+    if (!w || !trits || K <= 0) return 0.0f;
+    int bi = 0;
+    const float amax = lut_5trit_gsearch_best(w, K, &bi);
+    const float s = amax * lut_5trit_gsearch_fac[bi];
+    for (int k = 0; k < K; k++)
+        trits[k] = lut_5trit_round((double)w[k] / (double)s);
+    return s;
+}
+
+/* Baseline: maxabs RTN 5-trit quantizer (R37 `quant_kerna_5trit`), same
+ * ternary rounding and clamped scale (s = amax, 1e-12 floor). */
+static float kerna_quant_5trit_rtn(const float *w, int K, int8_t *trits)
+{
+    if (!w || !trits || K <= 0) return 0.0f;
+    float amax = 0.0f;
+    for (int k = 0; k < K; k++) {
+        const float a = lut_f32_abs(w[k]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax >= 1.0e-12f)) amax = 1.0e-12f;
+    for (int k = 0; k < K; k++)
+        trits[k] = lut_5trit_round((double)w[k] / (double)amax);
+    return amax;
+}
+
+/* Row-major M x K f32 matrix -> trits [M*K] + per-row fp32 scales [M]. */
+static void kerna_quant_5trit_gsearch_rows(const float *W, int M, int K,
+                                           int8_t *trits, float *wscale)
+{
+    if (!W || !trits || !wscale || M <= 0 || K <= 0) return;
+    for (int r = 0; r < M; r++)
+        wscale[r] = kerna_quant_5trit_gsearch(W + (size_t)r * (size_t)K, K,
+                                              trits + (size_t)r * (size_t)K);
+}
+
+/* Quantize one row with G-search and pack it directly into the lut_mm
+ * balanced-ternary byte format: nblocks = ceil(K/5) signed bytes in
+ * [-121,121] (same codewords lut_mat_build stores; uint8 storage = v + 121
+ * in [0,242], 243/243 bijection).  Columns K..Kpad-1 are ZERO trits (do not
+ * affect the dequantised value).  Returns 0 on success, -1 on bad args. */
+static int kerna_lut_gsearch_pack_row(const float *w, int K, int8_t *packed,
+                                      float *scale_out)
+{
+    if (!w || !packed || K <= 0) return -1;
+    int bi = 0;
+    const float amax = lut_5trit_gsearch_best(w, K, &bi);
+    const float s = amax * lut_5trit_gsearch_fac[bi];
+    const int nb = (K + LUT_TRITS_PER_BYTE - 1) / LUT_TRITS_PER_BYTE;
+    for (int b = 0; b < nb; b++) {
+        int8_t w5[5] = {0, 0, 0, 0, 0};
+        for (int t = 0; t < LUT_TRITS_PER_BYTE; t++) {
+            const int k = b * LUT_TRITS_PER_BYTE + t;
+            if (k < K) w5[t] = lut_5trit_round((double)w[k] / (double)s);
+        }
+        packed[b] = lut_encode_trits(w5);
+    }
+    if (scale_out) *scale_out = s;
+    return 0;
+}
+
+/* Full matrix helper: G-search quantize + pack an M x K row-major f32 matrix
+ * (M = output channels = lut_mat_t rows) into the tiled 1.600 b/w container
+ * `L` plus wscale[M].  Returns lut_mat_build_tiled's rc (0 ok, -1 fail). */
+static int kerna_lut_gsearch_build(lut_mat_t *L, const float *W, int M, int K,
+                                   float *wscale)
+{
+    if (!L || !W || !wscale || M <= 0 || K <= 0) return -1;
+    int8_t *trits = (int8_t *)malloc((size_t)M * (size_t)K);
+    if (!trits) return -1;
+    for (int r = 0; r < M; r++)
+        wscale[r] = kerna_quant_5trit_gsearch(W + (size_t)r * (size_t)K, K,
+                                              trits + (size_t)r * (size_t)K);
+    const int rc = lut_mat_build_tiled(L, trits, M, K);
+    free(trits);
+    return rc;
 }
 
 static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
