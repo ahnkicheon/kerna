@@ -264,6 +264,22 @@ Covers:
      + NO_PTHREAD) and tests/test_v124_parity.py (NumPy float64 sequential
      reference x 9 shapes x 5 dh x 5 env modes, path + rel L2 <= 1e-6).
 
+ 38. v1.25.0 TreeWY dh-dependent topology cutoff + star rule + masked-tail
+     AVX-512 f32 kernel (runtime/kerna_treewy.h, runtime/kerna_treewy_avx.inl):
+     kerna_treewy_max_mean_depth(dh) replaces the flat cutoff 20 (1 at dh
+     8/16; 15 + dh/8 at 32/48/64; 9*dh/4 - 6 at 24/40/56; 7*dh/4 - 4 at the
+     other dh where the snapshot node step runs scalar), star trees
+     (max_depth <= 1) take TreeWY at every dh 8..64 inside the guard (incl.
+     the dh=16 star region), and the AVX-512 f32 verify/commit kernel now
+     covers every dh 8..64 (dh % 8 == 0 clone + AVX-512VL masked-tail clone).
+     Tests: tests/test_v125_treewy_cutoff.c (pure C11: cutoff table pinned at
+     15 dh, topo_ok boundary chain(2*cut+1)/chain(2*cut+2), star rule, decide
+     table incl. guard boundary star55/56 dh=8, shape-only gate, dispatcher
+     end-to-end on 20 boundary arms, AVX full/tail clones vs scalar template
+     for every dh 1..64 incl. commit and zero-state0; 6 env modes +
+     NO_PTHREAD) and tests/test_v125_parity.py (NumPy float64 sequential
+     reference x 12 shapes x 15 dh x 5 env modes, path + rel L2 <= 1e-6).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -354,7 +370,7 @@ def main():
                "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
                "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {},
                "v1210": {}, "v1210_ops": {}, "v1210_c": {}, "v1220": {}, "v1230": {},
-               "v1240": {}, "v1240_parity": {}}
+               "v1240": {}, "v1240_parity": {}, "v1250": {}, "v1250_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -6629,7 +6645,7 @@ def main():
             failures.append("v1.23 TreeWY C test")
 
         # 37) v1.24.0 TreeWY dh x topology auto dispatch + AVX-512 f32 kernel
-        print("\n== [37/37] v1.24.0: TreeWY dh x topology auto dispatch + AVX-512 f32 kernel "
+        print("\n== [37/38] v1.24.0: TreeWY dh x topology auto dispatch + AVX-512 f32 kernel "
               "(kerna_treewy.h, topo stats, decide, AVX vs scalar) ==")
         v124_ok = False
         v124_info = {}
@@ -6752,6 +6768,129 @@ def main():
         if not v124_parity_ran:
             print("SKIP: python/numpy not available for v1.24 parity")
             results["v1240_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        print("\n== [38/38] v1.25.0: TreeWY dh-dependent topology cutoff + star rule + masked-tail AVX-512 f32 kernel (kerna_treewy.h, kerna_treewy_avx.inl) ==")
+        v125_ok = False
+        v125_info = {}
+        cc125 = find_compiler(args.cc)
+        if cc125 is not None:
+            c125_src = ROOT / "tests" / "test_v125_treewy_cutoff.c"
+            c125_bin = td / "test_v125_treewy_cutoff"
+            c125_cmd = compiler_cmd(cc125) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(c125_src),
+                                              "-o", str(c125_bin), "-lm"]
+            c125c = run(c125_cmd, env=base_env)
+            if c125c.returncode == 0:
+                modes125 = [("default", {}), ("treewy_0", {"KERNA_TREEWY": "0"}),
+                            ("treewy_1", {"KERNA_TREEWY": "1"}),
+                            ("treewy_guard", {"KERNA_TREEWY": "guard"}),
+                            ("simd_scalar", {"KERNA_SIMD": "scalar"}),
+                            ("threads_1", {"KERNA_THREADS": "1"})]
+                mode_results125 = {}
+                mok125 = True
+                metrics125 = {}
+                for mname, menv in modes125:
+                    e = dict(base_env)
+                    e.update(menv)
+                    r = run([str(c125_bin)], env=e, timeout=900)
+                    kvl = {}
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                    ok_m = (r.returncode == 0 and "V125_TESTS_PASS" in r.stdout
+                            and int(kvl.get("V125_FAILS", "-1")) == 0
+                            and int(kvl.get("V125_TESTS", "0")) > 0)
+                    mode_results125[mname] = {
+                        "passed": ok_m, "tests": int(kvl.get("V125_TESTS", "0")),
+                        "fails": int(kvl.get("V125_FAILS", "-1")),
+                        "path_mode": int(kvl.get("V125_PATH_MODE", "-1")),
+                        "dispatch_max_rel": kvl.get("V125_DISPATCH_MAX_REL_REF", ""),
+                        "avx_vs_scalar": kvl.get("V125_AVX_VS_SCALAR_OUT", ""),
+                    }
+                    if mname == "default":
+                        metrics125 = {k: kvl.get(k, "") for k in
+                                      ("V125_DISPATCH_MAX_REL_REF", "V125_TREEWY_VS_SNAPSHOT_MAX_REL",
+                                       "V125_AVX_VS_SCALAR_OUT", "V125_AVX_VS_SCALAR_U",
+                                       "V125_AVX_VS_SCALAR_KHAT", "V125_AVX_VS_SCALAR_G",
+                                       "V125_AVX_VS_SCALAR_COMMIT", "V125_AVX_TAIL_ZERO_S0")}
+                    if not ok_m:
+                        mok125 = False
+                        print(r.stdout[-1500:])
+                c125n_bin = td / "test_v125_treewy_cutoff_nopthread"
+                c125n_cmd = compiler_cmd(cc125) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                   "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(c125_src), "-o", str(c125n_bin), "-lm"]
+                c125nc = run(c125n_cmd, env=base_env)
+                npt125_ok = False
+                npt125_tests = 0
+                if c125nc.returncode == 0:
+                    rn = run([str(c125n_bin)], env=base_env, timeout=900)
+                    kvn = {}
+                    for ln in rn.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvn[k.strip()] = v.strip()
+                    npt125_ok = (rn.returncode == 0 and "V125_TESTS_PASS" in rn.stdout
+                                 and int(kvn.get("V125_FAILS", "-1")) == 0)
+                    npt125_tests = int(kvn.get("V125_TESTS", "0"))
+                else:
+                    print(c125nc.stderr[-1500:])
+                v125_ok = mok125 and npt125_ok
+                v125_info = {"modes": mode_results125, "metrics": metrics125,
+                             "nopthread": {"passed": npt125_ok, "tests": npt125_tests}}
+            else:
+                print(c125c.stderr[-1500:])
+        results["v1250"] = {"passed": v125_ok, **v125_info}
+        print(f"{'PASS' if v125_ok else 'FAIL'}  test_v125_treewy_cutoff.c (C11: dh-dependent cutoff, star rule, AVX full/tail clones vs scalar dh 1..64; 6 env modes + NO_PTHREAD): "
+              f"tests={v125_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+              f"fails={v125_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+              f"dispatch_rel={v125_info.get('metrics', {}).get('V125_DISPATCH_MAX_REL_REF', '')} "
+              f"avx_vs_scalar={v125_info.get('metrics', {}).get('V125_AVX_VS_SCALAR_OUT', '')} "
+              f"modes_ok={all(m['passed'] for m in v125_info.get('modes', {}).values()) if v125_info.get('modes') else False} "
+              f"nopthread={v125_info.get('nopthread', {})}")
+        if not v125_ok:
+            failures.append("v1.25 TreeWY cutoff C test")
+
+        # 38b) v1.25.0 NumPy parity (12 shapes x 15 dh x 5 env modes)
+        v125_parity_ran = False
+        v125_parity_ok = False
+        v125_parity_info = {}
+        torch_py125 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py125 = cand
+                break
+        if torch_py125:
+            pj125 = td / "v125_parity.json"
+            cmd = [torch_py125, str(ROOT / "tests" / "test_v125_parity.py"),
+                   "--threads", "1", "--json-out", str(pj125)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v125_parity_ran = True
+            v125_parity_ok = (r.returncode == 0 and "V125_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v125_parity_ok else 'FAIL'}  v1.25 NumPy parity (TreeWY dh-dependent cutoff: 12 shapes x 15 dh x 5 env modes vs f64 ref): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v125_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.25 parity")
+            if pj125.exists():
+                try:
+                    pjd = json.loads(pj125.read_text())
+                    v125_parity_info = {"rows": len(pjd.get("rows", [])),
+                                        "worst_rel_l2": pjd.get("worst_rel_l2", {}),
+                                        "path_mismatches": pjd.get("path_mismatches", -1),
+                                        "auto_flips_vs_v124": pjd.get("auto_flips_vs_v124", -1)}
+                except Exception:
+                    v125_parity_info = {}
+            results["v1250_parity"] = {"ran": True, "passed": v125_parity_ok,
+                                       "python": torch_py125, **v125_parity_info}
+        if not v125_parity_ran:
+            print("SKIP: python/numpy not available for v1.25 parity")
+            results["v1250_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

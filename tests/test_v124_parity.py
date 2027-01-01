@@ -10,7 +10,8 @@ kernel (runtime/kerna_treewy.h):
         binary_d5(63) quad_d3(85) chain32(32) binary_d3(15) forest15(15)
         chain48(48) chain64(64) star32(32) ladder48(48)
   * the harness runs in 5 env modes on the same binary:
-        auto          (unset)   guard && dh >= 32 && mean_depth <= 20
+        auto          (unset)   v1.25.0: guard && (max_depth <= 1 ||
+                                mean_depth <= max_mean_depth(dh))
         force_treewy  =1        TreeWY everywhere
         force_snapshot=0        snapshot-stack gdn_verify_tree everywhere
         legacy_guard  =guard    v1.23.0 guard-only auto (N < dh*(dh-1))
@@ -53,8 +54,21 @@ except Exception:
 F32 = np.float32
 F64 = np.float64
 TOL_REL = 1.0e-6
-MIN_DH = 32
-MAX_MEAN_DEPTH = 20
+STAR_MIN_DH = 8
+MIN_DH = 32          # shape-only gate (no parents)
+
+
+def max_mean_depth(dh):
+    """v1.25.0 dh-dependent mean-depth cutoff (pinned independently)."""
+    if dh < STAR_MIN_DH or dh > 64:
+        return 0
+    if dh in (8, 16):
+        return 1
+    if dh in (32, 48, 64):
+        return 15 + dh // 8
+    if dh % 8 == 0:
+        return (9 * dh) // 4 - 6
+    return (7 * dh) // 4 - 4
 
 HARNESS_C = r'''
 #ifndef _POSIX_C_SOURCE
@@ -177,7 +191,7 @@ def topo_stats(par):
 
 
 def expected_path(par, dh, mode):
-    """Pinned v1.24.0 dispatch rule (independent of the runtime)."""
+    """Pinned v1.25.0 dispatch rule (independent of the runtime)."""
     n = len(par)
     guard = 1 if (1 <= dh <= 64 and n < dh * (dh - 1)) else 0
     if mode == "force_treewy":
@@ -186,9 +200,13 @@ def expected_path(par, dh, mode):
         return 0
     if mode == "legacy_guard":
         return guard
-    # auto / auto_scalar
-    s, _m = topo_stats(par)
-    return 1 if (guard and dh >= MIN_DH and s <= n * MAX_MEAN_DEPTH) else 0
+    # auto / auto_scalar: star rule + dh-dependent mean-depth cutoff
+    if not guard or dh < STAR_MIN_DH:
+        return 0
+    s, m = topo_stats(par)
+    if m <= 1:
+        return 1
+    return 1 if (s <= n * max_mean_depth(dh)) else 0
 
 
 def ref_seq_f64(q, k, v, wb, wa, par, s0, dh):
@@ -418,7 +436,7 @@ def main():
             "path_mismatches": path_bad,
             "thresholds": {"rel_l2_numpy": TOL_REL},
             "grid": {"shapes": [s[0] for s in SHAPES], "dhs": DHS, "H": H},
-            "dispatch_rule": "guard(N,dh) && dh >= 32 && mean strict-ancestor depth <= 20",
+            "dispatch_rule": "guard(N,dh) && (max_depth <= 1 || mean_depth <= max_mean_depth(dh)); max_mean_depth: 1 (dh 8/16), 15+dh/8 (32/48/64), 9*dh/4-6 (24/40/56), 7*dh/4-4 (tail dh)",
             "modes": ["auto", "KERNA_TREEWY=1", "KERNA_TREEWY=0", "KERNA_TREEWY=guard", "KERNA_SIMD=scalar"],
         }, indent=2), encoding="utf-8")
     return 0 if ok else 1

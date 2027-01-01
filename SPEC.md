@@ -667,6 +667,29 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > + non-VNNI build), `tests/test_v121_lut_compact.c` 26/26 checks (5 env modes + NO_PTHREAD),
 > `benchmarks/v121_lut.krn` + `harness/bench_v121_lut.py` + `harness/memprobe_v121.c`.
 >
+> v1.25.0 adds Phase 35 (no new syntax/builtin): **TreeWY dh-dependent topology cutoff + star rule + masked-tail AVX-512 verify kernel** —
+> `runtime/kerna_treewy.h` + new `runtime/kerna_treewy_avx.inl`: the flat v1.24.0 cutoff `guard && dh >= 32 && mean_depth <= 20` is replaced by
+> `kerna_treewy_max_mean_depth(dh)` — `1` at dh 8/16 (register-resident snapshot kernels win for non-star trees), `15 + dh/8` at dh 32/48/64
+> (both paths AVX-512 → 19/21/23), `9*dh/4 - 6` at the other full-chunk dh 24/40/56 (48/84/120), `7*dh/4 - 4` at tail-chunk dh
+> (17/31/45/59/73/87/101 for 12/20/28/36/44/52/60), because the snapshot node step (`kerna_gdn_tree_enter`) is AVX-512 only for dh 8/16/32/48/64
+> and runs scalar for every other dh — plus a **star rule**: `max_depth <= 1` (star / star forest) → TreeWY at every dh 8..64 inside the guard
+> (includes the dh=16 star region; `kerna_treewy_topo_ok` / `kerna_treewy_decide` now require `dh ∈ 8..64`, shape-only `kerna_treewy_use` stays
+> conservative `guard && dh >= 32`, `KERNA_TREEWY_STAR_MIN_DH` 8, `KERNA_TREEWY_V125`). The AVX-512 f32 **verify** kernel now covers every dh 8..64:
+> two clones generated from `kerna_treewy_avx.inl` — `kerna_treewy_f32_verify_avx512` (dh % 8 == 0, plain 8-lane loads, the v1.24.0 loop) and
+> `kerna_treewy_f32_verify_avx512_tail` (AVX-512VL masked 256-bit tail chunk, `_mm256_maskz_loadu_ps` / `_mm256_mask_storeu_ps`); a runtime tail
+> mask inside the full-chunk loop cost 13–20% and was rejected. Tail dh keeps the **scalar commit** template (a masked-AVX commit measured 2.3–3.2×
+> slower and was rejected); dh % 8 == 0 keeps `kerna_treewy_f32_commit_avx512`. Paired before/after (same bench C compiled against the v1.24.0
+> runtime and the v1.25.0 tree, 11 alternating rounds × 7 trials, 1T, 35 arms, shared 4-vCPU EPYC 9R45 loadavg 1m 2.62–4.82): **15/35 arms flip
+> path** — 14 snapshot→TreeWY for **×1.08–4.72** (star32 dh 8/16 ×1.15/×1.08; forest15 dh=24 **×4.72**, quad_d3 dh=24 **×4.50**, binary_d5 dh=24
+> **×4.01** / dh=20 **×3.07** / dh=12 **×2.14**, ladder48 dh=24 **×2.56**, chain32 dh=24 **×2.15**, chain48 dh=24 ×1.64, chain64 dh=24 ×1.35,
+> chain96 dh=36 ×1.16, chain96 dh=24 tie ×0.98), 1 treewy→snapshot (chain40 dh=32 ×0.96, paired 1.039); 20 unchanged arms 0.96–1.03× except
+> quad_d3 dh=44 **×2.08** (same TreeWY path, masked-tail AVX verify instead of scalar); **auto regret ≤ 1.055×** (v1.24.0 auto worst 4.79×);
+> AVX verifies vs scalar template **bit-identical (0.0)** for every dh 1..64; TreeWY↔snapshot 2.088e-7; dispatcher vs f64 ref 1.923e-7;
+> NumPy parity `tests/test_v125_parity.py` 12 shapes × 15 dh × 5 env modes = 180 arms worst **2.006e-7**, path mismatches 0, 59/180 auto flips vs
+> the v1.24 rule. Tests **38/38**, compile-fail **61/61**: new `tests/test_v125_treewy_cutoff.c` 18/18 checks (6 env modes + NO_PTHREAD), updated
+> `tests/test_v124_treewy_dispatch.c` 25/25, `tests/test_v124_parity.py` 45×5, `tests/test_v123_treewy.c` 34/34; `harness/bench_v125_treewy_cutoff.c`
+> + `.py`, `benchmarks/v1250_release_results.json`, `benchmarks/v1250_cutoff_probe.csv`; run_tests sections **[38/38]** + 38b.
+>
 > v1.24.0 adds Phase 34 (no new syntax/builtin): **TreeWY dh × topology auto dispatch + AVX-512 f32 kernel** — `runtime/kerna_treewy.h` gains `KernaTreeWYTopo` / `kerna_treewy_topo(N, parents)` (O(N) mean strict-ancestor depth from
 > `parents[]`; 1024-int stack array, heap fallback N>1024, `valid=0` on malformed parents), `kerna_treewy_topo_ok(topo, dh)`,
 > `kerna_treewy_decide(N, dh, parents)` and the latency dispatch **`auto = guard(N,dh) && dh >= 32 && mean_depth <= 20`** (dh=8/16
@@ -1012,6 +1035,25 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `kerna_kv_block_hash(const int32_t *tokens, int n, int lookahead_tokens) -> uint64_t` (v1.19.0, pure C11) | 64-bit deterministic block key | Block `tokens[0..n-1]` + speculative lookahead window `tokens[n..n+lookahead-1]`; window length and window tokens domain-separated (FNV-1a seed → `kerna_splitmix64` per slot with position + window marker). Caller provides `n + lookahead_tokens` tokens; negative n/lookahead clamp to 0. lookahead=0 vs 1 keys differ at every block boundary (no cross-convention aliasing; hit rate 0% explicitly). |
 | `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
 | `tests/run_tests.py` verify-grad section (v1.19.0) | test infra | The 20 verify-grad fixtures build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
+
+#### v1.25.0 additions (TreeWY dh-dependent topology cutoff + star rule + masked-tail AVX-512 verify kernel)
+
+| Signature (informal) | Result | Notes |
+|---|---|---|
+| `kerna_treewy_max_mean_depth(dh)` (v1.25.0) | int | dh-dependent mean-depth cutoff: 0 outside 8..64; 1 at dh 8/16; `15 + dh/8` at 32/48/64 (19/21/23); `9*dh/4 - 6` at 24/40/56 (48/84/120); `7*dh/4 - 4` at tail-chunk dh (17/31/45/59/73/87/101 for 12/20/28/36/44/52/60). Calibrated on `benchmarks/v1250_cutoff_probe.csv` |
+| `kerna_treewy_topo_ok(&topo, dh)` (v1.25.0 semantics) | int | `valid && dh ∈ 8..64 && (max_depth <= 1 || sum_depth <= N * cutoff(dh))` — star / star forest rule first |
+| `kerna_treewy_decide(N, dh, parents)` (v1.25.0) | int | full rule: mode 1 → 1, mode 2 → 0, guard false → 0, mode 3 (`guard\|legacy`) → 1, `parents == NULL` → `dh >= 32`, else `kerna_treewy_topo_ok` |
+| `kerna_treewy_use(N, dh)` (unchanged shape-only gate) | int | env force/off, else `guard(N,dh) && dh >= 32` (conservative without parents[]) |
+| `KERNA_TREEWY_STAR_MIN_DH` 8, `KERNA_TREEWY_MIN_DH` 32, `KERNA_TREEWY_V125` (v1.25.0) | macros | star-rule minimum dh, shape-only gate width, API marker; `KERNA_TREEWY_MAX_MEAN_DEPTH` removed (flat cutoff) |
+| `kerna_treewy_f32_verify_avx512(...)` (v1.25.0) | f32 verify kernel, dh % 8 == 0 | the v1.24.0 loop structure (plain 8-lane loads/stores) in its own clone; selected by `kerna_treewy_state_verify` when `KERNA_HAS_AVX512 && kerna_simd_enabled() && dh % 8 == 0` |
+| `kerna_treewy_f32_verify_avx512_tail(...)` (v1.25.0) | f32 verify kernel, any dh 8..64 | AVX-512VL masked 256-bit tail chunk (`_mm256_maskz_loadu_ps` / `_mm256_mask_storeu_ps`), same chunk-outer S0 pass + fused ancestor walk; selected for `dh % 8 != 0`; bit-identical to the scalar template for every dh 1..64 |
+| `kerna_treewy_f32_commit_avx512(...)` (v1.25.0) | f32 commit kernel, dh % 8 == 0 only | selected only when `(dh & 7) == 0`; tail dh keeps the scalar `kerna_treewy_f32_commit` (masked-AVX tail commit measured 2.3–3.2× slower — rejected) |
+| `runtime/kerna_treewy_avx.inl` (v1.25.0) | included twice | kernel template parameterized by `KERNA_TWY_AVX_TAIL` (0 full chunk / 1 masked tail) + `KERNA_TWY_AVX_SUF`; commit generated for the full-chunk clone only |
+| `tests/test_v125_treewy_cutoff.c` (v1.25.0) | 18/18 checks (6 env modes + NO_PTHREAD) | T1 cutoff table + topo_ok boundary chain(2·cut+1)/chain(2·cut+2) at 15 dh + star rule; T2 32-case decide/use table incl. star55/56 dh=8 guard boundary; T4 dispatcher e2e on 20 boundary arms (memcmp + ≤1e-6 vs f64 ref); T5 AVX full/tail clones vs scalar for every dh 1..64 (out/U/khat/g/commit/zero-state0) |
+| `tests/test_v125_parity.py` (v1.25.0) | NumPy float64 parity | 12 shapes × 15 dh (8..64) × 5 env modes = 180 arms; worst auto 2.006e-7, path mismatches 0/900, auto flips vs v1.24 rule 59/180 |
+| `harness/bench_v125_treewy_cutoff.c`, `harness/bench_v125_treewy_cutoff.py`, `benchmarks/v1250_release_results.json` (v1.25.0) | paired bench | same C source built against the v1.24.0 runtime (git tag export) and v1.25.0; 11 alternating rounds × 7 trials, 35 arms, per-round loadavg; paired ratios + paired AVX-vs-scalar kernel + regret |
+| `benchmarks/v1250_cutoff_probe.csv` (v1.25.0) | calibration probe | 262 rows: chain sweep 16..400 × dh 12..64 + star/branching dh 8/16, TreeWY vs snapshot medians, mean/max depth, loadavg |
+| `run_tests.py` sections **[38/38]** / 38b (v1.25.0) | suite 38/38 | section 38 runs `test_v125_treewy_cutoff.c` in default / KERNA_TREEWY=0 / 1 / guard / KERNA_SIMD=scalar / KERNA_THREADS=1 + NO_PTHREAD; 38b runs `tests/test_v125_parity.py`. Compile-fail **61/61** unchanged. `compiler/__init__.py` = 1.25.0 |
 
 #### v1.24.0 additions (TreeWY dh×topology auto dispatch + AVX-512 f32 kernel)
 

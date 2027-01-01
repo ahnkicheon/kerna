@@ -484,17 +484,25 @@ static void test_guard_and_dispatch(const int *dhs, int ndh) {
         const Shape *sh = &g_shapes[si];
         for (int di = 0; di < ndh; ++di) {
             int dh = dhs[di];
-            /* v1.24.0 auto: memory guard && dh >= 32 && mean strict-ancestor
-               depth <= 20 (the test computes the topology itself, not via the
-               runtime helper, so the rule is pinned here). */
+            /* v1.25.0 auto: memory guard && dh >= 8 && (max_depth <= 1 (star)
+               || mean strict-ancestor depth <= dh-dependent cutoff).  The test
+               computes the topology and cutoff itself, not via the runtime
+               helper, so the rule is pinned here. */
             long sum_depth = 0;
+            int max_depth = 0;
             for (int i = 0; i < sh->N; ++i) {
                 int dep = 0;
                 for (int q = sh->par[i]; q >= 0; q = sh->par[q]) ++dep;
                 sum_depth += (long)dep;
+                if (dep > max_depth) max_depth = dep;
             }
-            int auto_path = (kerna_treewy_guard(sh->N, dh) && dh >= 32
-                             && sum_depth <= (long)sh->N * 20L) ? 1 : 0;
+            int cut;
+            if (dh == 8 || dh == 16) cut = 1;
+            else if (dh == 32 || dh == 48 || dh == 64) cut = 15 + dh / 8;
+            else if ((dh & 7) == 0) cut = (9 * dh) / 4 - 6;
+            else cut = (7 * dh) / 4 - 4;
+            int auto_path = (kerna_treewy_guard(sh->N, dh) && dh >= 8
+                             && (max_depth <= 1 || sum_depth <= (long)sh->N * (long)cut)) ? 1 : 0;
             int expect = (mode == 1) ? 1 : (mode == 2 ? 0 : (mode == 3 ? (kerna_treewy_guard(sh->N, dh) ? 1 : 0) : auto_path));
             Fixture fx;
             fixture_make(&fx, sh, H, dh, 0xDA7A00u + (uint32_t)(si * 53 + di), 1);
@@ -542,9 +550,9 @@ static void test_guard_and_dispatch(const int *dhs, int ndh) {
         int exp_ch32 = (mode == 1) ? 1 : (mode == 3 ? 1 : (mode == 2 ? 0 : 1));
         int exp_ch48 = (mode == 1) ? 1 : (mode == 3 ? 1 : 0);
         CHECK(kerna_treewy_decide(32, 64, pf32) == exp_ch32,
-              "G3 chain32 dh=64: TreeWY at auto (mean depth 15.5 <= 20), snapshot when forced off");
+              "G3 chain32 dh=64: TreeWY at auto (mean depth 15.5 <= cutoff 23), snapshot when forced off");
         CHECK(kerna_treewy_decide(48, 64, pf48) == exp_ch48,
-              "G3 chain48 dh=64: snapshot at auto (mean depth 23.5 > 20), TreeWY only when forced");
+              "G3 chain48 dh=64: snapshot at auto (mean depth 23.5 > cutoff 23), TreeWY only when forced");
         CHECK(kerna_treewy_decide(48, 32, pf48) == exp_ch48,
               "G3 chain48 dh=32: snapshot at auto (topology gate)");
         KernaTreeWYTopo tp32 = kerna_treewy_topo(32, pf32);

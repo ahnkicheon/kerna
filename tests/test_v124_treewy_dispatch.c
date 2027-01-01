@@ -1,5 +1,7 @@
 /* v1.24.0 regression test: TreeWY dh x topology auto dispatch +
  * AVX-512 f32 runtime kernel (runtime/kerna_treewy.h).
+ * (Updated for the v1.25.0 dispatch: the pinned rule below is now the
+ * dh-dependent cutoff + star rule; the v1.24 check set is otherwise intact.)
  *
  * v1.23.0 auto only had the memory-derived guard N < dh*(dh-1), which let
  * dh=8/16 trees and chains take TreeWY although the v1.4.0 snapshot-stack
@@ -128,16 +130,28 @@ static void par_to_f32(float *dst, const Shape *sh) {
     for (int i = 0; i < sh->N; ++i) dst[i] = (float)sh->par[i];
 }
 
-/* v1.24.0 rule pinned here independently of the runtime helper. */
+/* v1.25.0 rule pinned here independently of the runtime helper:
+ *   auto = guard(N,dh) && [ max_depth <= 1 (star) || mean_depth <= cutoff(dh) ]
+ *   cutoff(dh) = 1 for dh 8/16, 15 + dh/8 for 32/48/64, 9*dh/4 - 6 for the
+ *   other full-chunk dh (24/40/56), 7*dh/4 - 4 for the tail-chunk dh. */
 static int expected_auto(const Shape *sh, int dh) {
     long sum = 0;
+    int maxd = 0;
     for (int i = 0; i < sh->N; ++i) {
         int d = 0;
         for (int q = sh->par[i]; q >= 0; q = sh->par[q]) ++d;
         sum += (long)d;
+        if (d > maxd) maxd = d;
     }
     int guard = (dh >= 1 && dh <= 64) ? (sh->N < dh * (dh - 1)) : 0;
-    return (guard && dh >= 32 && sum <= (long)sh->N * 20L) ? 1 : 0;
+    if (!guard || dh < 8) return 0;
+    if (maxd <= 1) return 1;
+    int cut;
+    if (dh <= 16) cut = 1;
+    else if (dh == 32 || dh == 48 || dh == 64) cut = 15 + dh / 8;
+    else if ((dh & 7) == 0) cut = (9 * dh) / 4 - 6;
+    else cut = (7 * dh) / 4 - 4;
+    return (sum <= (long)sh->N * (long)cut) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,7 +375,7 @@ static void test_decision(void) {
             }
         }
     }
-    CHECK(ok, "T2 decide/use table over 9 shapes x dh 8/16/32/48/64 matches the pinned v1.24 rule in the active env mode");
+    CHECK(ok, "T2 decide/use table over 9 shapes x dh 8/16/32/48/64 matches the pinned v1.25 rule in the active env mode");
 
     if (mode == 0) {
         /* concrete auto cases */
@@ -369,14 +383,16 @@ static void test_decision(void) {
         for (int si = 0; si < NSHAPES; ++si) {
             float pf[MAXN]; par_to_f32(pf, &g_shapes[si]);
             const char *nm = g_shapes[si].name;
+            int is_star = (!strcmp(nm, "star32"));
             int is_chain_deep = (!strcmp(nm, "chain48") || !strcmp(nm, "chain64"));
             for (int di = 0; di < 5; ++di) {
                 int dh = dhs[di];
                 int want = (dh >= 32 && !is_chain_deep) ? 1 : 0;
+                if (dh < 32 && is_star) want = 1;   /* v1.25 star rule (guard holds at dh 8/16 here) */
                 if (kerna_treewy_decide(g_shapes[si].N, dh, pf) != want) c_ok = 0;
             }
         }
-        CHECK(c_ok, "T2 auto: dh=8/16 snapshot everywhere; dh=32/48/64 TreeWY for binary/quad/forest/chain32/star32/ladder48, snapshot for chain48/chain64");
+        CHECK(c_ok, "T2 auto: star32 TreeWY at dh=8/16/32/48/64 (v1.25 star rule); other shapes snapshot at dh=8/16, TreeWY at dh=32/48/64 except chain48/chain64");
 
         /* guard boundaries at dh=32 (992) and dh=64 (4032) with a shallow star */
         int Nmax = 4032;
