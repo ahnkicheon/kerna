@@ -69,6 +69,19 @@ def round64(n):
     return (n + 63) & ~63
 
 
+def init_is_fresh_tensor(expr):
+    """v1.29.0: True when the initializer is a builtin tensor result, which
+    codegen allocates as a fresh arena slab (so a mutable binding can adopt it
+    directly). Anything else (identifier, helper call, field/index read) may
+    alias storage owned elsewhere: a mutable tensor binding then gets its own
+    dedicated slab + copy (codegen and memplan use this same predicate)."""
+    if getattr(expr, "kind", None) != "Call":
+        return False
+    if getattr(expr, "target_kind", None) != "builtin":
+        return False
+    return getattr(expr, "builtin", None) in TENSOR_RESULT_BUILTINS
+
+
 # v0.9.0 auto-sized static arena: compiled default = static peak + small
 # headroom (max(64 KiB, peak/16)), rounded to 64 B, floor 1 MiB. Still one
 # aligned_alloc slab at startup (zero malloc in the hot step); KERNA_ARENA_MB
@@ -283,6 +296,14 @@ class MemPlan:
             ctx.peak = max(ctx.peak, ctx.used, ctx.used - tot + pk)
             ty = st.sym.type if getattr(st, "sym", None) is not None else None
             if ty is not None and ty.kind == "tensor":
+                if st.mutable and not init_is_fresh_tensor(st.init):
+                    # v1.29.0: dedicated slab copy for a mutable binding whose
+                    # initializer may alias storage owned elsewhere (codegen
+                    # allocates the slab right after the initializer temp).
+                    extra = tensor_arena_bytes(ty)
+                    tot += extra
+                    ctx.used += extra
+                    ctx.peak = max(ctx.peak, ctx.used)
                 if in_main and ctx.top:
                     self.persistent_bytes += tot
                     self.persistent_tensors += 1
@@ -1312,7 +1333,7 @@ class MemPlan:
             if item.kind != "FnDecl" or item.grad_params is None:
                 continue
             finfo = item.fn_info
-            param_bytes = sum(tensor_arena_bytes(pty) for _, pty in finfo.params)
+            param_bytes = sum(tensor_arena_bytes(pty) for _, pty in finfo.params if pty.kind == "tensor")
             ginfo = self._grad_plan_info(item)
             _, fwd_peak = self.callee_alloc(finfo)
             # verifier keeps the grad call's slabs live (no restore before the

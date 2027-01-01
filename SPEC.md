@@ -687,6 +687,17 @@ Python runtime, no garbage collector, and no runtime autograd tape.
 > a=k **0.976×** with the copy shortcut; pure fold path at a=k 1.267× slower; 11/27 arms faster). Tests **39/39**, compile-fail **61/61**; run_tests sections
 > **[39/39]** + 39b.
 >
+> v1.29.0 adds Phase 39 (compiler only, no runtime kernel changes): **dogfood P0 silent slab-clobber fix + P1 `@grad` unlock** — R25 dogfooding found that a `mut` tensor assignment inside a loop/`arena { }` block
+> rebound the binding to the iteration's transient slab (freed by `kerna_arena_restore`, later allocations overwrite it silently; probe24 `s_after` `-4.786857` vs `s_mid` `-24.839468`). v1.29.0
+> emits `kerna_tensor_copy` into the binding's own slab when the assignment sits in a deeper restoring scope than the declaration (no extra allocation; memplan unchanged), and gives a `let mut X = ...`
+> binding with a non-fresh-builtin initializer (`Ident`/helper call/field/index) a dedicated slab + copy counted by memplan (`init_is_fresh_tensor`). `@grad` now accepts non-differentiable scalar parameters
+> (`f32/f64/i32/i64/bool`), compile-time scalar `let` expression folding, **static-range `for` loop unrolling** (constant bounds, nested, loop var in scalar expressions incl. `i2f(k)`, cap 4096) and
+> **`let mut` tensor reassignment SSA-versioned per assignment**; `sema.validate_grad_body` delegates to the planner so `kernac check` == `build`; `--verify-grad` handles scalar params. Evidence:
+> `tests/test_v129_mut_loop.krn` (probe24 `s_after=-24.839468` == `s_mid` == 2·s0; probe15 NS5 direct arm `4.35213515` == arena+`tensor_copy` arm, maxdiff 0; nested/arena/runtime-loop/helper-init; `arena_peak()`
+> 62,464 B == memplan), `tests/test_v129_grad_loop.krn` (5 `@grad` fns: `for 0..4` Boundary-Sum EMA gate loop with `beta`/`invT` + straight-line flat twin bit-identical (all 8 gradient diffs 0), `for 0..24`
+> WSMG-style unroll with `i2f(j)` scalar lets, nested 2×3, scalar-param only; `verify-grad` max abs err **2.312e-6**; `arena_peak()` 148,928 B == memplan), `examples/bseg_grad_loop.krn` (5.151e-7), 2 check-time
+> negative fixtures; bonus wide-head 2-pass step partial unroll ×2 **honestly rejected** (dh64 0.93–0.94×). run_tests **[42/42]**, compile-fail 61/61.
+>
 > v1.28.0 adds Phase 38 (no new syntax/builtin): **fused batch precompute + WaveFit mixed-length KV-decode split scheduler** — `runtime/kerna.h` replaces the out-of-line generic
 > v1.27 precompute with **dh-specialized single-pass inline** `kerna_gdn_v128_pre2/pre1_{16,32,48,64}` (W compile-time, q/k loaded once, identical v1.27 arithmetic + NaN-preserving
 > clamp), adopted for `gdn2_scan` all dh (dh16 ×1.03, dh32 ×1.00–1.01, dh48 ×1.18, dh64 ×1.19) and `gdn_scan` dh16 (×1.03) with `KERNA_GDN_V127=1` / `kerna_gdn_v127_force()` freezing
@@ -1089,7 +1100,25 @@ not implemented in v0.1.0. Only `f32` tensors are accepted.
 | `kerna_gdn2_grad_head{32,48,64}_avx512` (v1.19.0, column-major rewrite of the v1.18.0 kernels) | `dq, dk, dv, deb, dww, dwd` `[T, D]` accumulated (`+=`) | Same contract / dispatch as v1.18.0 (dh=16 → v1.17.0 kernel, dh=32/48/64 → wide kernels, other dh ≤ 64 → scalar). State stored **column-major**: a state column is W=dh/16 zmm over i blocks (`carry[DH*W]` stack); fused single-pass column-major forward recompute (per column: `A_j`, `pred_j`, `oa_j` via paired `kerna_red2_512`, `err_j`, `o_j`, `S_t[:,j]` → unchanged `Sstore` heap scratch `T·(dh²+2dh+1)` f32/head); column-major reverse sweep (pass DA: `dq̂`, `dk̂`, `derr_j = ⟨k̂, carry_j⟩ + (q̂·k̂) do_j` with dh/2 paired reductions per token; pass B: `dS`, `da`, `dbk`, `carry`); vectorised per-channel epilogue. Zero extra arena bytes. |
 | `kerna_kv_block_hash(const int32_t *tokens, int n, int lookahead_tokens) -> uint64_t` (v1.19.0, pure C11) | 64-bit deterministic block key | Block `tokens[0..n-1]` + speculative lookahead window `tokens[n..n+lookahead-1]`; window length and window tokens domain-separated (FNV-1a seed → `kerna_splitmix64` per slot with position + window marker). Caller provides `n + lookahead_tokens` tokens; negative n/lookahead clamp to 0. lookahead=0 vs 1 keys differ at every block boundary (no cross-convention aliasing; hit rate 0% explicitly). |
 | `tests/test_v119_ops.krn`, `tests/test_v119_kvhash.c`, `benchmarks/v119_gdn2_grad_wide.krn`, `harness/bench_v119.py` (v1.19.0) | tests / bench | `test_v119_ops.krn` 54 keys: dh=32 T=2/7, dh=48 T=5, dh=64 T=6, dh=64 T=1 (`Sprev==NULL`), T=256 dh=32 pool; scalar vs AVX max rel **3.11e-6** (`V119_W32_T2_DK_SUM`), 1T vs 4T **0.0**, `KERNA_GDN2_CHUNK=3` **0.0**, `KERNA_NO_PTHREAD` **0.0**; `arena_peak()` 1,048,704 B == plan, `arena_cap()` 1,114,304 B == auto plan. `test_v119_kvhash.c` 29/29 checks (determinism, 4/4 boundary divergence, 0 aliases, 4/4 matching-convention hits, 0/4 mismatched hits, rejected-draft miss, streaming, 4096-block collision sanity). Bench (paired: same .krn built against v1.19.0 runtime and git tag `v1.18.0` runtime, 1T, 15 trials, clean-pair median, loadavg 1.37, D=64 H=64/dh, dh=48 D=48 H=1): `@grad` call **dh=32 ×1.316/1.291/1.272**, **dh=48 ×1.291/1.266/1.207**, **dh=64 ×1.230/1.215/1.182** (T=32/64/128; v1.19 µs 20.95/43.58/92.74, 19.00/38.67/91.21, 30.45/62.31/149.77 vs v1.18 26.92/55.10/115.32, 24.12/48.48/110.15, 37.16/77.32/172.10); `bwd~` est ×1.18–1.40; fwd control clean 0.989–1.017; dh=16 control 1.000–1.032; checksums 0.0; kernel-only microbench ×1.33–1.45. Rejected: fused single-loop backward (1.02–1.10× slower), row-major+mirror forward (1.07–1.14× slower). |
-| `tests/run_tests.py` verify-grad section (v1.19.0) | test infra | The 20 verify-grad fixtures build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
+| `tests/run_tests.py` verify-grad section (v1.19.0; 21 fixtures since v1.29.0) | test infra | The 21 verify-grad fixtures (v1.29.0 adds `examples/bseg_grad_loop.krn`, 71 `@grad` fns) build/run concurrently (`ThreadPoolExecutor`, bounded by `--threads`), reported in the original order; the suite adds section **[32/32]**. |
+
+#### v1.29.0 additions (P0 loop-assign slab fix + P1 `@grad` static for-unroll / scalar parameters / mutable tensor SSA, `compiler/{codegen,memplan,autodiff,sema}.py`)
+
+| API / symbol (v1.29.0) | kind | Behaviour |
+|---|---|---|
+| tensor assignment inside a deeper restoring scope (`compiler/codegen.py` `gen_stmt`, `tensor_decl_depth`) | codegen rule | `X = expr` on a tensor binding declared in an enclosing scope while `len(marks) > decl_depth` (marks: `for`/`while` body, `arena { }` block) emits `if (dst.d != val.d) kerna_tensor_copy(&dst, &val);` into the binding's own slab — no rebind to the transient slab, no extra allocation, memplan numbers unchanged |
+| `init_is_fresh_tensor(expr)` (`compiler/memplan.py`), used by codegen `gen_var_decl` and memplan `walk_stmt` | helper | `True` only for builtin tensor results (`TENSOR_RESULT_BUILTINS`); a `let mut X = ...` whose initializer is not fresh (identifier, helper call, field/index read) gets a dedicated slab (`kerna_tensor_alloc` + `kerna_tensor_copy`) counted in the plan, so in-loop assignment cannot mutate an aliased source (e.g. a parameter) |
+| scalar `@grad` parameters `f32/f64/i32/i64/bool` (`compiler/sema.py` `register_grad`, `compiler/autodiff.py` `GradPlan.scalar_params`) | planner / codegen | non-differentiable runtime values already present in the generated `<fn>_grad` signature; only tensor params may be listed in `@grad(...)` and receive adjoints; verifier initializes scalars to 0.75 / 2 / true and skips them in FD; `memplan.verifier_peak` counts tensor params only |
+| scalar `let` bindings (`autodiff.py` `env_scalar` + `subst`) | planner | compile-time expression templates substituted into scalar argument positions (`scale(x, 1.0 - beta)`); `mut` scalars rejected with `@grad scalar bindings must be compile-time constants: use 'let' (no 'mut')` |
+| static `for k in a..b { ... }` unroll (`autodiff.py` `const_int`, `process_block`; `MAX_GRAD_UNROLL = 4096`) | planner | integer-constant bounds (literals, constant arithmetic, `i32` scalar lets; runtime parameters rejected: `static 'for' range inside @grad must be an integer constant expression`); loop var substituted as `IntLit` into scalar expressions (incl. `i2f(k)`); nested unroll; block-scoped shadow/restore |
+| `let mut` tensor reassignment (`autodiff.py` `process_stmt` `Assign`) | planner | each `=` appends a new SSA value and updates `var_ssa[name]`; loop chains / residual stacks become SSA DAGs; gradients accumulate through the existing reverse sweep; compound assignment rejected |
+| `sema.validate_grad_body` → `autodiff.build_plan` | sema | `kernac check` runs the planner so check and build diagnostics agree; the inference-only message text / line positions used by `grad_fail_*` checks are preserved |
+| `tests/test_v129_mut_loop.krn` | P0 regression | probe24 (`s_mid -24.839468` → `s_after_later_alloc -24.839468`, `x0_after == s0`, `max_abs(X, 2·X0) == 0`), probe15 NS5 (`sum1 == sum2 == 4.35213515`, maxdiff 0), nested 2.25×, arena 8×, runtime loop 1.5⁴×, helper-call init 2× (source untouched); `arena_peak()` 62,464 B == memplan |
+| `tests/test_v129_grad_loop.krn` | P1 regression | 5 `@grad` fns — `bseg_loop_loss` (`for 0..4` Boundary-Sum EMA gate, `beta`/`invT` scalars, scalar lets) **5.961e-7**, `bseg_flat_loss` straight-line twin **4.751e-7** (loop vs flat bit-identical: loss equal, all 8 gradient diffs 0), `wsgm24_loss` (`for 0..24` unroll, `i2f(j)` scalar let, pre-loop `wt = transpose(w1)`) **2.312e-6**, `nested_loss` (2×3) **9.187e-7**, `scaled_loss` **9.170e-7**; `arena_peak()` 148,928 B == memplan |
+| `examples/bseg_grad_loop.krn` | example | Boundary-Sum EMA Gate `@grad` with `for j in 0..2`, scalar `beta`/`invT` and `let T: f32 = 0.3`; `verify-grad` 5.151e-7; `arena_peak()` 24,576 B == memplan; added to the section-3 verify-grad targets (21 fixtures / 71 `@grad` fns) |
+| `tests/test_v129_bad_loop_bound.krn`, `tests/test_v129_bad_scalar_mut.krn` | negative fixtures | check-time diagnostics (not in the 61 compile-fail list): runtime-param loop bound → `integer constant expression` (`:6:`); `mut` scalar → `compile-time constants` (`:5:`) |
+| `harness/bench_v129_wide_step.c`, `benchmarks/v1290_wide_unroll_experiment.json` | bonus bench (rejected) | wide-head 2-pass step partial unroll ×2 vs v1.28 `KERNA_GDN_V128_WIDE_STEP`: v0/v1 ratio dh32 1.002/1.003/1.011, dh48 0.986/0.981/0.960, dh64 0.934/0.940/0.928 (T=128/256/512) → rejected (register pressure); runtime unchanged |
+| `run_tests.py` sections **[42/42]** (new 42: 42a P0, 42b P1 verify-grad + run, 42c negatives) | suite 42/42 | compile-fail 61/61; `compiler/__init__.py` = 1.29.0 |
 
 #### v1.28.0 additions (fused batch precompute + WaveFit mixed-length KV-decode split scheduler, `runtime/kerna.h`, `runtime/kerna_wavefit.h`)
 
@@ -1488,7 +1517,9 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
 ```
 
 - Annotated parameters must be tensor parameters of the function; the loss return
-  must be `Tensor<f32,[1]>`.
+  must be `Tensor<f32,[1]>`. v1.29.0: the function may also declare
+  non-differentiable scalar parameters (`f32/f64/i32/i64/bool`) — they are not
+  listed in `@grad(...)` and receive no adjoint.
 - The compiler synthesizes a function `<name>_grad` with the same parameter list and
   a generated struct return value:
   - `g.loss: f32`
@@ -1497,9 +1528,29 @@ fn loss_fn(x: Tensor<f32,[32,128]>, target: Tensor<f32,[32,10]>,
 
 ### Compile-time transform
 
-- The body of a `@grad` function must be **straight-line SSA**: only tensor
-  `let` bindings and a final `return`. Mutable bindings, control flow, loops, and
-  scalar-typed locals inside `@grad` functions are rejected with a diagnostic.
+- The body of a `@grad` function still lowers to a static SSA DAG (no runtime
+  control flow, no tape), but **v1.29.0** widens what the planner accepts:
+  - tensor `let` bindings and a final `return`;
+  - **scalar (non-differentiable) parameters** of type `f32`/`f64`/`i32`/`i64`/`bool`
+    (only tensor parameters may appear in `@grad(...)`; scalar parameters are
+    passed through `<name>_grad` and folded into scalar argument positions such
+    as `scale(x, beta)` or `rope(x, period)`);
+  - **scalar `let` bindings** are compile-time expression templates substituted
+    into the scalar argument positions (no scalar slab); `mut` scalars are
+    rejected (`@grad scalar bindings must be compile-time constants`);
+  - **static-range `for k in a..b { ... }`** with integer-constant bounds
+    (literals, constant arithmetic, `i32` scalar lets; runtime parameters are
+    rejected) is **unrolled at compile time**: `k` is substituted as an integer
+    literal in every scalar expression (including `i2f(k)`), nested loops unroll
+    recursively, block-scoped `let`s shadow/restore, and the unroll budget is
+    4096 iterations;
+  - **`let mut` tensor bindings with `=` reassignment** are SSA-versioned per
+    assignment (`h = add(h, ...)` in a loop appends a new SSA value and updates
+    the binding); gradients accumulate through the existing reverse sweep.
+  - Still rejected (check-time diagnostics; `sema.validate_grad_body` calls the
+    planner so `kernac check` and `kernac build` agree): `if`/`while`/
+    `break`/`continue`, `return` inside a loop, compound assignment, `mut`
+    scalars, helper function calls, and inference-only builtins.
 - Tensor expressions may be named variables or nested calls to the differentiable
   builtins: `matmul`, `add`, `sub`, `mul`, `relu`, `gelu`, `rmsnorm`, `softmax`,
   `transpose`, `scale`, `mse_loss`, `cross_entropy`, `swiglu`, `rope`,
@@ -1536,6 +1587,9 @@ and performs central finite differences with `eps = 1e-3` in f32:
   `ALL_GRAD_CHECKS_PASSED` or `GRAD_CHECKS_FAILED`.
 - This verifier is a finite-difference audit of analytic gradients, not a proof of
   correctness for arbitrary inputs.
+- v1.29.0: non-differentiable scalar parameters are initialized to fixed values
+  (`f32`/`f64` 0.75, `i32`/`i64` 2, `bool` true) and skipped by the
+  finite-difference loop; the verifier arena counts tensor parameter slabs only.
 
 ## 6. Arena memory model
 
@@ -1605,6 +1659,20 @@ arena high-water mark, and the test suite asserts it equals the static plan for
   mark, so tensor temporaries inside loops are reused every iteration and cannot
   grow the arena across iterations. `break`/`continue` restore all active marks up
   to and including the innermost loop mark before branching.
+- **v1.29.0 — assignment to an outer tensor binding inside a loop/`arena` block**:
+  `X = expr` on a tensor binding declared in an enclosing scope (scope depth
+  smaller than the current `for`/`while`/`arena` mark depth) emits an in-place
+  `kerna_tensor_copy(&X, &tmp)` into the binding's own slab instead of rebinding
+  `X` to the iteration's transient slab (which the restore frees at the end of
+  the iteration). The binding keeps a stable address across iterations and the
+  RHS temporary is the same one the static plan already counts (no extra arena
+  bytes for this path). A `let mut X = ...` binding whose initializer is not a
+  fresh builtin tensor result (`let mut h = z`, a helper call, a field/index
+  read) gets its own dedicated slab + copy, counted by `--print-mem-plan`
+  (`init_is_fresh_tensor`), so in-loop assignment can never mutate the aliased
+  source. Aliases made with `let Y = X` share `X`'s slab (tensor descriptors are
+  reference-like): in-place assignment updates what they see, exactly like
+  `tensor_copy` inside an `arena { }` block.
 - AdamW moment buffers (`m`, `v`) are persistent, not per-step temporaries. The
   compiler scans each function for `adamw(w, ...)` calls and emits
   `kerna_adamw_bind(&w)` at the declaration of `w`, before the training loop.
@@ -1788,11 +1856,16 @@ arena high-water mark, and the test suite asserts it equals the static plan for
 - Tensor rank is limited to 1 or 2; only f32; no slicing, reshape, gather, conv,
   embedding, or batched >2-D ops. (Token embeddings are done as one-hot matmul;
   `rope(x, period)` supports the `[B*H*T, d]` head-batched layout on rank 2.)
-- `@grad` functions are straight-line SSA; no differentiable control flow. The
-  shared-core looped block is unrolled in source (same weight variables reused
-  k times), so k is a compile-time constant. Adaptive early-exit is an inference
-  loop (`for it ... { ... if conf >= thr { break; } tensor_copy(...) }`) written
-  in Kerna, not a differentiable halting unit.
+- `@grad` has no *differentiable runtime* control flow: since v1.29.0 a
+  static-range `for` loop with integer-constant bounds is unrolled at compile
+  time (nested loops too; budget 4096 iterations) and `let mut` tensor bindings
+  are SSA-versioned per assignment. `while`, `if`, runtime loop bounds and
+  compound assignment remain rejected. The unrolled loop shares the same weight
+  tensors across layers; per-layer distinct parameter tensors inside a loop need
+  slices/arrays (not implemented). Scalar parameters of `@grad` functions are
+  non-differentiable constants. Adaptive early-exit is an inference loop
+  (`for it ... { ... if conf >= thr { break; } tensor_copy(...) }`) written in
+  Kerna, not a differentiable halting unit.
 - Net2Net growth in the runtime is **width-doubling only** (`H -> 2H`) for an MLP
   or SwiGLU FFN pair; no depth growth, no cross-layer cell surgery.
 - `mse_loss`/`cross_entropy` produce `[1]`; no reduction axes.

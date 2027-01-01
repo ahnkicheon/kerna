@@ -550,6 +550,7 @@ def main():
             ("tests/grad_ops_v11.krn", "v1.1 causal + GQA flash_attn_rope (4:2 dh=16, 8:2 dh=8, MHA 4:4 nc, chain, T=256)"),
             ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
             ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
+            ("examples/bseg_grad_loop.krn", "v1.29 @grad static for-loop unroll + scalar f32 params (boundary-sum EMA gate)"),
         ]
         from concurrent.futures import ThreadPoolExecutor
         nwrk = max(1, min(int(args.threads), len(grad_targets)))
@@ -7436,6 +7437,145 @@ def main():
         if not v128_parity_ran:
             print("SKIP: python/numpy not available for v1.28 parity")
             results["v1280_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        # 42) v1.29.0 — P0 mut-tensor in-loop assignment slab fix + P1 @grad static
+        # for-unroll / scalar (non-differentiable) parameters
+        print("\n== [42/42] v1.29.0: P0 mut-tensor loop-arena clobber fix + P1 @grad static for-unroll / scalar params ==")
+        v129_ok = True
+        v129_info = {}
+
+        def _v129_close(a, b, rel=2.0e-5, ab=1.0e-6):
+            return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= max(ab, rel * max(abs(a), abs(b)))
+
+        # 42a) P0 runtime regression (promoted probe24 / probe15 / nested / arena / helper-init)
+        p0_src = ROOT / "tests" / "test_v129_mut_loop.krn"
+        p0_bin = td / "test_v129_mut_loop"
+        rp0 = run([KERNAC, "build", str(p0_src), "-o", str(p0_bin)], env=base_env, timeout=300)
+        p0v = {}
+        p0_runs = False
+        if rp0.returncode == 0:
+            rr = run([str(p0_bin)], env=base_env, timeout=120)
+            p0_runs = (rr.returncode == 0 and "V129_MUT_DONE" in rr.stdout)
+            for ln in rr.stdout.splitlines():
+                if ln.startswith(("emitted", "built:")):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eE]+)", ln):
+                    p0v[m.group(1)] = float(m.group(2))
+        else:
+            print(rp0.stderr[-1500:])
+
+        def _p0g(k):
+            return p0v.get(k, float("nan"))
+
+        p0_checks = {
+            "a_sum": (p0_runs and _v129_close(_p0g("P0A_smid"), 2.0 * _p0g("P0A_s0"))
+                      and _v129_close(_p0g("P0A_safter"), _p0g("P0A_smid"))
+                      and _v129_close(_p0g("P0A_x0after"), _p0g("P0A_s0"))
+                      and abs(_p0g("P0A_dsrc")) <= 1.0e-6),
+            "b_ns5": (p0_runs and abs(_p0g("P0B_maxdiff")) <= 1.0e-6
+                      and _v129_close(_p0g("P0B_sum1"), _p0g("P0B_sum2"), 1.0e-6)
+                      and abs(_p0g("P0B_sum1") - 4.35213515) <= 1.0e-4),
+            "c_nested": p0_runs and _v129_close(_p0g("P0C_y1sum"), 2.25 * _p0g("P0C_y0sum")),
+            "d_arena": p0_runs and _v129_close(_p0g("P0D_z1"), 8.0 * _p0g("P0D_z0")),
+            "e_rt": p0_runs and _v129_close(_p0g("P0E_w1"), 5.0625 * _p0g("P0E_w0")),
+            "f_helper": (p0_runs and _v129_close(_p0g("P0F_q1"), 2.0 * _p0g("P0F_q0"))
+                         and _v129_close(_p0g("P0F_q0after"), _p0g("P0F_q0"))),
+        }
+        mpp0 = run([KERNAC, "check", str(p0_src), "--print-mem-plan"], env=base_env, timeout=120)
+        mm = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mpp0.stdout)
+        p0_plan = int(mm.group(1).replace(",", "")) if mm else -1
+        p0_checks["arena_plan_eq"] = (p0_plan > 0 and abs(_p0g("ARENA_PEAK") - p0_plan) < 0.5)
+        p0_ok = all(p0_checks.values())
+        v129_info["p0"] = {"passed": p0_ok, "checks": p0_checks, "plan_peak": p0_plan,
+                            "arena_peak": _p0g("ARENA_PEAK"), "keys": p0v}
+        print(f"{'PASS' if p0_ok else 'FAIL'}  v1.29 P0 mut-tensor in-loop assignment (probe24/probe15/nested/arena/helper; arena_peak==memplan): {p0_checks} keys={p0v}")
+        if not p0_ok:
+            v129_ok = False
+            failures.append("v1.29 P0 mut-tensor loop assign")
+
+        # 42b) P1 @grad static for-loop unroll + scalar f32 params (verify-grad + loop==flat identity)
+        g_src = ROOT / "tests" / "test_v129_grad_loop.krn"
+        g_bin = td / "test_v129_grad_loop_vgrad"
+        env_vg = dict(base_env)
+        env_vg["KERNA_THREADS"] = "1"
+        rg = run([KERNAC, "verify-grad", str(g_src), "-o", str(g_bin)], env=env_vg, timeout=2400)
+        vlines = [ln for ln in rg.stdout.splitlines() if ln.startswith("VERIFY_GRAD")]
+        vgrads = {}
+        for ln in vlines:
+            mv = re.search(r"VERIFY_GRAD (\S+) max_abs_err=([0-9.eE+-]+).* (PASS|FAIL)$", ln)
+            if mv:
+                vgrads[mv.group(1)] = {"max_abs_err": float(mv.group(2)), "pass": mv.group(3) == "PASS"}
+        want_fns = {"bseg_loop_loss", "bseg_flat_loss", "wsgm24_loss", "nested_loss", "scaled_loss"}
+        vg_ok = (rg.returncode == 0 and "ALL_GRAD_CHECKS_PASSED" in rg.stdout
+                 and set(vgrads) == want_fns
+                 and all(x["pass"] and x["max_abs_err"] <= 1.0e-3 for x in vgrads.values()))
+        worst_vg = max((x["max_abs_err"] for x in vgrads.values()), default=float("inf"))
+        print(f"{'PASS' if vg_ok else 'FAIL'}  v1.29 P1 @grad verify-grad (5 fns: for 0..4 boundary-sum loop, flat twin, for 0..24 WSMG unroll, nested 2x3, scalar-param only): {len(vgrads)}/5 max_abs_err={worst_vg:.3e} {vgrads}")
+        if not vg_ok:
+            v129_ok = False
+            failures.append("v1.29 P1 @grad verify-grad")
+            print(rg.stdout[-2500:])
+            print(rg.stderr[-1500:])
+
+        g2_bin = td / "test_v129_grad_loop_run"
+        rg2 = run([KERNAC, "build", str(g_src), "-o", str(g2_bin)], env=base_env, timeout=300)
+        g2v = {}
+        g2_runs = False
+        if rg2.returncode == 0:
+            rr = run([str(g2_bin)], env=env_vg, timeout=120)
+            g2_runs = (rr.returncode == 0 and "V129_GRAD_DONE" in rr.stdout)
+            for ln in rr.stdout.splitlines():
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    g2v[m.group(1)] = m.group(2)
+        else:
+            print(rg2.stderr[-1500:])
+
+        def _g2f(k):
+            try:
+                return float(g2v.get(k, float("nan")))
+            except Exception:
+                return float("nan")
+
+        g_checks = {
+            "runs": g2_runs,
+            "loss_eq": g2_runs and abs(_g2f("GB_loop_loss") - _g2f("GB_flat_loss")) <= 1.0e-9,
+            "grad_loop_eq_flat_bitwise": (g2_runs and all(abs(_g2f(k)) <= 1.0e-9 for k in (
+                "GB_dz", "GB_dg", "GB_dtau", "GB_dw1", "GB_db1", "GB_dw2", "GB_db2", "GB_dtarget"))),
+            "wsgm24_finite": (g2v.get("G24_finite") == "true" and math.isfinite(_g2f("G24_loss"))
+                              and abs(_g2f("G24_dw1sum")) > 0.0),
+            "nested_ok": math.isfinite(_g2f("GN_loss")) and abs(_g2f("GN_dwsum")) > 0.0,
+            "scaled_ok": math.isfinite(_g2f("GS_loss")) and abs(_g2f("GS_dzsum")) > 0.0,
+        }
+        mpg = run([KERNAC, "check", str(g_src), "--print-mem-plan"], env=base_env, timeout=120)
+        mmg = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mpg.stdout)
+        g_plan = int(mmg.group(1).replace(",", "")) if mmg else -1
+        g_checks["arena_plan_eq"] = (g_plan > 0 and abs(_g2f("ARENA_PEAK") - g_plan) < 0.5)
+        g_ok = all(g_checks.values())
+        v129_info["p1"] = {"passed": vg_ok and g_ok, "verify_grad": vgrads, "worst_abs_err": worst_vg,
+                            "run_checks": g_checks, "plan_peak": g_plan, "arena_peak": g2v.get("ARENA_PEAK"),
+                            "keys": g2v}
+        print(f"{'PASS' if g_ok else 'FAIL'}  v1.29 P1 @grad loop==flat bit-identity + WSMG N=24 unroll + arena_peak==memplan: {g_checks} keys={g2v}")
+        if not g_ok:
+            v129_ok = False
+            failures.append("v1.29 P1 @grad runtime")
+
+        # 42c) negatives: non-constant loop bound & mutable scalar rejected at `kernac check`
+        rb1 = run([KERNAC, "check", str(ROOT / "tests" / "test_v129_bad_loop_bound.krn")], env=base_env, timeout=120)
+        rb2 = run([KERNAC, "check", str(ROOT / "tests" / "test_v129_bad_scalar_mut.krn")], env=base_env, timeout=120)
+        neg_ok = (rb1.returncode != 0 and "integer constant expression" in (rb1.stderr or "") and ":6:" in (rb1.stderr or "")
+                  and rb2.returncode != 0 and "compile-time constants" in (rb2.stderr or "") and ":5:" in (rb2.stderr or ""))
+        v129_info["negatives"] = {"passed": neg_ok, "loop_bound": (rb1.stderr or "").strip(),
+                                  "scalar_mut": (rb2.stderr or "").strip()}
+        print(f"{'PASS' if neg_ok else 'FAIL'}  v1.29 @grad static-loop diagnostics (check-time): dynamic-bound={rb1.returncode} scalar-mut={rb2.returncode}")
+        if not neg_ok:
+            v129_ok = False
+            failures.append("v1.29 @grad negative diagnostics")
+
+        v129_ok = v129_ok and vg_ok and g_ok and p0_ok and neg_ok
+        results["v1290"] = {"passed": v129_ok, **v129_info}
+        print(f"{'PASS' if v129_ok else 'FAIL'}  v1.29.0 section (P0 slab fix + P1 @grad loops/scalar params): p0={p0_ok} verify_grad={vg_ok} p1_run={g_ok} negatives={neg_ok}")
+        if not v129_ok:
+            failures.append("v1.29.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

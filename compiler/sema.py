@@ -246,8 +246,14 @@ class Sema:
         if finfo.ret.kind != "tensor" or tuple(finfo.ret.shape) != (1,):
             self.error("@grad functions must return a scalar loss Tensor<f32, [1]>", decl)
         for pname, pty in params:
-            if pty.kind != "tensor":
-                self.error(f"@grad function parameter '{pname}' must be a tensor (got {pty})", decl)
+            if pty.kind == "tensor":
+                continue
+            # v1.29.0: non-differentiable scalar parameters (f32/f64/i32/i64/bool)
+            # are allowed inside @grad functions (constant-folded into scalar
+            # argument positions such as scale(x, beta)).
+            if pty.kind == "prim" and pty.name in ("f32", "f64", "i32", "i64", "bool"):
+                continue
+            self.error(f"@grad function parameter '{pname}' must be a tensor or scalar (got {pty})", decl)
         if len(set(decl.grad_params)) != len(decl.grad_params):
             self.error("duplicate parameter in @grad(...) list", decl)
         for name in decl.grad_params:
@@ -298,21 +304,13 @@ class Sema:
         self.current_fn = None
 
     def validate_grad_body(self, fn):
-        for stmt in fn.body.stmts:
-            if stmt.kind == "VarDecl":
-                ty = stmt.sym.type
-                if ty.kind == "tensor" and stmt.mutable:
-                    self.error("mutable tensor bindings are not supported inside @grad functions", stmt)
-                if ty.kind not in ("tensor", "prim"):
-                    self.error("@grad functions may only contain tensor/scalar let bindings", stmt)
-            elif stmt.kind == "Return":
-                if stmt.value is None:
-                    self.error("return a Tensor<f32, [1]> loss from @grad function", stmt)
-            else:
-                self.error("@grad functions are straight-line SSA: only 'let' declarations and a final 'return' are supported", stmt)
-        for stmt in fn.body.stmts:
-            if stmt.kind == "VarDecl" and stmt.sym.type.kind != "tensor":
-                self.error("only tensor let-bindings are allowed inside @grad functions (use scalar literals directly)", stmt)
+        # v1.29.0: @grad bodies may use scalar compile-time bindings, scalar
+        # (non-differentiable) parameters, static-range `for` loops (unrolled at
+        # compile time) and mutable tensor bindings (SSA-versioned per
+        # assignment). The autodiff planner performs the full structural check,
+        # so `kernac check` and `kernac build` reject the same programs.
+        from .autodiff import build_plan
+        build_plan(fn, fn.fn_info, self)
 
     # ---- statements ----
     def check_block(self, block, new_scope=True):

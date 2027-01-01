@@ -1,0 +1,10 @@
+// v1.29.0 negative fixture: scalar bindings inside @grad are compile-time
+// constants; mutable scalar accumulation is not part of the SSA autodiff plan.
+@grad(w)
+fn g(z: Tensor<f32, [4, 8]>, w: Tensor<f32, [8, 8]>) -> Tensor<f32, [1]> {
+    let mut acc: f32 = 0.0;
+    acc = acc + 1.0;
+    let h = scale(matmul(z, w), acc);
+    return mse_loss(h, z);
+}
+fn main() -> i32 { return 0; }

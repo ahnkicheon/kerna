@@ -1,0 +1,110 @@
+// v1.29.0 (P0) runtime regression: assignment to a `mut` tensor binding inside
+// a loop or `arena { }` block must write into the binding's own persistent slab
+// (never rebind to the iteration's transient slab, which kerna_arena_restore
+// frees at the end of the iteration).
+//
+// Promoted from R25 dogfood probes:
+//   A) probe24_clobber_proof: in-loop assign + later big allocations
+//   B) probe15_reassign_ns : NS(5) direct-assign arm vs arena{}+tensor_copy arm
+//   C) nested loop with a mut tensor declared in the outer loop body
+//   D) arena block reassignment
+//   E) runtime-bounded loop
+//   F) mut binding initialized from a helper call (own slab, source untouched)
+//
+// run_tests.py section 42 parses the KEY=VALUE lines and checks them against
+// NumPy references (incl. the exact Kerna rand xorshift32 stream).
+
+fn make_scaled(src: Tensor<f32, [8, 8]>, a: f32) -> Tensor<f32, [8, 8]> {
+    return scale(src, a);
+}
+
+fn main() -> i32 {
+    // ---- A) probe24: in-loop assign must survive later allocations ----
+    let X0: Tensor<f32, [8, 8]> = rand(1, 1.0);
+    let mut X: Tensor<f32, [8, 8]> = X0;          // copy-init: X owns its slab
+    let s0 = tensor_sum(X0);
+    for it in 0..1 {
+        X = scale(X, 2.0);
+    }
+    let s_mid = tensor_sum(X);
+    let a: Tensor<f32, [32, 32]> = rand(2, 1.0);
+    let b = matmul(a, a);
+    let s_after = tensor_sum(X);
+    let x0_after = tensor_sum(X0);                // source must be untouched
+    let expX = scale(X0, 2.0);
+    let d_src = max_abs(sub(X, expX));
+    println("P0A_s0=", s0, " P0A_smid=", s_mid, " P0A_safter=", s_after, " P0A_x0after=", x0_after, " P0A_dsrc=", d_src, " P0A_bsum=", tensor_sum(b));
+
+    // ---- B) probe15: NS(5) direct-assign arm vs arena{}+tensor_copy arm ----
+    let G: Tensor<f32, [32, 32]> = rand(7, 0.3);
+    let ss = tensor_sum(mul(G, G));
+    let inv = 1.0 / (ss + 0.0000001);
+    let mut X1: Tensor<f32, [32, 32]> = scale(G, inv);
+    for it in 0..5 {
+        let A = matmul(X1, transpose(X1));
+        let B = add(scale(A, -4.775), scale(matmul(A, A), 2.0315));
+        X1 = add(scale(X1, 3.4445), matmul(B, X1));
+    }
+    let mut X2: Tensor<f32, [32, 32]> = scale(G, inv);
+    for it in 0..5 {
+        arena {
+            let A2 = matmul(X2, transpose(X2));
+            let B2 = add(scale(A2, -4.775), scale(matmul(A2, A2), 2.0315));
+            let Xn = add(scale(X2, 3.4445), matmul(B2, X2));
+            tensor_copy(X2, Xn);
+        }
+    }
+    let ns_diff = max_abs(sub(X1, X2));
+    println("P0B_sum1=", tensor_sum(X1), " P0B_sum2=", tensor_sum(X2), " P0B_maxdiff=", ns_diff);
+
+    // ---- C) nested loop, mut tensor declared in the outer loop body ----
+    let mut c0: f32 = 0.0;
+    let mut c1: f32 = 0.0;
+    for i in 0..3 {
+        let mut Y: Tensor<f32, [8, 8]> = rand(11 + i, 0.5);
+        let y0 = tensor_sum(Y);
+        for j in 0..2 {
+            Y = add(Y, scale(Y, 0.5));            // *1.5 each, 2 times
+        }
+        let y1 = tensor_sum(Y);
+        c0 = c0 + y0;
+        c1 = c1 + y1;
+    }
+    println("P0C_y0sum=", c0, " P0C_y1sum=", c1);
+
+    // ---- D) arena block reassignment ----
+    let mut Z: Tensor<f32, [8, 8]> = rand(21, 0.5);
+    let z0 = tensor_sum(Z);
+    for it in 0..3 {
+        arena {
+            Z = scale(Z, 2.0);
+        }
+    }
+    let z1 = tensor_sum(Z);
+    println("P0D_z0=", z0, " P0D_z1=", z1);
+
+    // ---- E) runtime-bounded loop ----
+    let mut W: Tensor<f32, [8, 8]> = rand(31, 0.5);
+    let w0 = tensor_sum(W);
+    let k: i32 = 4;
+    for it in 0..k {
+        W = scale(W, 1.5);
+    }
+    let w1 = tensor_sum(W);
+    println("P0E_w0=", w0, " P0E_w1=", w1);
+
+    // ---- F) helper-call init: mut binding owns its slab ----
+    let Q0: Tensor<f32, [8, 8]> = rand(41, 0.5);
+    let q0 = tensor_sum(Q0);
+    let mut Q: Tensor<f32, [8, 8]> = make_scaled(Q0, 0.5);
+    for it in 0..2 {
+        Q = add(Q, scale(Q, 1.0));                // *2 each, 2 times
+    }
+    let q1 = tensor_sum(Q);
+    let q0_after = tensor_sum(Q0);
+    println("P0F_q0=", q0, " P0F_q1=", q1, " P0F_q0after=", q0_after);
+
+    println("ARENA_PEAK=", arena_peak());
+    println("V129_MUT_DONE");
+    return 0;
+}

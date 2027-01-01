@@ -3,9 +3,28 @@
 There is no runtime autograd tape. The plan is an SSA DAG; codegen emits a
 straight-line C11 forward pass followed by a reverse sweep that calls fused
 gradient kernels and accumulates into arena-allocated adjoint slabs.
+
+v1.29.0 extensions (P1):
+  * scalar (non-differentiable) parameters -- f32/f64/i32/i64/bool -- may appear
+    in scalar argument positions (e.g. scale(x, beta));
+  * scalar `let` bindings are compile-time expression templates: when a scalar
+    binding is referenced it is substituted into the scalar argument position
+    (constant/param expression folding), so no scalar SSA slab is needed;
+  * static-range `for k in a..b { ... }` loops with constant bounds are
+    unrolled at compile time, the loop variable becoming an integer literal in
+    every substituted scalar expression;
+  * `let mut` tensor bindings with `=` reassignment are supported: each
+    assignment SSA-versions the binding (a new SSA value is appended and the
+    variable's current SSA mapping is updated), so unrolled loop chains and
+    residual stacks become ordinary SSA DAGs whose gradients accumulate
+    through the existing reverse sweep.
+
+Runaway unroll guards (MAX_GRAD_UNROLL) and clear diagnostics replace the old
+straight-line-only restrictions.
 """
 
-from .ast import KernaError
+from .ast import KernaError, Node
+from .typesys import I32
 
 TENSOR_OPS = {
     "matmul", "add", "sub", "mul", "relu", "gelu", "rmsnorm", "softmax",
@@ -15,6 +34,9 @@ TENSOR_OPS = {
     "sigmoid", "silu",
     "flash_attn_rope",
 }
+
+SCALAR_PARAM_TYPES = ("f32", "f64", "i32", "i64", "bool")
+MAX_GRAD_UNROLL = 4096
 
 
 class SSAVal:
@@ -43,10 +65,28 @@ class GradPlan:
         self.grad_fn = grad_fn
         self.params = []        # list[(name, Type)]
         self.values = []        # list[SSAVal] indexed by id
-        self.param_ssa = {}     # param name -> ssa id
+        self.param_ssa = {}     # param name -> ssa id (tensor params only)
         self.var_ssa = {}       # local tensor var name -> ssa id
+        self.scalar_params = []  # list[(name, Type)] non-differentiable scalar params
         self.loss_id = -1
         self.grad_param_names = list(fn.grad_params)
+        self.unrolled_iters = 0  # diagnostics: total static loop iterations unrolled
+
+
+def _clone_ast(n):
+    """Deep-copy an AST Node tree (Symbol / Type objects are shared by design)."""
+    if isinstance(n, Node):
+        kw = {}
+        for k, v in n.__dict__.items():
+            if k in ("kind", "line", "col"):
+                continue
+            kw[k] = _clone_ast(v)
+        return Node(n.kind, n.line, n.col, **kw)
+    if isinstance(n, list):
+        return [_clone_ast(x) for x in n]
+    if isinstance(n, tuple):
+        return tuple(_clone_ast(x) for x in n)
+    return n
 
 
 def build_plan(fn, fn_info, sema):
@@ -56,6 +96,11 @@ def build_plan(fn, fn_info, sema):
     plan = GradPlan(fn, fn_info, gfn)
     plan.params = list(fn_info.params)
 
+    # Scalar compile-time environment: scalar `let` bindings and unrolled loop
+    # variables map to an already-resolved AST expression that is substituted
+    # into scalar argument positions.
+    env_scalar = {}
+
     def err(msg, node):
         raise KernaError(msg, sema.filename, getattr(node, "line", fn.line), getattr(node, "col", fn.col))
 
@@ -64,11 +109,60 @@ def build_plan(fn, fn_info, sema):
         plan.values.append(v)
         return v.id
 
-    # Parameters become SSA values in declaration order.
+    # Parameters: tensor parameters become SSA values in declaration order;
+    # scalar parameters (v1.29.0) are non-differentiable runtime values already
+    # present in the generated gradient function's parameter list.
     for (pname, pty), psym in zip(fn_info.params, fn_info.param_syms):
-        vid = add_val(pname, "param", pty, [], fn)
-        plan.param_ssa[pname] = vid
-        plan.var_ssa[pname] = vid
+        if pty.kind == "tensor":
+            vid = add_val(pname, "param", pty, [], fn)
+            plan.param_ssa[pname] = vid
+            plan.var_ssa[pname] = vid
+        elif pty.kind == "prim" and pty.name in SCALAR_PARAM_TYPES:
+            plan.scalar_params.append((pname, pty))
+        else:
+            err(f"@grad function parameter '{pname}' must be a tensor or scalar (got {pty})", fn)
+
+    def subst(n):
+        """Resolve scalar lets / unrolled loop variables by AST substitution."""
+        if isinstance(n, Node):
+            if n.kind == "Ident" and n.name in env_scalar:
+                return _clone_ast(env_scalar[n.name])
+            kw = {}
+            for kk, vv in n.__dict__.items():
+                if kk in ("kind", "line", "col"):
+                    continue
+                kw[kk] = subst(vv)
+            return Node(n.kind, n.line, n.col, **kw)
+        if isinstance(n, list):
+            return [subst(x) for x in n]
+        if isinstance(n, tuple):
+            return tuple(subst(x) for x in n)
+        return n
+
+    def const_int(n, orig):
+        if n.kind == "IntLit":
+            return int(n.value)
+        if n.kind == "Unary" and n.op in ("-", "+"):
+            v = const_int(n.operand, orig)
+            return -v if n.op == "-" else v
+        if n.kind == "Binary" and n.op in ("+", "-", "*", "/", "%"):
+            a = const_int(n.left, orig)
+            b = const_int(n.right, orig)
+            if n.op == "+":
+                return a + b
+            if n.op == "-":
+                return a - b
+            if n.op == "*":
+                return a * b
+            if b == 0:
+                err("division by zero in static 'for' range inside @grad", orig)
+            q = abs(a) // abs(b)
+            tq = -q if (a < 0) != (b < 0) else q
+            if n.op == "/":
+                return tq
+            return a - tq * b
+        err("static 'for' range inside @grad must be an integer constant expression "
+            "(loop bounds may not depend on runtime scalar parameters)", orig)
 
     def resolve_tensor(expr):
         if expr.kind == "Ident":
@@ -88,24 +182,26 @@ def build_plan(fn, fn_info, sema):
         h_lit = None
         if op == "scale":
             tensor_args = [expr.args[0]]
-            alpha_expr = expr.args[1]
+            alpha_expr = subst(expr.args[1])
         elif op == "rope":
             tensor_args = [expr.args[0]]
             if len(expr.args) > 1:
-                period_expr = expr.args[1]
+                period_expr = subst(expr.args[1])
         elif op == "flash_attn_rope":
             tensor_args = list(expr.args[:3])
             if len(expr.args) > 3:
-                period_expr = expr.args[3]
+                period_expr = subst(expr.args[3])
             if len(expr.args) > 4:
-                scale_expr = expr.args[4]
+                scale_expr = subst(expr.args[4])
             if len(expr.args) > 5:
-                causal_expr = expr.args[5]
+                causal_expr = subst(expr.args[5])
             if len(expr.args) > 6:
-                hq_expr = expr.args[6]
+                hq_expr = subst(expr.args[6])
         elif op == "gdn2_scan":
             # (q, k, v, eb, ww, wd, H): six tensor operands + the H literal.
             tensor_args = list(expr.args[:6])
+            if expr.args[6].kind != "IntLit":
+                err("gdn2_scan head count H must be a positive integer literal inside @grad", expr.args[6])
             h_lit = int(expr.args[6].value)
         inputs = []
         atypes = []
@@ -125,22 +221,100 @@ def build_plan(fn, fn_info, sema):
         v.var_name = None
         return vid
 
-    for stmt in fn.body.stmts:
-        if stmt.kind == "VarDecl":
-            if stmt.sym.type.kind != "tensor":
-                err("only tensor let-bindings are allowed inside @grad functions (scalar constants must be literals)", stmt)
-            vid = resolve_tensor(stmt.init)
-            plan.var_ssa[stmt.name] = vid
-            stmt.ssa_id = vid
-        elif stmt.kind == "Return":
-            vid = resolve_tensor(stmt.value)
-            v = plan.values[vid]
-            if v.type.kind != "tensor" or tuple(v.type.shape) != (1,):
-                err("@grad function must return a Tensor<f32, [1]> loss", stmt.value)
-            plan.loss_id = vid
-            stmt.ssa_id = vid
-        else:
-            err("@grad functions must be straight-line SSA (let/return only)", stmt)
+    def process_block(stmts, allow_return=False):
+        # Names declared in this block shadow outer bindings; assignments to
+        # outer mutable tensor bindings persist after the block.
+        undo = []
+
+        def process_stmt(st):
+            k = st.kind
+            if k == "VarDecl":
+                ty = st.sym.type
+                if ty.kind == "tensor":
+                    vid = resolve_tensor(st.init)
+                    name = st.name
+                    had = name in plan.var_ssa
+                    undo.append(("tensor", name, had, plan.var_ssa.get(name)))
+                    plan.var_ssa[name] = vid
+                    st.ssa_id = vid
+                    return
+                if ty.kind == "prim":
+                    if st.mutable:
+                        err("@grad scalar bindings must be compile-time constants: use 'let' (no 'mut'); "
+                            "only mutable tensor bindings are supported inside @grad functions", st)
+                    if ty.name not in SCALAR_PARAM_TYPES:
+                        err(f"@grad scalar binding '{st.name}' has unsupported type {ty}", st)
+                    resolved = subst(st.init)
+                    name = st.name
+                    had = name in env_scalar
+                    undo.append(("scalar", name, had, env_scalar.get(name)))
+                    env_scalar[name] = resolved
+                    return
+                err("@grad functions may only contain tensor and scalar let bindings", st)
+            if k == "Assign":
+                t = st.target
+                if t.kind != "Ident":
+                    err("@grad functions support assignment only to a mutable tensor variable (plain identifier)", st)
+                tty = getattr(t, "type", None)
+                if tty is None or tty.kind != "tensor":
+                    err("@grad functions only support reassignment of mutable tensor variables "
+                        "(scalar bindings are compile-time constants)", st)
+                if st.op != "=":
+                    err("compound assignment is not supported inside @grad functions", st)
+                name = t.name
+                if name not in plan.var_ssa:
+                    err(f"unresolved tensor '{name}' inside @grad function", t)
+                vid = resolve_tensor(st.value)
+                st.ssa_id = vid
+                plan.var_ssa[name] = vid
+                return
+            if k == "For":
+                sv = const_int(subst(st.start), st.start)
+                ev = const_int(subst(st.end), st.end)
+                if ev - sv > MAX_GRAD_UNROLL:
+                    err(f"static @grad loop unrolls to {ev - sv} iterations; the limit is {MAX_GRAD_UNROLL}", st)
+                vname = st.var_name
+                had = vname in env_scalar
+                old = env_scalar.get(vname)
+                try:
+                    for kk in range(sv, ev):
+                        lit = Node("IntLit", getattr(st, "var_line", st.line), getattr(st, "var_col", st.col),
+                                   value=kk, text=str(kk))
+                        lit.type = I32
+                        env_scalar[vname] = lit
+                        plan.unrolled_iters += 1
+                        process_block(st.body.stmts)
+                finally:
+                    if had:
+                        env_scalar[vname] = old
+                    else:
+                        env_scalar.pop(vname, None)
+                return
+            if k == "Return":
+                if not allow_return:
+                    err("'return' inside a loop is not supported inside @grad functions", st)
+                vid = resolve_tensor(st.value)
+                v = plan.values[vid]
+                if v.type.kind != "tensor" or tuple(v.type.shape) != (1,):
+                    err("@grad function must return a Tensor<f32, [1]> loss", st.value)
+                plan.loss_id = vid
+                st.ssa_id = vid
+                return
+            err("@grad functions support only tensor/scalar let bindings, static-range for loops, "
+                "assignment to mutable tensor variables, and a final return", st)
+
+        try:
+            for st in stmts:
+                process_stmt(st)
+        finally:
+            for kind, name, had, old in reversed(undo):
+                d = plan.var_ssa if kind == "tensor" else env_scalar
+                if had:
+                    d[name] = old
+                else:
+                    d.pop(name, None)
+
+    process_block(fn.body.stmts, allow_return=True)
     if plan.loss_id < 0:
         err("@grad function has no return loss", fn)
     return plan

@@ -2,7 +2,7 @@
 
 from .ast import KernaError
 from .autodiff import build_plan
-from .memplan import MemPlan, auto_arena_bytes
+from .memplan import MemPlan, auto_arena_bytes, TENSOR_RESULT_BUILTINS, init_is_fresh_tensor
 from .typesys import Type, I32, I64, F32, F64, BOOL, VOID, STRING
 
 
@@ -40,6 +40,7 @@ class Codegen:
         self.tmp = 0
         self.mark = 0
         self.marks = []  # list[(kind, cname)], kind in {"loop", "arena"}
+        self.tensor_decl_depth = {}  # tensor var cname -> len(marks) at declaration
         self.adamw_names = set()
         self.q8_names = set()
         self.lut_names = set()
@@ -245,6 +246,7 @@ class Codegen:
         self.tmp = 0
         self.mark = 0
         self.marks = []
+        self.tensor_decl_depth = {}
         for p in fn.params:
             if p.sym.type.kind == "tensor" and p.name in self.adamw_names:
                 self.emit(f"kerna_adamw_bind(ctx, &{p.sym.cname});")
@@ -446,6 +448,23 @@ class Codegen:
         elif k == "Assign":
             lv = self.emit_lvalue(stmt.target)
             val = self.emit_expr(stmt.value)
+            tty = getattr(stmt.target, "type", None)
+            if stmt.op == "=" and tty is not None and tty.kind == "tensor":
+                # v1.29.0 (P0): a tensor binding declared in an enclosing scope
+                # keeps its own arena slab. Assigning it inside a loop or arena
+                # block would otherwise rebind it to the iteration's transient
+                # slab, which kerna_arena_restore() frees at the end of the
+                # iteration; later allocations then overwrite its data silently.
+                # Copy into the binding's persistent slab instead (no new
+                # allocation; memplan already accounts the RHS temporary).
+                root = stmt.target
+                while root.kind in ("Field", "Index"):
+                    root = root.base
+                rsym = getattr(root, "sym", None) if root.kind == "Ident" else None
+                d = self.tensor_decl_depth.get(rsym.cname, 0) if rsym is not None else 0
+                if len(self.marks) > d:
+                    self.emit(f"if (({lv}).d != ({val}).d) kerna_tensor_copy(&({lv}), &({val}));")
+                    return
             self.emit(f"{lv} {stmt.op} {val};")
         elif k == "If":
             cond = self.emit_expr(stmt.cond)
@@ -533,7 +552,21 @@ class Codegen:
             self.emit(f"{self.ctype(ty.elem)} {cname}[{ty.length}] = {{ {', '.join(vals)} }};")
         else:
             val = self.emit_expr(stmt.init)
-            self.emit(f"{self.ctype(ty)} {cname} = {val};")
+            if ty.kind == "tensor" and stmt.mutable and not init_is_fresh_tensor(stmt.init):
+                # v1.29.0 (P0): a mutable tensor binding initialized from a value
+                # that lives elsewhere (e.g. `let mut h = z` or a helper call)
+                # gets its own dedicated slab, so in-loop assignment (which
+                # writes into the binding's slab, see gen_stmt Assign) can never
+                # mutate the aliased source tensor.
+                rows, cols = self.tdims(ty)
+                self.emit(f"KernaTensor {cname} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit(f"kerna_tensor_copy(&{cname}, &({val}));")
+            else:
+                self.emit(f"{self.ctype(ty)} {cname} = {val};")
+        if ty.kind == "tensor":
+            # Scope depth of the declaration: assignments inside a deeper
+            # loop/arena scope must copy into this slab (see gen_stmt Assign).
+            self.tensor_decl_depth[cname] = len(self.marks)
         if ty.kind == "tensor" and stmt.name in self.adamw_names:
             self.emit(f"kerna_adamw_bind(ctx, &{cname});")
         if ty.kind == "tensor" and stmt.name in self.q8_names:
@@ -1293,6 +1326,11 @@ class Codegen:
         out.append("    size_t base_mark = kerna_arena_save(&ctx->arena);")
         import math as _math
         for i, (pname, pty) in enumerate(params):
+            if pty.kind != "tensor":
+                # v1.29.0: non-differentiable scalar parameter (f32/f64/i32/i64/bool)
+                sval = {"f32": "0.75f", "f64": "0.75", "i32": "2", "i64": "2LL", "bool": "true"}.get(pty.name, "0")
+                out.append(f"    {self.ctype(pty)} p_{i} = {sval};")
+                continue
             rows, cols = self.tdims(pty)
             # Keep activations well-conditioned for f32 central differences:
             # fan-in style scaling avoids saturated softmax / exploding values.

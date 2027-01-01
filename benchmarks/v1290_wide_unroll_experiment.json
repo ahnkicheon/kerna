@@ -1,0 +1,105 @@
+{
+  "version": "v1.29.0",
+  "kind": "bonus experiment (optional Part 3)",
+  "verdict": "rejected (no runtime change)",
+  "what": "wide-head (dh=32/48/64) GDN 2-pass state step KERNA_GDN_V128_WIDE_STEP partial unroll x2 (pass1 i+=4, pass2 i+=2)",
+  "method": "same-TU in-process interleaved A/B, 1 thread, 41 alternating samples per arm, target 300 us/sample, H=4, D=H*dh, chunk=KERNA_GDN2_MAX_CHUNK",
+  "host": "shared 4-vCPU x86_64, KERNA_THREADS=1",
+  "measurements": [
+    {
+      "T": 128,
+      "dh": 32,
+      "v0_us": 39.4,
+      "v1_us": 39.3,
+      "ratio_v0_over_v1": 1.002,
+      "rel_l2": 9.14e-08,
+      "max_abs": 1.252e-06
+    },
+    {
+      "T": 128,
+      "dh": 48,
+      "v0_us": 66.6,
+      "v1_us": 67.6,
+      "ratio_v0_over_v1": 0.986,
+      "rel_l2": 9.585e-08,
+      "max_abs": 7.153e-07
+    },
+    {
+      "T": 128,
+      "dh": 64,
+      "v0_us": 102.1,
+      "v1_us": 109.3,
+      "ratio_v0_over_v1": 0.934,
+      "rel_l2": 1.06e-07,
+      "max_abs": 8.196e-07
+    },
+    {
+      "T": 256,
+      "dh": 32,
+      "v0_us": 88.2,
+      "v1_us": 87.9,
+      "ratio_v0_over_v1": 1.003,
+      "rel_l2": 9.136e-08,
+      "max_abs": 1.252e-06
+    },
+    {
+      "T": 256,
+      "dh": 48,
+      "v0_us": 137.1,
+      "v1_us": 139.7,
+      "ratio_v0_over_v1": 0.981,
+      "rel_l2": 9.761e-08,
+      "max_abs": 8.047e-07
+    },
+    {
+      "T": 256,
+      "dh": 64,
+      "v0_us": 219.9,
+      "v1_us": 233.9,
+      "ratio_v0_over_v1": 0.94,
+      "rel_l2": 1.044e-07,
+      "max_abs": 8.196e-07
+    },
+    {
+      "T": 512,
+      "dh": 32,
+      "v0_us": 175.8,
+      "v1_us": 174.0,
+      "ratio_v0_over_v1": 1.011,
+      "rel_l2": 9.17e-08,
+      "max_abs": 1.252e-06
+    },
+    {
+      "T": 512,
+      "dh": 48,
+      "v0_us": 278.9,
+      "v1_us": 290.4,
+      "ratio_v0_over_v1": 0.96,
+      "rel_l2": 9.727e-08,
+      "max_abs": 8.047e-07
+    },
+    {
+      "T": 512,
+      "dh": 64,
+      "v0_us": 417.3,
+      "v1_us": 449.8,
+      "ratio_v0_over_v1": 0.928,
+      "rel_l2": 1.027e-07,
+      "max_abs": 1.013e-06
+    }
+  ],
+  "earlier_run_31_reps": {
+    "T128": {
+      "dh32": 0.984,
+      "dh48": 0.98,
+      "dh64": 0.938
+    },
+    "T256": {
+      "dh32": 1.009,
+      "dh48": 0.976,
+      "dh64": 0.935
+    }
+  },
+  "conclusion": "v1 neutral at dh=32, slower at dh=48 (1-4%) and dh=64 (6-7%) from register pressure (four-row pass 1 needs 8 accumulator zmm sets x W); REJECTED, v1.28.0 kernels unchanged.",
+  "bench_source": "harness/bench_v129_wide_step.c"
+}

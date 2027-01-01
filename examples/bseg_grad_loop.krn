@@ -1,0 +1,61 @@
+// examples/bseg_grad_loop.krn — v1.29.0
+// Boundary-Sum EMA Gate (R23 BSEG) @grad written with a static `for` loop and
+// scalar f32 parameters (beta, invT) instead of a hand-unrolled straight-line
+// body with hard-coded literals.
+//
+//   score s = h @ g                         (g = boundary-sum gate vector, [D, 1])
+//   EMA   tau <- beta * tau + (1 - beta) * mean_b(s)     (mean via onesrow @ s)
+//   gate  a = sigmoid((s - tau) * invT)                  (invT = 1/T)
+//   h <- h + (1 - beta) * (silu(h W1^T + b1) W2^T + b2) * a     for j in 0..2
+//   loss = mse_loss(h, target)
+//
+// `kernac verify-grad examples/bseg_grad_loop.krn` checks every tensor gradient
+// by central finite differences (the scalar parameters beta / invT are
+// non-differentiable constants folded into the scalar argument positions).
+
+@grad(z, g, tau, onesrow, w1, b1, w2, b2, target)
+fn bseg_gate_loss(
+    z: Tensor<f32, [8, 16]>,
+    g: Tensor<f32, [16, 1]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.125;          // 1 / B, B = 8
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..2 {
+        let s = matmul(h, g);                              // [8, 1]
+        let st = scale(matmul(onesrow, s), invB);          // [1, 1] batch mean
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));       // [8, 1] gate
+        let p = silu(add(matmul(h, transpose(w1)), b1));   // [8, 8]
+        let o = add(matmul(p, transpose(w2)), b2);         // [8, 16]
+        let ob = mul(o, a);                                // broadcast [8,16]*[8,1]
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let z: Tensor<f32, [8, 16]> = rand(1, 0.3);
+    let g: Tensor<f32, [16, 1]> = rand(7, 0.3);
+    let tau: Tensor<f32, [1, 1]> = rand(8, 0.1);
+    let onesrow: Tensor<f32, [1, 8]> = ones();
+    let w1: Tensor<f32, [8, 16]> = rand(2, 0.3);
+    let b1: Tensor<f32, [8]> = rand(3, 0.2);
+    let w2: Tensor<f32, [16, 8]> = rand(4, 0.3);
+    let b2: Tensor<f32, [16]> = rand(5, 0.2);
+    let t: Tensor<f32, [8, 16]> = rand(6, 0.5);
+    let beta: f32 = 0.9;
+    let T: f32 = 0.3;
+    let gr = bseg_gate_loss_grad(z, g, tau, onesrow, w1, b1, w2, b2, beta, 1.0 / T, t);
+    println("BSEG_LOOP_loss=", gr.loss, " dz=", tensor_sum(gr.d_z), " dg=", tensor_sum(gr.d_g), " dtau=", tensor_sum(gr.d_tau), " dw1=", tensor_sum(gr.d_w1), " db1=", tensor_sum(gr.d_b1), " dw2=", tensor_sum(gr.d_w2), " db2=", tensor_sum(gr.d_b2));
+    println("BSEG_LOOP_finite=", tensor_finite(gr.d_w1), " peak=", arena_peak());
+    return 0;
+}

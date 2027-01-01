@@ -1,0 +1,186 @@
+// v1.29.0 (P1) @grad extension: scalar (non-differentiable) f32 parameters,
+// scalar compile-time `let` bindings, static-range `for` loops unrolled at
+// compile time and `let mut` tensor bindings SSA-versioned per assignment.
+//
+// Fixtures:
+//   * bseg_loop_loss  -- Boundary-Sum EMA gate (R23 BSEG pattern) with a
+//                        static 4-iteration residual loop, scalar params
+//                        beta / invT and scalar lets invB / one_minus
+//   * bseg_flat_loss  -- the same math written straight-line (unrolled) with
+//                        literals; main asserts the loop form is bit-identical
+//   * wsgm24_loss     -- 24 micro-layers (WSMG N=24) via `for j in 0..24`
+//                        unroll, scalar let inside the loop using i2f(j)
+//   * nested_loss     -- doubly nested static loop (2x3) with a loop-carried
+//                        mutable tensor
+//   * scaled_loss     -- scalar f32 parameter only (probe03 form)
+//
+// `kernac verify-grad` checks all five functions by central finite differences.
+
+@grad(z, g, tau, onesrow, w1, b1, w2, b2, target)
+fn bseg_loop_loss(
+    z: Tensor<f32, [8, 16]>,
+    g: Tensor<f32, [16, 1]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.125;
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..4 {
+        let s = matmul(h, g);
+        let st = scale(matmul(onesrow, s), invB);
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));
+        let p = silu(add(matmul(h, transpose(w1)), b1));
+        let o = add(matmul(p, transpose(w2)), b2);
+        let ob = mul(o, a);
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(z, g, tau, onesrow, w1, b1, w2, b2, target)
+fn bseg_flat_loss(
+    z: Tensor<f32, [8, 16]>,
+    g: Tensor<f32, [16, 1]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 8]>,
+    w1: Tensor<f32, [8, 16]>, b1: Tensor<f32, [8]>,
+    w2: Tensor<f32, [16, 8]>, b2: Tensor<f32, [16]>,
+    target: Tensor<f32, [8, 16]>
+) -> Tensor<f32, [1]> {
+    let invB: f32 = 0.125;
+    let one_minus: f32 = 1.0 - 0.9;
+    // layer 0
+    let s0 = matmul(z, g);
+    let st0 = scale(matmul(onesrow, s0), invB);
+    let tn0 = add(scale(tau, 0.9), scale(st0, one_minus));
+    let a0 = sigmoid(scale(sub(s0, tn0), 3.3333333));
+    let p0 = silu(add(matmul(z, transpose(w1)), b1));
+    let o0 = add(matmul(p0, transpose(w2)), b2);
+    let h0 = add(z, scale(mul(o0, a0), one_minus));
+    // layer 1
+    let s1 = matmul(h0, g);
+    let st1 = scale(matmul(onesrow, s1), invB);
+    let tn1 = add(scale(tn0, 0.9), scale(st1, one_minus));
+    let a1 = sigmoid(scale(sub(s1, tn1), 3.3333333));
+    let p1 = silu(add(matmul(h0, transpose(w1)), b1));
+    let o1 = add(matmul(p1, transpose(w2)), b2);
+    let h1 = add(h0, scale(mul(o1, a1), one_minus));
+    // layer 2
+    let s2 = matmul(h1, g);
+    let st2 = scale(matmul(onesrow, s2), invB);
+    let tn2 = add(scale(tn1, 0.9), scale(st2, one_minus));
+    let a2 = sigmoid(scale(sub(s2, tn2), 3.3333333));
+    let p2 = silu(add(matmul(h1, transpose(w1)), b1));
+    let o2 = add(matmul(p2, transpose(w2)), b2);
+    let h2 = add(h1, scale(mul(o2, a2), one_minus));
+    // layer 3
+    let s3 = matmul(h2, g);
+    let st3 = scale(matmul(onesrow, s3), invB);
+    let tn3 = add(scale(tn2, 0.9), scale(st3, one_minus));
+    let a3 = sigmoid(scale(sub(s3, tn3), 3.3333333));
+    let p3 = silu(add(matmul(h2, transpose(w1)), b1));
+    let o3 = add(matmul(p3, transpose(w2)), b2);
+    let h3 = add(h2, scale(mul(o3, a3), one_minus));
+    let loss = mse_loss(h3, target);
+    return loss;
+}
+
+@grad(z, g, tau, w1, b1, target)
+fn wsgm24_loss(
+    z: Tensor<f32, [4, 8]>,
+    g: Tensor<f32, [8, 1]>,
+    tau: Tensor<f32, [4, 1]>,
+    w1: Tensor<f32, [8, 8]>, b1: Tensor<f32, [8]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let wt = transpose(w1);          // SSA value shared by all 24 unrolled layers
+    let mut h = z;
+    let mut tau_n = tau;
+    for j in 0..24 {
+        let invB_j: f32 = 1.0 / (4.0 + i2f(j));      // scalar let from loop var
+        let s = matmul(h, g);                        // [4,1] boundary-sum score
+        tau_n = add(scale(tau_n, beta), scale(s, invB_j));
+        let a = sigmoid(scale(sub(s, tau_n), invT * invB_j));
+        let p = add(matmul(h, wt), b1);
+        h = add(h, scale(mul(p, a), 0.05));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(z, w, target)
+fn nested_loss(
+    z: Tensor<f32, [4, 8]>,
+    w: Tensor<f32, [8, 8]>,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let mut h = z;
+    for i in 0..2 {
+        for j in 0..3 {
+            h = add(h, scale(matmul(h, w), 0.125));
+        }
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+@grad(z)
+fn scaled_loss(
+    z: Tensor<f32, [4, 8]>,
+    alpha: f32,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let y = scale(z, alpha);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let z: Tensor<f32, [8, 16]> = rand(1, 0.3);
+    let g: Tensor<f32, [16, 1]> = rand(7, 0.3);
+    let tau: Tensor<f32, [1, 1]> = rand(8, 0.1);
+    let onesrow: Tensor<f32, [1, 8]> = ones();
+    let w1: Tensor<f32, [8, 16]> = rand(2, 0.3);
+    let b1: Tensor<f32, [8]> = rand(3, 0.2);
+    let w2: Tensor<f32, [16, 8]> = rand(4, 0.3);
+    let b2: Tensor<f32, [16]> = rand(5, 0.2);
+    let t: Tensor<f32, [8, 16]> = rand(6, 0.5);
+    // loop form vs straight-line form must be bit-identical
+    let ga = bseg_loop_loss_grad(z, g, tau, onesrow, w1, b1, w2, b2, 0.9, 3.3333333, t);
+    let gb = bseg_flat_loss_grad(z, g, tau, onesrow, w1, b1, w2, b2, t);
+    println("GB_loop_loss=", ga.loss, " GB_flat_loss=", gb.loss);
+    println("GB_dz=", max_abs(sub(ga.d_z, gb.d_z)), " GB_dg=", max_abs(sub(ga.d_g, gb.d_g)), " GB_dtau=", max_abs(sub(ga.d_tau, gb.d_tau)), " GB_dw1=", max_abs(sub(ga.d_w1, gb.d_w1)), " GB_db1=", max_abs(sub(ga.d_b1, gb.d_b1)), " GB_dw2=", max_abs(sub(ga.d_w2, gb.d_w2)), " GB_db2=", max_abs(sub(ga.d_b2, gb.d_b2)), " GB_dtarget=", max_abs(sub(ga.d_target, gb.d_target)));
+    println("GA_sums=", tensor_sum(ga.d_z), " ", tensor_sum(ga.d_g), " ", tensor_sum(ga.d_tau), " ", tensor_sum(ga.d_w1), " ", tensor_sum(ga.d_w2));
+
+    // WSMG N=24 unroll
+    let z4: Tensor<f32, [4, 8]> = rand(101, 0.3);
+    let g8: Tensor<f32, [8, 1]> = rand(107, 0.3);
+    let tau4: Tensor<f32, [4, 1]> = rand(108, 0.1);
+    let w1_4: Tensor<f32, [8, 8]> = rand(102, 0.2);
+    let b1_4: Tensor<f32, [8]> = rand(103, 0.2);
+    let t4: Tensor<f32, [4, 8]> = rand(106, 0.5);
+    let gw = wsgm24_loss_grad(z4, g8, tau4, w1_4, b1_4, 0.95, 2.5, t4);
+    println("G24_loss=", gw.loss, " G24_finite=", tensor_finite(gw.d_w1), " G24_dw1sum=", tensor_sum(gw.d_w1), " G24_dzsum=", tensor_sum(gw.d_z), " G24_dtausum=", tensor_sum(gw.d_tau));
+
+    // nested loop
+    let w8: Tensor<f32, [8, 8]> = rand(202, 0.25);
+    let gn = nested_loss_grad(z4, w8, t4);
+    println("GN_loss=", gn.loss, " GN_dwsum=", tensor_sum(gn.d_w), " GN_dzsum=", tensor_sum(gn.d_z));
+
+    // scalar param only
+    let gs = scaled_loss_grad(z4, 0.25, t4);
+    println("GS_loss=", gs.loss, " GS_dzsum=", tensor_sum(gs.d_z));
+
+    println("ARENA_PEAK=", arena_peak());
+    println("V129_GRAD_DONE");
+    return 0;
+}
