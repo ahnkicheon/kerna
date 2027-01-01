@@ -280,6 +280,25 @@ Covers:
      NO_PTHREAD) and tests/test_v125_parity.py (NumPy float64 sequential
      reference x 12 shapes x 15 dh x 5 env modes, path + rel L2 <= 1e-6).
 
+ 39. v1.26.0 GDN Tape-and-Fold lossless speculative verification rollback +
+     row-invariant fixed-K-split reductions + position-keyed sampling
+     (runtime/kerna_tape_fold.h, included by runtime/kerna.h; clean-room C11
+     of GGUFlash arXiv:2612.48743 principles): committed S_t is never written
+     during verification (delta tape: alpha, beta*khat, err per row), fold(a)
+     applies only anchor + a accepted rows (rounding-pinned mul_rn/add_rn so
+     fold is bit-identical to the verifier working state and to a sequential
+     1-row decode), kerna_tf_dot_fixed / kerna_tf_proj_rowinv row-invariant
+     16-lane fixed K-split reductions, kerna_tf_pos_key_* position-keyed RNG,
+     kerna_tape_fold_mem exact bytes vs snapshot-per-candidate baseline.
+     Tests: tests/test_v126_tape_fold.c (pure C11: T1 parity grid dh
+     8/12/16/32/48/64 x k 0/1/4/8/16 vs f64 ref + fold work-state bit identity;
+     T2 rollback pollution 0 bytes / reject independence; T3 batch k=1..16 vs
+     sequential decode 0 ULP; T4 fixed-K-split reduction; T5 position-keyed RNG;
+     T6 memory bytes pinned; T7 snapshot baseline bit-identical; T8 edges;
+     T9 cross-block == one block; KERNA_SIMD=scalar / KERNA_THREADS=1 /
+     NO_PTHREAD) and tests/test_v126_parity.py (NumPy float64 reference x
+     7 dh x 5 k, position RNG and fixed-reduction exact bits).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -370,7 +389,8 @@ def main():
                "v1190": {}, "v1190_nopthread": {}, "v1190_kvhash": {},
                "v1200": {}, "v1200_nopthread": {}, "v1200_lut_c": {}, "v1200_grad_fail": {},
                "v1210": {}, "v1210_ops": {}, "v1210_c": {}, "v1220": {}, "v1230": {},
-               "v1240": {}, "v1240_parity": {}, "v1250": {}, "v1250_parity": {}}
+               "v1240": {}, "v1240_parity": {}, "v1250": {}, "v1250_parity": {},
+               "v1260": {}, "v1260_parity": {}}
     failures = []
 
     with tempfile.TemporaryDirectory(prefix="kerna-tests-") as td:
@@ -6891,6 +6911,129 @@ def main():
         if not v125_parity_ran:
             print("SKIP: python/numpy not available for v1.25 parity")
             results["v1250_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
+        print("\n== [39/39] v1.26.0: GDN Tape-and-Fold speculative verification rollback + row-invariant fixed-K-split reductions + position-keyed sampling (kerna_tape_fold.h) ==")
+        v126_ok = False
+        v126_info = {}
+        cc126 = find_compiler(args.cc)
+        if cc126 is not None:
+            c126_src = ROOT / "tests" / "test_v126_tape_fold.c"
+            c126_bin = td / "test_v126_tape_fold"
+            c126_cmd = compiler_cmd(cc126) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(c126_src),
+                                              "-o", str(c126_bin), "-lm"]
+            c126c = run(c126_cmd, env=base_env)
+            if c126c.returncode == 0:
+                modes126 = [("default", {}), ("simd_scalar", {"KERNA_SIMD": "scalar"}),
+                            ("threads_1", {"KERNA_THREADS": "1"})]
+                mode_results126 = {}
+                mok126 = True
+                metrics126 = {}
+                for mname, menv in modes126:
+                    e = dict(base_env)
+                    e.update(menv)
+                    r = run([str(c126_bin)], env=e, timeout=900)
+                    kvl = {}
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                    ok_m = (r.returncode == 0 and "V126_TESTS_PASS" in r.stdout
+                            and int(kvl.get("V126_FAILS", "-1")) == 0
+                            and int(kvl.get("V126_TESTS", "0")) > 0)
+                    mode_results126[mname] = {
+                        "passed": ok_m, "tests": int(kvl.get("V126_TESTS", "0")),
+                        "fails": int(kvl.get("V126_FAILS", "-1")),
+                        "max_rel_out": kvl.get("V126_MAX_REL_OUT", ""),
+                        "max_rel_fold": kvl.get("V126_MAX_REL_FOLD", ""),
+                    }
+                    if mname == "default":
+                        metrics126 = {k: kvl.get(k, "") for k in
+                                      ("V126_MAX_REL_OUT", "V126_MAX_REL_FOLD", "V126_ROLLBACK_BYTES",
+                                       "V126_FOLD_VS_WORK_BYTES", "V126_ROWINV_BYTES",
+                                       "V126_SNAPSHOT_VS_TAPE_BYTES", "V126_DOT_MISMATCH",
+                                       "V126_RNG_MISMATCH", "V126_REJECT_INDEP_BYTES",
+                                       "V126_CROSSBLOCK_BYTES")}
+                    if not ok_m:
+                        mok126 = False
+                        print(r.stdout[-1500:])
+                c126n_bin = td / "test_v126_tape_fold_nopthread"
+                c126n_cmd = compiler_cmd(cc126) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                                   "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(c126_src), "-o", str(c126n_bin), "-lm"]
+                c126nc = run(c126n_cmd, env=base_env)
+                npt126_ok = False
+                npt126_tests = 0
+                if c126nc.returncode == 0:
+                    rn = run([str(c126n_bin)], env=base_env, timeout=900)
+                    kvn = {}
+                    for ln in rn.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvn[k.strip()] = v.strip()
+                    npt126_ok = (rn.returncode == 0 and "V126_TESTS_PASS" in rn.stdout
+                                 and int(kvn.get("V126_FAILS", "-1")) == 0)
+                    npt126_tests = int(kvn.get("V126_TESTS", "0"))
+                else:
+                    print(c126nc.stderr[-1500:])
+                v126_ok = mok126 and npt126_ok
+                v126_info = {"modes": mode_results126, "metrics": metrics126,
+                             "nopthread": {"passed": npt126_ok, "tests": npt126_tests}}
+            else:
+                print(c126c.stderr[-1500:])
+        results["v1260"] = {"passed": v126_ok, **v126_info}
+        print(f"{'PASS' if v126_ok else 'FAIL'}  test_v126_tape_fold.c (C11: tape-and-fold verify/fold bit identity, rollback 0 bytes, row-invariant batch vs sequential, fixed-K-split reduction, position-keyed RNG, memory bytes, snapshot baseline, cross-block; 3 env modes + NO_PTHREAD): "
+              f"tests={v126_info.get('modes', {}).get('default', {}).get('tests', 0)} "
+              f"fails={v126_info.get('modes', {}).get('default', {}).get('fails', -1)} "
+              f"rel_out={v126_info.get('metrics', {}).get('V126_MAX_REL_OUT', '')} "
+              f"rel_fold={v126_info.get('metrics', {}).get('V126_MAX_REL_FOLD', '')} "
+              f"rollback_B={v126_info.get('metrics', {}).get('V126_ROLLBACK_BYTES', '')} "
+              f"rowinv_B={v126_info.get('metrics', {}).get('V126_ROWINV_BYTES', '')} "
+              f"modes_ok={all(m['passed'] for m in v126_info.get('modes', {}).values()) if v126_info.get('modes') else False} "
+              f"nopthread={v126_info.get('nopthread', {})}")
+        if not v126_ok:
+            failures.append("v1.26 Tape-and-fold C test")
+
+        # 39b) v1.26.0 NumPy parity (tape-and-fold + position RNG + fixed reduction)
+        v126_parity_ran = False
+        v126_parity_ok = False
+        v126_parity_info = {}
+        torch_py126 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py126 = cand
+                break
+        if torch_py126:
+            pj126 = td / "v126_parity.json"
+            cmd = [torch_py126, str(ROOT / "tests" / "test_v126_parity.py"),
+                   "--threads", "1", "--json-out", str(pj126)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=1800)
+            v126_parity_ran = True
+            v126_parity_ok = (r.returncode == 0 and "V126_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v126_parity_ok else 'FAIL'}  v1.26 NumPy parity (tape-and-fold verify/fold + position-keyed RNG + fixed-K-split reduction): "
+                  f"{last[0] if last else 'no summary'}")
+            if not v126_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.26 parity")
+            if pj126.exists():
+                try:
+                    pjd = json.loads(pj126.read_text())
+                    v126_parity_info = {"rows": len(pjd.get("rows", [])),
+                                        "worst_rel_l2": pjd.get("worst_rel_l2", {}),
+                                        "mode_bit_mismatches": pjd.get("mode_bit_mismatches", -1),
+                                        "rng_mismatches": pjd.get("rng_mismatches", -1),
+                                        "fixed_reduction_mismatches": pjd.get("fixed_reduction_mismatches", -1)}
+                except Exception:
+                    v126_parity_info = {}
+            results["v1260_parity"] = {"ran": True, "passed": v126_parity_ok,
+                                       "python": torch_py126, **v126_parity_info}
+        if not v126_parity_ran:
+            print("SKIP: python/numpy not available for v1.26 parity")
+            results["v1260_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

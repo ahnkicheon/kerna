@@ -13154,4 +13154,11 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_treewy.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.26.0: GDN Tape-and-Fold speculative verification rollback + row-        */
+/* invariant fixed-K-split reductions + position-keyed sampling              */
+/* (kerna_tape_fold.h; clean-room C11 of the GGUFlash arXiv:2612.48743 idea). */
+/* ------------------------------------------------------------------------- */
+#include "kerna_tape_fold.h"
+
 #endif /* KERNA_H */
