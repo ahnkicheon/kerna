@@ -516,6 +516,10 @@ class Codegen:
         elif op == "gdn2_scan":
             self.emit(
                 f"kerna_gdn2_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
+        elif op == "cfdn_scan":
+            self.emit(
+                f"kerna_cfdn_scan(ctx, &{out}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, "
+                f"&{args[4]}, &{args[5]}, &{args[6]}, &{args[7]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_gram_cos_loss(ctx, &{out}, &{args[0]}, &{args[1]});")
         elif op in ("tensor_row", "tensor_col"):
@@ -577,6 +581,12 @@ class Codegen:
             self.emit(
                 f"kerna_grad_gdn2_scan(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{adjs[3]}, &{adjs[4]}, &{adjs[5]}, "
                 f"&{out_adj}, &{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, {v.h_lit});")
+        elif op == "cfdn_scan":
+            self.emit(
+                f"kerna_grad_cfdn_scan(ctx, &{adjs[0]}, &{adjs[1]}, &{adjs[2]}, &{adjs[3]}, "
+                f"&{adjs[4]}, &{adjs[5]}, &{adjs[6]}, &{adjs[7]}, &{out_adj}, "
+                f"&{args[0]}, &{args[1]}, &{args[2]}, &{args[3]}, &{args[4]}, &{args[5]}, "
+                f"&{args[6]}, &{args[7]}, {v.h_lit});")
         elif op == "gram_cos_loss":
             self.emit(f"kerna_grad_gram_cos(ctx, &{adjs[0]}, &{adjs[1]}, &{out_adj}, &{args[0]}, &{args[1]});")
         elif op in ("tensor_row", "tensor_col"):

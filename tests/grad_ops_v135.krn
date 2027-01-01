@@ -1,0 +1,85 @@
+// v1.35.0 finite-difference gradient verification for the cfdn_scan reverse
+// kernel (Context-First DeltaNet scan, static reverse-mode AD):
+//   cfdn_scan(q, k, v, eb, ww, wd, theta, u, H) -> [T, H*dh]
+// every call differentiates w.r.t. ALL EIGHT tensor inputs
+// (dq, dk, dv, deb, dww, dwd, dtheta, du) including per-head L2-normalise,
+// the learned origin mu = u / (8 sqrt(1+|u|^2)), rho = sigmoid(theta)/8,
+// the split scalars kappa / beta / aqd / invk, the per-head RMSNorm output
+// and the three channel-wise sigmoid gates.
+//
+//   loss_cf_dh16   T=4 D=64 H=4  dh=16  AVX-512 register-resident path
+//   loss_cf_dh32   T=3 D=64 H=2  dh=32  AVX-512 wide path
+//   loss_cf_dh64   T=2 D=64 H=1  dh=64  AVX-512 wide path (max head dim)
+//   loss_cf_dh8    T=4 D=32 H=4  dh=8   scalar generic path (dh % 16 != 0)
+//   loss_cf_chain  T=5 D=32 H=2  dh=16  cfdn_scan -> rmsnorm -> scale -> mse
+//   loss_cf_scale  T=4 D=32 H=4  dh=8   cfdn_scan -> scale(0.5) -> mse
+//                                       (non-unit up-stream adjoint weight)
+// Run: kernac verify-grad tests/grad_ops_v135.krn -o build/grad_ops_v135_verify
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_dh16(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
+                eb: Tensor<f32, [4, 64]>, ww: Tensor<f32, [4, 64]>, wd: Tensor<f32, [4, 64]>,
+                theta: Tensor<f32, [4, 1]>, u: Tensor<f32, [4, 16]>,
+                tgt: Tensor<f32, [4, 64]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_dh32(q: Tensor<f32, [3, 64]>, k: Tensor<f32, [3, 64]>, v: Tensor<f32, [3, 64]>,
+                eb: Tensor<f32, [3, 64]>, ww: Tensor<f32, [3, 64]>, wd: Tensor<f32, [3, 64]>,
+                theta: Tensor<f32, [2, 1]>, u: Tensor<f32, [2, 32]>,
+                tgt: Tensor<f32, [3, 64]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 2);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_dh64(q: Tensor<f32, [2, 64]>, k: Tensor<f32, [2, 64]>, v: Tensor<f32, [2, 64]>,
+                eb: Tensor<f32, [2, 64]>, ww: Tensor<f32, [2, 64]>, wd: Tensor<f32, [2, 64]>,
+                theta: Tensor<f32, [1, 1]>, u: Tensor<f32, [1, 64]>,
+                tgt: Tensor<f32, [2, 64]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 1);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_dh8(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+               eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+               theta: Tensor<f32, [4, 1]>, u: Tensor<f32, [4, 8]>,
+               tgt: Tensor<f32, [4, 32]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 4);
+    let loss = mse_loss(o, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_chain(q: Tensor<f32, [5, 32]>, k: Tensor<f32, [5, 32]>, v: Tensor<f32, [5, 32]>,
+                 eb: Tensor<f32, [5, 32]>, ww: Tensor<f32, [5, 32]>, wd: Tensor<f32, [5, 32]>,
+                 theta: Tensor<f32, [2, 1]>, u: Tensor<f32, [2, 16]>,
+                 tgt: Tensor<f32, [5, 32]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 2);
+    let r = rmsnorm(o);
+    let s = scale(r, 0.5);
+    let loss = mse_loss(s, tgt);
+    return loss;
+}
+
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn loss_cf_scale(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+                 eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+                 theta: Tensor<f32, [4, 1]>, u: Tensor<f32, [4, 8]>,
+                 tgt: Tensor<f32, [4, 32]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 4);
+    let s = scale(o, 0.5);
+    let loss = mse_loss(s, tgt);
+    return loss;
+}
+
+fn main() -> i32 {
+    println("v1.35 cfdn_scan gradient ops test binary");
+    return 0;
+}

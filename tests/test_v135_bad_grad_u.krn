@@ -1,0 +1,16 @@
+// v1.35.0 negative fixture: cfdn_scan inside @grad still enforces the origin
+// shapes — u must be [H, dh].  The @grad body passes u with shape [4, 8]
+// while H=4 and D=64 -> dh=16, so check/build must reject it with
+// "shape mismatch in cfdn_scan: u must be [H=4, dh=16], got [4, 8]".
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn cfdn_bad_u(q: Tensor<f32, [4, 64]>, k: Tensor<f32, [4, 64]>, v: Tensor<f32, [4, 64]>,
+              eb: Tensor<f32, [4, 64]>, ww: Tensor<f32, [4, 64]>, wd: Tensor<f32, [4, 64]>,
+              theta: Tensor<f32, [4, 1]>, u: Tensor<f32, [4, 8]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 4);
+    let loss = mse_loss(o, v);
+    return loss;
+}
+
+fn main() -> i32 {
+    return 0;
+}

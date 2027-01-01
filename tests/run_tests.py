@@ -550,6 +550,7 @@ def main():
             ("tests/grad_ops_v11.krn", "v1.1 causal + GQA flash_attn_rope (4:2 dh=16, 8:2 dh=8, MHA 4:4 nc, chain, T=256)"),
             ("tests/grad_ops_v117.krn", "v1.17 gdn2_scan static-AD fwd+bwd (dh=8/12/16/32/64, chain, scale)"),
             ("tests/grad_ops_v118.krn", "v1.18 gdn2_scan wide-head AVX-512 reverse (dh=32/48/64, T tails, chain)"),
+            ("tests/grad_ops_v135.krn", "v1.35 cfdn_scan static-AD fwd+bwd (dh=8/16/32/64, theta/u origin, chain, scale)"),
             ("examples/bseg_grad_loop.krn", "v1.29 @grad static for-loop unroll + scalar f32 params (boundary-sum EMA gate)"),
             ("examples/bseg_auto_tieback.krn", "v1.30 @grad tensor_row/tensor_col views + automatic Boundary-Sum tieback"),
             ("examples/stack_slice_layernorm.krn", "v1.31 @grad tensor_slice per-layer weight stack + layernorm + row_mean + exp/log/div"),
@@ -8599,9 +8600,10 @@ def main():
                                           "scalar": v134_mode_bench.get("scalar", [])}
                 results["v1340_c"] = {"passed": v134c_ok, **v134c_info}
 
-        # 47d) @grad inference-only rejection + theta shape diagnostic + arena probe
+        # 47d) @grad (v1.35.0 removed the inference-only restriction: the v1.34
+        # negative fixture now type-checks) + theta shape diagnostic + arena probe
         r134g = run([KERNAC, "check", str(ROOT / "tests" / "test_v134_grad_inferonly.krn")], env=base_env, timeout=120)
-        grad_rej_ok = (r134g.returncode != 0 and "cfdn_scan is inference-only" in (r134g.stderr or ""))
+        grad_rej_ok = (r134g.returncode == 0)
         r134t = run([KERNAC, "check", str(ROOT / "tests" / "test_v134_bad_theta.krn")], env=base_env, timeout=120)
         theta_diag_ok = (r134t.returncode != 0
                          and "shape mismatch in cfdn_scan: theta must be [H=2, 1], got [2, 2]" in (r134t.stderr or ""))
@@ -8631,12 +8633,12 @@ def main():
         v134_arena_ok = (a134_runs and v134_plan > 0 and peak134 == v134_plan)
         v134_neg_ok = bool(grad_rej_ok and theta_diag_ok)
         v134_info = {"ops": v134a_checks, "c": v134c_info, "parity": v134_parity_info,
-                     "negatives": {"grad_inference_only_rejected": grad_rej_ok, "theta_shape_diag": theta_diag_ok},
+                     "negatives": {"grad_fixture_now_accepted_v135": grad_rej_ok, "theta_shape_diag": theta_diag_ok},
                      "arena": {"passed": bool(v134_arena_ok), "plan_peak": v134_plan, "arena_peak": peak134,
                                "keys": a134_kv},
                      "bench": {"avx512": v134_mode_bench.get("avx512", []),
                                "scalar": v134_mode_bench.get("scalar", [])}}
-        print(f"{'PASS' if v134_neg_ok else 'FAIL'}  v1.34 negatives: @grad reject={grad_rej_ok} theta-diag={theta_diag_ok}")
+        print(f"{'PASS' if v134_neg_ok else 'FAIL'}  v1.34 negatives: @grad fixture accepted (v1.35)={grad_rej_ok} theta-diag={theta_diag_ok}")
         print(f"{'PASS' if v134_arena_ok else 'FAIL'}  v1.34 arena probe (test_v134_arena.krn): plan={v134_plan} B "
               f"arena_peak={peak134} B (v1.33.0 reference 49,792 B at dh32+T=16)")
         if not v134_neg_ok:
@@ -8650,6 +8652,280 @@ def main():
         print(f"{'PASS' if v134_ok else 'FAIL'}  v1.34.0 section (cfdn_scan: vector-first CFDN + learned origin + AVX-512/scalar + NumPy parity + paired bench vs gdn2_scan)")
         if not v134_ok:
             failures.append("v1.34.0 section")
+
+
+        # 48) v1.35.0 cfdn_scan: inline fused precompute + FP64 underflow guard
+        #     + @grad backward (static reverse-mode AD)
+        print("\n== [48/48] v1.35.0: cfdn_scan v1.35 (dh-specialised inline precompute + FP64 underflow guard + @grad backward) ==")
+        v135_ok = True
+        v135_info = {}
+        cc135 = find_compiler(args.cc)
+
+        # 48a) tests/test_v135_cfdn.c — forward parity (v1.35 precompute), collapse,
+        #      extreme, pool, arena, grad pool parity, paired bench vs gdn2_scan
+        src135c = ROOT / "tests" / "test_v135_cfdn.c"
+        bin135 = td / "test_v135_cfdn"
+        cmd135 = compiler_cmd(cc135) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                        "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                        str(src135c), "-o", str(bin135), "-lm"]
+        pb135 = run(cmd135, env=base_env, timeout=600)
+        v135c_info = {}
+        if pb135.returncode != 0:
+            v135_ok = False
+            failures.append("v1.35 C test build")
+            print(pb135.stderr[-2500:])
+        else:
+            def _parse135(out):
+                kv = {}
+                bench = []
+                for ln in out.splitlines():
+                    if ln.startswith("V135_BENCH_KEY "):
+                        row = {}
+                        for tok in ln.split()[1:]:
+                            k, v = tok.split("=", 1)
+                            row[k] = v if k == "arm" else float(v)
+                        bench.append(row)
+                        continue
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return kv, bench
+
+            v135_modes = {}
+            v135_mode_bench = {}
+            for mname, menv, quick in (
+                    ("avx512", {"KERNA_THREADS": "1"}, False),
+                    ("scalar", {"KERNA_SIMD": "scalar", "KERNA_THREADS": "1"}, False),
+                    ("threads4", {"KERNA_THREADS": "4", "V135_QUICK": "1"}, True)):
+                e = dict(base_env)
+                e.pop("KERNA_SIMD", None)
+                e.pop("V135_QUICK", None)
+                e.update(menv)
+                r135 = run([str(bin135)], env=e, timeout=1800)
+                kv, bench = _parse135(r135.stdout)
+
+                def _f135(k, d="-1", _kv=kv):
+                    try:
+                        return float(_kv.get(k, d))
+                    except Exception:
+                        return float(d)
+
+                ok_m = (r135.returncode == 0
+                        and "V135_CFDN_TESTS_PASS" in r135.stdout
+                        and int(_f135("V135_FAILS", "-1")) == 0
+                        and int(_f135("V135_TESTS", "0")) >= (30 if quick else 80)
+                        and 0.0 <= _f135("V135_MAX_REL_F64", "9") <= 1.0e-5
+                        and 0.0 <= _f135("V135_MAX_REL_SCALAR_SIMD", "9") <= 1.0e-5
+                        and 0.0 <= _f135("V135_MAX_REL_COLLAPSE", "9") <= 1.0e-6
+                        and 0.0 <= _f135("V135_EXTREME_REL", "9") <= 1.0e-5
+                        and int(_f135("V135_ARENA_DELTA", "-1")) == 0
+                        and _f135("V135_POOL_CTX_DIFF", "9") <= 1.0e-12
+                        and int(_f135("V135_GRAD_ARENA_DELTA", "-1")) == 0
+                        and _f135("V135_GRAD_POOL_REL", "9") <= 1.0e-12
+                        and _f135("V135_GRAD_SUM", "0") > 1.0e-3)
+                bench_ok = True
+                if not quick:
+                    bench_ok = (len(bench) == 5
+                                and all(math.isfinite(x["ratio"]) and 0.1 < x["ratio"] < 2.0 for x in bench))
+                    ok_m = ok_m and bench_ok
+                v135_modes[mname] = {"passed": bool(ok_m), "tests": int(_f135("V135_TESTS", "0")),
+                                     "fails": int(_f135("V135_FAILS", "-1")),
+                                     "max_rel_f64": _f135("V135_MAX_REL_F64", "nan"),
+                                     "max_rel_scalar_simd": _f135("V135_MAX_REL_SCALAR_SIMD", "nan"),
+                                     "max_rel_collapse": _f135("V135_MAX_REL_COLLAPSE", "nan"),
+                                     "extreme_rel": _f135("V135_EXTREME_REL", "nan"),
+                                     "arena_delta": _f135("V135_ARENA_DELTA", "nan"),
+                                     "grad_pool_rel": _f135("V135_GRAD_POOL_REL", "nan"),
+                                     "bench_ok": bench_ok}
+                if mname in ("avx512", "scalar"):
+                    v135_mode_bench[mname] = bench
+                if not ok_m:
+                    v135_ok = False
+                    print(r135.stdout[-2500:])
+                    failures.append(f"v1.35 C test mode {mname}")
+            v135c_ok = all(m["passed"] for m in v135_modes.values())
+            v135c_info = {"modes": v135_modes}
+            for row in v135_mode_bench.get("avx512", []):
+                print(f"      V135_BENCH {row['arm']}: cfdn {row['cfdn_us']:.3f} us / gdn2 {row['gdn2_us']:.3f} us "
+                      f"= x{row['ratio']:.3f} (overhead {100.0 * (row['ratio'] - 1.0):+.1f} %)")
+            print(f"{'PASS' if v135c_ok else 'FAIL'}  test_v135_cfdn.c: modes=" +
+                  ", ".join(f"{k}:{v['tests']}chk/{v['fails']}fail" for k, v in v135_modes.items()) +
+                  f" f64_rel={v135_modes['avx512']['max_rel_f64']:.2e} "
+                  f"collapse={v135_modes['avx512']['max_rel_collapse']:.2e} "
+                  f"grad_pool_rel={v135_modes['avx512']['grad_pool_rel']:.2e}")
+            results["v1350_bench"] = {"avx512": v135_mode_bench.get("avx512", []),
+                                      "scalar": v135_mode_bench.get("scalar", [])}
+            results["v1350_c"] = {"passed": v135c_ok, **v135c_info}
+
+        # 48b) tests/test_v135_guard.c — FP64 underflow bound guard (avx dh16/32/48/64
+        #      + scalar dh16 adversarial recovery, ordinary bit-identity, stats, arena)
+        src135g = ROOT / "tests" / "test_v135_guard.c"
+        bin135g = td / "test_v135_guard"
+        cmd135g = compiler_cmd(cc135) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                         "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                         str(src135g), "-o", str(bin135g), "-lm"]
+        pbg135 = run(cmd135g, env=base_env, timeout=600)
+        guard_ok = False
+        guard_info = {}
+        if pbg135.returncode != 0:
+            v135_ok = False
+            failures.append("v1.35 guard test build")
+            print(pbg135.stderr[-2500:])
+        else:
+            eg = dict(base_env)
+            eg.pop("KERNA_SIMD", None)
+            eg["KERNA_THREADS"] = "1"
+            eg["V135_QUICK"] = "1"
+            rg135 = run([str(bin135g)], env=eg, timeout=1800)
+            gkv = {}
+            adv_rows = []
+            for ln in rg135.stdout.splitlines():
+                if ln.startswith("V135_ADV "):
+                    row = {}
+                    for tok in ln.split()[1:]:
+                        if "=" in tok:
+                            k, v = tok.split("=", 1)
+                            try:
+                                row[k] = float(v)
+                            except ValueError:
+                                row[k] = v
+                    adv_rows.append(row)
+                elif "=" in ln:
+                    k, v = ln.split("=", 1)
+                    gkv[k.strip()] = v.strip()
+
+            def _fg(k, d="nan"):
+                try:
+                    return float(gkv.get(k, d))
+                except Exception:
+                    return float(d)
+
+            adv_ok = len(adv_rows) == 5
+            for row in adv_rows:
+                try:
+                    ok_r = (row["maxrow_fp32"] >= 1.0e-2
+                            and row["maxrow_gated"] <= 5.0e-3
+                            and row["maxrow_fp32"] >= 20.0 * row["maxrow_gated"]
+                            and row["gated_all_rel"] <= 2.0e-5
+                            and row["trig_gated"] >= 1
+                            and row["trig_gated"] < row["chunks"]
+                            and row["trig_eager"] == row["eager_flagged"]
+                            and row["maxrow_always"] <= 5.0e-3)
+                except Exception:
+                    ok_r = False
+                if not ok_r:
+                    adv_ok = False
+                    print(f"      guard adv row failed: {row}")
+            guard_info = {
+                "tests": int(_fg("V135_TESTS", "0")), "fails": int(_fg("V135_FAILS", "-1")),
+                "t1_max_rel": _fg("V135_T1_MAX_REL"), "t1_diff_bytes": int(_fg("V135_T1_DIFF_BYTES", "-1")),
+                "t1_triggers": int(_fg("V135_T1_TRIGGERS", "-1")), "t1_chunks": int(_fg("V135_T1_CHUNKS", "0")),
+                "adv_rows": adv_rows,
+                "arena_ok": False,
+                "adv_ok": adv_ok,
+            }
+            arena_str = ""
+            for _ln in rg135.stdout.splitlines():
+                if _ln.startswith("V135_ARENA "):
+                    arena_str = _ln[len("V135_ARENA "):]
+                    break
+            arena_ok = ("peak0=" in arena_str and "peak1=" in arena_str)
+            if arena_ok:
+                try:
+                    p0 = float(arena_str.split("peak0=")[1].split()[0])
+                    p1 = float(arena_str.split("peak1=")[1].split()[0])
+                    guard_info["arena_ok"] = (p0 == p1)
+                except Exception:
+                    guard_info["arena_ok"] = False
+            guard_ok = (rg135.returncode == 0
+                        and "V135_GUARD_TESTS_PASS" in rg135.stdout
+                        and guard_info["fails"] == 0
+                        and guard_info["tests"] >= 140
+                        and 0.0 <= guard_info["t1_max_rel"] <= 2.0e-5
+                        and guard_info["t1_diff_bytes"] == 0
+                        and guard_info["t1_triggers"] == 0
+                        and guard_info["t1_chunks"] >= 100
+                        and adv_ok and guard_info["arena_ok"])
+            # NO_PTHREAD quick build of the guard test
+            npt135_bin = td / "test_v135_guard_nopthread"
+            cmd135n = compiler_cmd(cc135) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-DKERNA_NO_PTHREAD", "-w",
+                                             "-I", str(ROOT / "runtime"), str(src135g),
+                                             "-o", str(npt135_bin), "-lm"]
+            pb135n = run(cmd135n, env=base_env, timeout=600)
+            npt_ok = False
+            npt_tests = 0
+            if pb135n.returncode == 0:
+                en = dict(base_env)
+                en.pop("KERNA_SIMD", None)
+                en["KERNA_THREADS"] = "1"
+                en["V135_QUICK"] = "1"
+                rn135 = run([str(npt135_bin)], env=en, timeout=1800)
+                npt_ok = (rn135.returncode == 0 and "V135_GUARD_TESTS_PASS" in rn135.stdout)
+                for ln in rn135.stdout.splitlines():
+                    if ln.startswith("V135_TESTS="):
+                        try:
+                            npt_tests = int(ln.split("=", 1)[1])
+                        except Exception:
+                            pass
+            else:
+                print(pb135n.stderr[-1500:])
+            guard_info["nopthread"] = {"passed": npt_ok, "tests": npt_tests}
+            guard_ok = guard_ok and npt_ok
+            if not guard_ok:
+                v135_ok = False
+                failures.append("v1.35 guard test")
+                print(rg135.stdout[-2500:])
+            print(f"{'PASS' if guard_ok else 'FAIL'}  test_v135_guard.c: {guard_info['tests']} checks, "
+                  f"T1 rel {guard_info['t1_max_rel']:.2e} diff-bytes {guard_info['t1_diff_bytes']} "
+                  f"triggers {guard_info['t1_triggers']}/{guard_info['t1_chunks']}; adv "
+                  + ", ".join(f"{r.get('mode')}/dh{int(r.get('dh', 0))}: fp32 {r['maxrow_fp32']:.2e} -> gated {r['maxrow_gated']:.2e}"
+                              for r in adv_rows)
+                  + f"; nopthread={npt_ok}({npt_tests})")
+            results["v1350_guard"] = {"passed": bool(guard_ok), **guard_info}
+
+        # 48c) @grad tests: grad_ops_v135.krn verify-grad (from section 3) + negative
+        #      origin-shape fixture + v1.34 inference-only fixture now accepted
+        # section 48 must stand alone in chunked runs, so run verify-grad here too
+        gv135_bin = td / "verify_grad_ops_v135"
+        rvg135 = run([KERNAC, "verify-grad", str(ROOT / "tests" / "grad_ops_v135.krn"),
+                      "-o", str(gv135_bin), "--threads", "1"], env=base_env, timeout=900)
+        vg135_lines = [ln for ln in rvg135.stdout.splitlines() if ln.startswith("VERIFY_GRAD")]
+        vg135_errs = []
+        for _ln in vg135_lines:
+            _m = re.search(r"max_abs_err=([0-9.eE+-]+)", _ln)
+            if _m:
+                vg135_errs.append(float(_m.group(1)))
+        vg135_entry = {"functions": len(vg135_lines), "max_abs_err": max(vg135_errs) if vg135_errs else None}
+        vg135_ok = (rvg135.returncode == 0
+                    and "ALL_GRAD_CHECKS_PASSED" in rvg135.stdout
+                    and len(vg135_lines) >= 6
+                    and all("PASS" in _ln for _ln in vg135_lines)
+                    and bool(vg135_errs) and max(vg135_errs) <= 1.0e-3)
+        r135neg = run([KERNAC, "check", str(ROOT / "tests" / "test_v135_bad_grad_u.krn")], env=base_env, timeout=120)
+        neg135_ok = (r135neg.returncode != 0
+                     and "shape mismatch in cfdn_scan: u must be [H=4, dh=16], got [4, 8]" in (r135neg.stderr or ""))
+        r135pos = run([KERNAC, "check", str(ROOT / "tests" / "test_v134_grad_inferonly.krn")], env=base_env, timeout=120)
+        pos135_ok = (r135pos.returncode == 0)
+        grad135_ok = vg135_ok and neg135_ok and pos135_ok
+        if not grad135_ok:
+            v135_ok = False
+            failures.append("v1.35 grad tests")
+        print(f"{'PASS' if grad135_ok else 'FAIL'}  v1.35 @grad: verify-grad grad_ops_v135 "
+              f"{'PASS' if vg135_ok else 'MISSING/FAIL'}"
+              + (f" ({vg135_entry['functions']} fns, max_abs_err={vg135_entry['max_abs_err']:.3e})" if vg135_entry else "")
+              + f" u-shape diagnostic={neg135_ok} v134 fixture accepted={pos135_ok}")
+        v135_info = {"c": v135c_info, "guard": results.get("v1350_guard", {}),
+                     "grad": {"verify_grad": vg135_ok, "functions": vg135_entry.get("functions") if vg135_entry else 0,
+                              "max_abs_err": vg135_entry.get("max_abs_err") if vg135_entry else None,
+                              "u_shape_diag": neg135_ok, "v134_fixture_accepted": pos135_ok},
+                     "bench": {"avx512": v135_mode_bench.get("avx512", []) if pb135.returncode == 0 else []}}
+        v135c_ok = pb135.returncode == 0 and all(m["passed"] for m in v135_modes.values())
+        v135_ok = v135_ok and v135c_ok and guard_ok and grad135_ok
+        results["v1350"] = {"passed": bool(v135_ok), **v135_info}
+        print(f"{'PASS' if v135_ok else 'FAIL'}  v1.35.0 section (cfdn_scan: inline fused precompute + FP64 underflow guard + @grad backward)")
+        if not v135_ok:
+            failures.append("v1.35.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

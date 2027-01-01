@@ -60,7 +60,7 @@ TENSOR_OPS = {
     "matmul", "add", "sub", "mul", "relu", "gelu", "rmsnorm", "softmax",
     "transpose", "scale", "mse_loss", "cross_entropy",
     "swiglu", "rope", "engram_lookup",
-    "gdn_scan", "gdn2_scan", "gram_cos_loss",
+    "gdn_scan", "gdn2_scan", "cfdn_scan", "gram_cos_loss",
     "sigmoid", "silu",
     "flash_attn_rope",
     # v1.30.0: differentiable rank-2 row / col views + reshape
@@ -257,7 +257,7 @@ def build_plan(fn, fn_info, sema):
                 err(f"unresolved tensor '{expr.name}' inside @grad function", expr)
             return plan.var_ssa[expr.name]
         if expr.kind != "Call" or getattr(expr, "target_kind", None) != "builtin" or expr.builtin not in TENSOR_OPS:
-            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, div, relu, gelu, rmsnorm, layernorm, row_mean, col_mean, exp, log, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gdn2_scan, gram_cos_loss, flash_attn_rope, tensor_row, tensor_col, reshape, tensor_slice) in tensor expressions; int8_quant_eval, int8_gemm_raw, ternary_matmul, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx, argmax, sample_topk_topp, gdn_verify_tree, gdn_verify_tree_i8, gdn_verify_tree_i8c, gdn_tree_slots, matmul_bf16, add_bf16, cast_bf16, bf16_hw_enabled, flash_attn_decode_kaxis, flash_attn_decode_gala_pc4, gdn_step_rebasis, gdn_step_rebasis_i8, gdn_scan_i8, gdn_final_state, gdn_rebasis_i8_unpack, gdn_dense_i8_unpack, gdn_step_hybrid_i8 and gdn_hybrid_i8_dense are inference-only; gdn_hybrid_select_mode and gdn_hybrid_i8_from_dense are inference-only; flash_attn_decode_kvarn is inference-only; cfdn_scan is inference-only (v1.34.0 forward-only kernel)", expr)
+            err("@grad functions support only differentiable tensor builtins (matmul, add, sub, mul, div, relu, gelu, rmsnorm, layernorm, row_mean, col_mean, exp, log, softmax, sigmoid, silu, transpose, scale, mse_loss, cross_entropy, swiglu, rope, engram_lookup, gdn_scan, gdn2_scan, cfdn_scan, gram_cos_loss, flash_attn_rope, tensor_row, tensor_col, reshape, tensor_slice) in tensor expressions; int8_quant_eval, int8_gemm_raw, ternary_matmul, flash_attn_decode, flash_attn_decode_i8, flash_attn_decode_gala_i84, top_k_idx, argmax, sample_topk_topp, gdn_verify_tree, gdn_verify_tree_i8, gdn_verify_tree_i8c, gdn_tree_slots, matmul_bf16, add_bf16, cast_bf16, bf16_hw_enabled, flash_attn_decode_kaxis, flash_attn_decode_gala_pc4, gdn_step_rebasis, gdn_step_rebasis_i8, gdn_scan_i8, gdn_final_state, gdn_rebasis_i8_unpack, gdn_dense_i8_unpack, gdn_step_hybrid_i8 and gdn_hybrid_i8_dense are inference-only; gdn_hybrid_select_mode and gdn_hybrid_i8_from_dense are inference-only; flash_attn_decode_kvarn is inference-only", expr)
         op = expr.builtin
         # All tensor operands must be simple names or nested tensor builtins.
         tensor_args = list(expr.args)
@@ -293,6 +293,12 @@ def build_plan(fn, fn_info, sema):
             if expr.args[6].kind != "IntLit":
                 err("gdn2_scan head count H must be a positive integer literal inside @grad", expr.args[6])
             h_lit = int(expr.args[6].value)
+        elif op == "cfdn_scan":
+            # (q, k, v, eb, ww, wd, theta, u, H): eight tensor operands + H literal.
+            tensor_args = list(expr.args[:8])
+            if expr.args[8].kind != "IntLit":
+                err("cfdn_scan head count H must be a positive integer literal inside @grad", expr.args[8])
+            h_lit = int(expr.args[8].value)
         elif op in ("tensor_row", "tensor_col"):
             # (x, i): one tensor operand + a scalar i32 index expression
             # (literal, unrolled loop variable, scalar let or scalar param).
