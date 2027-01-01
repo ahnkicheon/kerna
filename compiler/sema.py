@@ -99,6 +99,8 @@ BUILTIN_NAMES = {
     "ternary_matmul",
     # v1.37 primitives (0-bit G-search 5-trit packed arbitrary f32 weight -> lut_mm)
     "ternary_matmul_gsearch", "lut_mm_gsearch",
+    # v1.38 primitives (I+Δ implicit block-identity base + G-search 5-trit Δ -> lut_mm, R43)
+    "lut_mm_gsearch_idelta",
     # v1.30 primitives (rank-2 row/col views + reshape, differentiable)
     "tensor_row", "tensor_col", "reshape",
     # v1.30 scalar libm wrappers (f32/f64)
@@ -1093,9 +1095,9 @@ class Sema:
             expr.a_type, expr.b_type, expr.c_type = ids, table, gate
             return res
         if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw", "ternary_matmul",
-                    "ternary_matmul_gsearch", "lut_mm_gsearch"):
+                    "ternary_matmul_gsearch", "lut_mm_gsearch", "lut_mm_gsearch_idelta"):
             if name in ("int8_quant_eval", "int8_gemm_raw", "ternary_matmul",
-                        "ternary_matmul_gsearch", "lut_mm_gsearch"):
+                        "ternary_matmul_gsearch", "lut_mm_gsearch", "lut_mm_gsearch_idelta"):
                 self.expect_args(expr, 2, name)
                 a = self.infer_tensor_arg(args[0], name)
                 b = self.infer_tensor_arg(args[1], name)
@@ -1105,6 +1107,8 @@ class Sema:
                 K2, N = b.shape
                 if K != K2:
                     self.error(f"shape mismatch in {name}: {shape_str(a.shape)} @ {shape_str(b.shape)} requires inner dimensions {K} == {K2}", expr)
+                if name == "lut_mm_gsearch_idelta" and K > 0 and N % K != 0:
+                    self.error(f"shape mismatch in lut_mm_gsearch_idelta: weight {shape_str(b.shape)} needs output cols N divisible by inner dim K (implicit block-identity base [I_K | I_K | ... | I_K]); got N={N}, K={K}", expr)
                 res = tensor_type((M, N))
             else:
                 self.expect_args(expr, 1, name)

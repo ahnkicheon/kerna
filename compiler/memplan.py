@@ -50,6 +50,8 @@ TENSOR_RESULT_BUILTINS = {
     "ternary_matmul",
     # v1.37 0-bit G-search 5-trit LUT matmul from arbitrary f32 weights
     "ternary_matmul_gsearch", "lut_mm_gsearch",
+    # v1.38 I+Δ (implicit block-identity base) G-search 5-trit LUT matmul
+    "lut_mm_gsearch_idelta",
     # v1.30 row/col views + reshape (materialized: each owns a fresh slab)
     "tensor_row", "tensor_col", "reshape",
     # v1.31 general slice + P3 tensor math (materialized: each owns a fresh slab;
@@ -167,6 +169,9 @@ class MemPlan:
         # v1.37.0: G-search LUT matmul weights (arg 1) -> own G-search container
         self._lut_gsearch_names = (self._scan_names("ternary_matmul_gsearch", 1)
                                    | self._scan_names("lut_mm_gsearch", 1))
+        # v1.38.0: I+Δ G-search LUT matmul weights (arg 1) -> same byte layout
+        # (0 extra bits: implicit block-identity base + Δ packed like trit5_g)
+        self._lut_idelta_names = self._scan_names("lut_mm_gsearch_idelta", 1)
         for item in program.items:
             if item.kind == "FnDecl":
                 self.fn_decls[item.name] = item
@@ -336,13 +341,15 @@ class MemPlan:
                     self.q8_heap += rows * cols + cols * 4
                     self.q8_tensors += 1
                 for nm, lnames in (("ternary_matmul", self._lut_names),
-                                   ("gsearch", self._lut_gsearch_names)):
+                                   ("gsearch", self._lut_gsearch_names),
+                                   ("idelta", self._lut_idelta_names)):
                     if st.name in lnames:
                         # v1.22.0 ternary LUT container: w[K, N] -> 5 trits/byte
                         # single tiled-only layout (ceil(K/5) * round_up(N,256),
                         # no mirror copy; v1.21.0 counted 2x for the removed wt)
                         # + N f32 column scales.  v1.37.0: the G-search container
-                        # has the identical byte layout (0 extra bits).
+                        # has the identical byte layout (0 extra bits).  v1.38.0:
+                        # the I+Δ container is byte-identical too (implicit base).
                         rows, cols = tdims(ty.shape)
                         nb = (rows + 4) // 5
                         mpad = (cols + 255) // 256 * 256

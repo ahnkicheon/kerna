@@ -9464,6 +9464,234 @@ def main():
         if not v137_ok:
             failures.append("v1.37.0 section")
 
+        # ==================================================================
+        # 51) v1.38.0 — I + Δ (trit5_g_idelta, R43) lut_mm_gsearch_idelta +
+        #     AVX-512 candidate-vectorised 16-candidate G-search
+        # ==================================================================
+        v138_ok = True
+        v138_info = {}
+        cc138 = find_compiler(args.cc)
+
+        # 51a) tests/test_v138_idelta.c — AVX-512 16-cand bit-exact 10,000 rows,
+        #      idelta codec 10,000 rows, 0 extra bytes, rule_bank shape parity,
+        #      exact x @ (B + quant5_g(W-B)) parity < 1e-6
+        v138g_ok = False
+        v138g_info = {}
+        if cc138 is None:
+            v138_ok = False
+            failures.append("v1.38 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.38.0 section")
+        else:
+            src138 = ROOT / "tests" / "test_v138_idelta.c"
+            bin138 = td / "test_v138_idelta"
+            cmd138 = compiler_cmd(cc138) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src138), "-o", str(bin138), "-lm"]
+            pb138 = run(cmd138, env=base_env, timeout=600)
+            if pb138.returncode != 0:
+                v138_ok = False
+                failures.append("v1.38 idelta test build")
+                print(pb138.stderr[-2500:])
+            else:
+                e138 = dict(base_env)
+                e138["KERNA_THREADS"] = "1"
+                r138 = run([str(bin138)], env=e138, timeout=900)
+                gk = {}
+                for ln in r138.stdout.splitlines():
+                    if ln.startswith("V138_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                gk[k.strip()] = v
+                def _f138(k, d="nan"):
+                    try:
+                        return float(gk.get(k, d))
+                    except Exception:
+                        return float(d)
+                checks138g = {
+                    "rc_zero": r138.returncode == 0 and "V138_IDELTA_TESTS_PASS" in r138.stdout,
+                    "fails_zero": int(_f138("V138_FAILS", "-1")) == 0,
+                    "tests_ge_24": int(_f138("V138_TESTS", "0")) >= 24,
+                    "avx_10000_rows_exact": (int(_f138("V138_AVX_ROWS", "0")) == 10000
+                                             and int(_f138("V138_AVX_TRIT_MISMATCH", "-1")) == 0
+                                             and int(_f138("V138_AVX_SCALE_MISMATCH", "-1")) == 0
+                                             and int(_f138("V138_AVX_IDX_MISMATCH", "-1")) == 0),
+                    "idelta_10000_rows_exact": (int(_f138("V138_IDELTA_ROWS", "0")) == 10000
+                                                and int(_f138("V138_IDELTA_TRIT_MISMATCH", "-1")) == 0
+                                                and int(_f138("V138_IDELTA_SCALE_MISMATCH", "-1")) == 0
+                                                and _f138("V138_IDELTA_RECON_MAXABS") < 1.0e-6),
+                    "zero_extra_bytes": int(_f138("V138_HOOK_EXTRA_BYTES", "-1")) == 0,
+                    "e2e_ref_exact": (_f138("V138_E2E_REF_MAXABS") <= 1.0e-4
+                                      and _f138("V138_E2E_REF_REL") <= 1.0e-6),
+                    "e2e_add_bit_exact": _f138("V138_E2E_ADD_DIFF") == 0.0,
+                    "rulebank_shape_parity": (_f138("V138_RULEBANK_COS_IDELTA") > 0.94
+                                              and _f138("V138_RULEBANK_COS_IDELTA") < 0.97
+                                              and _f138("V138_RULEBANK_REL_IDELTA") < 0.16
+                                              and _f138("V138_RULEBANK_COS_FULL") < 0.75
+                                              and _f138("V138_RULEBANK_RECON_MAXABS") < 1.0e-6),
+                    "explicit_parity_lt_1e_6": _f138("V138_EXACT_MAXABS") < 1.0e-6,
+                }
+                v138g_ok = all(checks138g.values())
+                v138g_info = {
+                    "passed": bool(v138g_ok), "checks": checks138g,
+                    "tests": int(_f138("V138_TESTS", "0")), "fails": int(_f138("V138_FAILS", "-1")),
+                    "avx_rows": int(_f138("V138_AVX_ROWS", "0")),
+                    "avx_trit_mismatch": int(_f138("V138_AVX_TRIT_MISMATCH", "-1")),
+                    "avx_scale_mismatch": int(_f138("V138_AVX_SCALE_MISMATCH", "-1")),
+                    "avx_idx_mismatch": int(_f138("V138_AVX_IDX_MISMATCH", "-1")),
+                    "idelta_rows": int(_f138("V138_IDELTA_ROWS", "0")),
+                    "idelta_trit_mismatch": int(_f138("V138_IDELTA_TRIT_MISMATCH", "-1")),
+                    "idelta_scale_mismatch": int(_f138("V138_IDELTA_SCALE_MISMATCH", "-1")),
+                    "idelta_recon_maxabs": _f138("V138_IDELTA_RECON_MAXABS"),
+                    "hook_extra_bytes": int(_f138("V138_HOOK_EXTRA_BYTES", "-1")),
+                    "idelta_packed_bytes": int(_f138("V138_IDELTA_PACKED_BYTES", "-1")),
+                    "idelta_total_bytes": int(_f138("V138_IDELTA_TOTAL_BYTES", "-1")),
+                    "e2e_ref_maxabs": _f138("V138_E2E_REF_MAXABS"),
+                    "e2e_ref_rel": _f138("V138_E2E_REF_REL"),
+                    "e2e_add_diff": _f138("V138_E2E_ADD_DIFF"),
+                    "rulebank_cos_idelta": _f138("V138_RULEBANK_COS_IDELTA"),
+                    "rulebank_rel_idelta": _f138("V138_RULEBANK_REL_IDELTA"),
+                    "rulebank_cos_full": _f138("V138_RULEBANK_COS_FULL"),
+                    "rulebank_recon_maxabs": _f138("V138_RULEBANK_RECON_MAXABS"),
+                    "exact_maxabs": _f138("V138_EXACT_MAXABS"),
+                    "exact_rel": _f138("V138_EXACT_REL"),
+                }
+                if not v138g_ok:
+                    v138_ok = False
+                    failures.append("v1.38 idelta C test")
+                    print(r138.stdout[-2500:])
+                    print("v138g checks:", checks138g)
+                print(f"{'PASS' if v138g_ok else 'FAIL'}  test_v138_idelta.c: {v138g_info['tests']} checks, "
+                      f"AVX-512 10,000-row vs scalar mismatches trit {v138g_info['avx_trit_mismatch']} / "
+                      f"scale {v138g_info['avx_scale_mismatch']} / idx {v138g_info['avx_idx_mismatch']}, "
+                      f"idelta 10,000-row Δ mismatches trit {v138g_info['idelta_trit_mismatch']} / "
+                      f"scale {v138g_info['idelta_scale_mismatch']}, recon {v138g_info['idelta_recon_maxabs']:.1e}, "
+                      f"extra bytes {v138g_info['hook_extra_bytes']}, "
+                      f"rule_bank cos I+Δ {v138g_info['rulebank_cos_idelta']:.4f} vs full-W {v138g_info['rulebank_cos_full']:.4f}, "
+                      f"exact parity maxabs {v138g_info['exact_maxabs']:.3e}")
+                results["v1380_idelta_c"] = v138g_info
+
+        # 51b) .krn end-to-end builtin test: tests/test_v138_idelta.krn
+        v138k_ok = False
+        v138k_info = {}
+        v138k_src = ROOT / "tests" / "test_v138_idelta.krn"
+        v138k_bin = td / "test_v138_idelta_krn"
+        pk138 = run([KERNAC, "build", str(v138k_src), "-o", str(v138k_bin), "--cc", cc138] if cc138 else
+                    [KERNAC, "build", str(v138k_src), "-o", str(v138k_bin)], env=base_env, timeout=600)
+        if pk138.returncode != 0:
+            v138_ok = False
+            failures.append("v1.38 .krn idelta test build")
+            print(pk138.stderr[-2500:])
+        else:
+            def _run138k(extra_env):
+                e = dict(base_env)
+                e["KERNA_THREADS"] = "1"
+                e.update(extra_env)
+                rr = run([str(v138k_bin)], env=e, timeout=600)
+                kv = {}
+                for ln in rr.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        try:
+                            kv[k.strip()] = float(v.strip())
+                        except ValueError:
+                            kv[k.strip()] = v.strip()
+                return rr.returncode, kv
+            rc_d138, kv_d138 = _run138k({})
+            rc_m138, kv_m138 = _run138k({"KERNA_LUT_MM": "0"})
+            rc_s138, kv_s138 = _run138k({"KERNA_SIMD": "scalar"})
+            rc_4t138, kv_4t138 = _run138k({"KERNA_THREADS": "4"})
+            mp138 = run([KERNAC, "check", str(v138k_src), "--print-mem-plan"], env=base_env, timeout=300)
+            m_lut138 = re.search(r"LUT ternary packed weights.*?: ([0-9,]+) B .*?([0-9]+) ternary tensor\(s\)", mp138.stdout)
+            m_pk138 = re.search(r"peak arena usage \(static sim\)\s*: ([0-9,]+) B", mp138.stdout)
+            plan_lut138 = int(m_lut138.group(1).replace(",", "")) if m_lut138 else -1
+            plan_nt138 = int(m_lut138.group(2)) if m_lut138 else -1
+            plan_pk138 = int(m_pk138.group(1).replace(",", "")) if m_pk138 else -1
+            # 512x512 idelta + 512x512 gsearch delta + 256x512 idelta + 512x1024 idelta + 64x256 idelta
+            lut_expected138 = (((512 + 4) // 5 * 512 + 512 * 4) * 2)
+            lut_expected138 += ((256 + 4) // 5 * 512 + 512 * 4)
+            lut_expected138 += ((512 + 4) // 5 * 1024 + 1024 * 4)
+            lut_expected138 += ((64 + 4) // 5 * 256 + 256 * 4)
+            same_4t138 = all(abs(kv_4t138.get(k, 1e300) - kv_d138.get(k, -1e300)) <= 1e-6 * max(1.0, abs(kv_d138.get(k, 0.0)))
+                             for k in kv_d138 if k != "SIMD_LEVEL")
+            checks138k = {
+                "default_rc0": rc_d138 == 0,
+                "c1_idelta_eq_x_plus_gsearch": kv_d138.get("V138_C1_ADD_DIFF") == 0.0,
+                "c2_block_identity_base_exact": kv_d138.get("V138_C2_BASE_DIFF") == 0.0,
+                "lut_path_active": all(0.0 < kv_d138.get("V138_C%d_INT8_MSD" % i, 0.0) < 1.0 for i in (1, 3, 4)),
+                "lut_values_finite": all(math.isfinite(kv_d138.get("V138_C%d_YSUM" % i, float("nan"))) for i in (1, 2, 3, 4)),
+                "lamp0_fallback_exact": (rc_m138 == 0
+                                         and kv_m138.get("V138_C1_INT8_MSD") == 0.0
+                                         and kv_m138.get("V138_C3_INT8_MSD") == 0.0
+                                         and kv_m138.get("V138_C4_INT8_MSD") == 0.0),
+                "scalar_fallback_exact": (rc_s138 == 0 and kv_s138.get("SIMD_LEVEL") == 0.0
+                                          and kv_s138.get("V138_C1_INT8_MSD") == 0.0
+                                          and kv_s138.get("V138_C3_INT8_MSD") == 0.0
+                                          and kv_s138.get("V138_C4_INT8_MSD") == 0.0),
+                "fallback_same_as_int8_reference": (abs(kv_m138.get("V138_C1_YSUM", 1e300) - kv_s138.get("V138_C1_YSUM", -1e300)) <= 1e-6
+                                                    and abs(kv_m138.get("V138_C1_YSUM", 1e300) - kv_m138.get("V138_C1_YZSUM", -1e300)) <= 1e-6 * max(1.0, abs(kv_m138.get("V138_C1_YSUM", 0.0)))),
+                "threads4_eq_threads1": rc_4t138 == 0 and same_4t138,
+                "memplan_lut_line": (m_lut138 is not None and plan_nt138 == 5 and plan_lut138 == lut_expected138),
+                "arena_peak_matches_memplan": (plan_pk138 > 0 and int(kv_d138.get("ARENA_PEAK", -1)) == plan_pk138),
+            }
+            v138k_ok = all(checks138k.values())
+            v138k_info = {"passed": bool(v138k_ok), "checks": checks138k,
+                          "c1_int8_msd": kv_d138.get("V138_C1_INT8_MSD"),
+                          "c2_base_diff": kv_d138.get("V138_C2_BASE_DIFF"),
+                          "c3_int8_msd": kv_d138.get("V138_C3_INT8_MSD"),
+                          "c4_int8_msd": kv_d138.get("V138_C4_INT8_MSD"),
+                          "c1_add_diff": kv_d138.get("V138_C1_ADD_DIFF"),
+                          "c1_ysum_lut": kv_d138.get("V138_C1_YSUM"),
+                          "c1_ysum_int8": kv_m138.get("V138_C1_YSUM"),
+                          "memplan_lut_bytes": plan_lut138, "memplan_lut_tensors": plan_nt138,
+                          "arena_peak": kv_d138.get("ARENA_PEAK"), "memplan_peak": plan_pk138}
+            if not v138k_ok:
+                v138_ok = False
+                failures.append("v1.38 .krn idelta test")
+                print("v138k:", checks138k)
+                print(kv_d138)
+            # @grad rejection (inference-only) for lut_mm_gsearch_idelta
+            gf138 = td / "grad_fail_idelta_v138.krn"
+            gf138.write_text("@grad(x, w)\nfn g(x: Tensor<f32, [4, 64]>, w: Tensor<f32, [64, 64]>) -> Tensor<f32, [1]> {\n    let o = lut_mm_gsearch_idelta(x, w);\n    return mse_loss(o, x);\n}\nfn main() -> i32 {\n    return 0;\n}\n")
+            g138 = run([KERNAC, "build", str(gf138), "--emit-c", str(td / "grad_fail_idelta_v138.c"),
+                        "--emit-only"], env=base_env, timeout=300)
+            g138m = (g138.stderr or "") + (g138.stdout or "")
+            gradfail138_ok = (g138.returncode != 0 and "inference-only" in g138m
+                              and "lut_mm_gsearch_idelta" in g138m)
+            # shape guard: N % K != 0 rejected at check time
+            sf138 = td / "shape_fail_idelta_v138.krn"
+            sf138.write_text("fn main() -> i32 {\n    arena {\n        let x: Tensor<f32, [4, 8]> = rand(1, 1.0);\n        let w: Tensor<f32, [8, 12]> = rand(2, 1.0);\n        let y = lut_mm_gsearch_idelta(x, w);\n        println(\"=\", tensor_sum(y));\n    }\n    return 0;\n}\n")
+            s138 = run([KERNAC, "check", str(sf138)], env=base_env, timeout=300)
+            s138m = (s138.stderr or "") + (s138.stdout or "")
+            shapefail138_ok = (s138.returncode != 0
+                               and "lut_mm_gsearch_idelta" in s138m
+                               and "needs output cols N divisible by inner dim K" in s138m)
+            checks138k["grad_rejects_idelta_builtin"] = gradfail138_ok
+            checks138k["shape_rejects_N_not_divisible_by_K"] = shapefail138_ok
+            if not gradfail138_ok:
+                v138_ok = False
+                failures.append("v1.38 grad reject idelta")
+                print(g138m[-1200:])
+            if not shapefail138_ok:
+                v138_ok = False
+                failures.append("v1.38 shape guard idelta")
+                print(s138m[-1200:])
+            print(f"{'PASS' if v138k_ok and gradfail138_ok and shapefail138_ok else 'FAIL'}  test_v138_idelta.krn (.krn builtin e2e): "
+                  f"LUT vs int8 MSD C1 {v138k_info.get('c1_int8_msd'):.4f} / C3 {v138k_info.get('c3_int8_msd'):.4f} / C4 {v138k_info.get('c4_int8_msd'):.4f}, "
+                  f"C1 add diff {v138k_info.get('c1_add_diff'):.1f}, C2 base diff {v138k_info.get('c2_base_diff'):.1f}, "
+                  f"lamp0/scalar int8-exact, 4T==1T, memplan LUT "
+                  f"{v138k_info.get('memplan_lut_bytes')} B / {v138k_info.get('memplan_lut_tensors')} tensors, "
+                  f"arena_peak {v138k_info.get('arena_peak')} == plan {v138k_info.get('memplan_peak')}, "
+                  f"@grad reject {gradfail138_ok}, N%K guard {shapefail138_ok}")
+            results["v1380_krn_idelta"] = v138k_info
+
+        v138_ok = v138_ok and v138g_ok and v138k_ok
+        v138_info = {"idelta_c": v138g_info, "krn_idelta": v138k_info}
+        results["v1380"] = {"passed": bool(v138_ok), **v138_info}
+        print(f"{'PASS' if v138_ok else 'FAIL'}  v1.38.0 section (I+Δ trit5_g_idelta lut_mm_gsearch_idelta + AVX-512 16-candidate G-search)")
+        if not v138_ok:
+            failures.append("v1.38.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

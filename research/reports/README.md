@@ -1,4 +1,4 @@
-# Kerna research — verified experiment reports (`R29`–`R40`, 2027-01-01)
+# Kerna research — verified experiment reports (`R29`–`R43`, 2027-01-01)
 
 > **License:** GNU AGPL-3.0-only + “No Anthropic” restriction (see [`../../LICENSE`](../../LICENSE) and
 > [`../../NOTICE.md`](../../NOTICE.md)). **AI-generated** research — feedback very welcome.
@@ -24,6 +24,8 @@ honest limits) and an explicit verdict for every hypothesis — **`ADOPT-eligibl
 | R38 | Kerna-Core v0 — unified system (`research/kernacore_v0/`) | [`R38_Kerna_Core_v0_2027-01-01.md`](R38_Kerna_Core_v0_2027-01-01.md) |
 | R39 | Data-limited distillation crossover · Δ-diagnostic · Muon/HSGD probe (no crossover N\*; all KD rejected; support coverage bottleneck) | [`R39_Distillation_Crossover_and_Diagnostics_2027-01-01.md`](R39_Distillation_Crossover_and_Diagnostics_2027-01-01.md) |
 | R40 | 5-trit Block-0 shield · STE QAT · MTP drafter sensitivity (G-search → `runtime/kerna_lut_mm.h` v1.36.0) | [`R40_5trit_Block0_Shield_and_QAT_2027-01-01.md`](R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
+| R41 | `Kerna-Core v1` — R38 + R40 0-bit G-search 5-trit + input/latch/first-recurrent-block shield + 200-step STE QAT (ADOPT 81,800 B; `rule_bank` limit → R43) | [`R41_Kerna_Core_v1_2027-01-01.md`](R41_Kerna_Core_v1_2027-01-01.md) |
+| R43 | `Kerna-Core v1.1` — `rule_bank` `I + Δ` (`trit5_g_idelta`, 0-bit identity base) + frozen-scale G-search QAT (ADOPT **76,936 B**, 24,576 queries 0 errors; → `lut_mm_gsearch_idelta` v1.38.0) | [`R43_Kerna_Core_v1_1_2027-01-01.md`](R43_Kerna_Core_v1_1_2027-01-01.md) |
 
 The curated index with the headline verdicts is in [`../README.md`](../README.md).
 

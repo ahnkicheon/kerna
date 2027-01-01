@@ -295,6 +295,25 @@ static int   kerna_lut_gsearch_pack_row(const float *w, int K, int8_t *packed,
 static int   kerna_lut_gsearch_build(lut_mat_t *L, const float *W, int M, int K,
                                      float *wscale);
 
+/* v1.38.0 (R43): I + Δ (`trit5_g_idelta`) — implicit block-identity base,
+ * 0 stored bits.  A runtime weight w is [K rows, N cols] (K inner dim, N output
+ * columns).  For N = b*K the implicit base is the block identity
+ *     B[k][j] = 1  iff  k == (j % K)      ->  [I_K | I_K | ... | I_K]  (b)
+ * and ONLY Δ = w − B is G-search 5-trit quantized into the SAME container and
+ * per-column fp32 scale as trit5_g (identical bytes: ceil(K/5)*Mpad + 4*N).
+ * The exact base term is added at inference: (x @ B)[t][j] = x[t][j % K].
+ * R43 Kerna-Core v1.1 `rule_bank` is [4, d, d] -> reshape(4d, d) whose base is
+ * [I_d; I_d; I_d; I_d]; in runtime layout w = rule_bank^T [K=d, N=4d], so row r
+ * of the R43 matrix is output column r of w and B = [I_d|I_d|I_d|I_d]. */
+static inline int lut_5trit_idelta_diag(int K, int j) { return (K > 0) ? (j % K) : 0; }
+static float kerna_quant_5trit_gsearch_idelta(const float *w, int K, int diag,
+                                              int8_t *trits);
+static int   kerna_lut_gsearch_idelta_pack_row(const float *w, int K, int diag,
+                                               int8_t *packed, float *scale_out);
+static int   kerna_lut_gsearch_idelta_build(lut_mat_t *L, const float *W, int M,
+                                            int K, float *wscale);
+static void  lut_mm_idelta_add_base(const float *X, int T, int K, int N, float *Y);
+
 /* Dequantize: out[m] = ((float)y[m] * sx) * (wscale ? wscale[m] : 1.0f)
  * (same float op order in the scalar and AVX-512 paths -> bit-exact). */
 static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,
@@ -1879,8 +1898,55 @@ static float lut_5trit_gsearch_best(const float *w, int K, int *best_idx)
         if (a > amax) amax = a;
     }
     if (!(amax >= 1.0e-12f)) amax = 1.0e-12f;
-    double best = 0.0;
     int bi = 0;
+#if defined(__AVX512F__)
+    /* v1.38.0: vectorise ACROSS the 16 active candidates (two __m512d lanes:
+     * idx 0..7 and 8..15) instead of across k.  Each lane still accumulates
+     * k = 0,1,...,K-1 sequentially in double in the same order as the scalar
+     * loop, and the candidate scale sd = (double)(float)(amax*fac[idx]) and the
+     * double quotient w[k]/sd are the same IEEE-754 operations -> the SSE of
+     * every candidate is bit-identical to the scalar loop, so the first
+     * strictly-smallest candidate (`mse < best`) is identical too
+     * (tests/test_v138_idelta.c: 10,000 mixed rows vs the scalar reference ->
+     * 0 index mismatches; paired median x1.661 vs the v1.37.0 scalar loop at
+     * the harness -O3 -march=native -ffast-math flags; LUT_5TRIT_GSEARCH_ACTIVE
+     * must stay 16). */
+    if (lut_mm_have_avx512bw() && LUT_5TRIT_GSEARCH_ACTIVE == 16) {
+        const __m512 vamax = _mm512_set1_ps(amax);
+        const __m512 vfac0 = _mm512_loadu_ps(lut_5trit_gsearch_fac + 0);
+        const __m512 vfac1 = _mm512_loadu_ps(lut_5trit_gsearch_fac + 8);
+        const __m512d sd0 = _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_mul_ps(vamax, vfac0)));
+        const __m512d sd1 = _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_mul_ps(vamax, vfac1)));
+        const __m512d vone  = _mm512_set1_pd(1.0);
+        const __m512d vneg  = _mm512_set1_pd(-1.0);
+        __m512d mse0 = _mm512_setzero_pd();
+        __m512d mse1 = _mm512_setzero_pd();
+        for (int k = 0; k < K; k++) {
+            const __m512d wk = _mm512_set1_pd((double)w[k]);
+            const __m512d r0 = _mm512_div_pd(wk, sd0);
+            const __m512d r1 = _mm512_div_pd(wk, sd1);
+            /* lut_5trit_round(r) = clamp(round_half_even(r), -1, 1) for every
+             * finite r (0.5 -> 0, -0.5 -> 0, 1.5 -> 2 -> 1, ...): one
+             * vrndscalepd + min/max instead of 2 compares + 2 blends. */
+            const __m512d q0 = _mm512_min_pd(_mm512_max_pd(_mm512_roundscale_pd(r0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vneg), vone);
+            const __m512d q1 = _mm512_min_pd(_mm512_max_pd(_mm512_roundscale_pd(r1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vneg), vone);
+            const __m512d e0 = _mm512_sub_pd(wk, _mm512_mul_pd(q0, sd0));
+            const __m512d e1 = _mm512_sub_pd(wk, _mm512_mul_pd(q1, sd1));
+            mse0 = _mm512_add_pd(mse0, _mm512_mul_pd(e0, e0));
+            mse1 = _mm512_add_pd(mse1, _mm512_mul_pd(e1, e1));
+        }
+        double mm[16];
+        _mm512_storeu_pd(mm, mse0);
+        _mm512_storeu_pd(mm + 8, mse1);
+        double best = 0.0;
+        for (int idx = 0; idx < 16; idx++) {
+            if (idx == 0 || mm[idx] < best) { best = mm[idx]; bi = idx; }
+        }
+        *best_idx = bi;
+        return amax;
+    }
+#endif
+    double best = 0.0;
     /* v1.37.0: mathematically dominated g > 0 candidates are skipped (proof
      * above LUT_5TRIT_GSEARCH_ACTIVE); indices 0..15 are g = -15..0. */
     for (int idx = 0; idx < LUT_5TRIT_GSEARCH_ACTIVE; idx++) {
@@ -1977,6 +2043,76 @@ static int kerna_lut_gsearch_build(lut_mat_t *L, const float *W, int M, int K,
     const int rc = lut_mat_build_tiled(L, trits, M, K);
     free(trits);
     return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.38.0 (R43): I + Δ (`trit5_g_idelta`) — implicit block-identity   */
+/* base, 0 stored bits.                                                */
+/* ------------------------------------------------------------------ */
+/* Row form (mirrors the R43 Kerna-Core v1.1 `rule_bank` W = [N rows, K cols],
+ * N = b*K): row r is a length-K channel whose implicit base has a single 1 at
+ * position diag = r % K (base = [I_K; I_K; ...] stacked vertically in this row
+ * orientation).  Only Δ = w − e_diag is G-search 5-trit quantized into the
+ * SAME packed container and per-column fp32 scale as trit5_g (0 extra bits:
+ * ceil(K/5)*Mpad + 4*N bytes).  `kerna_lut_gsearch_idelta_build` therefore
+ * takes the R43 rule_bank tensor `[4*d, d]` (or its transpose's columns) as-is.
+ * The base term is added exactly at inference by `lut_mm_idelta_add_base`:
+ * for the runtime weight w [K, N] (K inner dim, N output cols), B[k][j] = 1
+ * iff k == (j % K), so (x @ B)[t][j] = x[t][j % K]. */
+static float kerna_quant_5trit_gsearch_idelta(const float *w, int K, int diag,
+                                              int8_t *trits)
+{
+    if (!w || !trits || K <= 0) return 0.0f;
+    float *d = (float *)malloc(sizeof(float) * (size_t)K);
+    if (!d) return 0.0f;
+    for (int k = 0; k < K; k++) d[k] = w[k];
+    if (diag >= 0 && diag < K) d[diag] -= 1.0f;          /* Δ = W − B (f32) */
+    const float s = kerna_quant_5trit_gsearch(d, K, trits);
+    free(d);
+    return s;
+}
+
+static int kerna_lut_gsearch_idelta_pack_row(const float *w, int K, int diag,
+                                             int8_t *packed, float *scale_out)
+{
+    if (!w || !packed || K <= 0) return -1;
+    float *d = (float *)malloc(sizeof(float) * (size_t)K);
+    if (!d) return -1;
+    for (int k = 0; k < K; k++) d[k] = w[k];
+    if (diag >= 0 && diag < K) d[diag] -= 1.0f;
+    const int rc = kerna_lut_gsearch_pack_row(d, K, packed, scale_out);
+    free(d);
+    return rc;
+}
+
+/* Full matrix helper in the row direction (M = output channels = N = b*K rows,
+ * each a length-K vector; row r's implicit base 1 sits at column r % K).
+ * Returns lut_mat_build_tiled's rc (0 ok, -1 bad args/alloc). */
+static int kerna_lut_gsearch_idelta_build(lut_mat_t *L, const float *W, int M,
+                                          int K, float *wscale)
+{
+    if (!L || !W || !wscale || M <= 0 || K <= 0) return -1;
+    int8_t *trits = (int8_t *)malloc((size_t)M * (size_t)K);
+    if (!trits) return -1;
+    for (int r = 0; r < M; r++)
+        wscale[r] = kerna_quant_5trit_gsearch_idelta(W + (size_t)r * (size_t)K, K,
+                                                     lut_5trit_idelta_diag(K, r),
+                                                     trits + (size_t)r * (size_t)K);
+    const int rc = lut_mat_build_tiled(L, trits, M, K);
+    free(trits);
+    return rc;
+}
+
+/* Add the implicit base term x @ B to Y: (x @ B)[t][j] = x[t][j % K] for a
+ * [T, K] input and [T, N] output with N % K == 0.  Exact f32 add (0 bits). */
+static void lut_mm_idelta_add_base(const float *X, int T, int K, int N, float *Y)
+{
+    if (!X || !Y || T <= 0 || K <= 0 || N <= 0) return;
+    for (int t = 0; t < T; t++) {
+        const float *xt = X + (size_t)t * (size_t)K;
+        float *yt = Y + (size_t)t * (size_t)N;
+        for (int j = 0; j < N; j++) yt[j] += xt[j % K];
+    }
 }
 
 static void lut_mm_dequant_i32_to_f32(const int32_t *y, int M, const float *wscale,

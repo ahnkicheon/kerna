@@ -1,0 +1,42 @@
+{
+  "version": "1.38.0",
+  "date": "2027-01-01T20:49:20+09:00",
+  "host": "Linux-6.12.123-guest-1.2-x86_64-with-glibc2.41",
+  "loadavg_start": "5.16 6.95 5.47 3/150 34",
+  "loadavg_end": "5.16 6.95 5.47 2/150 66",
+  "old_ref": "v1.37.0",
+  "rounds": 15,
+  "inner_reps": 7,
+  "threads": 1,
+  "shape": {
+    "rows": 768,
+    "K": 512,
+    "kind": "Gaussian rows (kerna_quant_5trit_gsearch_rows)"
+  },
+  "old_v1370_gsearch_us_median": 839.71,
+  "new_v1380_gsearch_us_median": 503.0,
+  "paired_speedup_median": 1.6613758756124226,
+  "paired_speedup_min": 1.5612865997803547,
+  "paired_speedup_max": 2.030258449304175,
+  "hash_old": "dcabb9aafcf365bb",
+  "hash_new": "dcabb9aafcf365bb",
+  "bit_identical": true,
+  "threshold_ge_1_5x": true,
+  "per_round_ratio": [
+    1.668853489422718,
+    1.706786455290776,
+    1.657063106322344,
+    1.6893651111556178,
+    1.5791081771118778,
+    1.675679980884871,
+    1.671285036481799,
+    1.7174833511469212,
+    1.6251301770407756,
+    2.030258449304175,
+    1.6613758756124226,
+    1.6027618882533077,
+    1.5612865997803547,
+    1.6331008707713646,
+    1.6396422783277684
+  ]
+}

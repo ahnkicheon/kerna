@@ -1,0 +1,99 @@
+// v1.38.0 (.krn end-to-end): I + Δ (trit5_g_idelta, R43) exposed as the
+// first-class builtin lut_mm_gsearch_idelta(x [M,K], w [K,N]) with N % K == 0.
+// The runtime keeps the block-identity base B[k][j] = 1 iff k == j % K
+// (= [I_K | I_K | ... | I_K], 0 stored bits) implicit, G-search 5-trit packs
+// only Δ = W − B into the SAME container as lut_mm_gsearch (0 extra bytes),
+// and adds the exact base term (x @ B)[t][j] = x[t][j % K] at inference.
+//
+//   V138_C1  T=3  K=512 N=512  w = I + noise: y == x + lut_mm_gsearch(x, Δ)
+//            bit-exact (Δ = w − I built in .krn) + LUT vs int8 reference MSD.
+//   V138_C2  T=4  K=256 N=512  w = [I256 | I256] exactly (Δ = 0): y == [x | x].
+//   V138_C3  T=1  K=512 N=1024 single-token decode, b = 2 blocks, arbitrary w.
+//   V138_C4  T=3  K=64  N=256  rule_bank shape (1 block, LUT path): LUT vs
+//            int8 reference MSD; under KERNA_LUT_MM=0 / KERNA_SIMD=scalar it
+//            falls back to int8_quant_eval exactly (MSD 0).
+// The same binary is also run with KERNA_LUT_MM=0 and KERNA_SIMD=scalar: every
+// fixture falls back to the W8A8 int8 path -> INT8_MSD == 0 exactly.
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- C1: 512 x 512, w = I + noise, Δ = w − I explicit ----
+    arena {
+        let x: Tensor<f32, [3, 512]> = rand(13801, 1.2);
+        let delta: Tensor<f32, [512, 512]> = rand(13802, 0.05);
+        for i in 0..512 {
+            tensor_set(delta, i * 512 + i, 0.0);
+        }
+        let w: Tensor<f32, [512, 512]> = zeros();
+        tensor_copy(w, delta);
+        for i in 0..512 {
+            tensor_set(w, i * 512 + i, 1.0);
+        }
+        let y = lut_mm_gsearch_idelta(x, w);
+        let yd = lut_mm_gsearch(x, delta);
+        let ya = add(x, yd);
+        let dadd = sub(y, ya);
+        let yi = int8_quant_eval(x, w);
+        let di = sub(y, yi);
+        let ddi = tensor_sum(mul(di, di));
+        let zzi = tensor_sum(mul(yi, yi));
+        println("V138_C1_ADD_DIFF=", max_abs(dadd));
+        println("V138_C1_INT8_MSD=", ddi / (zzi + 1.0e-30));
+        println("V138_C1_INT8_MAXABS=", max_abs(di));
+        println("V138_C1_YSUM=", tensor_sum(y));
+        println("V138_C1_YZSUM=", tensor_sum(yi));
+    }
+
+    // ---- C2: K=256 N=512, w = [I256 | I256] exactly -> y == [x | x] ----
+    arena {
+        let x: Tensor<f32, [4, 256]> = rand(13803, 1.1);
+        let wb: Tensor<f32, [256, 512]> = zeros();
+        for k in 0..256 {
+            tensor_set(wb, k * 512 + k, 1.0);
+            tensor_set(wb, k * 512 + 256 + k, 1.0);
+        }
+        let xb: Tensor<f32, [4, 512]> = zeros();
+        for t in 0..4 {
+            for k in 0..256 {
+                let v = tensor_at(x, t * 256 + k);
+                tensor_set(xb, t * 512 + k, v);
+                tensor_set(xb, t * 512 + 256 + k, v);
+            }
+        }
+        let y = lut_mm_gsearch_idelta(x, wb);
+        let d = sub(y, xb);
+        println("V138_C2_BASE_DIFF=", max_abs(d));
+        println("V138_C2_YSUM=", tensor_sum(y));
+    }
+
+    // ---- C3: single-token decode T=1, K=512 N=1024 (2 blocks), arbitrary w ----
+    arena {
+        let x: Tensor<f32, [1, 512]> = rand(13804, 1.0);
+        let w: Tensor<f32, [512, 1024]> = rand(13805, 0.7);
+        let y = lut_mm_gsearch_idelta(x, w);
+        let yi = int8_quant_eval(x, w);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        println("V138_C3_INT8_MSD=", dd / (zz + 1.0e-30));
+        println("V138_C3_YSUM=", tensor_sum(y));
+    }
+
+    // ---- C4: rule_bank shape K=64 N=256 (b=1 block, LUT path) ----
+    arena {
+        let x: Tensor<f32, [3, 64]> = rand(13806, 1.0);
+        let w: Tensor<f32, [64, 256]> = rand(13807, 0.6);
+        let y = lut_mm_gsearch_idelta(x, w);
+        let yi = int8_quant_eval(x, w);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        println("V138_C4_INT8_MSD=", dd / (zz + 1.0e-30));
+        println("V138_C4_DIFF=", max_abs(d));
+        println("V138_C4_YSUM=", tensor_sum(y));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

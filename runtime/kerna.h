@@ -6440,7 +6440,9 @@ typedef struct {
     float *wscale;         /* [N] per-output-channel scale (NULL = 1.0f)           */
     size_t packed_bytes;   /* L.nblocks * L.Mpad (single tiled container, 1.600 b/w) */
     int mode;              /* v1.37.0: 0 = exact-ternary (ternary_matmul),
-                            *          1 = 0-bit G-search (ternary_matmul_gsearch) */
+                            *          1 = 0-bit G-search (ternary_matmul_gsearch)
+                            * v1.38.0: 2 = 0-bit G-search I+Δ (lut_mm_gsearch_idelta:
+                            *          implicit block-identity base, Δ = W − B packed) */
 } KernaLutSlot;
 
 static KernaLutSlot g_kerna_lut[KERNA_LUT_MM_MAX_SLOTS];
@@ -6600,6 +6602,35 @@ static KernaLutSlot *kerna_lut_build_gsearch_slot(KernaLutSlot *s, const KernaTe
     return s;
 }
 
+/* v1.38.0: build an I+Δ G-search slot from an ANY f32 weight w [K, N] with
+ * N % K == 0.  The implicit block-identity base B[k][j] = 1 iff k == (j % K)
+ * costs 0 stored bits; only Δ = w − B is G-search 5-trit quantized (same
+ * packing / fp32 column scales as mode 1, so identical bytes to trit5_g:
+ * ceil(K/5)*Mpad + 4*N).  The exact base term x @ B is added in the worker
+ * (lut_mm_idelta_add_base).  Same container/scale layout as mode 1 -> the
+ * R43 Kerna-Core v1.1 rule_bank tensor (rule_bank^T [d, 4d]) is handled with
+ * no extra bytes. */
+static KernaLutSlot *kerna_lut_build_gsearch_idelta_slot(KernaLutSlot *s, const KernaTensor *w, uint64_t fp) {
+    const int K = w->rows, N = w->cols;
+    s->src = w->d; s->K = K; s->N = N; s->ready = 0; s->fp = fp; s->packed_bytes = 0; s->mode = 2;
+    int8_t *trits = (int8_t *)malloc((size_t)N * (size_t)K);
+    s->wscale = (float *)malloc(sizeof(float) * (size_t)N);
+    float *col = (float *)malloc(sizeof(float) * (size_t)K);
+    if (!trits || !s->wscale || !col) kerna_fatal("could not allocate I+Δ G-search LUT weight buffer");
+    for (int j = 0; j < N; ++j) {
+        for (int k = 0; k < K; ++k) col[k] = w->d[(size_t)k * (size_t)N + j];
+        col[j % K] -= 1.0f;                        /* Δ column = w_col − B_col */
+        s->wscale[j] = kerna_quant_5trit_gsearch(col, K, trits + (size_t)j * (size_t)K);
+    }
+    free(col);
+    if (lut_mat_build_tiled(&s->L, trits, N, K) == 0) {
+        s->ready = 1;
+        s->packed_bytes = (size_t)s->L.nblocks * (size_t)s->L.Mpad;
+    }
+    free(trits);
+    return s;
+}
+
 static KernaLutSlot *kerna_lut_get_mode(const KernaTensor *w, int mode) {
     const uint64_t fp = kerna_lut_fp(w);
     for (int i = 0; i < g_kerna_lut_count; ++i) {
@@ -6609,7 +6640,8 @@ static KernaLutSlot *kerna_lut_get_mode(const KernaTensor *w, int mode) {
             lut_mat_free(&g_kerna_lut[i].L);
             free(g_kerna_lut[i].wscale);
             g_kerna_lut[i].wscale = NULL;
-            return (mode == 1) ? kerna_lut_build_gsearch_slot(&g_kerna_lut[i], w, fp)
+            return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(&g_kerna_lut[i], w, fp)
+                 : (mode == 1) ? kerna_lut_build_gsearch_slot(&g_kerna_lut[i], w, fp)
                                : kerna_lut_build_slot(&g_kerna_lut[i], w, fp);
         }
     }
@@ -6617,7 +6649,8 @@ static KernaLutSlot *kerna_lut_get_mode(const KernaTensor *w, int mode) {
         kerna_fatal("too many LUT matmul weight tensors (max 256)");
     KernaLutSlot *s = &g_kerna_lut[g_kerna_lut_count++];
     memset(s, 0, sizeof(*s));
-    return (mode == 1) ? kerna_lut_build_gsearch_slot(s, w, fp)
+    return (mode == 2) ? kerna_lut_build_gsearch_idelta_slot(s, w, fp)
+         : (mode == 1) ? kerna_lut_build_gsearch_slot(s, w, fp)
                        : kerna_lut_build_slot(s, w, fp);
 }
 
@@ -6681,6 +6714,11 @@ static void kerna_lut_worker(void *argp, int tid, int nth) {
                            jb->out->d + (size_t)r0 * (size_t)N,
                            ws) != 0)
         kerna_fatal("could not reserve LUT matmul workspace");
+    /* v1.38.0: I+Δ mode — add the exact implicit base term x @ B
+     * ((x @ B)[t][j] = x[t][j % K]) to this worker's token rows. */
+    if (jb->s->mode == 2)
+        lut_mm_idelta_add_base(jb->x->d + (size_t)r0 * (size_t)K, r1 - r0, K, N,
+                               jb->out->d + (size_t)r0 * (size_t)N);
 }
 
 static void kerna_lut_matmul(KernaCtx *ctx, KernaTensor *out,
@@ -6730,6 +6768,63 @@ static void kerna_lut_matmul_gsearch(KernaCtx *ctx, KernaTensor *out,
         return;
     }
     KernaLutSlot *s = kerna_lut_get_mode(w, 1);
+    if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
+
+    if (!g_kerna_lut_ws_ready) {
+        for (int t = 0; t < KERNA_MAX_THREADS; ++t) lut_mm_ws_init(&g_kerna_lut_ws[t]);
+        g_kerna_lut_ws_ready = 1;
+    }
+    KernaLutJob jb = { out, x, s };
+    if (pooled) {
+        kerna_pool_run(ctx->pool, kerna_lut_worker, &jb);
+    } else {
+        kerna_lut_worker(&jb, 0, 1);
+    }
+}
+
+/* v1.38.0: end-to-end lut_mm inference with the 0-bit G-search I+Δ codec
+ * (`trit5_g_idelta`, R43) — arbitrary f32 weight w [K, N] with N % K == 0.
+ *   kerna_lut_pack_gsearch_idelta(ctx, w)  eagerly packs Δ = w − B with
+ *     0-bit G-search into the SAME 1.600 b/w container + fp32 column scales
+ *     as the G-search slot (0 extra bytes vs trit5_g; base implicit 0 bits).
+ *     Returns 1 when a mode-2 slot is ready, 0 otherwise (lamp off / no
+ *     AVX-512 BW / KERNA_SIMD=scalar / dense shape rule / N % K != 0).
+ *   kerna_lut_bind_gsearch_idelta(ctx, w)  declaration-time bind emitted by
+ *     the compiler for `lut_mm_gsearch_idelta` weights.
+ *   kerna_lut_matmul_gsearch_idelta(...)   out = x @ (B + Q_g(w − B)):
+ *     per-token absmax i8 activation quant -> LUT matmul on Δ -> dequant with
+ *     the G-search column scales -> add the exact base term
+ *     (x @ B)[t][j] = x[t][j % K] (lut_mm_idelta_add_base in the worker).
+ * Same shape / runtime lamp / token gate as kerna_lut_matmul; when the LUT
+ * path is not taken the builtin falls back to the W8A8 int8 path on the
+ * ORIGINAL weight w (same fallback contract as kerna_lut_matmul_gsearch). */
+static int kerna_lut_pack_gsearch_idelta(KernaCtx *ctx, const KernaTensor *w) {
+    (void)ctx;
+    if (!w || w->rows <= 0 || w->cols <= 0 || (w->cols % w->rows) != 0) return 0;
+    if (!kerna_lut_enabled()) return 0;
+    if (lut_mm_auto_pick(w->cols, w->rows) == LUT_MM_PATH_DENSE) return 0;
+    KernaLutSlot *s = kerna_lut_get_mode(w, 2);
+    return s->ready ? 1 : 0;
+}
+
+static void kerna_lut_bind_gsearch_idelta(KernaCtx *ctx, const KernaTensor *w) {
+    (void)kerna_lut_pack_gsearch_idelta(ctx, w);
+}
+
+static void kerna_lut_matmul_gsearch_idelta(KernaCtx *ctx, KernaTensor *out,
+                                            const KernaTensor *x, const KernaTensor *w) {
+    if (x->cols != w->rows || out->rows != x->rows || out->cols != w->cols)
+        kerna_fatal("lut_mm_gsearch_idelta: shape mismatch");
+    if (w->rows <= 0 || w->cols <= 0 || (w->cols % w->rows) != 0)
+        kerna_fatal("lut_mm_gsearch_idelta: weight [K, N] requires N % K == 0 (implicit block-identity base [I_K | ... | I_K]); got K and N with N % K != 0");
+    const int M = x->rows, N = w->cols, K = x->cols;
+    const long long work = (long long)M * (long long)N * (long long)K;
+    const int pooled = (ctx->pool != NULL && M > 1 && work >= kerna_par_min_work());
+    if (!kerna_lut_use(M, N, K, pooled ? ctx->threads : 1)) {
+        kerna_int8_matmul(ctx, out, x, w);
+        return;
+    }
+    KernaLutSlot *s = kerna_lut_get_mode(w, 2);
     if (!s->ready) { kerna_int8_matmul(ctx, out, x, w); return; }
 
     if (!g_kerna_lut_ws_ready) {

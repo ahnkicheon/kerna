@@ -15,14 +15,14 @@ AGPL-3.0-only + No Anthropic.
 | Folder | Contents |
 |---|---|
 | [`architecture/`](architecture/) | [`BLUEPRINT_5T_1T_EQUIV.md`](architecture/BLUEPRINT_5T_1T_EQUIV.md) — the `Kerna-5T` blueprint (5T parameters, ≤1T-class active compute, 1.00 TB at 5-trit 1.6016 b/w) |
-| [`reports/`](reports/) | Sanitized round reports **R29–R40** (2027-01-01): measurements, self-doubt audits, verdicts |
+| [`reports/`](reports/) | Sanitized round reports **R29–R43** (2027-01-01): measurements, self-doubt audits, verdicts |
 | [`kernacore_v0/`](kernacore_v0/) | `Kerna-Core v0` reference code from **R38** — one runnable architecture, `python3 tests/test_core.py` → **17/17 PASS** (`torch 2.16 CPU`, ~4 CPU-s) |
 
 All rounds ran **at zero cost (`₩0`) on local CPU** (torch, 1 thread per process, no network) on
 **synthetic toy worlds**; none of the numbers below is a claim about natural-language LLMs at scale.
 Every report keeps its **negative verdicts** next to its positive ones.
 
-## Milestone index — R29 → R40
+## Milestone index — R29 → R43
 
 | Round | Theme | Headline verified outcome (3 seeds unless noted) |
 |---|---|---|
@@ -38,6 +38,8 @@ Every report keeps its **negative verdicts** next to its positive ones.
 | **R38** | **Kerna-Core v0 — Unified System** (`research/kernacore_v0/`) | R29–R35 winners merged into one runnable `KernaCoreV0`: fixed orthonormal value space `E_val` + read-only K-Cartridge + `reinject_sandwich` loop + straight-through symbolic latch. Trained at **k=2 only**, evaluated k=1..8: **k=8 mixed 1.000** (3/3 seeds, worst 1.000), rule 1.000, lookup 0.999. −sandwich → **0.041**; −K-Cartridge → rule 1.000 / lookup **0.020**; −latch → rule **0.038** (discovered interaction: latch + √d value scale are mandatory). Nullify-ActSteer (ctx, `[h;ctx_q]` probe): 3/3 leak 0.000, valid7 1.000, weights/cartridge fingerprint unchanged. CFDN beats GDN2 (k8 worst 0.994 vs 0.965) but `attn` still wins this task. `int4_stream` 7.53× at k8 1.000; 5-trit cartridge values **REJECT** (cos 0.770 → lookup 0.383). **17/17 unit tests**. · [report](reports/R38_Kerna_Core_v0_2027-01-01.md) |
 | **R39** | **Data-Limited Distillation Crossover · Δ-diagnostic · HSM/HSGD Probe** — 114,780-param teacher vs 115,172 hybrid GLA/MHA student on mod-7 multi-step chains (3 seeds; strict hash-disjoint splits; N=500…20,000, unlimited) | **No crossover N\***: matched online FLOPs plain CE ≥ KD at every N (unlimited 0.9351 vs 0.9013/0.8904); matched amortized FLOPs |Δ|≤0.015 (seed noise, sign inconsistent); same-step 650 gain only at unlimited (+0.0607 output-KL / +0.0498 OPRD, 2/3 seeds, seed 2 reverses) and disappears when CE gets the teacher's +33 % online cost as 866 steps. **output_KL REJECT** (teacher near one-hot: H 0.007–0.017 nats), **OPRD_aa (r=8) REJECT/neutral**. **Paper IDs corrected**: `2611.34092` = NVIDIA HSM/HSGD (Hidden State Mixing / Gradient Detach for speculative drafting, not momentum) and `2610.36983` = JD.com/Oxford curation/acceleration (Δ-diagnostic = train–target gap, not grokking); Grokking `D^-2.04` is `2609.10657`. **Δ-diagnostic** flags data limitation well (Δ 6.34→0.77) but does not predict KD gain (Spearman +0.10, n=15). **Early Δ_rep / grad-cos probe REJECT** (AUC 0.000 identical to val loss; lead time median −50 steps — val rises first). **Grokking `D^-2.04` unverifiable** (no finite-N run reaches val_acc ≥ 0.5; unlimited T₅₀ 325–375). **AdamW vs Muon vs HSGD at N=1,500 all chance** (0.0817 / 0.0811 / 0.0880; Muon state 0.51×, +14 % step; HSGD delays memorisation only). **Bottleneck is support coverage, not the loss function.** 22/22 tests. · [report](reports/R39_Distillation_Crossover_and_Diagnostics_2027-01-01.md) |
 | **R40** | **5-trit Block-0 shield · short STE QAT · MTP drafter sensitivity** | **G-search** per-row 5-trit scale search (`s = maxabs·2^(g/16)`, g=−15..+15, 31 candidates) alone cuts uniform 5-trit ΔCE **+0.2925 → +0.0803 (−73 %) at 0 extra bits** (same per-row fp32 scale); this quantizer is now the C11 `runtime/kerna_lut_mm.h` helper `kerna_quant_5trit_gsearch` (v1.36.0). Block-0 shielding: `shield_b0_qkvproj_5trit_int4` ΔCE **+0.0301±0.0139** (2.29 b/w), `shield_b0_all_5trit_int4` **+0.0214±0.0033** (2.58 b/w, 93 % of uniform loss removed) — NTP only: the MTP drafter loses 52 % of speculative gain (accept len 2.576→1.755), so `mtp_f1.0` 5-trit alone = accept len **−0.711** with ΔNTP CE exactly 0. 200-step STE QAT is the biggest lever: full 5-trit **+0.0190±0.0052** (G-search +0.0127±0.0012), control `fp32_ft` +0.0002. Best Pareto **QAT + `shield_b0_mtp_5tritG_int4`**: 3.23 b/w, ΔCE **+0.0033±0.0016** (worst +0.0051), accept len **2.491** (5.5 % of gain lost), MTP acc 0.350 = base. fp16 shield = INT4/FPoT (no gain). Tests 37/37. · [report](reports/R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
+| **R41** | **`Kerna-Core v1`** — R38 Core + R40 0-bit G-search 5-trit + input / latch / first-recurrent-block shield (int4_stream) + 200-step STE QAT | **`trit5_Gsearch_shield_QAT` ADOPT-eligible**: k=1..8 all slices, 3/3 seeds **1.000 (worst 1.000)**, combined **81,800 B (6.75× vs fp32 552,456 B)**, V_cart 3,840 B (17.07×) — −15.1 % vs `int4_stream_all` (96,392 B, 1.000). Each piece alone fails: G-search only **0.013**, shield PTQ **0.983 (worst 0.961)**, non-shield 200-step QAT **0.9993 (worst 0.998)**; QAT is ternary-forward adaptation (latent fp32 unchanged or worse), lr-sensitive without shield; peak inversion 0; R38 reproduced. Limit: `rule_bank` still needs int4 in this round → R43. 21/21 tests. · [report](reports/R41_Kerna_Core_v1_2027-01-01.md) |
+| **R43** | **`Kerna-Core v1.1`** — `rule_bank` **`I + Δ`** (`trit5_g_idelta`: implicit block-identity base 0 bits, Δ = W − B 5-trit G-search) + **frozen-scale G-search QAT** | **`v11_iD_shield_QAT_K50` ADOPT (v1.1 recommended)**: k=1..8 all slices 3/3 seeds **1.000 (worst 1.000)**, **24,576 queries 0 errors**, combined **76,936 B (7.18×)** = **−4,864 B (−5.95 %)** vs R41; `rule_bank` **8,704 → 3,840 B** and single-layer 0.033 → **1.000** (cos 0.951). Frozen-scale G-search QAT (K50) **1.35× faster train CPU** (5.53 → 4.11 s; G-search calls 60×↓) with 0 accuracy loss; all-5-trit 57,480 B **CONDITIONAL** (k=6/7 lookup dips); deployment frozen-scale caveat. → `runtime/` `lut_mm_gsearch_idelta` (v1.38.0). 25/25 tests. · [report](reports/R43_Kerna_Core_v1_1_2027-01-01.md) |
 
 ## Design rules that survived (and what did not)
 
@@ -61,6 +63,14 @@ ADOPT-eligible across rounds and visible in the R38 unified core:
   scale replaces the existing fp32 row scale → 0 extra bits): −73 % ΔCE on the same packing. 5-trit QAT (200 STE steps)
   recovers 93 % of the remaining loss; shield Block-0 **and** the MTP drafter linears — NTP-invisible `mtp_f*` layers
   dominate drafter collapse.
+- **Shield + QAT (R41)** — 5-trit at ceiling needs all three: 0-bit G-search routing, an int4 shield on the input path /
+  first recurrent block (latch & readout fp32), and a short (~200-step) STE QAT. Dropping any one gives 0.013 / 0.983 / 0.998.
+- **I + Δ residual codec (R43)** — when a bank's diagonal dominates (an operator bank learned as ≈ identity), do not
+  quantize W: put the identity base in the codec at **0 stored bits** and 5-trit G-search only Δ = W − B (`rule_bank`
+  single-layer 0.033 → **1.000**, cos 0.951; 8,704 → 3,840 B). General linears do not get this for free.
+- **Frozen-scale G-search QAT (R43)** — search the per-row scale every K=50 steps (or once on a thick-shield arm) instead
+  of every step: 0 accuracy loss, 1.35× faster training CPU, G-search scans 60× fewer; ship the frozen scale field
+  (a fresh MSE-min re-encode at deployment is a different function).
 
 Kept negatives (same reports, same tables): Parcae contraction gate, Gibbs 1/E² trajectory weighting,
 output-KL/SimOPD accuracy gains, the RED `eRank`-drop collapse story, raw-logit ternary cartridges,
@@ -83,7 +93,7 @@ Bundled results: `research/kernacore_v0/results/r38_summary_2027-01-01.json`,
 
 ## Scope and what is not here
 
-- R29–R37 and R39–R40 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
+- R29–R37 and R39–R43 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
   verdicts); only R38's core code is in this repository.
 - No model weights, checkpoints or cartridges of any kind. See [`NOTICE.md`](NOTICE.md).
 - All results are synthetic toy-world results (≤ ~0.5M-parameter models, ≤ 16-token sequences).

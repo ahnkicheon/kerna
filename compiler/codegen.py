@@ -45,6 +45,7 @@ class Codegen:
         self.q8_names = set()
         self.lut_names = set()
         self.lut_gsearch_names = set()
+        self.lut_idelta_names = set()
 
     # ---- helpers ----
     def emit(self, line=""):
@@ -105,6 +106,11 @@ class Codegen:
     # get kerna_lut_bind_gsearch (0-bit G-search container) at declaration.
     def scan_lut_gsearch_names(self, node=None):
         return self.scan_lut_names_for(("ternary_matmul_gsearch", "lut_mm_gsearch"), node)
+
+    # v1.38.0: lut_mm_gsearch_idelta weight tensors (arg 1) get
+    # kerna_lut_bind_gsearch_idelta (I+Δ implicit block-identity G-search).
+    def scan_lut_idelta_names(self, node=None):
+        return self.scan_lut_names_for(("lut_mm_gsearch_idelta",), node)
 
     def scan_lut_names_for(self, builtins, node=None):
         names = set()
@@ -251,6 +257,7 @@ class Codegen:
         self.q8_names = self.scan_q8_names(fn.body)
         self.lut_names = self.scan_lut_names(fn.body)
         self.lut_gsearch_names = self.scan_lut_gsearch_names(fn.body)
+        self.lut_idelta_names = self.scan_lut_idelta_names(fn.body)
         self.emit(self.sig_string(finfo) + " {")
         self.indent += 1
         self.tmp = 0
@@ -757,6 +764,8 @@ class Codegen:
             self.emit(f"kerna_lut_bind(ctx, &{cname});")
         if ty.kind == "tensor" and stmt.name in self.lut_gsearch_names:
             self.emit(f"kerna_lut_bind_gsearch(ctx, &{cname});")
+        if ty.kind == "tensor" and stmt.name in self.lut_idelta_names:
+            self.emit(f"kerna_lut_bind_gsearch_idelta(ctx, &{cname});")
 
     def emit_lvalue(self, expr):
         if expr.kind == "Ident":
@@ -1504,6 +1513,14 @@ class Codegen:
             tmp = self.fresh_tmp()
             self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
             self.emit(f"kerna_lut_matmul_gsearch(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
+            return tmp
+        if name == "lut_mm_gsearch_idelta":
+            x = self.emit_expr(args[0])
+            w = self.emit_expr(args[1])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+            self.emit(f"kerna_lut_matmul_gsearch_idelta(ctx, &{tmp}, {self.addr(x)}, {self.addr(w)});")
             return tmp
         if name == "int8_dequant":
             w = self.emit_expr(args[0])
