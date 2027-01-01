@@ -263,6 +263,15 @@ static void lut_mm_quant_row_scalar  (const float *x, int K, int8_t *q, int Kpad
 #define LUT_5TRIT_GSEARCH_STEP   16     /* 1/16-octave grid                    */
 #define LUT_5TRIT_GSEARCH_GMAX   15     /* g in [-15, +15]                     */
 #define LUT_5TRIT_GSEARCH_CANDS  (2 * LUT_5TRIT_GSEARCH_GMAX + 1)   /* 31      */
+/* v1.37.0: only g in [-15, 0] can win.  For s > amax every |w[k]|/s is
+ * smaller than at g = 0, and the best ternary reconstruction error at scale
+ * s of each element is >= its error at amax (q=0 costs |w| >= |w-amax| when
+ * w > amax/2, and is the same 0 error otherwise; a +-1 trit costs s-|w| >
+ * amax-|w|).  Hence SSE(s) >= SSE(g=0) for every g > 0 and g = 0 (idx 15)
+ * is always reached first, so the first strictly-smallest candidate and the
+ * emitted trits/scales are bit-identical to the full 31-candidate scan
+ * (test_v137_gsearch.c: 10,000 rows vs the v1.36.0 full scan -> 0 diffs). */
+#define LUT_5TRIT_GSEARCH_ACTIVE (LUT_5TRIT_GSEARCH_GMAX + 1)   /* 16 (g<=0) */
 
 /* float32(2^(g/16)), g = -15..+15 (lut_mm stores scales as fp32, like R40). */
 static const float lut_5trit_gsearch_fac[LUT_5TRIT_GSEARCH_CANDS] = {
@@ -1872,7 +1881,9 @@ static float lut_5trit_gsearch_best(const float *w, int K, int *best_idx)
     if (!(amax >= 1.0e-12f)) amax = 1.0e-12f;
     double best = 0.0;
     int bi = 0;
-    for (int idx = 0; idx < LUT_5TRIT_GSEARCH_CANDS; idx++) {
+    /* v1.37.0: mathematically dominated g > 0 candidates are skipped (proof
+     * above LUT_5TRIT_GSEARCH_ACTIVE); indices 0..15 are g = -15..0. */
+    for (int idx = 0; idx < LUT_5TRIT_GSEARCH_ACTIVE; idx++) {
         const float sf = amax * lut_5trit_gsearch_fac[idx];
         const double sd = (double)sf;
         double mse = 0.0;

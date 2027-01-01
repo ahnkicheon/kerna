@@ -97,6 +97,8 @@ BUILTIN_NAMES = {
     "flash_attn_decode_kvarn",
     # v1.20 primitives (ternary-weight 1.600 b/w LUT matmul, lut_mm v0.3)
     "ternary_matmul",
+    # v1.37 primitives (0-bit G-search 5-trit packed arbitrary f32 weight -> lut_mm)
+    "ternary_matmul_gsearch", "lut_mm_gsearch",
     # v1.30 primitives (rank-2 row/col views + reshape, differentiable)
     "tensor_row", "tensor_col", "reshape",
     # v1.30 scalar libm wrappers (f32/f64)
@@ -1090,8 +1092,10 @@ class Sema:
             expr.builtin = name
             expr.a_type, expr.b_type, expr.c_type = ids, table, gate
             return res
-        if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw", "ternary_matmul"):
-            if name in ("int8_quant_eval", "int8_gemm_raw", "ternary_matmul"):
+        if name in ("int8_quant_eval", "int8_dequant", "int8_gemm_raw", "ternary_matmul",
+                    "ternary_matmul_gsearch", "lut_mm_gsearch"):
+            if name in ("int8_quant_eval", "int8_gemm_raw", "ternary_matmul",
+                        "ternary_matmul_gsearch", "lut_mm_gsearch"):
                 self.expect_args(expr, 2, name)
                 a = self.infer_tensor_arg(args[0], name)
                 b = self.infer_tensor_arg(args[1], name)

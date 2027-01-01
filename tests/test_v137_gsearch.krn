@@ -1,0 +1,71 @@
+// v1.37.0 (.krn end-to-end): 0-bit G-search 5-trit packer exposed as the
+// first-class builtins ternary_matmul_gsearch(x, w) / lut_mm_gsearch(x, w).
+// An ARBITRARY f32 weight tensor (rand, NOT exact ternary) is packed by the
+// runtime G-search loader hook (kerna_lut_bind_gsearch at declaration +
+// kerna_lut_pack_gsearch / kerna_lut_matmul_gsearch) and inferred through
+// the lut_mm e2e pipeline (per-token absmax i8 activation quant -> LUT
+// matmul -> dequant with the G-search per-column wscale), zero manual C glue.
+//
+//   V137_C1  T=3 K=512 N=512 arbitrary f32 -> LUT path, vs int8 reference
+//   V137_C2  T=4 K=513 N=512 odd K (K%5=3) arbitrary f32 -> LUT path
+//   V137_C3  T=1 K=1024 N=512 single-token decode -> LUT path
+// The same binary is also run with KERNA_LUT_MM=0 and KERNA_SIMD=scalar:
+// there the builtin falls back to the W8A8 int8 path, so INT8_MSD == 0 and
+// the output equals int8_quant_eval exactly (proves the runtime lamp).
+//
+// V137_C*_ALIAS_DIFF compares ternary_matmul_gsearch and lut_mm_gsearch on
+// the same inputs (must be 0: same cached G-search slot).
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ---- C1: 512 x 512 arbitrary f32, T=3 ----
+    arena {
+        let x: Tensor<f32, [3, 512]> = rand(13701, 1.2);
+        let w: Tensor<f32, [512, 512]> = rand(13702, 0.9);
+        let y = ternary_matmul_gsearch(x, w);
+        let z = lut_mm_gsearch(x, w);
+        let yi = int8_quant_eval(x, w);
+        let d = sub(y, z);
+        let di = sub(y, yi);
+        let ddi = tensor_sum(mul(di, di));
+        let zzi = tensor_sum(mul(yi, yi));
+        println("V137_C1_ALIAS_DIFF=", max_abs(d));
+        println("V137_C1_INT8_MSD=", ddi / (zzi + 1.0e-30));
+        println("V137_C1_INT8_MAXABS=", max_abs(di));
+        println("V137_C1_YSUM=", tensor_sum(y));
+        println("V137_C1_YZSUM=", tensor_sum(z));
+    }
+
+    // ---- C2: odd K=513, N=512 arbitrary f32, T=4 ----
+    arena {
+        let x: Tensor<f32, [4, 513]> = rand(13703, 1.1);
+        let w: Tensor<f32, [513, 512]> = rand(13704, 0.8);
+        let y = ternary_matmul_gsearch(x, w);
+        let z = lut_mm_gsearch(x, w);
+        let d = sub(y, z);
+        let yi = int8_quant_eval(x, w);
+        let di = sub(y, yi);
+        let ddi = tensor_sum(mul(di, di));
+        let zzi = tensor_sum(mul(yi, yi));
+        println("V137_C2_ALIAS_DIFF=", max_abs(d));
+        println("V137_C2_INT8_MSD=", ddi / (zzi + 1.0e-30));
+        println("V137_C2_YSUM=", tensor_sum(y));
+    }
+
+    // ---- C3: single-token decode T=1, K=1024 N=512 arbitrary f32 ----
+    arena {
+        let x: Tensor<f32, [1, 1024]> = rand(13705, 1.0);
+        let w: Tensor<f32, [1024, 512]> = rand(13706, 0.7);
+        let y = ternary_matmul_gsearch(x, w);
+        let yi = int8_quant_eval(x, w);
+        let d = sub(y, yi);
+        let dd = tensor_sum(mul(d, d));
+        let zz = tensor_sum(mul(yi, yi));
+        println("V137_C3_INT8_MSD=", dd / (zz + 1.0e-30));
+        println("V137_C3_YSUM=", tensor_sum(y));
+    }
+
+    println("ARENA_PEAK=", arena_peak());
+    println("ARENA_CAP=", arena_cap());
+    return 0;
+}

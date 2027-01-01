@@ -1,4 +1,4 @@
-# Kerna research — verified experiment reports (`R29`–`R38`, 2027-01-01)
+# Kerna research — verified experiment reports (`R29`–`R40`, 2027-01-01)
 
 > **License:** GNU AGPL-3.0-only + “No Anthropic” restriction (see [`../../LICENSE`](../../LICENSE) and
 > [`../../NOTICE.md`](../../NOTICE.md)). **AI-generated** research — feedback very welcome.
@@ -22,6 +22,7 @@ honest limits) and an explicit verdict for every hypothesis — **`ADOPT-eligibl
 | R36 | OPRD-Bridge / SimOPD / RED eRank / CKA + Matched-FLOPs audit | [`R36_OPRD_Bridge_and_Matched_FLOPs_Audit_2027-01-01.md`](R36_OPRD_Bridge_and_Matched_FLOPs_Audit_2027-01-01.md) |
 | R37 | Soft-MTP / TST / FPoT vs Kerna 5-trit | [`R37_Soft_MTP_TST_FPoT_2027-01-01.md`](R37_Soft_MTP_TST_FPoT_2027-01-01.md) |
 | R38 | Kerna-Core v0 — unified system (`research/kernacore_v0/`) | [`R38_Kerna_Core_v0_2027-01-01.md`](R38_Kerna_Core_v0_2027-01-01.md) |
+| R39 | Data-limited distillation crossover · Δ-diagnostic · Muon/HSGD probe (no crossover N\*; all KD rejected; support coverage bottleneck) | [`R39_Distillation_Crossover_and_Diagnostics_2027-01-01.md`](R39_Distillation_Crossover_and_Diagnostics_2027-01-01.md) |
 | R40 | 5-trit Block-0 shield · STE QAT · MTP drafter sensitivity (G-search → `runtime/kerna_lut_mm.h` v1.36.0) | [`R40_5trit_Block0_Shield_and_QAT_2027-01-01.md`](R40_5trit_Block0_Shield_and_QAT_2027-01-01.md) |
 
 The curated index with the headline verdicts is in [`../README.md`](../README.md).

@@ -335,6 +335,21 @@ Covers:
      vscalefpd) + cached gates + double state log + ping-pong carry (pool vs
      1T bit-identical 0.0, arena delta 0, verify-grad max abs err <= 1e-4).
 
+ 50. v1.37.0 G-search exposed to .krn / runtime + cfdn_scan forward
+     late-scalar dh16/wide kernels: first-class .krn builtins
+     `ternary_matmul_gsearch(x, w)` / `lut_mm_gsearch(x, w)` (arbitrary f32
+     weight -> 0-bit G-search 5-trit packer -> lut_mm e2e inference, zero
+     manual C glue) through kerna_lut_pack_gsearch / kerna_lut_bind_gsearch /
+     kerna_lut_matmul_gsearch (mode-1 slot, same bytes as RTN, compiler
+     bind + memplan + @grad inference-only rejection); the G-search row scale
+     search skips the mathematically dominated g > 0 candidates
+     (16 candidates, x1.85 faster, bit-identical to the v1.36.0 full
+     31-candidate scan on 10,000 mixed rows); cfdn_scan forward dh16/wide
+     moves the per-token scalar coefficient block out of the throughput-
+     bound precompute into the latency-bound step (rcp14+Newton kappa,
+     invk*FR folded into drem2; dh16 +4-5%, dh32 +4%, dh48 +3%, dh64 0%;
+     accuracy <= 1e-6, 4T==1T 0.0, arena Δ 0).
+
 Usage:
   python3 tests/run_tests.py [--cc /path/to/zig|gcc] [--threads 4] [--json-out out.json]
 Env:
@@ -9192,6 +9207,262 @@ def main():
         print(f"{'PASS' if v136_ok else 'FAIL'}  v1.36.0 section (5-trit G-search quantizer + cfdn_scan @grad AVX-512 double backward)")
         if not v136_ok:
             failures.append("v1.36.0 section")
+
+        # 50) v1.37.0: G-search exposed to .krn / runtime (0-bit 5-trit LUT
+        #     inference end-to-end) + cfdn_scan forward late-scalar dh16/wide
+        print("\n== [50/50] v1.37.0: G-search .krn builtin (ternary_matmul_gsearch / lut_mm_gsearch) + cfdn_scan forward dh16/wide late-scalar kernels ==")
+        v137_ok = True
+        v137_info = {}
+        cc137 = find_compiler(args.cc)
+
+        # 50a) tests/test_v137_gsearch.c — 10,000-row bit-exact vs v1.36 full
+        #      31-candidate search, theorem, speed, runtime hook, e2e inference
+        v137g_ok = False
+        v137g_info = {}
+        if cc137 is None:
+            v137_ok = False
+            failures.append("v1.37 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.37.0 section")
+        else:
+            src137 = ROOT / "tests" / "test_v137_gsearch.c"
+            bin137 = td / "test_v137_gsearch"
+            cmd137 = compiler_cmd(cc137) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                            "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                            str(src137), "-o", str(bin137), "-lm"]
+            pb137 = run(cmd137, env=base_env, timeout=600)
+            if pb137.returncode != 0:
+                v137_ok = False
+                failures.append("v1.37 G-search test build")
+                print(pb137.stderr[-2500:])
+            else:
+                e137 = dict(base_env)
+                e137["KERNA_THREADS"] = "1"
+                r137 = run([str(bin137)], env=e137, timeout=900)
+                gk = {}
+                for ln in r137.stdout.splitlines():
+                    if ln.startswith("V137_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                gk[k.strip()] = v
+                def _f137(k, d="nan"):
+                    try:
+                        return float(gk.get(k, d))
+                    except Exception:
+                        return float(d)
+                checks137g = {
+                    "rc_zero": r137.returncode == 0 and "V137_GS_TESTS_PASS" in r137.stdout,
+                    "fails_zero": int(_f137("V137_FAILS", "-1")) == 0,
+                    "tests_ge_14": int(_f137("V137_TESTS", "0")) >= 14,
+                    "rows_10000": int(_f137("V137_GS_ROWS", "0")) == 10000,
+                    "bit_exact_0": (int(_f137("V137_GS_TRIT_MISMATCH", "-1")) == 0
+                                    and int(_f137("V137_GS_SCALE_MISMATCH", "-1")) == 0
+                                    and int(_f137("V137_GS_IDX_MISMATCH", "-1")) == 0),
+                    "theorem_0": int(_f137("V137_GS_THEOREM_BAD", "-1")) == 0,
+                    "search_speedup_ge_1_4": _f137("V137_GS_SPEEDUP") >= 1.4,
+                    "hook_extra_bytes_zero": int(_f137("V137_HOOK_EXTRA_BYTES", "-1")) == 0,
+                    "e2e_ref_exact": (_f137("V137_E2E_MAXABS") <= 1.0e-4 and _f137("V137_E2E_REL") <= 1.0e-6),
+                    "e2e_gain_ge_20pct": _f137("V137_E2E_GAIN_PCT") >= 20.0,
+                }
+                v137g_ok = all(checks137g.values())
+                v137g_info = {
+                    "passed": bool(v137g_ok), "checks": checks137g,
+                    "tests": int(_f137("V137_TESTS", "0")), "fails": int(_f137("V137_FAILS", "-1")),
+                    "rows": int(_f137("V137_GS_ROWS", "0")),
+                    "trit_mismatch": int(_f137("V137_GS_TRIT_MISMATCH", "-1")),
+                    "scale_mismatch": int(_f137("V137_GS_SCALE_MISMATCH", "-1")),
+                    "idx_mismatch": int(_f137("V137_GS_IDX_MISMATCH", "-1")),
+                    "theorem_bad": int(_f137("V137_GS_THEOREM_BAD", "-1")),
+                    "search_full_us": _f137("V137_GS_FULL_US"),
+                    "search_fast_us": _f137("V137_GS_FAST_US"),
+                    "search_speedup": _f137("V137_GS_SPEEDUP"),
+                    "hook_extra_bytes": int(_f137("V137_HOOK_EXTRA_BYTES", "-1")),
+                    "e2e_maxabs": _f137("V137_E2E_MAXABS"),
+                    "e2e_rel": _f137("V137_E2E_REL"),
+                    "e2e_gs_rel": _f137("V137_E2E_GS_REL"),
+                    "e2e_rtn_rel": _f137("V137_E2E_RTN_REL"),
+                    "e2e_gain_pct": _f137("V137_E2E_GAIN_PCT"),
+                }
+                if not v137g_ok:
+                    v137_ok = False
+                    failures.append("v1.37 G-search C test")
+                    print(r137.stdout[-2500:])
+                print(f"{'PASS' if v137g_ok else 'FAIL'}  test_v137_gsearch.c: {v137g_info['tests']} checks, "
+                      f"10,000-row vs v1.36 full scan mismatches trit {v137g_info['trit_mismatch']} / "
+                      f"scale {v137g_info['scale_mismatch']} / idx {v137g_info['idx_mismatch']}, "
+                      f"theorem_bad {v137g_info['theorem_bad']}, search "
+                      f"{v137g_info['search_full_us']:.1f} -> {v137g_info['search_fast_us']:.1f} us "
+                      f"(x{v137g_info['search_speedup']:.3f}), extra bytes {v137g_info['hook_extra_bytes']}, "
+                      f"e2e ref rel {v137g_info['e2e_rel']:.1e}, G-search vs RTN rel "
+                      f"{v137g_info['e2e_gs_rel']:.4f} vs {v137g_info['e2e_rtn_rel']:.4f} "
+                      f"(-{v137g_info['e2e_gain_pct']:.1f}%)")
+                results["v1370_gsearch"] = v137g_info
+
+        # 50b) .krn end-to-end builtin test: tests/test_v137_gsearch.krn
+        v137k_ok = False
+        v137k_info = {}
+        v137k_src = ROOT / "tests" / "test_v137_gsearch.krn"
+        v137k_bin = td / "test_v137_gsearch_krn"
+        pk137 = run([KERNAC, "build", str(v137k_src), "-o", str(v137k_bin), "--cc", cc137] if cc137 else
+                    [KERNAC, "build", str(v137k_src), "-o", str(v137k_bin)], env=base_env, timeout=600)
+        if pk137.returncode != 0:
+            v137_ok = False
+            failures.append("v1.37 .krn gsearch test build")
+            print(pk137.stderr[-2500:])
+        else:
+            def _run137k(extra_env):
+                e = dict(base_env)
+                e["KERNA_THREADS"] = "1"
+                e.update(extra_env)
+                rr = run([str(v137k_bin)], env=e, timeout=600)
+                kv = {}
+                for ln in rr.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        try:
+                            kv[k.strip()] = float(v.strip())
+                        except ValueError:
+                            kv[k.strip()] = v.strip()
+                return rr.returncode, kv
+            rc_d137, kv_d137 = _run137k({})
+            rc_m137, kv_m137 = _run137k({"KERNA_LUT_MM": "0"})
+            rc_s137, kv_s137 = _run137k({"KERNA_SIMD": "scalar"})
+            rc_4t137, kv_4t137 = _run137k({"KERNA_THREADS": "4"})
+            mp137 = run([KERNAC, "check", str(v137k_src), "--print-mem-plan"], env=base_env, timeout=300)
+            m_lut137 = re.search(r"LUT ternary packed weights.*?: ([0-9,]+) B .*?([0-9]+) ternary tensor\(s\)", mp137.stdout)
+            m_pk137 = re.search(r"peak arena usage \(static sim\)\s*: ([0-9,]+) B", mp137.stdout)
+            plan_lut137 = int(m_lut137.group(1).replace(",", "")) if m_lut137 else -1
+            plan_nt137 = int(m_lut137.group(2)) if m_lut137 else -1
+            plan_pk137 = int(m_pk137.group(1).replace(",", "")) if m_pk137 else -1
+            lut_expected137 = ((512 + 4) // 5 * 512 + 512 * 4) + ((513 + 4) // 5 * 512 + 512 * 4) + ((1024 + 4) // 5 * 512 + 512 * 4)
+            same_4t = all(abs(kv_4t137.get(k, 1e300) - kv_d137.get(k, -1e300)) <= 1e-6 * max(1.0, abs(kv_d137.get(k, 0.0)))
+                          for k in kv_d137 if k != "SIMD_LEVEL")
+            checks137k = {
+                "default_rc0": rc_d137 == 0,
+                "alias_diff_zero": kv_d137.get("V137_C1_ALIAS_DIFF") == 0.0 and kv_d137.get("V137_C2_ALIAS_DIFF") == 0.0,
+                "lut_path_active": all(0.0 < kv_d137.get("V137_C%d_INT8_MSD" % i, 0.0) < 1.0 for i in (1, 2, 3))
+                                    and kv_d137.get("V137_C1_INT8_MAXABS", 0.0) > 0.0,
+                "lut_values_finite": all(math.isfinite(kv_d137.get("V137_C%d_YSUM" % i, float("nan"))) for i in (1, 2, 3)),
+                "lamp0_fallback_exact": (rc_m137 == 0
+                                         and kv_m137.get("V137_C1_INT8_MSD") == 0.0
+                                         and kv_m137.get("V137_C1_INT8_MAXABS") == 0.0
+                                         and kv_m137.get("V137_C2_INT8_MSD") == 0.0
+                                         and kv_m137.get("V137_C3_INT8_MSD") == 0.0),
+                "scalar_fallback_exact": (rc_s137 == 0 and kv_s137.get("SIMD_LEVEL") == 0.0
+                                          and kv_s137.get("V137_C1_INT8_MSD") == 0.0
+                                          and kv_s137.get("V137_C2_INT8_MSD") == 0.0
+                                          and kv_s137.get("V137_C3_INT8_MSD") == 0.0),
+                "fallback_same_as_int8_reference": (abs(kv_m137.get("V137_C1_YSUM", 1e300) - kv_s137.get("V137_C1_YSUM", -1e300)) <= 1e-6
+                                                    and abs(kv_m137.get("V137_C1_YZSUM", 1e300) - kv_m137.get("V137_C1_YSUM", -1e300)) <= 1e-6 * max(1.0, abs(kv_m137.get("V137_C1_YSUM", 0.0)))),
+                "threads4_eq_threads1": rc_4t137 == 0 and same_4t,
+                "memplan_lut_line": (m_lut137 is not None and plan_nt137 == 3 and plan_lut137 == lut_expected137),
+                "arena_peak_matches_memplan": (plan_pk137 > 0 and int(kv_d137.get("ARENA_PEAK", -1)) == plan_pk137),
+            }
+            v137k_ok = all(checks137k.values())
+            v137k_info = {"passed": bool(v137k_ok), "checks": checks137k,
+                          "c1_int8_msd": kv_d137.get("V137_C1_INT8_MSD"),
+                          "c2_int8_msd": kv_d137.get("V137_C2_INT8_MSD"),
+                          "c3_int8_msd": kv_d137.get("V137_C3_INT8_MSD"),
+                          "c1_ysum_lut": kv_d137.get("V137_C1_YSUM"),
+                          "c1_ysum_int8": kv_m137.get("V137_C1_YSUM"),
+                          "memplan_lut_bytes": plan_lut137, "memplan_lut_tensors": plan_nt137,
+                          "arena_peak": kv_d137.get("ARENA_PEAK"), "memplan_peak": plan_pk137}
+            if not v137k_ok:
+                v137_ok = False
+                failures.append("v1.37 .krn gsearch test")
+                print("v137k:", checks137k)
+                print(kv_d137)
+            # @grad rejection (inference-only) for the new builtins
+            gf137 = td / "grad_fail_gsearch_v137.krn"
+            gf137.write_text("@grad(x, w)\nfn g(x: Tensor<f32, [4, 8]>, w: Tensor<f32, [8, 8]>) -> Tensor<f32, [1]> {\n    let o = ternary_matmul_gsearch(x, w);\n    return mse_loss(o, x);\n}\nfn main() -> i32 {\n    return 0;\n}\n")
+            g137 = run([KERNAC, "build", str(gf137), "--emit-c", str(td / "grad_fail_gsearch_v137.c"),
+                        "--emit-only"], env=base_env, timeout=300)
+            g137m = (g137.stderr or "") + (g137.stdout or "")
+            gf137b = td / "grad_fail_gsearch_v137b.krn"
+            gf137b.write_text("@grad(x, w)\nfn g(x: Tensor<f32, [4, 8]>, w: Tensor<f32, [8, 8]>) -> Tensor<f32, [1]> {\n    let o = lut_mm_gsearch(x, w);\n    return mse_loss(o, x);\n}\nfn main() -> i32 {\n    return 0;\n}\n")
+            g137b = run([KERNAC, "build", str(gf137b), "--emit-c", str(td / "grad_fail_gsearch_v137b.c"),
+                         "--emit-only"], env=base_env, timeout=300)
+            g137bm = (g137b.stderr or "") + (g137b.stdout or "")
+            gradfail137_ok = (g137.returncode != 0 and "inference-only" in g137m and "ternary_matmul_gsearch" in g137m
+                              and g137b.returncode != 0 and "inference-only" in g137bm and "lut_mm_gsearch" in g137bm)
+            checks137k["grad_rejects_gsearch_builtins"] = gradfail137_ok
+            if not gradfail137_ok:
+                v137_ok = False
+                failures.append("v1.37 grad reject gsearch")
+                print(g137m[-1200:]); print(g137bm[-800:])
+            print(f"{'PASS' if v137k_ok and gradfail137_ok else 'FAIL'}  test_v137_gsearch.krn (.krn builtin e2e): "
+                  f"LUT vs int8 MSD {v137k_info.get('c1_int8_msd'):.4f}/{v137k_info.get('c2_int8_msd'):.4f}/{v137k_info.get('c3_int8_msd'):.4f} "
+                  f"(T=3/4/1), alias diff 0, lamp0/scalar int8-exact, 4T==1T, memplan LUT "
+                  f"{v137k_info.get('memplan_lut_bytes')} B / {v137k_info.get('memplan_lut_tensors')} tensors, "
+                  f"arena_peak {v137k_info.get('arena_peak')} == plan {v137k_info.get('memplan_peak')}, @grad reject {gradfail137_ok}")
+            results["v1370_krn_gsearch"] = v137k_info
+
+        # 50c) tests/test_v137_cfdn_fwd.c — forward late-scalar kernels
+        v137f_ok = False
+        v137f_info = {}
+        if cc137 is not None:
+            src137f = ROOT / "tests" / "test_v137_cfdn_fwd.c"
+            bin137f = td / "test_v137_cfdn_fwd"
+            cmd137f = compiler_cmd(cc137) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src137f), "-o", str(bin137f), "-lm"]
+            pb137f = run(cmd137f, env=base_env, timeout=600)
+            if pb137f.returncode != 0:
+                v137_ok = False
+                failures.append("v1.37 cfdn forward test build")
+                print(pb137f.stderr[-2500:])
+            else:
+                e137f = dict(base_env)
+                e137f["KERNA_THREADS"] = "1"
+                r137f = run([str(bin137f)], env=e137f, timeout=900)
+                fk = {}
+                for ln in r137f.stdout.splitlines():
+                    if ln.startswith("V137_CFDN_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                fk[k.strip()] = v
+                def _ff137(k, d="nan"):
+                    try:
+                        return float(fk.get(k, d))
+                    except Exception:
+                        return float(d)
+                checks137f = {
+                    "rc_zero": r137f.returncode == 0 and "V137_CFDN_TESTS_PASS" in r137f.stdout,
+                    "fails_zero": int(_ff137("V137_CFDN_FAILS", "-1")) == 0,
+                    "tests_ge_24": int(_ff137("V137_CFDN_TESTS", "0")) >= 24,
+                    "rel_f64_le_1e_6": 0.0 < _ff137("V137_CFDN_MAX_REL_F64") <= 1.0e-6,
+                    "rel_scalar_le_1e_6": 0.0 < _ff137("V137_CFDN_MAX_REL_SCALAR_SIMD") <= 1.0e-6,
+                    "collapse_le_1e_6": 0.0 < _ff137("V137_CFDN_MAX_REL_COLLAPSE") <= 1.0e-6,
+                    "pool_bit_identical_0_0": _ff137("V137_CFDN_POOL_REL", "9") == 0.0,
+                    "arena_delta_zero": int(_ff137("V137_CFDN_ARENA_DELTA", "-1")) == 0,
+                }
+                v137f_ok = all(checks137f.values())
+                v137f_info = {
+                    "passed": bool(v137f_ok), "checks": checks137f,
+                    "tests": int(_ff137("V137_CFDN_TESTS", "0")), "fails": int(_ff137("V137_CFDN_FAILS", "-1")),
+                    "max_rel_f64": _ff137("V137_CFDN_MAX_REL_F64"),
+                    "max_rel_scalar_simd": _ff137("V137_CFDN_MAX_REL_SCALAR_SIMD"),
+                    "max_rel_collapse": _ff137("V137_CFDN_MAX_REL_COLLAPSE"),
+                    "pool_rel": _ff137("V137_CFDN_POOL_REL"),
+                    "arena_delta": int(_ff137("V137_CFDN_ARENA_DELTA", "-1")),
+                }
+                if not v137f_ok:
+                    v137_ok = False
+                    failures.append("v1.37 cfdn forward test")
+                    print(r137f.stdout[-2500:])
+                print(f"{'PASS' if v137f_ok else 'FAIL'}  test_v137_cfdn_fwd.c: {v137f_info['tests']} checks, "
+                      f"f64 rel {v137f_info['max_rel_f64']:.2e} (<=1e-6), scalar-vs-AVX "
+                      f"{v137f_info['max_rel_scalar_simd']:.2e}, collapse {v137f_info['max_rel_collapse']:.2e}, "
+                      f"4T==1T rel {v137f_info['pool_rel']:.1e}, arena Δ {v137f_info['arena_delta']}")
+                results["v1370_cfdn_forward"] = v137f_info
+
+        v137_ok = v137_ok and v137g_ok and v137k_ok and v137f_ok and (v137f_ok if cc137 is not None else False)
+        v137_info = {"gsearch": v137g_info, "krn_gsearch": v137k_info, "cfdn_forward": v137f_info}
+        results["v1370"] = {"passed": bool(v137_ok), **v137_info}
+        print(f"{'PASS' if v137_ok else 'FAIL'}  v1.37.0 section (G-search .krn builtin + cfdn_scan forward late-scalar dh16/wide)")
+        if not v137_ok:
+            failures.append("v1.37.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

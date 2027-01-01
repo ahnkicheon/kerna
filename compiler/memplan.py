@@ -48,6 +48,8 @@ TENSOR_RESULT_BUILTINS = {
     "cfdn_scan",
     # v1.20 ternary-weight LUT matmul
     "ternary_matmul",
+    # v1.37 0-bit G-search 5-trit LUT matmul from arbitrary f32 weights
+    "ternary_matmul_gsearch", "lut_mm_gsearch",
     # v1.30 row/col views + reshape (materialized: each owns a fresh slab)
     "tensor_row", "tensor_col", "reshape",
     # v1.31 general slice + P3 tensor math (materialized: each owns a fresh slab;
@@ -162,6 +164,9 @@ class MemPlan:
         self._q8_names |= self._scan_names("int8_dequant", 0)
         # v1.20.0: ternary_matmul weight tensors (arg 1) -> LUT packed container
         self._lut_names = self._scan_names("ternary_matmul", 1)
+        # v1.37.0: G-search LUT matmul weights (arg 1) -> own G-search container
+        self._lut_gsearch_names = (self._scan_names("ternary_matmul_gsearch", 1)
+                                   | self._scan_names("lut_mm_gsearch", 1))
         for item in program.items:
             if item.kind == "FnDecl":
                 self.fn_decls[item.name] = item
@@ -330,16 +335,19 @@ class MemPlan:
                     rows, cols = tdims(ty.shape)
                     self.q8_heap += rows * cols + cols * 4
                     self.q8_tensors += 1
-                if st.name in self._lut_names:
-                    # v1.22.0 ternary LUT container: w[K, N] -> 5 trits/byte
-                    # single tiled-only layout (ceil(K/5) * round_up(N,256),
-                    # no mirror copy; v1.21.0 counted 2x for the removed wt)
-                    # + N f32 column scales.
-                    rows, cols = tdims(ty.shape)
-                    nb = (rows + 4) // 5
-                    mpad = (cols + 255) // 256 * 256
-                    self.lut_heap += nb * mpad + cols * 4
-                    self.lut_tensors += 1
+                for nm, lnames in (("ternary_matmul", self._lut_names),
+                                   ("gsearch", self._lut_gsearch_names)):
+                    if st.name in lnames:
+                        # v1.22.0 ternary LUT container: w[K, N] -> 5 trits/byte
+                        # single tiled-only layout (ceil(K/5) * round_up(N,256),
+                        # no mirror copy; v1.21.0 counted 2x for the removed wt)
+                        # + N f32 column scales.  v1.37.0: the G-search container
+                        # has the identical byte layout (0 extra bits).
+                        rows, cols = tdims(ty.shape)
+                        nb = (rows + 4) // 5
+                        mpad = (cols + 255) // 256 * 256
+                        self.lut_heap += nb * mpad + cols * 4
+                        self.lut_tensors += 1
             return
         if k == "Assign":
             t1, p1 = self.expr_alloc(st.target)
