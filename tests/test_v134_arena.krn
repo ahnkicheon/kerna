@@ -1,0 +1,24 @@
+// v1.34.0 arena probe: cfdn_scan (like gdn2_scan) allocates only its [T, D]
+// output slab from the arena — the S / m / chunk buffers are per-head stack
+// arrays.  run_tests.py section [47/47] compares the printed arena_peak()
+// with `kernac check --print-mem-plan` ("peak arena usage (static sim)").
+//
+// License: AGPL-3.0-only + additional 'No Anthropic' notice (see LICENSE / NOTICE.md).
+
+fn main() -> i32 {
+    println("V134_ARENA_SIMD=", simd_level());
+    arena {
+        let q: Tensor<f32, [16, 64]> = rand(9401, 0.4);
+        let k: Tensor<f32, [16, 64]> = rand(9402, 0.4);
+        let v: Tensor<f32, [16, 64]> = rand(9403, 0.4);
+        let eb: Tensor<f32, [16, 64]> = rand(9404, 0.5);
+        let ww: Tensor<f32, [16, 64]> = rand(9405, 0.5);
+        let wd: Tensor<f32, [16, 64]> = rand(9406, 0.5);
+        let th: Tensor<f32, [4, 1]> = rand(9407, 1.0);
+        let uu: Tensor<f32, [4, 16]> = rand(9408, 0.8);
+        let o = cfdn_scan(q, k, v, eb, ww, wd, th, uu, 4);
+        println("V134_ARENA_SUM=", tensor_sum(o));
+        println("V134_ARENA_PEAK=", arena_peak());
+    }
+    return 0;
+}

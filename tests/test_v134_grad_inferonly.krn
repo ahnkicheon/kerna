@@ -1,0 +1,15 @@
+// v1.34.0 negative fixture: cfdn_scan is inference-only (forward kernel only).
+// A @grad function that calls cfdn_scan must be rejected at check/build time
+// with a diagnostic that names cfdn_scan as inference-only (the static @grad
+// planner has no reverse kernel for the v1.34.0 CFDN op).
+@grad(q, k, v, eb, ww, wd, theta, u)
+fn cfdn_loss(q: Tensor<f32, [4, 32]>, k: Tensor<f32, [4, 32]>, v: Tensor<f32, [4, 32]>,
+             eb: Tensor<f32, [4, 32]>, ww: Tensor<f32, [4, 32]>, wd: Tensor<f32, [4, 32]>,
+             theta: Tensor<f32, [2, 1]>, u: Tensor<f32, [2, 16]>) -> Tensor<f32, [1]> {
+    let o = cfdn_scan(q, k, v, eb, ww, wd, theta, u, 2);
+    return mse_loss(o, v);
+}
+
+fn main() -> i32 {
+    return 0;
+}

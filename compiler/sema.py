@@ -91,6 +91,8 @@ BUILTIN_NAMES = {
     "gdn_hybrid_select_mode", "gdn_hybrid_i8_from_dense",
     # v1.14 primitives (Gated DeltaNet-2 scan: channel-wise erase/write/decay gates)
     "gdn2_scan",
+    # v1.34 primitives (Context-First DeltaNet scan: shared vector first, matrix residual)
+    "cfdn_scan",
     # v1.15 primitives (KVarN tile variance-normalized asymmetric K4/V2 KV decode)
     "flash_attn_decode_kvarn",
     # v1.20 primitives (ternary-weight 1.600 b/w LUT matmul, lut_mm v0.3)
@@ -1368,6 +1370,59 @@ class Sema:
             if dh > 64:
                 self.error(
                     f"gdn2_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            res = tensor_type((T, D))
+            expr.type = res
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return res
+        # ---- v1.34 primitives: Context-First DeltaNet scan (cfdn_scan) ----
+        if name == "cfdn_scan":
+            if len(args) != 9:
+                self.error(
+                    f"'cfdn_scan' expects 9 arguments (q, k, v, eb, ww, wd, theta, u, H), got {len(args)}", expr)
+            q = self.infer_tensor_arg(args[0], "cfdn_scan")
+            k = self.infer_tensor_arg(args[1], "cfdn_scan")
+            v = self.infer_tensor_arg(args[2], "cfdn_scan")
+            eb = self.infer_tensor_arg(args[3], "cfdn_scan")
+            ww = self.infer_tensor_arg(args[4], "cfdn_scan")
+            wd = self.infer_tensor_arg(args[5], "cfdn_scan")
+            theta = self.infer_tensor_arg(args[6], "cfdn_scan")
+            u = self.infer_tensor_arg(args[7], "cfdn_scan")
+            for ty, nm in ((q, "q"), (k, "k"), (v, "v"), (eb, "eb"), (ww, "ww"),
+                           (wd, "wd"), (theta, "theta"), (u, "u")):
+                if len(ty.shape) != 2:
+                    self.error(f"cfdn_scan requires rank-2 tensors, got {nm}={ty}", expr)
+            if tuple(q.shape) != tuple(k.shape) or tuple(q.shape) != tuple(v.shape):
+                self.error(
+                    "shape mismatch in cfdn_scan: q/k/v must have identical shapes, got "
+                    f"{shape_str(q.shape)}, {shape_str(k.shape)}, {shape_str(v.shape)}", expr)
+            T, D = q.shape
+            for ty, nm in ((eb, "eb"), (ww, "ww"), (wd, "wd")):
+                if tuple(ty.shape) != (T, D):
+                    self.error(
+                        f"shape mismatch in cfdn_scan: channel-wise gate {nm} {shape_str(ty.shape)} "
+                        f"must have the same shape as q {shape_str(q.shape)}", expr)
+            hnode = args[8]
+            if hnode.kind != "IntLit" or hnode.value < 1:
+                self.error(
+                    "cfdn_scan head count H must be a positive integer literal so the per-head "
+                    "state layout is statically known", hnode)
+            self.infer_expr(hnode, expected=I32)
+            H = int(hnode.value)
+            if D % H != 0:
+                self.error(
+                    f"shape mismatch in cfdn_scan: q width D={D} must be divisible by head count H={H}",
+                    hnode)
+            dh = D // H
+            if dh > 64:
+                self.error(
+                    f"cfdn_scan: per-head dim dh={dh} exceeds the runtime limit 64 (D={D}, H={H})", expr)
+            if tuple(theta.shape) != (H, 1):
+                self.error(
+                    f"shape mismatch in cfdn_scan: theta must be [H={H}, 1], got {shape_str(theta.shape)}", expr)
+            if tuple(u.shape) != (H, dh):
+                self.error(
+                    f"shape mismatch in cfdn_scan: u must be [H={H}, dh={dh}], got {shape_str(u.shape)}", expr)
             res = tensor_type((T, D))
             expr.type = res
             expr.target_kind = "builtin"

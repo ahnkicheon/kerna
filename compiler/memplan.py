@@ -44,6 +44,8 @@ TENSOR_RESULT_BUILTINS = {
     "gdn_step_hybrid_i8", "gdn_hybrid_i8_dense",
     # v1.13/v1.14 GDN additions (tensor results only; gdn_hybrid_select_mode is a scalar i32)
     "gdn_hybrid_i8_from_dense", "gdn2_scan",
+    # v1.34 Context-First DeltaNet scan (fresh [T, D] slab)
+    "cfdn_scan",
     # v1.20 ternary-weight LUT matmul
     "ternary_matmul",
     # v1.30 row/col views + reshape (materialized: each owns a fresh slab)

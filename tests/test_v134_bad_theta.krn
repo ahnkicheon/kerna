@@ -1,0 +1,16 @@
+// v1.34.0 check-time negative fixture: theta must be [H, 1].
+fn main() -> i32 {
+    arena {
+        let q: Tensor<f32, [4, 32]> = rand(1, 0.4);
+        let k: Tensor<f32, [4, 32]> = rand(2, 0.4);
+        let v: Tensor<f32, [4, 32]> = rand(3, 0.4);
+        let eb: Tensor<f32, [4, 32]> = rand(4, 0.5);
+        let ww: Tensor<f32, [4, 32]> = rand(5, 0.5);
+        let wd: Tensor<f32, [4, 32]> = rand(6, 0.5);
+        let th: Tensor<f32, [2, 2]> = rand(7, 1.0);
+        let uu: Tensor<f32, [2, 16]> = rand(8, 0.8);
+        let o = cfdn_scan(q, k, v, eb, ww, wd, th, uu, 2);
+        println(tensor_sum(o));
+    }
+    return 0;
+}

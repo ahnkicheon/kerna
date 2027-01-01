@@ -1,0 +1,224 @@
+// v1.34.0 runtime test: Context-First DeltaNet scan (cfdn_scan) — the shared
+// recurrent context vector m is updated FIRST and the matrix S fits the
+// remaining error (arXiv:2610.28887 Appendix D.1; clean-room C11).
+//
+//   cfdn_scan(q, k, v, eb, ww, wd, theta, u, H) -> [T, H*dh]
+//     q, k, v    : [T, D]  raw q/k (per-head L2-normalised inside), value v
+//     eb, ww, wd : [T, D]  channel-wise erase / write / decay gate logits
+//     theta      : [H, 1]  per-head origin weight logit (rho = sigmoid/8)
+//     u          : [H, dh] per-head raw origin vector (mu = u/(8 sqrt(1+|u|^2)))
+//     H          : positive integer literal head count, D = H*dh, dh <= 64
+//     out        : [T, D]  per-head RMSNorm (eps 1e-6), same rule as gdn2_scan
+//
+// Sections:
+//   CFDC    collapse fixture: theta=-100 (rho->0, c=0, s=1), u=0, broadcast
+//           gates -> cfdn_scan == gdn2_scan == gdn_scan (T=16 D=64 H=4 dh=16)
+//   CFDW16  T=16 D=64 H=4 dh=16 random gates + random theta/u (AVX-512 path)
+//   CFDW32  T=8  D=64 H=2 dh=32 (AVX-512 wide path)
+//   CFDW48  T=6  D=96 H=2 dh=48 (AVX-512 wide path)
+//   CFDW64  T=6  D=64 H=1 dh=64 (AVX-512 wide path)
+//   CFDP    T=256 D=64 H=4 dh=16 (head-parallel pool path)
+//   CFDT1   T=1  D=64 H=4 dh=16 (single token)
+//   CFDT37  T=37 D=64 H=4 dh=16 (chunk tail: 37 % 16 != 0)
+//   CFDH3   T=12 D=48 H=3 dh=16 (H=3, D=48)
+//
+// run_tests.py section [47/47] asserts the collapse, scalar-vs-SIMD parity,
+// 1T-vs-4T parity and the theta/u effect; tests/test_v134_parity.py rebuilds
+// every fixture in NumPy float64 and checks rel L2 < 1e-5.
+
+fn rel_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut ss: f32 = 0.0;
+    let mut rr: f32 = 0.0;
+    for i in 0..1024 {
+        let dd = tensor_at(a, i) - tensor_at(b, i);
+        ss = ss + dd * dd;
+        rr = rr + tensor_at(b, i) * tensor_at(b, i);
+    }
+    return ss / rr;
+}
+
+fn maxdiff_16x64(a: Tensor<f32, [16, 64]>, b: Tensor<f32, [16, 64]>) -> f32 {
+    let mut mx: f32 = 0.0;
+    for i in 0..1024 {
+        let mut ad = tensor_at(a, i) - tensor_at(b, i);
+        if ad < 0.0 { ad = 0.0 - ad; }
+        if ad > mx { mx = ad; }
+    }
+    return mx;
+}
+
+fn main() -> i32 {
+    println("SIMD_LEVEL=", simd_level());
+
+    // ================= CFDC: collapse to gdn2_scan / gdn_scan =================
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(4101, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(4102, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(4103, 0.4);
+        let wb: Tensor<f32, [16, 4]> = rand(4104, 0.5);
+        let wa: Tensor<f32, [16, 4]> = rand(4105, 0.5);
+        let eb: Tensor<f32, [16, 64]> = zeros();
+        let ww: Tensor<f32, [16, 64]> = zeros();
+        let wd: Tensor<f32, [16, 64]> = zeros();
+        for t in 0..16 {
+            for h in 0..4 {
+                let bval = tensor_at(wb, t * 4 + h);
+                let aval = tensor_at(wa, t * 4 + h);
+                for i in 0..16 {
+                    tensor_set(eb, t * 64 + h * 16 + i, bval);
+                    tensor_set(ww, t * 64 + h * 16 + i, bval);
+                    tensor_set(wd, t * 64 + h * 16 + i, aval);
+                }
+            }
+        }
+        let th: Tensor<f32, [4, 1]> = full(-100.0);
+        let uu: Tensor<f32, [4, 16]> = zeros();
+        let o_scan = gdn_scan(qa, ka, va, wb, wa);
+        let o_g2 = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        let o_cf = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 4);
+        println("CFD_C_G2_REL=", rel_16x64(o_cf, o_g2));
+        println("CFD_C_SCAN_REL=", rel_16x64(o_cf, o_scan));
+        println("CFD_C_G2_MAXDIFF=", maxdiff_16x64(o_cf, o_g2));
+        println("CFD_C_SUM=", tensor_sum(o_cf));
+        println("CFD_C_LAST=", tensor_at(o_cf, 1023));
+        println("CFD_C_G2_SUM=", tensor_sum(o_g2));
+    }
+
+    // ================= CFDW16: dh=16 H=4 T=16 random gates + theta/u =================
+    arena {
+        let qa: Tensor<f32, [16, 64]> = rand(4211, 0.4);
+        let ka: Tensor<f32, [16, 64]> = rand(4212, 0.4);
+        let va: Tensor<f32, [16, 64]> = rand(4213, 0.4);
+        let eb: Tensor<f32, [16, 64]> = rand(4214, 0.5);
+        let ww: Tensor<f32, [16, 64]> = rand(4215, 0.5);
+        let wd: Tensor<f32, [16, 64]> = rand(4216, 0.5);
+        let th: Tensor<f32, [4, 1]> = rand(4217, 1.0);
+        let uu: Tensor<f32, [4, 16]> = rand(4218, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 4);
+        let g2 = gdn2_scan(qa, ka, va, eb, ww, wd, 4);
+        let th0: Tensor<f32, [4, 1]> = full(-100.0);
+        let u0: Tensor<f32, [4, 16]> = zeros();
+        let oc = cfdn_scan(qa, ka, va, eb, ww, wd, th0, u0, 4);
+        println("CFDW16_SUM=", tensor_sum(o));
+        println("CFDW16_LAST=", tensor_at(o, 1023));
+        println("CFDW16_FIRST=", tensor_at(o, 0));
+        println("CFDW16_MID=", tensor_at(o, 517));
+        println("CFDW16_VS_G2_REL=", rel_16x64(o, g2));
+        println("CFDW16_VS_COLLAPSE_REL=", rel_16x64(o, oc));
+    }
+
+    // ================= CFDW32: dh=32 H=2 T=8 =================
+    arena {
+        let qa: Tensor<f32, [8, 64]> = rand(4221, 0.4);
+        let ka: Tensor<f32, [8, 64]> = rand(4222, 0.4);
+        let va: Tensor<f32, [8, 64]> = rand(4223, 0.4);
+        let eb: Tensor<f32, [8, 64]> = rand(4224, 0.5);
+        let ww: Tensor<f32, [8, 64]> = rand(4225, 0.5);
+        let wd: Tensor<f32, [8, 64]> = rand(4226, 0.5);
+        let th: Tensor<f32, [2, 1]> = rand(4227, 1.0);
+        let uu: Tensor<f32, [2, 32]> = rand(4228, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 2);
+        println("CFDW32_SUM=", tensor_sum(o));
+        println("CFDW32_LAST=", tensor_at(o, 511));
+        println("CFDW32_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= CFDW48: dh=48 H=2 T=6 (D=96) =================
+    arena {
+        let qa: Tensor<f32, [6, 96]> = rand(4231, 0.4);
+        let ka: Tensor<f32, [6, 96]> = rand(4232, 0.4);
+        let va: Tensor<f32, [6, 96]> = rand(4233, 0.4);
+        let eb: Tensor<f32, [6, 96]> = rand(4234, 0.5);
+        let ww: Tensor<f32, [6, 96]> = rand(4235, 0.5);
+        let wd: Tensor<f32, [6, 96]> = rand(4236, 0.5);
+        let th: Tensor<f32, [2, 1]> = rand(4237, 1.0);
+        let uu: Tensor<f32, [2, 48]> = rand(4238, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 2);
+        println("CFDW48_SUM=", tensor_sum(o));
+        println("CFDW48_LAST=", tensor_at(o, 575));
+        println("CFDW48_FIRST=", tensor_at(o, 0));
+        println("CFDW48_MID=", tensor_at(o, 289));
+    }
+
+    // ================= CFDW64: dh=64 H=1 T=6 =================
+    arena {
+        let qa: Tensor<f32, [6, 64]> = rand(4241, 0.4);
+        let ka: Tensor<f32, [6, 64]> = rand(4242, 0.4);
+        let va: Tensor<f32, [6, 64]> = rand(4243, 0.4);
+        let eb: Tensor<f32, [6, 64]> = rand(4244, 0.5);
+        let ww: Tensor<f32, [6, 64]> = rand(4245, 0.5);
+        let wd: Tensor<f32, [6, 64]> = rand(4246, 0.5);
+        let th: Tensor<f32, [1, 1]> = rand(4247, 1.0);
+        let uu: Tensor<f32, [1, 64]> = rand(4248, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 1);
+        println("CFDW64_SUM=", tensor_sum(o));
+        println("CFDW64_LAST=", tensor_at(o, 383));
+        println("CFDW64_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= CFDP: T=256 D=64 H=4 -> parallel pool path =================
+    arena {
+        let qa: Tensor<f32, [256, 64]> = rand(4251, 0.4);
+        let ka: Tensor<f32, [256, 64]> = rand(4252, 0.4);
+        let va: Tensor<f32, [256, 64]> = rand(4253, 0.4);
+        let eb: Tensor<f32, [256, 64]> = rand(4254, 0.5);
+        let ww: Tensor<f32, [256, 64]> = rand(4255, 0.5);
+        let wd: Tensor<f32, [256, 64]> = rand(4256, 0.5);
+        let th: Tensor<f32, [4, 1]> = rand(4257, 1.0);
+        let uu: Tensor<f32, [4, 16]> = rand(4258, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 4);
+        println("CFDP_SUM=", tensor_sum(o));
+        println("CFDP_LAST=", tensor_at(o, 16383));
+        println("CFDP_FIRST=", tensor_at(o, 0));
+        println("CFDP_MID=", tensor_at(o, 8193));
+    }
+
+    // ================= CFDT1: single token =================
+    arena {
+        let qa: Tensor<f32, [1, 64]> = rand(4261, 0.4);
+        let ka: Tensor<f32, [1, 64]> = rand(4262, 0.4);
+        let va: Tensor<f32, [1, 64]> = rand(4263, 0.4);
+        let eb: Tensor<f32, [1, 64]> = rand(4264, 0.5);
+        let ww: Tensor<f32, [1, 64]> = rand(4265, 0.5);
+        let wd: Tensor<f32, [1, 64]> = rand(4266, 0.5);
+        let th: Tensor<f32, [4, 1]> = rand(4267, 1.0);
+        let uu: Tensor<f32, [4, 16]> = rand(4268, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 4);
+        println("CFDT1_SUM=", tensor_sum(o));
+        println("CFDT1_LAST=", tensor_at(o, 63));
+        println("CFDT1_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= CFDT37: chunk tail (37 = 2*16 + 5) =================
+    arena {
+        let qa: Tensor<f32, [37, 64]> = rand(4271, 0.4);
+        let ka: Tensor<f32, [37, 64]> = rand(4272, 0.4);
+        let va: Tensor<f32, [37, 64]> = rand(4273, 0.4);
+        let eb: Tensor<f32, [37, 64]> = rand(4274, 0.5);
+        let ww: Tensor<f32, [37, 64]> = rand(4275, 0.5);
+        let wd: Tensor<f32, [37, 64]> = rand(4276, 0.5);
+        let th: Tensor<f32, [4, 1]> = rand(4277, 1.0);
+        let uu: Tensor<f32, [4, 16]> = rand(4278, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 4);
+        println("CFDT37_SUM=", tensor_sum(o));
+        println("CFDT37_LAST=", tensor_at(o, 2367));
+        println("CFDT37_FIRST=", tensor_at(o, 0));
+    }
+
+    // ================= CFDH3: H=3 D=48 dh=16 T=12 =================
+    arena {
+        let qa: Tensor<f32, [12, 48]> = rand(4281, 0.4);
+        let ka: Tensor<f32, [12, 48]> = rand(4282, 0.4);
+        let va: Tensor<f32, [12, 48]> = rand(4283, 0.4);
+        let eb: Tensor<f32, [12, 48]> = rand(4284, 0.5);
+        let ww: Tensor<f32, [12, 48]> = rand(4285, 0.5);
+        let wd: Tensor<f32, [12, 48]> = rand(4286, 0.5);
+        let th: Tensor<f32, [3, 1]> = rand(4287, 1.0);
+        let uu: Tensor<f32, [3, 16]> = rand(4288, 0.8);
+        let o = cfdn_scan(qa, ka, va, eb, ww, wd, th, uu, 3);
+        println("CFDH3_SUM=", tensor_sum(o));
+        println("CFDH3_LAST=", tensor_at(o, 575));
+        println("CFDH3_FIRST=", tensor_at(o, 0));
+    }
+    return 0;
+}

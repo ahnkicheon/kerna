@@ -8308,6 +8308,349 @@ def main():
         if not v133_ok:
             failures.append("v1.33.0 section")
 
+        # 47) v1.34.0 Context-First DeltaNet scan (cfdn_scan)
+        print("\n== [47/47] v1.34.0: Context-First DeltaNet scan (cfdn_scan — shared vector memory updated FIRST, matrix fits the remaining error) ==")
+        v134_ok = True
+        v134_info = {}
+        # 47a) runtime .krn ops: collapse to gdn2_scan, scalar-vs-AVX, 1T-vs-NT,
+        #      theta/u effect, dh=16/32/48/64 fixtures, pool path, T tails
+        v134_src = ROOT / "tests" / "test_v134_ops.krn"
+        v134_bin = td / "test_v134_ops"
+        p134 = run([KERNAC, "build", str(v134_src), "-o", str(v134_bin)], env=base_env, timeout=600)
+        v134a_ok = False
+        v134a_checks = {}
+        if p134.returncode != 0:
+            v134_ok = False
+            failures.append("v1.34 ops build")
+            print(p134.stderr[-2500:])
+        else:
+            def _run134(extra_env):
+                env = dict(base_env)
+                env.update(extra_env)
+                r = run([str(v134_bin)], env=env, timeout=900)
+                kv = {}
+                for ln in r.stdout.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                return r.returncode, kv
+
+            rc134_s, kv134_s = _run134({"KERNA_SIMD": "scalar"})
+            rc134_d, kv134_d = _run134({})
+            rc134_1, kv134_1 = _run134({"KERNA_THREADS": "1"})
+
+            def _cmp134(ka, kb, skip=("SIMD_LEVEL",)):
+                mx, wk, cnt, bad = 0.0, "", 0, []
+                for k in ka:
+                    if k in skip or k not in kb:
+                        continue
+                    try:
+                        x = float(ka[k]); y = float(kb[k])
+                    except (ValueError, TypeError):
+                        continue
+                    cnt += 1
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        bad.append(k)
+                    dd = abs(x - y) / max(1.0, abs(y))
+                    if dd > mx:
+                        mx = dd; wk = k
+                return mx, wk, cnt, bad
+
+            d134_s, wk134_s, cnt134_s, bad134_s = _cmp134(kv134_s, kv134_d)
+            d134_1, wk134_1, _, _ = _cmp134(kv134_1, kv134_d)
+
+            def g134(k, d="nan"):
+                try:
+                    return float(kv134_d.get(k, d))
+                except ValueError:
+                    return float(d)
+
+            fixture_keys134 = (
+                "CFDW16_SUM", "CFDW16_LAST", "CFDW16_FIRST", "CFDW16_MID",
+                "CFDW32_SUM", "CFDW32_LAST", "CFDW32_FIRST",
+                "CFDW48_SUM", "CFDW48_LAST", "CFDW48_FIRST", "CFDW48_MID",
+                "CFDW64_SUM", "CFDW64_LAST", "CFDW64_FIRST",
+                "CFDP_SUM", "CFDP_LAST", "CFDP_FIRST", "CFDP_MID",
+                "CFDT1_SUM", "CFDT1_LAST", "CFDT1_FIRST",
+                "CFDT37_SUM", "CFDT37_LAST", "CFDT37_FIRST",
+                "CFDH3_SUM", "CFDH3_LAST", "CFDH3_FIRST")
+            v134a_checks = {
+                "runs_ok": rc134_s == 0 and rc134_d == 0 and rc134_1 == 0,
+                "simd_levels": (kv134_s.get("SIMD_LEVEL") == "0"
+                                and int(kv134_d.get("SIMD_LEVEL", "0")) in (2, 512)),
+                "scalar_vs_simd_le_1e_5": d134_s <= 1.0e-5 and not bad134_s,
+                "threads1_vs_default_le_1e_9": d134_1 <= 1.0e-9,
+                "collapse_to_gdn2": (0.0 <= g134("CFD_C_G2_REL") < 1.0e-8
+                                     and 0.0 <= g134("CFD_C_SCAN_REL") < 1.0e-8
+                                     and 0.0 <= g134("CFD_C_G2_MAXDIFF") < 1.0e-5
+                                     and abs(g134("CFD_C_SUM") - g134("CFD_C_G2_SUM")) < 1.0e-4),
+                "theta_u_changes_output": (g134("CFDW16_VS_G2_REL") > 1.0e-3
+                                           and g134("CFDW16_VS_COLLAPSE_REL") > 1.0e-3),
+                "fixture_keys_present": all(math.isfinite(g134(k)) for k in fixture_keys134),
+            }
+            v134a_ok = all(v134a_checks.values())
+            results["v1340_ops"] = {
+                "passed": v134a_ok, "checks": v134a_checks, "keys_checked": cnt134_s,
+                "scalar_vs_simd_max_rel": d134_s, "worst_key": wk134_s,
+                "threads1_max_rel": d134_1,
+                "collapse_g2_rel": g134("CFD_C_G2_REL"), "collapse_scan_rel": g134("CFD_C_SCAN_REL"),
+                "collapse_maxdiff": g134("CFD_C_G2_MAXDIFF"),
+                "vs_g2_rel_sq": g134("CFDW16_VS_G2_REL"),
+            }
+            bad134 = [k for k, v in v134a_checks.items() if not v]
+            print(f"{'PASS' if v134a_ok else 'FAIL'}  test_v134_ops.krn: {sum(v134a_checks.values())}/{len(v134a_checks)} checks "
+                  f"({cnt134_s} keys; scalar/default max rel {d134_s:.2e} at {wk134_s}; 1T rel {d134_1:.2e}; "
+                  f"collapse rel {g134('CFD_C_G2_REL'):.2e} vs gdn2, {g134('CFD_C_SCAN_REL'):.2e} vs gdn_scan, "
+                  f"maxdiff {g134('CFD_C_G2_MAXDIFF'):.2e}; theta/u rel² vs gdn2 {g134('CFDW16_VS_G2_REL'):.4f})"
+                  + (f" failed={bad134}" if bad134 else ""))
+            if not v134a_ok:
+                v134_ok = False
+                failures.append("v1.34 ops checks")
+
+        # 47b) NumPy float64 parity (rel L2 < 1e-5 across dh=16/32/48/64, varied T/H)
+        v134_parity_ok = False
+        v134_parity_info = {}
+        py134 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                py134 = cand
+                break
+        if py134:
+            pj134 = td / "v134_parity.json"
+            cmd = [py134, str(ROOT / "tests" / "test_v134_parity.py"), "--kernac", KERNAC,
+                   "--threads", str(args.threads), "--json-out", str(pj134)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            rp134 = run(cmd, env=base_env, timeout=1800)
+            v134_parity_ok = (rp134.returncode == 0 and "V134_PARITY_PASS" in rp134.stdout)
+            last134 = [ln for ln in rp134.stdout.splitlines() if ln.startswith("parity:")]
+            print(f"{'PASS' if v134_parity_ok else 'FAIL'}  v1.34 NumPy parity (cfdn_scan float64 paper recurrence, rel L2 < 1e-5): "
+                  f"{last134[0] if last134 else 'no summary'}")
+            if not v134_parity_ok:
+                print(rp134.stdout[-3000:])
+                print(rp134.stderr[-1500:])
+                failures.append("v1.34 parity")
+            if pj134.exists():
+                try:
+                    pjd134 = json.loads(pj134.read_text())
+                    rows134 = pjd134.get("rows", [])
+                    v134_parity_info = {
+                        "rows": len(rows134),
+                        "max_rel_l2": max((x["rel_l2"] for x in rows134), default=0.0),
+                        "w16_vs_gdn2_rel_l2": pjd134.get("w16_vs_gdn2_rel_l2"),
+                        "all_lt_1e_5": all(x["rel_l2"] < 1.0e-5 for x in rows134),
+                    }
+                except Exception:
+                    v134_parity_info = {}
+            results["v1340_parity"] = {"ran": True, "passed": v134_parity_ok, "python": py134, **v134_parity_info}
+        else:
+            print("SKIP: python/numpy not available for v1.34 parity")
+            results["v1340_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+            v134_ok = False
+            failures.append("v1.34 parity (numpy unavailable)")
+        if not v134_parity_ok:
+            v134_ok = False
+
+        # 47c) C test: f64 paper-recurrence parity, collapse, scalar-vs-AVX,
+        #      extreme params, pool path, paired median bench vs gdn2_scan
+        cc134 = find_compiler(args.cc)
+        v134c_ok = False
+        v134c_info = {}
+        v134_bench_rows = []
+        v134_mode_bench = {}
+        if cc134 is None:
+            v134_ok = False
+            failures.append("v1.34 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.34.0 section")
+        else:
+            src134c = ROOT / "tests" / "test_v134_cfdn.c"
+            bin134 = td / "test_v134_cfdn"
+            cmd134 = compiler_cmd(cc134) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                            "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                            str(src134c), "-o", str(bin134), "-lm"]
+            pb134 = run(cmd134, env=base_env, timeout=600)
+            if pb134.returncode != 0:
+                v134_ok = False
+                failures.append("v1.34 C test build")
+                print(pb134.stderr[-2500:])
+            else:
+                def _parse134(out):
+                    kv = {}
+                    bench = []
+                    for ln in out.splitlines():
+                        if ln.startswith("V134_BENCH_KEY "):
+                            row = {}
+                            for tok in ln.split()[1:]:
+                                k, v = tok.split("=", 1)
+                                row[k] = v if k == "arm" else float(v)
+                            bench.append(row)
+                            continue
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kv[k.strip()] = v.strip()
+                    return kv, bench
+
+                v134_modes = {}
+                v134_mode_bench = {}
+                for mname, menv, quick in (
+                        ("avx512", {"KERNA_THREADS": "1"}, False),
+                        ("scalar", {"KERNA_SIMD": "scalar", "KERNA_THREADS": "1"}, False),
+                        ("threads4", {"KERNA_THREADS": "4", "V134_QUICK": "1"}, True)):
+                    e = dict(base_env)
+                    e.pop("KERNA_SIMD", None)
+                    e.pop("V134_QUICK", None)
+                    e.update(menv)
+                    r134 = run([str(bin134)], env=e, timeout=1800)
+                    kv, bench = _parse134(r134.stdout)
+                    def _f134(k, d="-1"):
+                        try:
+                            return float(kv.get(k, d))
+                        except Exception:
+                            return float(d)
+                    ok_m = (r134.returncode == 0
+                            and "V134_CFDN_TESTS_PASS" in r134.stdout
+                            and int(_f134("V134_FAILS", "-1")) == 0
+                            and int(_f134("V134_TESTS", "0")) >= (30 if quick else 70)
+                            and 0.0 <= _f134("V134_MAX_REL_F64", "9") <= 1.0e-5
+                            and 0.0 <= _f134("V134_MAX_REL_SCALAR_SIMD", "9") <= 1.0e-5
+                            and 0.0 <= _f134("V134_MAX_REL_COLLAPSE", "9") <= 1.0e-5
+                            and 0.0 <= _f134("V134_EXTREME_REL", "9") <= 1.0e-5
+                            and int(_f134("V134_ARENA_DELTA", "-1")) == 0
+                            and _f134("V134_POOL_CTX_DIFF", "9") <= 1.0e-12)
+                    bench_ok = True
+                    if not quick:
+                        bench_ok = (len(bench) == 5
+                                    and all(math.isfinite(x["ratio"]) and 0.1 < x["ratio"] < 2.0 for x in bench))
+                        ok_m = ok_m and bench_ok
+                    v134_modes[mname] = {"passed": bool(ok_m), "tests": int(_f134("V134_TESTS", "0")),
+                                         "fails": int(_f134("V134_FAILS", "-1")),
+                                         "max_rel_f64": _f134("V134_MAX_REL_F64", "nan"),
+                                         "max_rel_scalar_simd": _f134("V134_MAX_REL_SCALAR_SIMD", "nan"),
+                                         "max_rel_collapse": _f134("V134_MAX_REL_COLLAPSE", "nan"),
+                                         "extreme_rel": _f134("V134_EXTREME_REL", "nan"),
+                                         "arena_delta": _f134("V134_ARENA_DELTA", "nan"),
+                                         "pool_sum": _f134("V134_POOL_SUM", "nan"),
+                                         "pool_mid": _f134("V134_POOL_MID", "nan"),
+                                         "pool_last": _f134("V134_POOL_LAST", "nan"),
+                                         "bench_ok": bench_ok}
+                    if mname == "avx512":
+                        v134_bench_rows = bench
+                    if mname in ("avx512", "scalar"):
+                        v134_mode_bench[mname] = bench
+                    if not ok_m:
+                        v134_ok = False
+                        print(r134.stdout[-2500:])
+                        failures.append(f"v1.34 C test mode {mname}")
+                # 4T pool path vs 1T (same AVX kernel per head -> bit-identical)
+                pool_rel = 1.0
+                try:
+                    a = v134_modes["avx512"]; b = v134_modes["threads4"]
+                    pool_rel = max(abs(a[k] - b[k]) / max(1.0, abs(b[k])) for k in ("pool_sum", "pool_mid", "pool_last"))
+                except Exception:
+                    pool_rel = 1.0
+                pool_ok = pool_rel <= 1.0e-9
+                # scalar mode vs avx512 pool keys
+                sv_rel = 1.0
+                try:
+                    a = v134_modes["scalar"]; b = v134_modes["avx512"]
+                    sv_rel = max(abs(a[k] - b[k]) / max(1.0, abs(b[k])) for k in ("pool_sum", "pool_mid", "pool_last"))
+                except Exception:
+                    sv_rel = 1.0
+                sv_ok = sv_rel <= 1.0e-5
+                # NO_PTHREAD quick build
+                npt134_bin = td / "test_v134_cfdn_nopthread"
+                cmd134n = compiler_cmd(cc134) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                                 "-ffast-math", "-pthread", "-DKERNA_NO_PTHREAD", "-w",
+                                                 "-I", str(ROOT / "runtime"), str(src134c),
+                                                 "-o", str(npt134_bin), "-lm"]
+                pb134n = run(cmd134n, env=base_env, timeout=600)
+                npt134_ok = False
+                npt134_tests = 0
+                if pb134n.returncode == 0:
+                    en = dict(base_env)
+                    en.pop("KERNA_SIMD", None)
+                    en["KERNA_THREADS"] = "1"
+                    en["V134_QUICK"] = "1"
+                    rn134 = run([str(npt134_bin)], env=en, timeout=900)
+                    kvn, _ = _parse134(rn134.stdout)
+                    npt134_ok = (rn134.returncode == 0 and "V134_CFDN_TESTS_PASS" in rn134.stdout
+                                 and int(kvn.get("V134_FAILS", "-1")) == 0)
+                    try:
+                        npt134_tests = int(kvn.get("V134_TESTS", "0"))
+                    except Exception:
+                        npt134_tests = 0
+                else:
+                    print(pb134n.stderr[-1500:])
+                v134c_ok = (all(m["passed"] for m in v134_modes.values()) and pool_ok and sv_ok and npt134_ok)
+                v134c_info = {"modes": v134_modes, "pool_4t_vs_1t_max_rel": pool_rel, "pool_ok": pool_ok,
+                              "pool_scalar_vs_avx_max_rel": sv_rel, "pool_scalar_ok": sv_ok,
+                              "nopthread": {"passed": npt134_ok, "tests": npt134_tests}}
+                if not v134c_ok:
+                    v134_ok = False
+                    print(f"FAIL  v1.34 C test: modes={v134_modes} pool_rel={pool_rel:.2e} sv_rel={sv_rel:.2e} npt={npt134_ok}")
+                    failures.append("v1.34 C test")
+                print(f"{'PASS' if v134c_ok else 'FAIL'}  test_v134_cfdn.c: modes=" +
+                      ", ".join(f"{k}:{v['tests']}chk/{v['fails']}fail" for k, v in v134_modes.items()) +
+                      f" nopthread={npt134_ok}({npt134_tests}chk) pool 4T-vs-1T rel {pool_rel:.2e} scalar-vs-avx rel {sv_rel:.2e}")
+                for row in v134_bench_rows:
+                    print(f"      V134_BENCH {row['arm']}: cfdn {row['cfdn_us']:.3f} us / gdn2 {row['gdn2_us']:.3f} us "
+                          f"= ×{row['ratio']:.3f} (overhead {100.0 * (row['ratio'] - 1.0):+.1f} %)")
+                results["v1340_bench"] = {"avx512": v134_mode_bench.get("avx512", []),
+                                          "scalar": v134_mode_bench.get("scalar", [])}
+                results["v1340_c"] = {"passed": v134c_ok, **v134c_info}
+
+        # 47d) @grad inference-only rejection + theta shape diagnostic + arena probe
+        r134g = run([KERNAC, "check", str(ROOT / "tests" / "test_v134_grad_inferonly.krn")], env=base_env, timeout=120)
+        grad_rej_ok = (r134g.returncode != 0 and "cfdn_scan is inference-only" in (r134g.stderr or ""))
+        r134t = run([KERNAC, "check", str(ROOT / "tests" / "test_v134_bad_theta.krn")], env=base_env, timeout=120)
+        theta_diag_ok = (r134t.returncode != 0
+                         and "shape mismatch in cfdn_scan: theta must be [H=2, 1], got [2, 2]" in (r134t.stderr or ""))
+        arena_src134 = ROOT / "tests" / "test_v134_arena.krn"
+        mp134 = run([KERNAC, "check", str(arena_src134), "--print-mem-plan"], env=base_env, timeout=120)
+        mm134 = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mp134.stdout)
+        v134_plan = int(mm134.group(1).replace(",", "")) if mm134 else -1
+        a134_bin = td / "test_v134_arena"
+        ab134 = run([KERNAC, "build", str(arena_src134), "-o", str(a134_bin)], env=base_env, timeout=600)
+        a134_kv = {}
+        a134_runs = False
+        if ab134.returncode == 0:
+            e = dict(base_env)
+            e["KERNA_THREADS"] = str(args.threads)
+            ra134 = run([str(a134_bin)], env=e, timeout=300)
+            a134_runs = (ra134.returncode == 0 and "V134_ARENA_PEAK=" in ra134.stdout)
+            for ln in ra134.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    a134_kv[k.strip()] = v.strip()
+        else:
+            print(ab134.stderr[-1500:])
+        try:
+            peak134 = int(a134_kv.get("V134_ARENA_PEAK", "-1"))
+        except Exception:
+            peak134 = -1
+        v134_arena_ok = (a134_runs and v134_plan > 0 and peak134 == v134_plan)
+        v134_neg_ok = bool(grad_rej_ok and theta_diag_ok)
+        v134_info = {"ops": v134a_checks, "c": v134c_info, "parity": v134_parity_info,
+                     "negatives": {"grad_inference_only_rejected": grad_rej_ok, "theta_shape_diag": theta_diag_ok},
+                     "arena": {"passed": bool(v134_arena_ok), "plan_peak": v134_plan, "arena_peak": peak134,
+                               "keys": a134_kv},
+                     "bench": {"avx512": v134_mode_bench.get("avx512", []),
+                               "scalar": v134_mode_bench.get("scalar", [])}}
+        print(f"{'PASS' if v134_neg_ok else 'FAIL'}  v1.34 negatives: @grad reject={grad_rej_ok} theta-diag={theta_diag_ok}")
+        print(f"{'PASS' if v134_arena_ok else 'FAIL'}  v1.34 arena probe (test_v134_arena.krn): plan={v134_plan} B "
+              f"arena_peak={peak134} B (v1.33.0 reference 49,792 B at dh32+T=16)")
+        if not v134_neg_ok:
+            v134_ok = False
+            failures.append("v1.34 negatives")
+        if not v134_arena_ok:
+            v134_ok = False
+            failures.append("v1.34 arena probe")
+        v134_ok = v134_ok and v134a_ok and v134_parity_ok and v134c_ok and v134_neg_ok and v134_arena_ok
+        results["v1340"] = {"passed": v134_ok, **v134_info}
+        print(f"{'PASS' if v134_ok else 'FAIL'}  v1.34.0 section (cfdn_scan: vector-first CFDN + learned origin + AVX-512/scalar + NumPy parity + paired bench vs gdn2_scan)")
+        if not v134_ok:
+            failures.append("v1.34.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
