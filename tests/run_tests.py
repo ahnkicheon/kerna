@@ -7228,6 +7228,215 @@ def main():
             print("SKIP: python/numpy not available for v1.27 parity")
             results["v1270_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
 
+        # ------------------------------------------------------------------
+        # 41) v1.28.0: fused batch precompute (gdn2_scan / gdn_scan) + WaveFit
+        #     mixed-length KV decode split scheduler (kerna_wavefit.h)
+        # ------------------------------------------------------------------
+        print("\n== [41/41] v1.28.0: fused batch precompute (gdn2/gdn_scan) + WaveFit split-KV pc4 decode scheduler (kerna.h, kerna_wavefit.h) ==")
+        v128_ok = False
+        v128_info = {}
+        cc128 = find_compiler(args.cc)
+        if cc128 is not None:
+            # ---- 41a: fused precompute C test --------------------------------
+            p128_src = ROOT / "tests" / "test_v128_fused_pre.c"
+            p128_bin = td / "test_v128_fused_pre"
+            p128_cmd = compiler_cmd(cc128) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(p128_src),
+                                              "-o", str(p128_bin), "-lm"]
+            p128c = run(p128_cmd, env=base_env)
+            modes128 = [("default", {}), ("threads_1", {"KERNA_THREADS": "1"}), ("simd_scalar", {"KERNA_SIMD": "scalar"})]
+            pre_modes = {}
+            pre_keys = {}
+            pre_ok = True
+            for mname, menv in modes128:
+                e = dict(base_env)
+                e.pop("KERNA_SIMD", None)
+                e.update(menv)
+                e["KERNA_THREADS"] = menv.get("KERNA_THREADS", "4")
+                kvl = {}
+                if p128c.returncode == 0:
+                    r = run([str(p128_bin)], env=e, timeout=900)
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                ok_m = (p128c.returncode == 0 and r.returncode == 0 and "V128_PRE_TESTS_PASS" in r.stdout
+                        and int(kvl.get("V128_FAILS", "-1")) == 0 and int(kvl.get("V128_TESTS", "0")) > 0
+                        and int(kvl.get("V128_TOGGLE_IDENTICAL_DIFF_BYTES", "1")) == 0
+                        and int(kvl.get("V128_CHUNK_MISMATCH_BYTES", "1")) == 0
+                        and int(kvl.get("V128_NAN_MASK_MISMATCH", "1")) == 0
+                        and int(kvl.get("V128_THREAD_DIFF_BYTES", "1")) == 0
+                        and int(kvl.get("V128_TREE_DIFF_BYTES", "1")) == 0
+                        and float(kvl.get("V128_TOGGLE_MAX_REL", "1")) <= 1.0e-7
+                        and float(kvl.get("V128_MAX_REL_G2", "1")) <= 2.0e-5
+                        and float(kvl.get("V128_MAX_REL_G1", "1")) <= 2.0e-5)
+                pre_modes[mname] = {"passed": ok_m, "tests": int(kvl.get("V128_TESTS", "0")),
+                                    "fails": int(kvl.get("V128_FAILS", "-1")),
+                                    "toggle_1ulp_bytes": kvl.get("V128_TOGGLE_2ULP_DIFF_BYTES", ""),
+                                    "max_rel_g2": kvl.get("V128_MAX_REL_G2", ""),
+                                    "max_rel_g1": kvl.get("V128_MAX_REL_G1", "")}
+                mk = {}
+                for k, v in kvl.items():
+                    if k.startswith("V128_KEY_"):
+                        try:
+                            mk[k] = float(v)
+                        except ValueError:
+                            pass
+                pre_keys[mname] = mk
+                if mname == "default":
+                    pre_metrics = {k: kvl.get(k, "") for k in
+                                   ("V128_MAX_REL_G2", "V128_MAX_REL_G1", "V128_TOGGLE_IDENTICAL_DIFF_BYTES",
+                                    "V128_TOGGLE_2ULP_DIFF_BYTES", "V128_TOGGLE_MAX_REL",
+                                    "V128_CHUNK_MISMATCH_BYTES", "V128_NAN_MASK_MISMATCH",
+                                    "V128_THREAD_DIFF_BYTES", "V128_TREE_DIFF_BYTES")}
+                if not ok_m:
+                    pre_ok = False
+                    print(r.stdout[-1500:])
+            p128n_bin = td / "test_v128_fused_pre_nopthread"
+            p128n_cmd = compiler_cmd(cc128) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                               "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                               str(p128_src), "-o", str(p128n_bin), "-lm"]
+            p128nc = run(p128n_cmd, env=base_env)
+            pre_npt_ok = False
+            pre_npt_tests = 0
+            if p128nc.returncode == 0:
+                rn = run([str(p128n_bin)], env=base_env, timeout=900)
+                kvn = dict(ln.split("=", 1) for ln in rn.stdout.splitlines() if "=" in ln)
+                kvn = {k.strip(): v.strip() for k, v in kvn.items()}
+                pre_npt_ok = (rn.returncode == 0 and "V128_PRE_TESTS_PASS" in rn.stdout
+                              and int(kvn.get("V128_FAILS", "-1")) == 0)
+                pre_npt_tests = int(kvn.get("V128_TESTS", "0"))
+            else:
+                print(p128nc.stderr[-1500:])
+
+            # ---- 41b: WaveFit scheduler + split-KV decode C test -------------
+            w128_src = ROOT / "tests" / "test_v128_wavefit.c"
+            w128_bin = td / "test_v128_wavefit"
+            w128_cmd = compiler_cmd(cc128) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                              "-pthread", "-w", "-I", str(ROOT / "runtime"), str(w128_src),
+                                              "-o", str(w128_bin), "-lm"]
+            w128c = run(w128_cmd, env=base_env)
+            w_modes = [("default", {}), ("threads_1", {"KERNA_THREADS": "1"}), ("simd_scalar", {"KERNA_SIMD": "scalar"})]
+            wf_modes = {}
+            wf_ok = True
+            for mname, menv in w_modes:
+                e = dict(base_env)
+                e.pop("KERNA_SIMD", None)
+                e.update(menv)
+                e["KERNA_THREADS"] = menv.get("KERNA_THREADS", "4")
+                kvl = {}
+                r = None
+                if w128c.returncode == 0:
+                    r = run([str(w128_bin)], env=e, timeout=1800)
+                    for ln in r.stdout.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            kvl[k.strip()] = v.strip()
+                ok_m = (w128c.returncode == 0 and r is not None and r.returncode == 0
+                        and "V128W_TESTS_PASS" in r.stdout
+                        and int(kvl.get("V128W_FAILS", "-1")) == 0 and int(kvl.get("V128W_TESTS", "0")) > 0
+                        and float(kvl.get("V128W_MAX_REL_L2", "1")) <= 1.0e-4)
+                wf_modes[mname] = {"passed": ok_m, "tests": int(kvl.get("V128W_TESTS", "0")),
+                                   "fails": int(kvl.get("V128W_FAILS", "-1")),
+                                   "max_rel_l2": kvl.get("V128W_MAX_REL_L2", "")}
+                if mname == "default":
+                    wf_metrics = {"V128W_MAX_REL_L2": kvl.get("V128W_MAX_REL_L2", "")}
+                if not ok_m:
+                    wf_ok = False
+                    print(r.stdout[-1500:] if r is not None else w128c.stderr[-1500:])
+            w128n_bin = td / "test_v128_wavefit_nopthread"
+            w128n_cmd = compiler_cmd(cc128) + ["-std=c11", "-O3", "-funroll-loops", "-march=native", "-ffast-math",
+                                               "-pthread", "-DKERNA_NO_PTHREAD", "-w", "-I", str(ROOT / "runtime"),
+                                               str(w128_src), "-o", str(w128n_bin), "-lm"]
+            w128nc = run(w128n_cmd, env=base_env)
+            wf_npt_ok = False
+            wf_npt_tests = 0
+            if w128nc.returncode == 0:
+                rn = run([str(w128n_bin)], env=base_env, timeout=1800)
+                kvn = dict(ln.split("=", 1) for ln in rn.stdout.splitlines() if "=" in ln)
+                kvn = {k.strip(): v.strip() for k, v in kvn.items()}
+                wf_npt_ok = (rn.returncode == 0 and "V128W_TESTS_PASS" in rn.stdout
+                             and int(kvn.get("V128W_FAILS", "-1")) == 0)
+                wf_npt_tests = int(kvn.get("V128W_TESTS", "0"))
+            else:
+                print(w128nc.stderr[-1500:])
+
+            # cross-mode key parity for the GDN keys
+            def keydiff128(ka, kb):
+                mx, wk, n = 0.0, "", 0
+                for k in ka:
+                    if k not in kb:
+                        continue
+                    n += 1
+                    dd = abs(ka[k] - kb[k]) / max(1.0, abs(kb[k]))
+                    if dd > mx:
+                        mx, wk = dd, k
+                return mx, wk, n
+            d_sc, w_sc, n_sc = keydiff128(pre_keys.get("simd_scalar", {}), pre_keys.get("default", {}))
+            d_1t, w_1t, n_1t = keydiff128(pre_keys.get("threads_1", {}), pre_keys.get("default", {}))
+            keys_ok128 = (n_sc > 0 and d_sc <= 1.0e-6 and d_1t <= 1.0e-9)
+            v128_ok = pre_ok and pre_npt_ok and wf_ok and wf_npt_ok and keys_ok128
+            v128_info = {"fused_pre_modes": pre_modes, "fused_pre_metrics": pre_metrics,
+                         "fused_pre_nopthread": {"passed": pre_npt_ok, "tests": pre_npt_tests},
+                         "wavefit_modes": wf_modes, "wavefit_metrics": wf_metrics,
+                         "wavefit_nopthread": {"passed": wf_npt_ok, "tests": wf_npt_tests},
+                         "key_parity": {"default_vs_scalar_max_rel": d_sc, "default_vs_scalar_worst": w_sc,
+                                        "default_vs_1t_max_rel": d_1t, "keys": n_sc}}
+        results["v1280"] = {"passed": v128_ok, **v128_info}
+        print(f"{'PASS' if v128_ok else 'FAIL'}  test_v128_fused_pre.c + test_v128_wavefit.c (C11: v1.28 vs v1.27 toggle audit, "
+              f"f64 parity, NaN mask, chunk/thread/tree bit-identity, scheduler invariants, split-KV decode; "
+              f"3 env modes + NO_PTHREAD): pre={v128_info.get('fused_pre_modes', {}).get('default', {})} "
+              f"wavefit={v128_info.get('wavefit_modes', {}).get('default', {})} "
+              f"key_parity={v128_info.get('key_parity', {})}")
+        if not v128_ok:
+            failures.append("v1.28 fused precompute + WaveFit C tests")
+
+        # 41c) v1.28.0 NumPy parity (GDN kernels + WaveFit split-KV pc4 decode)
+        v128_parity_ran = False
+        v128_parity_ok = False
+        v128_parity_info = {}
+        torch_py128 = None
+        for cand in ([os.environ.get("TORCH_PYTHON")] if os.environ.get("TORCH_PYTHON") else []) + [sys.executable]:
+            if cand and run([cand, "-c", "import numpy"]).returncode == 0:
+                torch_py128 = cand
+                break
+        if torch_py128:
+            pj128 = td / "v128_parity.json"
+            cmd = [torch_py128, str(ROOT / "tests" / "test_v128_parity.py"),
+                   "--kernac", KERNAC, "--threads", str(args.threads), "--json-out", str(pj128)]
+            if args.cc:
+                cmd += ["--cc", args.cc]
+            r = run(cmd, env=base_env, timeout=2400)
+            v128_parity_ran = True
+            v128_parity_ok = (r.returncode == 0 and "V128_PARITY_PASS" in r.stdout)
+            last = [ln for ln in r.stdout.splitlines() if ln.startswith("parity:") or ln.startswith("wavefit parity:")]
+            print(f"{'PASS' if v128_parity_ok else 'FAIL'}  v1.28 NumPy parity (GDN default/v1.27/scalar/v1.26 vs f64 + WaveFit pc4 decode vs f64 attention): "
+                  f"{' | '.join(last) if last else 'no summary'}")
+            if not v128_parity_ok:
+                print(r.stdout[-3000:])
+                print(r.stderr[-2000:])
+                failures.append("v1.28 parity")
+            if pj128.exists():
+                try:
+                    pjd = json.loads(pj128.read_text())
+                    grows = pjd.get("gdn", {}).get("rows", [])
+                    wrows = pjd.get("wavefit", {}).get("rows", [])
+                    v128_parity_info = {
+                        "gdn_rows": len(grows),
+                        "wavefit_rows": len(wrows),
+                        "gdn_worst_rel_l2sq_default_vs_numpy64": max((x["rel_l2sq_default_vs_numpy64"] for x in grows), default=0.0),
+                        "gdn_worst_rel_l2sq_default_vs_v127": max((x["rel_l2sq_default_vs_legacy"] for x in grows), default=0.0),
+                        "gdn_worst_rel_l2sq_default_vs_scalar": max((x["rel_l2sq_default_vs_scalar"] for x in grows), default=0.0),
+                        "wavefit_worst_rel_l2": max((x["worst_rel_l2"] for x in wrows), default=0.0),
+                    }
+                except Exception:
+                    v128_parity_info = {}
+            results["v1280_parity"] = {"ran": True, "passed": v128_parity_ok,
+                                       "python": torch_py128, **v128_parity_info}
+        if not v128_parity_ran:
+            print("SKIP: python/numpy not available for v1.28 parity")
+            results["v1280_parity"] = {"ran": False, "passed": False, "reason": "numpy not available"}
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

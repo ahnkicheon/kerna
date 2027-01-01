@@ -6610,6 +6610,24 @@ static int kerna_gdn_v126_enabled(void) {
     return g_kerna_gdn_v126_mode;
 }
 
+/* v1.28.0: same-binary A/B toggle.  KERNA_GDN_V127=1 restores the frozen
+ * v1.27.0 AVX-512 head kernels (bit-for-bit) so the paired-median bench can
+ * run v1.27 and v1.28 in one binary; default = v1.28.0. */
+static int g_kerna_gdn_v127_mode = -1;
+static int kerna_gdn_v127_enabled(void) {
+    if (g_kerna_gdn_v127_mode < 0) {
+        const char *env = getenv("KERNA_GDN_V127");
+        int on = 0;
+        if (env && *env && (strcmp(env, "1") == 0 || strcmp(env, "on") == 0)) on = 1;
+        g_kerna_gdn_v127_mode = on;
+    }
+    return g_kerna_gdn_v127_mode;
+}
+/* v1.28.0: in-process switch for the interleaved paired bench (same core,
+ * same stack layout for both paths).  force(1) = frozen v1.27 kernels,
+ * force(0) = v1.28 kernels. */
+static void kerna_gdn_v127_force(int on) { g_kerna_gdn_v127_mode = on ? 1 : 0; }
+
 static void kerna_gdn_v127_scan(KernaCtx *ctx, KernaTensor *out, const KernaTensor *q, const KernaTensor *k,
                                 const KernaTensor *v, const KernaTensor *wb, const KernaTensor *wa);
 
@@ -7853,6 +7871,475 @@ static KERNA_GDN2_NOINLINE void kerna_gdn_v127_head64_avx512_tiled(const float *
     }
 }
 
+/* ========================================================================= */
+/* v1.28.0: fused batch precompute — dh-specialized, single-pass, inline     */
+/* ========================================================================= */
+/* v1.27.0 called one generic kerna_gdn_v127_pre2_avx512 / pre1_avx512 out of
+ * line for every chunk of every head (13 stack args per call, and for the
+ * register-resident dh=16 gdn2 kernel all 16 state zmm spilled/reloaded
+ * around the call).  Profiling the v1.27 kernels (precompute-only probe of
+ * kerna_gdn_v127_pre2_avx512 against the full gdn2_scan) showed the block
+ * precompute — per-token L2 norm with scalar sqrtss/divss, the gate sigmoids
+ * (3 per 16-channel vector for gdn2), and the QA/BK/AA/KH/WV/QK
+ * materialisation — carried ~55% (dh=16 gdn2) / ~31% (dh=32) / ~24% (dh=48)
+ * / ~20% (dh=64) of the scan time.
+ *
+ * The v1.28 precompute:
+ *   - is dh-specialized static inline (W = dh/16 becomes a compile-time
+ *     constant; the runtime W loop and its peeled remainder disappear);
+ *   - is single-pass: the q/k zmm vectors loaded for the norm reduction stay
+ *     in registers for the scale multiply (v1.27 reloaded q and k);
+ *   - keeps the exact v1.27 arithmetic per token (w ascending, kerna_fsqrt_nan
+ *     + kerna_rb_fdiv + kerna_gdn_v127_sigmoid512 with the NaN-preserving
+ *     kerna_clamp512_nan, same store order), so v1.28 == v1.27 bit-for-bit on
+ *     gdn2 dh 8/12/16/32/48 and gdn1 dh 8/12/32/48/64, and within 2 ULP
+ *     (rel L2 <= 7.6e-8) on the reassociated 4-way norm sum of gdn2 dh=64 and
+ *     on gdn1 dh=16 (test_v128_fused_pre.c T1).
+ * KERNA_GDN_V127=1 restores the frozen v1.27.0 kernel set of the SAME binary
+ * (paired A/B toggle).  Per-op/dh adoption is recorded in the worker
+ * dispatch below; arms that did not win stay on v1.27. */
+#define KERNA_GDN_V128_PRE2(BITS, DH)                                                     \
+static inline void kerna_gdn_v128_pre2_##BITS(const float *q, const float *k, const float *v, \
+                                              const float *eb, const float *ww, const float *wd, \
+                                              float *QA, float *KH, float *BK, float *AA, \
+                                              float *WV, float *QK, int t0, int nb, int D, \
+                                              int h, float scale) {                       \
+    enum { W = (DH) / 16 };                                                               \
+    for (int b = 0; b < nb; ++b) {                                                        \
+        const size_t row = (size_t)(t0 + b) * D + (size_t)h * (DH);                       \
+        __m512 qv[W], kv[W];                                                              \
+        float nq = 0.0f, nk = 0.0f;                                                       \
+        for (int w = 0; w < W; ++w) {                                                     \
+            qv[w] = _mm512_loadu_ps(q + row + w * 16);                                    \
+            kv[w] = _mm512_loadu_ps(k + row + w * 16);                                    \
+            nq += _mm512_reduce_add_ps(_mm512_mul_ps(qv[w], qv[w]));                      \
+            nk += _mm512_reduce_add_ps(_mm512_mul_ps(kv[w], kv[w]));                      \
+        }                                                                                 \
+        nq = kerna_fsqrt_nan(nq); nk = kerna_fsqrt_nan(nk);                               \
+        if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;                                 \
+        if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;                                 \
+        float qs = kerna_rb_fdiv(scale, nq), ks = kerna_rb_fdiv(1.0f, nk), qk = 0.0f;     \
+        for (int w = 0; w < W; ++w) {                                                     \
+            __m512 qh = _mm512_mul_ps(qv[w], _mm512_set1_ps(qs));                         \
+            __m512 kh = _mm512_mul_ps(kv[w], _mm512_set1_ps(ks));                         \
+            __m512 vv = _mm512_loadu_ps(v + row + w * 16);                                \
+            __m512 bsv = kerna_gdn_v127_sigmoid512(_mm512_loadu_ps(eb + row + w * 16));   \
+            __m512 wsv = kerna_gdn_v127_sigmoid512(_mm512_loadu_ps(ww + row + w * 16));   \
+            __m512 asv = kerna_gdn_v127_sigmoid512(_mm512_loadu_ps(wd + row + w * 16));   \
+            __m512 bk = _mm512_mul_ps(bsv, kh);                                           \
+            _mm512_storeu_ps(QA + (size_t)b * (DH) + w * 16, _mm512_mul_ps(qh, asv));     \
+            _mm512_storeu_ps(KH + (size_t)b * (DH) + w * 16, kh);                         \
+            _mm512_storeu_ps(BK + (size_t)b * (DH) + w * 16, _mm512_mul_ps(bk, asv));     \
+            _mm512_storeu_ps(AA + (size_t)b * (DH) + w * 16, asv);                        \
+            _mm512_storeu_ps(WV + (size_t)b * (DH) + w * 16, _mm512_mul_ps(wsv, vv));     \
+            qk += _mm512_reduce_add_ps(_mm512_mul_ps(qh, kh));                            \
+        }                                                                                 \
+        QK[b] = qk;                                                                       \
+    }                                                                                     \
+}
+
+#define KERNA_GDN_V128_PRE1(BITS, DH)                                                     \
+static inline void kerna_gdn_v128_pre1_##BITS(const float *q, const float *k, const float *v, \
+                                              const float *wb, const float *wa,           \
+                                              float *QA, float *KH, float *BK, float *AA, \
+                                              float *WV, float *QK, int t0, int nb, int D, \
+                                              int h, int H, float scale) {                \
+    enum { W = (DH) / 16 };                                                               \
+    float al[KERNA_GDN2_MAX_CHUNK], be[KERNA_GDN2_MAX_CHUNK];                             \
+    for (int b = 0; b < KERNA_GDN2_MAX_CHUNK; ++b) {                                      \
+        if (b < nb) {                                                                     \
+            al[b] = wa[(size_t)(t0 + b) * H + h];                                         \
+            be[b] = wb[(size_t)(t0 + b) * H + h];                                         \
+        } else { al[b] = 0.0f; be[b] = 0.0f; }                                            \
+    }                                                                                     \
+    _mm512_storeu_ps(al, kerna_gdn_v127_sigmoid512(_mm512_loadu_ps(al)));                 \
+    _mm512_storeu_ps(be, kerna_gdn_v127_sigmoid512(_mm512_loadu_ps(be)));                 \
+    for (int b = 0; b < nb; ++b) {                                                        \
+        const size_t row = (size_t)(t0 + b) * D + (size_t)h * (DH);                       \
+        const float alpha = al[b], beta = be[b];                                          \
+        const float ba = beta * alpha;                                                    \
+        __m512 qv[W], kv[W];                                                              \
+        float nq = 0.0f, nk = 0.0f;                                                       \
+        for (int w = 0; w < W; ++w) {                                                     \
+            qv[w] = _mm512_loadu_ps(q + row + w * 16);                                    \
+            kv[w] = _mm512_loadu_ps(k + row + w * 16);                                    \
+            nq += _mm512_reduce_add_ps(_mm512_mul_ps(qv[w], qv[w]));                      \
+            nk += _mm512_reduce_add_ps(_mm512_mul_ps(kv[w], kv[w]));                      \
+        }                                                                                 \
+        nq = kerna_fsqrt_nan(nq); nk = kerna_fsqrt_nan(nk);                               \
+        if (nq < KERNA_GDN_L2_EPS) nq = KERNA_GDN_L2_EPS;                                 \
+        if (nk < KERNA_GDN_L2_EPS) nk = KERNA_GDN_L2_EPS;                                 \
+        float qs = kerna_rb_fdiv(scale, nq), ks = kerna_rb_fdiv(1.0f, nk), qk = 0.0f;     \
+        for (int w = 0; w < W; ++w) {                                                     \
+            __m512 qh = _mm512_mul_ps(qv[w], _mm512_set1_ps(qs));                         \
+            __m512 kh = _mm512_mul_ps(kv[w], _mm512_set1_ps(ks));                         \
+            __m512 vv = _mm512_loadu_ps(v + row + w * 16);                                \
+            _mm512_storeu_ps(QA + (size_t)b * (DH) + w * 16,                              \
+                             _mm512_mul_ps(qh, _mm512_set1_ps(alpha)));                   \
+            _mm512_storeu_ps(KH + (size_t)b * (DH) + w * 16, kh);                         \
+            _mm512_storeu_ps(BK + (size_t)b * (DH) + w * 16,                              \
+                             _mm512_mul_ps(kh, _mm512_set1_ps(ba)));                      \
+            _mm512_storeu_ps(AA + (size_t)b * (DH) + w * 16, _mm512_set1_ps(alpha));      \
+            _mm512_storeu_ps(WV + (size_t)b * (DH) + w * 16,                              \
+                             _mm512_mul_ps(vv, _mm512_set1_ps(beta)));                    \
+            qk += _mm512_reduce_add_ps(_mm512_mul_ps(qh, kh));                            \
+        }                                                                                 \
+        QK[b] = qk;                                                                       \
+    }                                                                                     \
+}
+
+KERNA_GDN_V128_PRE2(16, 16)
+KERNA_GDN_V128_PRE2(32, 32)
+KERNA_GDN_V128_PRE2(48, 48)
+KERNA_GDN_V128_PRE2(64, 64)
+KERNA_GDN_V128_PRE1(16, 16)
+KERNA_GDN_V128_PRE1(32, 32)
+KERNA_GDN_V128_PRE1(48, 48)
+KERNA_GDN_V128_PRE1(64, 64)
+
+
+static KERNA_GDN2_NOINLINE void kerna_gdn2_v128_head16_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *eb, const float *ww, const float *wd,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    __m512 s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15;
+    s0 = _mm512_setzero_ps(); s1 = _mm512_setzero_ps(); s2 = _mm512_setzero_ps(); s3 = _mm512_setzero_ps();
+    s4 = _mm512_setzero_ps(); s5 = _mm512_setzero_ps(); s6 = _mm512_setzero_ps(); s7 = _mm512_setzero_ps();
+    s8 = _mm512_setzero_ps(); s9 = _mm512_setzero_ps(); s10 = _mm512_setzero_ps(); s11 = _mm512_setzero_ps();
+    s12 = _mm512_setzero_ps(); s13 = _mm512_setzero_ps(); s14 = _mm512_setzero_ps(); s15 = _mm512_setzero_ps();
+    float QA[KERNA_GDN2_MAX_CHUNK * 16], KH[KERNA_GDN2_MAX_CHUNK * 16];
+    float BK[KERNA_GDN2_MAX_CHUNK * 16], AA[KERNA_GDN2_MAX_CHUNK * 16];
+    float WV[KERNA_GDN2_MAX_CHUNK * 16], QK[KERNA_GDN2_MAX_CHUNK];
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0;
+        if (nb > chunk) nb = chunk;
+        kerna_gdn_v128_pre2_16(q, k, v, eb, ww, wd, QA, KH, BK, AA, WV, QK, t0, nb, D, h, 0.25f);
+        for (int b = 0; b < nb; ++b) {
+            const float *aa = AA + (size_t)b * 16, *bk = BK + (size_t)b * 16;
+            const float *kh = KH + (size_t)b * 16, *qa = QA + (size_t)b * 16;
+            __m512 wv = _mm512_loadu_ps(WV + (size_t)b * 16);
+            __m512 p0 = _mm512_mul_ps(_mm512_set1_ps(bk[0]), s0);
+            __m512 u0 = _mm512_mul_ps(_mm512_set1_ps(qa[0]), s0);
+            __m512 p1 = _mm512_mul_ps(_mm512_set1_ps(bk[1]), s1);
+            __m512 u1 = _mm512_mul_ps(_mm512_set1_ps(qa[1]), s1);
+            __m512 p2 = _mm512_mul_ps(_mm512_set1_ps(bk[2]), s2);
+            __m512 u2 = _mm512_mul_ps(_mm512_set1_ps(qa[2]), s2);
+            __m512 p3 = _mm512_mul_ps(_mm512_set1_ps(bk[3]), s3);
+            __m512 u3 = _mm512_mul_ps(_mm512_set1_ps(qa[3]), s3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[4]), s4, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[4]), s4, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[5]), s5, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[5]), s5, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[6]), s6, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[6]), s6, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[7]), s7, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[7]), s7, u3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[8]), s8, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[8]), s8, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[9]), s9, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[9]), s9, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[10]), s10, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[10]), s10, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[11]), s11, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[11]), s11, u3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[12]), s12, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[12]), s12, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[13]), s13, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[13]), s13, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[14]), s14, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[14]), s14, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[15]), s15, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[15]), s15, u3);
+            __m512 pred = _mm512_add_ps(_mm512_add_ps(p0, p1), _mm512_add_ps(p2, p3));
+            __m512 oa = _mm512_add_ps(_mm512_add_ps(u0, u1), _mm512_add_ps(u2, u3));
+            __m512 err = _mm512_sub_ps(wv, pred);
+            __m512 o = _mm512_fmadd_ps(_mm512_set1_ps(QK[b]), err, oa);
+            s0 = _mm512_fmadd_ps(_mm512_set1_ps(kh[0]), err, _mm512_mul_ps(s0, _mm512_set1_ps(aa[0])));
+            s1 = _mm512_fmadd_ps(_mm512_set1_ps(kh[1]), err, _mm512_mul_ps(s1, _mm512_set1_ps(aa[1])));
+            s2 = _mm512_fmadd_ps(_mm512_set1_ps(kh[2]), err, _mm512_mul_ps(s2, _mm512_set1_ps(aa[2])));
+            s3 = _mm512_fmadd_ps(_mm512_set1_ps(kh[3]), err, _mm512_mul_ps(s3, _mm512_set1_ps(aa[3])));
+            s4 = _mm512_fmadd_ps(_mm512_set1_ps(kh[4]), err, _mm512_mul_ps(s4, _mm512_set1_ps(aa[4])));
+            s5 = _mm512_fmadd_ps(_mm512_set1_ps(kh[5]), err, _mm512_mul_ps(s5, _mm512_set1_ps(aa[5])));
+            s6 = _mm512_fmadd_ps(_mm512_set1_ps(kh[6]), err, _mm512_mul_ps(s6, _mm512_set1_ps(aa[6])));
+            s7 = _mm512_fmadd_ps(_mm512_set1_ps(kh[7]), err, _mm512_mul_ps(s7, _mm512_set1_ps(aa[7])));
+            s8 = _mm512_fmadd_ps(_mm512_set1_ps(kh[8]), err, _mm512_mul_ps(s8, _mm512_set1_ps(aa[8])));
+            s9 = _mm512_fmadd_ps(_mm512_set1_ps(kh[9]), err, _mm512_mul_ps(s9, _mm512_set1_ps(aa[9])));
+            s10 = _mm512_fmadd_ps(_mm512_set1_ps(kh[10]), err, _mm512_mul_ps(s10, _mm512_set1_ps(aa[10])));
+            s11 = _mm512_fmadd_ps(_mm512_set1_ps(kh[11]), err, _mm512_mul_ps(s11, _mm512_set1_ps(aa[11])));
+            s12 = _mm512_fmadd_ps(_mm512_set1_ps(kh[12]), err, _mm512_mul_ps(s12, _mm512_set1_ps(aa[12])));
+            s13 = _mm512_fmadd_ps(_mm512_set1_ps(kh[13]), err, _mm512_mul_ps(s13, _mm512_set1_ps(aa[13])));
+            s14 = _mm512_fmadd_ps(_mm512_set1_ps(kh[14]), err, _mm512_mul_ps(s14, _mm512_set1_ps(aa[14])));
+            s15 = _mm512_fmadd_ps(_mm512_set1_ps(kh[15]), err, _mm512_mul_ps(s15, _mm512_set1_ps(aa[15])));
+            float ms = _mm512_reduce_add_ps(_mm512_mul_ps(o, o)) * (1.0f / 16.0f) + KERNA_RMS_EPS;
+            __m512 rv = kerna_gdn2_rsqrt512(_mm512_set1_ps(ms));
+            _mm512_storeu_ps(out + (size_t)(t0 + b) * D + (size_t)h * 16, _mm512_mul_ps(o, rv));
+        }
+    }
+}
+
+/* dh=16: the 16 state rows live in named zmm variables (s0..s15) for the
+ * whole T loop; pass A reads S_old for pred (p0..p3) and oA (u0..u3), the
+ * update pass applies the decay + rank-1 write in one fmadd per row. */
+static KERNA_GDN2_NOINLINE void kerna_gdn_v128_head16_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *wb, const float *wa,
+                                           float *out, int T, int D, int H, int h, int chunk,
+                                           float *Sio) {
+    __m512 s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15;
+    if (Sio) {
+        /* v1.27.0: optional in/out state buffer for a single-node tree step
+         * (same code path -> bit-identical to sequential gdn_scan). */
+        s0 = _mm512_loadu_ps(Sio + 0 * 16); s1 = _mm512_loadu_ps(Sio + 1 * 16);
+        s2 = _mm512_loadu_ps(Sio + 2 * 16); s3 = _mm512_loadu_ps(Sio + 3 * 16);
+        s4 = _mm512_loadu_ps(Sio + 4 * 16); s5 = _mm512_loadu_ps(Sio + 5 * 16);
+        s6 = _mm512_loadu_ps(Sio + 6 * 16); s7 = _mm512_loadu_ps(Sio + 7 * 16);
+        s8 = _mm512_loadu_ps(Sio + 8 * 16); s9 = _mm512_loadu_ps(Sio + 9 * 16);
+        s10 = _mm512_loadu_ps(Sio + 10 * 16); s11 = _mm512_loadu_ps(Sio + 11 * 16);
+        s12 = _mm512_loadu_ps(Sio + 12 * 16); s13 = _mm512_loadu_ps(Sio + 13 * 16);
+        s14 = _mm512_loadu_ps(Sio + 14 * 16); s15 = _mm512_loadu_ps(Sio + 15 * 16);
+    } else {
+        s0 = _mm512_setzero_ps(); s1 = _mm512_setzero_ps(); s2 = _mm512_setzero_ps(); s3 = _mm512_setzero_ps();
+        s4 = _mm512_setzero_ps(); s5 = _mm512_setzero_ps(); s6 = _mm512_setzero_ps(); s7 = _mm512_setzero_ps();
+        s8 = _mm512_setzero_ps(); s9 = _mm512_setzero_ps(); s10 = _mm512_setzero_ps(); s11 = _mm512_setzero_ps();
+        s12 = _mm512_setzero_ps(); s13 = _mm512_setzero_ps(); s14 = _mm512_setzero_ps(); s15 = _mm512_setzero_ps();
+    }
+    float QA[KERNA_GDN2_MAX_CHUNK * 16], KH[KERNA_GDN2_MAX_CHUNK * 16];
+    float BK[KERNA_GDN2_MAX_CHUNK * 16], AA[KERNA_GDN2_MAX_CHUNK * 16];
+    float WV[KERNA_GDN2_MAX_CHUNK * 16], QK[KERNA_GDN2_MAX_CHUNK];
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0;
+        if (nb > chunk) nb = chunk;
+        kerna_gdn_v128_pre1_16(q, k, v, wb, wa, QA, KH, BK, AA, WV, QK, t0, nb, D, h, H, 0.25f);
+        for (int b = 0; b < nb; ++b) {
+            const float *aa = AA + (size_t)b * 16, *bk = BK + (size_t)b * 16;
+            const float *kh = KH + (size_t)b * 16, *qa = QA + (size_t)b * 16;
+            __m512 wv = _mm512_loadu_ps(WV + (size_t)b * 16);
+            __m512 p0 = _mm512_mul_ps(_mm512_set1_ps(bk[0]), s0);
+            __m512 u0 = _mm512_mul_ps(_mm512_set1_ps(qa[0]), s0);
+            __m512 p1 = _mm512_mul_ps(_mm512_set1_ps(bk[1]), s1);
+            __m512 u1 = _mm512_mul_ps(_mm512_set1_ps(qa[1]), s1);
+            __m512 p2 = _mm512_mul_ps(_mm512_set1_ps(bk[2]), s2);
+            __m512 u2 = _mm512_mul_ps(_mm512_set1_ps(qa[2]), s2);
+            __m512 p3 = _mm512_mul_ps(_mm512_set1_ps(bk[3]), s3);
+            __m512 u3 = _mm512_mul_ps(_mm512_set1_ps(qa[3]), s3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[4]), s4, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[4]), s4, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[5]), s5, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[5]), s5, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[6]), s6, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[6]), s6, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[7]), s7, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[7]), s7, u3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[8]), s8, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[8]), s8, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[9]), s9, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[9]), s9, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[10]), s10, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[10]), s10, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[11]), s11, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[11]), s11, u3);
+            p0 = _mm512_fmadd_ps(_mm512_set1_ps(bk[12]), s12, p0);
+            u0 = _mm512_fmadd_ps(_mm512_set1_ps(qa[12]), s12, u0);
+            p1 = _mm512_fmadd_ps(_mm512_set1_ps(bk[13]), s13, p1);
+            u1 = _mm512_fmadd_ps(_mm512_set1_ps(qa[13]), s13, u1);
+            p2 = _mm512_fmadd_ps(_mm512_set1_ps(bk[14]), s14, p2);
+            u2 = _mm512_fmadd_ps(_mm512_set1_ps(qa[14]), s14, u2);
+            p3 = _mm512_fmadd_ps(_mm512_set1_ps(bk[15]), s15, p3);
+            u3 = _mm512_fmadd_ps(_mm512_set1_ps(qa[15]), s15, u3);
+            __m512 pred = _mm512_add_ps(_mm512_add_ps(p0, p1), _mm512_add_ps(p2, p3));
+            __m512 oa = _mm512_add_ps(_mm512_add_ps(u0, u1), _mm512_add_ps(u2, u3));
+            __m512 err = _mm512_sub_ps(wv, pred);
+            __m512 o = _mm512_fmadd_ps(_mm512_set1_ps(QK[b]), err, oa);
+            s0 = _mm512_fmadd_ps(_mm512_set1_ps(kh[0]), err, _mm512_mul_ps(s0, _mm512_set1_ps(aa[0])));
+            s1 = _mm512_fmadd_ps(_mm512_set1_ps(kh[1]), err, _mm512_mul_ps(s1, _mm512_set1_ps(aa[1])));
+            s2 = _mm512_fmadd_ps(_mm512_set1_ps(kh[2]), err, _mm512_mul_ps(s2, _mm512_set1_ps(aa[2])));
+            s3 = _mm512_fmadd_ps(_mm512_set1_ps(kh[3]), err, _mm512_mul_ps(s3, _mm512_set1_ps(aa[3])));
+            s4 = _mm512_fmadd_ps(_mm512_set1_ps(kh[4]), err, _mm512_mul_ps(s4, _mm512_set1_ps(aa[4])));
+            s5 = _mm512_fmadd_ps(_mm512_set1_ps(kh[5]), err, _mm512_mul_ps(s5, _mm512_set1_ps(aa[5])));
+            s6 = _mm512_fmadd_ps(_mm512_set1_ps(kh[6]), err, _mm512_mul_ps(s6, _mm512_set1_ps(aa[6])));
+            s7 = _mm512_fmadd_ps(_mm512_set1_ps(kh[7]), err, _mm512_mul_ps(s7, _mm512_set1_ps(aa[7])));
+            s8 = _mm512_fmadd_ps(_mm512_set1_ps(kh[8]), err, _mm512_mul_ps(s8, _mm512_set1_ps(aa[8])));
+            s9 = _mm512_fmadd_ps(_mm512_set1_ps(kh[9]), err, _mm512_mul_ps(s9, _mm512_set1_ps(aa[9])));
+            s10 = _mm512_fmadd_ps(_mm512_set1_ps(kh[10]), err, _mm512_mul_ps(s10, _mm512_set1_ps(aa[10])));
+            s11 = _mm512_fmadd_ps(_mm512_set1_ps(kh[11]), err, _mm512_mul_ps(s11, _mm512_set1_ps(aa[11])));
+            s12 = _mm512_fmadd_ps(_mm512_set1_ps(kh[12]), err, _mm512_mul_ps(s12, _mm512_set1_ps(aa[12])));
+            s13 = _mm512_fmadd_ps(_mm512_set1_ps(kh[13]), err, _mm512_mul_ps(s13, _mm512_set1_ps(aa[13])));
+            s14 = _mm512_fmadd_ps(_mm512_set1_ps(kh[14]), err, _mm512_mul_ps(s14, _mm512_set1_ps(aa[14])));
+            s15 = _mm512_fmadd_ps(_mm512_set1_ps(kh[15]), err, _mm512_mul_ps(s15, _mm512_set1_ps(aa[15])));
+            float ms = _mm512_reduce_add_ps(_mm512_mul_ps(o, o)) * (1.0f / 16.0f) + KERNA_RMS_EPS;
+            __m512 rv = kerna_gdn2_rsqrt512(_mm512_set1_ps(ms));
+            _mm512_storeu_ps(out + (size_t)(t0 + b) * D + (size_t)h * 16, _mm512_mul_ps(o, rv));
+        }
+    }
+    if (Sio) {
+        _mm512_storeu_ps(Sio + 0 * 16, s0); _mm512_storeu_ps(Sio + 1 * 16, s1);
+        _mm512_storeu_ps(Sio + 2 * 16, s2); _mm512_storeu_ps(Sio + 3 * 16, s3);
+        _mm512_storeu_ps(Sio + 4 * 16, s4); _mm512_storeu_ps(Sio + 5 * 16, s5);
+        _mm512_storeu_ps(Sio + 6 * 16, s6); _mm512_storeu_ps(Sio + 7 * 16, s7);
+        _mm512_storeu_ps(Sio + 8 * 16, s8); _mm512_storeu_ps(Sio + 9 * 16, s9);
+        _mm512_storeu_ps(Sio + 10 * 16, s10); _mm512_storeu_ps(Sio + 11 * 16, s11);
+        _mm512_storeu_ps(Sio + 12 * 16, s12); _mm512_storeu_ps(Sio + 13 * 16, s13);
+        _mm512_storeu_ps(Sio + 14 * 16, s14); _mm512_storeu_ps(Sio + 15 * 16, s15);
+    }
+}
+
+/* Wide heads (dh=32/48/64): W = dh/16 zmm per state row, row-unrolled by 2
+ * (2 accumulator sets -> no FMA latency stall at W=2), folded 2-pass state:
+ * pass 1 is read-only (pred / oA from S_old), pass 2 does a_i*S_i + khat_i*err. */
+#define KERNA_GDN_V128_WIDE_STEP(DH, W)                                                    \
+    do {                                                                                   \
+        __m512 pA[W], pB[W], rA[W], rB[W];                                                 \
+        for (int w = 0; w < W; ++w) {                                                      \
+            pA[w] = _mm512_setzero_ps(); pB[w] = _mm512_setzero_ps();                      \
+            rA[w] = _mm512_setzero_ps(); rB[w] = _mm512_setzero_ps();                      \
+        }                                                                                  \
+        for (int i = 0; i < DH; i += 2) {                                                  \
+            __m512 b0 = _mm512_set1_ps(BK[(size_t)b * DH + i]);                            \
+            __m512 q0 = _mm512_set1_ps(QA[(size_t)b * DH + i]);                            \
+            __m512 b1 = _mm512_set1_ps(BK[(size_t)b * DH + i + 1]);                        \
+            __m512 q1 = _mm512_set1_ps(QA[(size_t)b * DH + i + 1]);                        \
+            const float *s0p = S + (size_t)i * DH;                                         \
+            const float *s1p = S + (size_t)(i + 1) * DH;                                   \
+            for (int w = 0; w < W; ++w) {                                                  \
+                __m512 v0 = _mm512_loadu_ps(s0p + w * 16);                                 \
+                __m512 v1 = _mm512_loadu_ps(s1p + w * 16);                                 \
+                pA[w] = _mm512_fmadd_ps(b0, v0, pA[w]);                                    \
+                rA[w] = _mm512_fmadd_ps(q0, v0, rA[w]);                                    \
+                pB[w] = _mm512_fmadd_ps(b1, v1, pB[w]);                                    \
+                rB[w] = _mm512_fmadd_ps(q1, v1, rB[w]);                                    \
+            }                                                                              \
+        }                                                                                  \
+        __m512 qkv = _mm512_set1_ps(QK[b]);                                                \
+        float ms = 0.0f;                                                                   \
+        for (int w = 0; w < W; ++w) {                                                      \
+            pA[w] = _mm512_add_ps(pA[w], pB[w]);                                           \
+            rA[w] = _mm512_add_ps(rA[w], rB[w]);                                           \
+            rB[w] = _mm512_sub_ps(_mm512_loadu_ps(WV + (size_t)b * DH + w * 16), pA[w]);  \
+            pB[w] = _mm512_fmadd_ps(qkv, rB[w], rA[w]);                                    \
+            ms += _mm512_reduce_add_ps(_mm512_mul_ps(pB[w], pB[w]));                      \
+        }                                                                                  \
+        ms = ms / (float)DH + KERNA_RMS_EPS;                                               \
+        __m512 rv = kerna_gdn2_rsqrt512(_mm512_set1_ps(ms));                               \
+        for (int w = 0; w < W; ++w)                                                        \
+            _mm512_storeu_ps(out + (size_t)(t0 + b) * D + (size_t)h * DH + w * 16,        \
+                             _mm512_mul_ps(pB[w], rv));                                    \
+        for (int i = 0; i < DH; ++i) {                                                     \
+            __m512 ai = _mm512_set1_ps(AA[(size_t)b * DH + i]);                            \
+            __m512 ki = _mm512_set1_ps(KH[(size_t)b * DH + i]);                            \
+            float *srow = S + (size_t)i * DH;                                              \
+            for (int w = 0; w < W; ++w)                                                    \
+                _mm512_storeu_ps(srow + w * 16,                                           \
+                    _mm512_fmadd_ps(ki, rB[w], _mm512_mul_ps(_mm512_loadu_ps(srow + w * 16), ai))); \
+        }                                                                                  \
+    } while (0)
+
+static KERNA_GDN2_NOINLINE void kerna_gdn2_v128_head32_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *eb, const float *ww, const float *wd,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[32 * 32];
+    float QA[KERNA_GDN2_MAX_CHUNK * 32], KH[KERNA_GDN2_MAX_CHUNK * 32];
+    float BK[KERNA_GDN2_MAX_CHUNK * 32], AA[KERNA_GDN2_MAX_CHUNK * 32];
+    float WV[KERNA_GDN2_MAX_CHUNK * 32], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(32.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre2_32(q, k, v, eb, ww, wd, QA, KH, BK, AA, WV, QK, t0, nb, D, h, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(32, 2);
+        }
+    }
+}
+
+static KERNA_GDN2_NOINLINE void kerna_gdn2_v128_head48_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *eb, const float *ww, const float *wd,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[48 * 48];
+    float QA[KERNA_GDN2_MAX_CHUNK * 48], KH[KERNA_GDN2_MAX_CHUNK * 48];
+    float BK[KERNA_GDN2_MAX_CHUNK * 48], AA[KERNA_GDN2_MAX_CHUNK * 48];
+    float WV[KERNA_GDN2_MAX_CHUNK * 48], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(48.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre2_48(q, k, v, eb, ww, wd, QA, KH, BK, AA, WV, QK, t0, nb, D, h, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(48, 3);
+        }
+    }
+}
+
+static KERNA_GDN2_NOINLINE void kerna_gdn2_v128_head64_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *eb, const float *ww, const float *wd,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[64 * 64];
+    float QA[KERNA_GDN2_MAX_CHUNK * 64], KH[KERNA_GDN2_MAX_CHUNK * 64];
+    float BK[KERNA_GDN2_MAX_CHUNK * 64], AA[KERNA_GDN2_MAX_CHUNK * 64];
+    float WV[KERNA_GDN2_MAX_CHUNK * 64], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(64.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre2_64(q, k, v, eb, ww, wd, QA, KH, BK, AA, WV, QK, t0, nb, D, h, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(64, 4);
+        }
+    }
+}
+
+static KERNA_GDN2_NOINLINE void kerna_gdn_v128_head32_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *wb, const float *wa,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[32 * 32];
+    float QA[KERNA_GDN2_MAX_CHUNK * 32], KH[KERNA_GDN2_MAX_CHUNK * 32];
+    float BK[KERNA_GDN2_MAX_CHUNK * 32], AA[KERNA_GDN2_MAX_CHUNK * 32];
+    float WV[KERNA_GDN2_MAX_CHUNK * 32], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(32.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre1_32(q, k, v, wb, wa, QA, KH, BK, AA, WV, QK, t0, nb, D, h, H, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(32, 2);
+        }
+    }
+}
+
+static KERNA_GDN2_NOINLINE void kerna_gdn_v128_head48_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *wb, const float *wa,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[48 * 48];
+    float QA[KERNA_GDN2_MAX_CHUNK * 48], KH[KERNA_GDN2_MAX_CHUNK * 48];
+    float BK[KERNA_GDN2_MAX_CHUNK * 48], AA[KERNA_GDN2_MAX_CHUNK * 48];
+    float WV[KERNA_GDN2_MAX_CHUNK * 48], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(48.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre1_48(q, k, v, wb, wa, QA, KH, BK, AA, WV, QK, t0, nb, D, h, H, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(48, 3);
+        }
+    }
+}
+
+static KERNA_GDN2_NOINLINE void kerna_gdn_v128_head64_avx512_tiled(const float *q, const float *k, const float *v,
+                                           const float *wb, const float *wa,
+                                           float *out, int T, int D, int H, int h, int chunk) {
+    float S[64 * 64];
+    float QA[KERNA_GDN2_MAX_CHUNK * 64], KH[KERNA_GDN2_MAX_CHUNK * 64];
+    float BK[KERNA_GDN2_MAX_CHUNK * 64], AA[KERNA_GDN2_MAX_CHUNK * 64];
+    float WV[KERNA_GDN2_MAX_CHUNK * 64], QK[KERNA_GDN2_MAX_CHUNK];
+    memset(S, 0, sizeof(S));
+    const float scale = 1.0f / sqrtf(64.0f);
+    for (int t0 = 0; t0 < T; t0 += chunk) {
+        int nb = T - t0 < chunk ? T - t0 : chunk;
+        kerna_gdn_v128_pre1_64(q, k, v, wb, wa, QA, KH, BK, AA, WV, QK, t0, nb, D, h, H, scale);
+        for (int b = 0; b < nb; ++b) {
+            KERNA_GDN_V128_WIDE_STEP(64, 4);
+        }
+    }
+}
+
+
 #endif
 
 /* v1.27.0 generic scalar token step (dh not a multiple of 16, dh <= 64, or
@@ -7940,27 +8427,45 @@ static KERNA_GDN2_NOINLINE void kerna_gdn_v127_head_scalar_tiled(const float *q,
     if (Sio) memcpy(Sio, S, (size_t)(dh * dh) * sizeof(float));
 }
 
-/* v1.27.0 gdn2_scan head dispatch: same dispatch shape as v1.16, folded kernels. */
+/* v1.28.0 gdn2_scan head dispatch: v1.28 fused-precompute kernels by default,
+ * frozen v1.27 kernels under KERNA_GDN_V127=1. */
 static void kerna_gdn2_v127_worker(KernaGdn2Job *j, int h) {
 #if KERNA_HAS_AVX512
+    const int legacy = kerna_gdn_v127_enabled();
     if (j->avx_w == 1) {
-        kerna_gdn2_v127_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
-                                            j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        if (legacy)
+            kerna_gdn2_v127_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        else
+            kerna_gdn2_v128_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
         return;
     }
     if (j->avx_w == 2) {
-        kerna_gdn2_v127_head32_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
-                                            j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        if (legacy)
+            kerna_gdn2_v127_head32_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        else
+            kerna_gdn2_v128_head32_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
         return;
     }
     if (j->avx_w == 3) {
-        kerna_gdn2_v127_head48_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
-                                            j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        if (legacy)
+            kerna_gdn2_v127_head48_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        else
+            kerna_gdn2_v128_head48_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
         return;
     }
     if (j->avx_w == 4) {
-        kerna_gdn2_v127_head64_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
-                                            j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        if (legacy)
+            kerna_gdn2_v127_head64_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
+        else
+            kerna_gdn2_v128_head64_avx512_tiled(j->q->d, j->k->d, j->v->d, j->eb->d, j->ww->d,
+                                                j->wd->d, j->out->d, j->T, j->D, j->H, h, j->chunk);
         return;
     }
 #endif
@@ -7988,11 +8493,19 @@ static void kerna_gdn_v127_worker(void *argp, int tid, int nth) {
     KernaGdnV127Job *j = (KernaGdnV127Job *)argp;
     for (int h = tid; h < j->H; h += nth) {
 #if KERNA_HAS_AVX512
+        const int legacy = kerna_gdn_v127_enabled();
         if (j->avx_w == 1) {
-            kerna_gdn_v127_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->wb->d, j->wa->d,
-                                               j->out->d, j->T, j->D, j->H, h, j->chunk, NULL);
+            if (legacy)
+                kerna_gdn_v127_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->wb->d, j->wa->d,
+                                                   j->out->d, j->T, j->D, j->H, h, j->chunk, NULL);
+            else
+                kerna_gdn_v128_head16_avx512_tiled(j->q->d, j->k->d, j->v->d, j->wb->d, j->wa->d,
+                                                   j->out->d, j->T, j->D, j->H, h, j->chunk, NULL);
             continue;
         }
+        /* gdn1 wide heads (dh=32/48/64): the v1.28 inlined precompute measured
+         * 0.82-0.90x there (register pressure inside the wide step) and the
+         * out-of-line variant only 1.00-1.01x -> v1.27.0 kernel kept. */
         if (j->avx_w == 2) {
             kerna_gdn_v127_head32_avx512_tiled(j->q->d, j->k->d, j->v->d, j->wb->d, j->wa->d,
                                                j->out->d, j->T, j->D, j->H, h, j->chunk);
@@ -8178,8 +8691,12 @@ static void kerna_gdn_tree_step_scalar(float *S, const float *qr, const float *k
 static void kerna_gdn_tree_step16_avx512(float *S, const float *qrow, const float *krow,
                                          const float *vrow, const float *wbrow, const float *warow,
                                          float *orow, int D, int H, int h) {
-    kerna_gdn_v127_head16_avx512_tiled(qrow, krow, vrow, wbrow, warow, orow,
-                                       1, D, H, h, 1, S);
+    /* v1.28.0: follow the scan dispatch so a chain tree stays bit-identical to
+     * the sequential gdn_scan (v1.5 / v1.7 / v1.8 exactness). */
+    if (kerna_gdn_v127_enabled())
+        kerna_gdn_v127_head16_avx512_tiled(qrow, krow, vrow, wbrow, warow, orow, 1, D, H, h, 1, S);
+    else
+        kerna_gdn_v128_head16_avx512_tiled(qrow, krow, vrow, wbrow, warow, orow, 1, D, H, h, 1, S);
 }
 
 #endif
@@ -13936,5 +14453,13 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* (kerna_tape_fold.h; clean-room C11 of the GGUFlash arXiv:2612.48743 idea). */
 /* ------------------------------------------------------------------------- */
 #include "kerna_tape_fold.h"
+
+/* ------------------------------------------------------------------------- */
+/* v1.28.0: WaveFit-style mixed-length KV-decode split scheduler + split-KV  */
+/* pc4 (INT4) decode attention (kerna_wavefit.h; clean-room C11 of the       */
+/* WaveFit arXiv:2612.48034 principles).  Included last: it uses the pc4     */
+/* quant/dequant helpers (kerna_pc4_*, kerna_kaxis_*) and the Kerna pool.    */
+/* ------------------------------------------------------------------------- */
+#include "kerna_wavefit.h"
 
 #endif /* KERNA_H */
