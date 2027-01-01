@@ -1,0 +1,12 @@
+// v1.32.0 (B3) runtime guard — load_f32 rows/cols come from runtime i32
+// expressions that disagree with the annotated Tensor<f32, [4, 8]> shape.
+// The kernel must abort via kerna_fatal (no silently partial tensor).
+fn id(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32("v132_a.bin", 4, id(7));
+    println("V132_UNEXPECTED=", tensor_at(a, 0));
+    return 0;
+}

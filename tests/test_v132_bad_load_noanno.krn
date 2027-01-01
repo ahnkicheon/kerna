@@ -1,0 +1,5 @@
+// v1.32.0 (B3) negative fixture — load_f32 needs a tensor type annotation.
+fn main() -> i32 {
+    let a = load_f32("v132_a.bin", 4, 8);
+    return 0;
+}

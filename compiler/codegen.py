@@ -255,10 +255,69 @@ class Codegen:
         self.indent -= 1
         self.emit("}")
 
+    # v1.32.0 (B1): a @grad plan with many unrolled op sites is emitted as a
+    # set of small non-inline helper functions sharing one arena-tensor state
+    # struct, instead of one gigantic straight-line C function.  clang/LLVM
+    # memory for the giant function grew linearly with the unroll count and
+    # OOM'd around N=20-24 (4 GB host); per-helper functions stay small.
+    GRAD_OUTLINE_MIN_OPS = 64
+    GRAD_OUTLINE_CHUNK = 40
+    GRAD_OUTLINE_ADJ_CHUNK = 128
+
+    def grad_scalar_inits(self, v, ref=""):
+        """v1.32.0: compute the scalar local initializers of SSA op v, set its
+        scalar cname attributes, and return [(ctype, member, expr)] pairs."""
+        out = []
+        if v.op == "scale":
+            out.append(("float", f"alpha{v.id}", self.emit_expr(v.alpha_expr)))
+            v.alpha_cname = f"{ref}alpha{v.id}"
+        if v.op in ("tensor_row", "tensor_col"):
+            out.append(("int32_t", f"idx{v.id}", self.emit_expr(v.index_expr)))
+            v.index_cname = f"{ref}idx{v.id}"
+        if v.op == "tensor_slice":
+            for tag, aexpr in zip(("r0", "r1", "c0", "c1"), v.slice_exprs):
+                out.append(("int32_t", f"{tag}_{v.id}", self.emit_expr(aexpr)))
+                setattr(v, f"{tag}_cname", f"{ref}{tag}_{v.id}")
+        if v.op == "layernorm":
+            out.append(("float", f"eps{v.id}", self.emit_expr(v.eps_expr)))
+            v.eps_cname = f"{ref}eps{v.id}"
+        if v.op == "rope":
+            if v.period_expr is not None:
+                out.append(("int32_t", f"period{v.id}", self.emit_expr(v.period_expr)))
+                v.period_cname = f"{ref}period{v.id}"
+            else:
+                v.period_cname = "0"
+        if v.op == "flash_attn_rope":
+            if v.period_expr is not None:
+                out.append(("int32_t", f"period{v.id}", self.emit_expr(v.period_expr)))
+                v.period_cname = f"{ref}period{v.id}"
+            else:
+                v.period_cname = "0"
+            if v.scale_expr is not None:
+                out.append(("float", f"scale{v.id}", self.emit_expr(v.scale_expr)))
+                v.scale_cname = f"{ref}scale{v.id}"
+            else:
+                v.scale_cname = "0.0f"
+            if v.causal_expr is not None:
+                out.append(("int32_t", f"causal{v.id}", self.emit_expr(v.causal_expr)))
+                v.causal_cname = f"{ref}causal{v.id}"
+            else:
+                v.causal_cname = "0"
+            if v.hq_expr is not None:
+                out.append(("int32_t", f"hq{v.id}", self.emit_expr(v.hq_expr)))
+                v.hq_cname = f"{ref}hq{v.id}"
+            else:
+                v.hq_cname = "1"
+        return out
+
     def emit_grad_function(self, fn):
         finfo = fn.fn_info
         gfn = finfo.grad_fn
         plan = build_plan(fn, finfo, self.sema)
+        work_ops = [v for v in plan.values if v.op != "param"]
+        if len(work_ops) >= self.GRAD_OUTLINE_MIN_OPS:
+            self.emit_grad_function_outlined(fn, finfo, gfn, plan, work_ops)
+            return
         self.emit(self.sig_string(gfn) + " {")
         self.indent += 1
         self.tmp = 0
@@ -273,63 +332,8 @@ class Codegen:
                 self.emit(f"KernaTensor {v.var_cname} = {param_cname[v.name]};")
                 continue
             rows, cols = self.tdims(v.type)
-            if v.op == "scale":
-                alpha_c = f"alpha{v.id}"
-                aexpr = self.emit_expr(v.alpha_expr)
-                self.emit(f"float {alpha_c} = (float)({aexpr});")
-                v.alpha_cname = alpha_c
-            if v.op in ("tensor_row", "tensor_col"):
-                idx_c = f"idx{v.id}"
-                iexpr = self.emit_expr(v.index_expr)
-                self.emit(f"int32_t {idx_c} = (int32_t)({iexpr});")
-                v.index_cname = idx_c
-            if v.op == "tensor_slice":
-                for tag, aexpr in zip(("r0", "r1", "c0", "c1"), v.slice_exprs):
-                    bc = f"{tag}_{v.id}"
-                    self.emit(f"int32_t {bc} = (int32_t)({self.emit_expr(aexpr)});")
-                    setattr(v, f"{tag}_cname", bc)
-            if v.op == "layernorm":
-                ec = f"eps{v.id}"
-                eexpr = self.emit_expr(v.eps_expr)
-                self.emit(f"float {ec} = (float)({eexpr});")
-                v.eps_cname = ec
-            if v.op == "rope":
-                if v.period_expr is not None:
-                    pc = f"period{v.id}"
-                    pexpr = self.emit_expr(v.period_expr)
-                    self.emit(f"int32_t {pc} = (int32_t)({pexpr});")
-                    v.period_cname = pc
-                else:
-                    v.period_cname = "0"
-            if v.op == "flash_attn_rope":
-                if v.period_expr is not None:
-                    pc = f"period{v.id}"
-                    pexpr = self.emit_expr(v.period_expr)
-                    self.emit(f"int32_t {pc} = (int32_t)({pexpr});")
-                    v.period_cname = pc
-                else:
-                    v.period_cname = "0"
-                if v.scale_expr is not None:
-                    sc = f"scale{v.id}"
-                    sexpr = self.emit_expr(v.scale_expr)
-                    self.emit(f"float {sc} = (float)({sexpr});")
-                    v.scale_cname = sc
-                else:
-                    v.scale_cname = "0.0f"
-                if v.causal_expr is not None:
-                    cc = f"causal{v.id}"
-                    cexpr = self.emit_expr(v.causal_expr)
-                    self.emit(f"int32_t {cc} = (int32_t)({cexpr});")
-                    v.causal_cname = cc
-                else:
-                    v.causal_cname = "0"
-                if v.hq_expr is not None:
-                    hc = f"hq{v.id}"
-                    hexpr = self.emit_expr(v.hq_expr)
-                    self.emit(f"int32_t {hc} = (int32_t)({hexpr});")
-                    v.hq_cname = hc
-                else:
-                    v.hq_cname = "1"
+            for cty, nm, ex in self.grad_scalar_inits(v, ""):
+                self.emit(f"{cty} {nm} = ({cty})({ex});")
             if v.op == "swiglu":
                 v.gate_cname = f"s{v.id}_gate"
                 v.up_cname = f"s{v.id}_up"
@@ -359,6 +363,121 @@ class Codegen:
             self.emit(f"out.f_d_{pname} = {plan.values[pid].adj_cname};")
         self.emit("return out;")
         self.indent -= 1
+        self.emit("}")
+
+    def emit_grad_function_outlined(self, fn, finfo, gfn, plan, work_ops):
+        """v1.32.0 (B1): outlined @grad emission.
+
+        Same SSA forward pass, adjoint slab allocation and reverse sweep as the
+        inline emitter, but cut into small KERNA_NOINLINE static helpers that
+        share one stack-allocated state struct `KernaGradLocals_<fn>`.  The
+        arena allocation order is unchanged: each forward helper allocates its
+        own output slab right before the op that fills it, and the adjoint
+        helpers allocate/zero all adjoint slabs in SSA order before the reverse
+        helpers run.
+        """
+        sname = f"KernaGradLocals_{fn.name}"
+        gbase = f"{gfn.cname}_hlp"
+        saved_indent = self.indent
+        for v in plan.values:
+            v.var_cname = f"L->s{v.id}"
+            v.adj_cname = f"L->a{v.id}"
+            if v.op == "swiglu":
+                v.gate_cname = f"L->s{v.id}_gate"
+                v.up_cname = f"L->s{v.id}_up"
+        scalar_inits = {}
+        for v in plan.values:
+            if v.op == "param":
+                continue
+            scalar_inits[v.id] = self.grad_scalar_inits(v, "L->")
+        # 1) State struct typedef (file scope).
+        self.indent = 0
+        self.emit(f"typedef struct {sname} {{")
+        self.indent = 1
+        for v in plan.values:
+            self.emit(f"KernaTensor s{v.id};")
+            self.emit(f"KernaTensor a{v.id};")
+        for v in plan.values:
+            for cty, nm, _ in scalar_inits.get(v.id, []):
+                self.emit(f"{cty} {nm};")
+            if v.op == "swiglu":
+                self.emit(f"KernaTensor s{v.id}_gate;")
+                self.emit(f"KernaTensor s{v.id}_up;")
+        self.indent = 0
+        self.emit(f"}} {sname};")
+        self.emit("")
+        # 2) Forward helpers: allocate the output slab(s) then run the op.
+        fchunks = [work_ops[i:i + self.GRAD_OUTLINE_CHUNK]
+                   for i in range(0, len(work_ops), self.GRAD_OUTLINE_CHUNK)]
+        for ci, chunk in enumerate(fchunks):
+            self.emit(f"KERNA_NOINLINE static void {gbase}_f{ci}(KernaCtx *ctx, {sname} *L) {{")
+            self.indent = 1
+            for v in chunk:
+                rows, cols = self.tdims(v.type)
+                self.emit(f"L->s{v.id} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                if v.op == "swiglu":
+                    self.emit(f"L->s{v.id}_gate = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                    self.emit(f"L->s{v.id}_up = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit_grad_forward_op(v, plan)
+            self.indent = 0
+            self.emit("}")
+            self.emit("")
+        # 3) Adjoint slab helpers: allocate + zero in SSA order.
+        achunks = [plan.values[i:i + self.GRAD_OUTLINE_ADJ_CHUNK]
+                   for i in range(0, len(plan.values), self.GRAD_OUTLINE_ADJ_CHUNK)]
+        for ci, chunk in enumerate(achunks):
+            self.emit(f"KERNA_NOINLINE static void {gbase}_a{ci}(KernaCtx *ctx, {sname} *L) {{")
+            self.indent = 1
+            for v in chunk:
+                rows, cols = self.tdims(v.type)
+                self.emit(f"L->a{v.id} = kerna_tensor_alloc(ctx, {rows}, {cols});")
+                self.emit(f"kerna_tensor_zero(&L->a{v.id});")
+            self.indent = 0
+            self.emit("}")
+            self.emit("")
+        # 4) Reverse-sweep helpers in reverse SSA order.
+        bops = list(reversed(work_ops))
+        bchunks = [bops[i:i + self.GRAD_OUTLINE_CHUNK]
+                   for i in range(0, len(bops), self.GRAD_OUTLINE_CHUNK)]
+        for ci, chunk in enumerate(bchunks):
+            self.emit(f"KERNA_NOINLINE static void {gbase}_b{ci}(KernaCtx *ctx, {sname} *L) {{")
+            self.indent = 1
+            for v in chunk:
+                self.emit_grad_backward_op(v, plan)
+            self.indent = 0
+            self.emit("}")
+            self.emit("")
+        # 5) The grad entry point: aliases, scalar locals, helper calls, result.
+        self.emit(self.sig_string(gfn) + " {")
+        self.indent = 1
+        self.tmp = 0
+        self.mark = 0
+        self.marks = []
+        self.emit(f"{sname} Lst;")
+        self.emit(f"{sname} *L = &Lst;")
+        for (pname, pty), sym in zip(finfo.params, finfo.param_syms):
+            if pty.kind == "tensor":
+                pid = plan.param_ssa[pname]
+                self.emit(f"L->s{pid} = {sym.cname};")
+        for v in plan.values:
+            if v.op == "param":
+                continue
+            for cty, nm, ex in scalar_inits[v.id]:
+                self.emit(f"L->{nm} = ({cty})({ex});")
+        for ci in range(len(fchunks)):
+            self.emit(f"{gbase}_f{ci}(ctx, L);")
+        for ci in range(len(achunks)):
+            self.emit(f"{gbase}_a{ci}(ctx, L);")
+        self.emit(f"L->a{plan.loss_id}.d[0] = 1.0f;")
+        for ci in range(len(bchunks)):
+            self.emit(f"{gbase}_b{ci}(ctx, L);")
+        self.emit(f"{self.ctype(gfn.ret)} out;")
+        self.emit(f"out.f_loss = L->s{plan.loss_id}.d[0];")
+        for pname in fn.grad_params:
+            pid = plan.param_ssa[pname]
+            self.emit(f"out.f_d_{pname} = L->a{pid};")
+        self.emit("return out;")
+        self.indent = saved_indent
         self.emit("}")
 
     def emit_grad_forward_op(self, v, plan):
@@ -724,6 +843,29 @@ class Codegen:
                     self.error(f"cannot print type {t}", a)
             if name == "println":
                 self.emit('kerna_print_str("\\n");')
+            return None
+        if name == "load_f32":
+            # v1.32.0 (B3): binary f32 file -> fresh arena tensor.  Kernel checks
+            # shape args against the annotated shape and the exact byte length.
+            path = self.emit_expr(args[0])
+            r = self.emit_expr(args[1])
+            c = self.emit_expr(args[2])
+            rows, cols = self.tdims(expr.type)
+            tmp = self.fresh_tmp()
+            self.emit(f"KernaTensor {tmp} = kerna_load_f32(ctx, {path}, (int32_t)({r}), (int32_t)({c}), {rows}, {cols});")
+            return tmp
+        if name == "save_f32":
+            path = self.emit_expr(args[0])
+            t = self.emit_expr(args[1])
+            self.emit(f"kerna_save_f32({path}, {self.addr(t)});")
+            return None
+        if name == "print_tensor":
+            t = self.emit_expr(args[0])
+            if len(args) == 2:
+                n = self.emit_expr(args[1])
+                self.emit(f"kerna_print_tensor_n({self.addr(t)}, (int32_t)({n}));")
+            else:
+                self.emit(f"kerna_print_tensor({self.addr(t)});")
             return None
         if name == "assert":
             v = self.emit_expr(args[0])

@@ -1,0 +1,12 @@
+// v1.32.0 (B2) negative fixture — a tensor-derived scalar used directly in a
+// scalar argument position (no let binding): scale(z, tensor_sum(z)).
+@grad(z)
+fn arg_scalar_loss(z: Tensor<f32, [4, 8]>, target: Tensor<f32, [4, 8]>) -> Tensor<f32, [1]> {
+    let y = scale(z, tensor_sum(z));
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    return 0;
+}

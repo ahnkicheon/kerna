@@ -1,0 +1,7 @@
+// v1.32.0 (B3) runtime guard — the file holds 3*8 floats but the annotated
+// tensor shape wants 4*8: byte-length mismatch must call kerna_fatal.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32("v132_short.bin", 4, 8);
+    println("V132_UNEXPECTED=", tensor_at(a, 0));
+    return 0;
+}

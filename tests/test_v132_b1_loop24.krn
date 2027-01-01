@@ -1,0 +1,59 @@
+// v1.32.0 (B1) — @grad static for-loop at N=24 (BSEG EMA gate, 17 tensor ops
+// per iteration, ~410 SSA op sites).  v1.31.0 fully unrolled this into one
+// straight-line C function and zig cc/LLVM ran out of memory (exit -6, ~1.7 GB
+// RSS) before N=24; v1.32.0 outlines the unrolled body into small non-inline
+// helpers sharing one KernaGradLocals state struct, so it builds with a few
+// hundred MB and the finite-difference verifier passes.
+@grad(w1, b1, w2, b2, z, tau, onesrow, target)
+fn bseg24_loss(
+    w1: Tensor<f32, [4, 8]>, b1: Tensor<f32, [4]>,
+    w2: Tensor<f32, [8, 4]>, b2: Tensor<f32, [8]>,
+    z: Tensor<f32, [4, 8]>,
+    tau: Tensor<f32, [1, 1]>,
+    onesrow: Tensor<f32, [1, 4]>,
+    beta: f32, invT: f32,
+    target: Tensor<f32, [4, 8]>
+) -> Tensor<f32, [1]> {
+    let gate = add(tensor_row(w1, 0), transpose(tensor_col(w2, 3)));
+    let gt = transpose(gate);
+    let w1t = transpose(w1);
+    let w2t = transpose(w2);
+    let mut h = z;
+    let mut tau_n = tau;
+    let invB: f32 = 0.25;
+    let one_minus: f32 = 1.0 - beta;
+    for j in 0..24 {
+        let s = matmul(h, gt);
+        let st = scale(matmul(onesrow, s), invB);
+        tau_n = add(scale(tau_n, beta), scale(st, one_minus));
+        let a = sigmoid(scale(sub(s, tau_n), invT));
+        let p = silu(add(matmul(h, w1t), b1));
+        let o = add(matmul(p, w2t), b2);
+        let ob = mul(o, a);
+        h = add(h, scale(ob, one_minus));
+    }
+    let loss = mse_loss(h, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let w1: Tensor<f32, [4, 8]> = rand(51, 0.25);
+    let b1: Tensor<f32, [4]> = rand(52, 0.1);
+    let w2: Tensor<f32, [8, 4]> = rand(53, 0.25);
+    let b2: Tensor<f32, [8]> = rand(54, 0.1);
+    let z: Tensor<f32, [4, 8]> = rand(41, 0.5);
+    let tau: Tensor<f32, [1, 1]> = full(0.05);
+    let onesrow: Tensor<f32, [1, 4]> = ones();
+    let target: Tensor<f32, [4, 8]> = rand(59, 0.5);
+    arena {
+        let gr = bseg24_loss_grad(w1, b1, w2, b2, z, tau, onesrow, 0.9, 3.3333333, target);
+        let gr2 = bseg24_loss_grad(w1, b1, w2, b2, z, tau, onesrow, 0.9, 3.3333333, target);
+        println("V132_B1_LOSS=", gr.loss, " V132_B1_DW1=", tensor_sum(gr.d_w1),
+                " V132_B1_DW2=", tensor_sum(gr.d_w2), " V132_B1_DW1_MAX=", max_abs(gr.d_w1),
+                " V132_B1_DET=", max_abs(sub(gr.d_w1, gr2.d_w1)),
+                " V132_B1_FIN=", tensor_finite(gr.d_w1));
+    }
+    println("V132_B1_PEAK=", arena_peak());
+    println("V132_B1_DONE");
+    return 0;
+}

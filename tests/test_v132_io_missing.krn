@@ -1,0 +1,6 @@
+// v1.32.0 (B3) runtime guard — a missing input file must call kerna_fatal.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32("v132_missing.bin", 4, 8);
+    println("V132_UNEXPECTED=", tensor_at(a, 0));
+    return 0;
+}

@@ -28,6 +28,15 @@
 #include <math.h>
 #include <time.h>
 
+/* v1.32.0: non-inline helper linkage for outlined @grad code (keeps every
+ * generated C function small so the C compiler's per-function memory stays
+ * bounded even for large compile-time-unrolled @grad loops). */
+#if defined(__GNUC__) || defined(__clang__)
+#define KERNA_NOINLINE __attribute__((noinline))
+#else
+#define KERNA_NOINLINE
+#endif
+
 #ifndef KERNA_NO_PTHREAD
 #include <pthread.h>
 #include <unistd.h>
@@ -514,6 +523,51 @@ static void kerna_tensor_rand(KernaTensor *t, int32_t seed, float scale) {
         float u = (float)(s >> 8) * (1.0f / 16777216.0f);
         t->d[i] = (u * 2.0f - 1.0f) * scale;
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* v1.32.0 (B3): real-data binary f32 I/O (plain C11 stdio, no header).      */
+/*   kerna_load_f32(ctx, path, rows, cols, out_rows, out_cols)                */
+/*     - file = rows*cols raw IEEE-754 binary32 values (little-endian host);  */
+/*     - rows/cols must equal the annotated tensor shape (out_rows,out_cols); */
+/*     - open failure, size mismatch or short read is kerna_fatal: never a   */
+/*       silently truncated or partially-filled tensor.                      */
+/*   kerna_save_f32(path, t) writes t->size raw f32 values (short write is    */
+/*     kerna_fatal).                                                          */
+/* ------------------------------------------------------------------------- */
+static KernaTensor kerna_load_f32(KernaCtx *ctx, const char *path, int32_t rows, int32_t cols,
+                                  int32_t out_rows, int32_t out_cols) {
+    if (!path || !*path) kerna_fatal("load_f32: empty file path");
+    if (rows <= 0 || cols <= 0) kerna_fatal("load_f32: non-positive shape");
+    if (rows != out_rows || cols != out_cols)
+        kerna_fatal("load_f32: shape arguments do not match the annotated tensor shape");
+    long long want = (long long)rows * (long long)cols;
+    if (want <= 0 || want > 2147483647LL) kerna_fatal("load_f32: tensor too large");
+    FILE *f = fopen(path, "rb");
+    if (!f) kerna_fatal("load_f32: cannot open file");
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); kerna_fatal("load_f32: seek failed"); }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); kerna_fatal("load_f32: tell failed"); }
+    if ((long long)sz != want * 4LL) {
+        fclose(f);
+        kerna_fatal("load_f32: file byte length mismatch (expected rows*cols*4 bytes)");
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); kerna_fatal("load_f32: rewind failed"); }
+    KernaTensor t = kerna_tensor_alloc(ctx, (int)rows, (int)cols);
+    size_t got = fread(t.d, sizeof(float), (size_t)t.size, f);
+    fclose(f);
+    if (got != (size_t)t.size) kerna_fatal("load_f32: short read");
+    return t;
+}
+
+static void kerna_save_f32(const char *path, const KernaTensor *t) {
+    if (!path || !*path) kerna_fatal("save_f32: empty file path");
+    if (!t || !t->d || t->size <= 0) kerna_fatal("save_f32: invalid tensor");
+    FILE *f = fopen(path, "wb");
+    if (!f) kerna_fatal("save_f32: cannot open file");
+    size_t wrote = fwrite(t->d, sizeof(float), (size_t)t->size, f);
+    int closed = fclose(f);
+    if (wrote != (size_t)t->size || closed != 0) kerna_fatal("save_f32: short write");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -14632,15 +14686,20 @@ static void kerna_print_f32(float v) { printf("%.9g", (double)v); }
 static void kerna_print_f64(double v) { printf("%.12g", v); }
 static void kerna_print_bool(bool v) { fputs(v ? "true" : "false", stdout); }
 static void kerna_print_str(const char *s) { fputs(s, stdout); }
-static void kerna_print_tensor(const KernaTensor *t) {
+static void kerna_print_tensor_n(const KernaTensor *t, int32_t n) {
+    if (n < 0) n = 0;
     printf("Tensor[%d, %d]{", t->rows, t->cols);
-    int lim = t->size < 8 ? t->size : 8;
+    int lim = t->size < (int)n ? t->size : (int)n;
     for (int i = 0; i < lim; ++i) {
         if (i) printf(", ");
         printf("%.6g", (double)t->d[i]);
     }
     if (t->size > lim) printf(", ...");
     printf("}");
+}
+
+static void kerna_print_tensor(const KernaTensor *t) {
+    kerna_print_tensor_n(t, 8);
 }
 
 static void kerna_assert(bool cond, const char *msg) {

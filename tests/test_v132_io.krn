@@ -1,0 +1,47 @@
+// v1.32.0 (B3) — real-data binary f32 I/O: load_f32 / save_f32 / print_tensor
+// (files are created next to the executable's working directory by the test
+// runner).  Also trains a tiny linear regression on the loaded data with sgd,
+// so the @grad path is driven by real bytes instead of rand().
+@grad(w)
+fn linreg_loss(x: Tensor<f32, [8, 4]>, w: Tensor<f32, [4, 1]>, y: Tensor<f32, [8, 1]>) -> Tensor<f32, [1]> {
+    let pred = matmul(x, w);
+    let loss = mse_loss(pred, y);
+    return loss;
+}
+
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32("v132_a.bin", 4, 8);
+    let b: Tensor<f32, [8, 4]> = load_f32("v132_b.bin", 8, 4);
+    print_tensor(a);
+    println("");
+    print_tensor(a, 3);
+    println("");
+    let c = matmul(a, b);
+    save_f32("v132_c.bin", c);
+    let c2: Tensor<f32, [4, 4]> = load_f32("v132_c.bin", 4, 4);
+    println("V132_IO_SUM=", tensor_sum(a), " V132_IO_C00=", tensor_at(c, 0),
+            " V132_IO_RT=", max_abs(sub(c, c2)), " V132_IO_FIN=", tensor_finite(c));
+
+    let x: Tensor<f32, [8, 4]> = load_f32("v132_x.bin", 8, 4);
+    let y: Tensor<f32, [8, 1]> = load_f32("v132_y.bin", 8, 1);
+    let w: Tensor<f32, [4, 1]> = zeros();
+    let mut loss0: f32 = 0.0;
+    let mut lossN: f32 = 0.0;
+    arena {
+        let g0 = linreg_loss_grad(x, w, y);
+        loss0 = g0.loss;
+    }
+    for step in 1..61 {
+        arena {
+            let g = linreg_loss_grad(x, w, y);
+            sgd(w, g.d_w, 0.4);
+        }
+    }
+    arena {
+        let gf = linreg_loss_grad(x, w, y);
+        lossN = gf.loss;
+    }
+    println("V132_IO_L0=", loss0, " V132_IO_L1=", lossN, " V132_IO_W_MAX=", max_abs(w));
+    println("V132_IO_DONE");
+    return 0;
+}

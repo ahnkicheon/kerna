@@ -1,0 +1,29 @@
+// v1.32.0 (B2) positive control — a scalar `let` inside @grad that reads a
+// tensor *parameter that is not differentiated* stays legal: the read depends
+// only on runtime data, so d s / d w == 0 and folding it as a scalar is exact.
+// The verifier must still pass (the scalar read itself is evaluated at runtime
+// from the p_ssrc tensor that is passed through to the gradient function).
+@grad(w)
+fn scalar_read_nondiff_loss(
+    x: Tensor<f32, [4, 8]>,
+    w: Tensor<f32, [8, 8]>,
+    target: Tensor<f32, [4, 8]>,
+    ssrc: Tensor<f32, [1, 1]>
+) -> Tensor<f32, [1]> {
+    let s = tensor_at(ssrc, 0);
+    let y = scale(matmul(x, w), s);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    let x: Tensor<f32, [4, 8]> = rand(11, 0.25);
+    let w: Tensor<f32, [8, 8]> = rand(12, 0.25);
+    let target: Tensor<f32, [4, 8]> = rand(13, 0.25);
+    let ssrc: Tensor<f32, [1, 1]> = full(1.5);
+    arena {
+        let g = scalar_read_nondiff_loss_grad(x, w, target, ssrc);
+        println("V132_B2A_LOSS=", g.loss, " V132_B2A_DW_MAX=", max_abs(g.d_w));
+    }
+    return 0;
+}

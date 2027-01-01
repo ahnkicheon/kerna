@@ -1,0 +1,6 @@
+// v1.32.0 (B3) negative fixture — literal load_f32 rows/cols disagree with the
+// annotated tensor shape (caught at check time).
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32("v132_a.bin", 3, 8);
+    return 0;
+}

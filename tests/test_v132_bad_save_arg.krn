@@ -1,0 +1,5 @@
+// v1.32.0 (B3) negative fixture — save_f32 second argument must be a tensor.
+fn main() -> i32 {
+    save_f32("v132_c.bin", 1);
+    return 0;
+}

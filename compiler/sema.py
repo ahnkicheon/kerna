@@ -101,6 +101,8 @@ BUILTIN_NAMES = {
     "sqrt", "exp", "log", "pow", "cos", "tanh",
     # v1.31 primitives (general rank-2 slice + P3 tensor math, differentiable)
     "tensor_slice", "div", "row_mean", "col_mean", "layernorm",
+    # v1.32 primitives (B3 real-data binary f32 I/O + bounded tensor print)
+    "load_f32", "save_f32", "print_tensor",
 }
 
 
@@ -736,6 +738,54 @@ class Sema:
             expr.target_kind = "builtin"
             expr.builtin = name
             return expected
+        # ---- v1.32.0 (B3): real-data binary f32 I/O + bounded tensor print ----
+        if name == "load_f32":
+            if len(args) != 3:
+                self.error(f"'load_f32' expects 3 argument(s) (path, rows, cols), got {len(args)}", expr)
+            pt = self.infer_expr(args[0])
+            if pt != STRING:
+                self.error(f"load_f32 path must be a string, got {pt}", args[0])
+            rt = self.infer_expr(args[1], expected=I32)
+            if rt != I32:
+                self.error(f"load_f32 rows must be i32, got {rt}", args[1])
+            ct = self.infer_expr(args[2], expected=I32)
+            if ct != I32:
+                self.error(f"load_f32 cols must be i32, got {ct}", args[2])
+            if expected is None or expected.kind != "tensor":
+                self.error("cannot infer tensor shape for load_f32(); add a tensor type annotation", expr)
+            er, ec = (1, expected.shape[0]) if len(expected.shape) == 1 else (expected.shape[0], expected.shape[1])
+            r_lit = self.const_i32(args[1])
+            c_lit = self.const_i32(args[2])
+            if r_lit is not None and r_lit != er:
+                self.error(f"load_f32 rows argument {r_lit} does not match the annotated tensor shape {shape_str(expected.shape)}", args[1])
+            if c_lit is not None and c_lit != ec:
+                self.error(f"load_f32 cols argument {c_lit} does not match the annotated tensor shape {shape_str(expected.shape)}", args[2])
+            expr.type = expected
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return expected
+        if name == "save_f32":
+            self.expect_args(expr, 2, name)
+            pt = self.infer_expr(args[0])
+            if pt != STRING:
+                self.error(f"save_f32 path must be a string, got {pt}", args[0])
+            self.infer_tensor_arg(args[1], "save_f32")
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
+        if name == "print_tensor":
+            if len(args) not in (1, 2):
+                self.error(f"'print_tensor' expects 1 or 2 argument(s) (tensor [, count]), got {len(args)}", expr)
+            self.infer_tensor_arg(args[0], "print_tensor")
+            if len(args) == 2:
+                nt = self.infer_expr(args[1], expected=I32)
+                if nt != I32:
+                    self.error(f"print_tensor count must be i32, got {nt}", args[1])
+            expr.type = VOID
+            expr.target_kind = "builtin"
+            expr.builtin = name
+            return VOID
         # ---- tensor operations ----
         if name == "matmul":
             self.expect_args(expr, 2, name)

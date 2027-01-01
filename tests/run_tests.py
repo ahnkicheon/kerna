@@ -369,8 +369,8 @@ def compiler_cmd(cc):
     return [cc, "cc"] if Path(cc).name.lower().startswith("zig") else [cc]
 
 
-def run(cmd, env=None, timeout=300):
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+def run(cmd, env=None, timeout=300, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, cwd=cwd)
 
 
 def main():
@@ -7880,6 +7880,240 @@ def main():
         print(f"{'PASS' if v131_ok else 'FAIL'}  v1.31.0 section (slice + P3 tensor math): runtime={v131a_ok} verify_grad={v131_vg_ok} negatives={v131_neg_ok} example={v131_ex_ok}")
         if not v131_ok:
             failures.append("v1.31.0 section")
+
+        # 45) v1.32.0 — B2 P0 tensor-derived scalar reject + B1 outlined @grad
+        # N=24 loop + B3 real-data binary f32 I/O (load_f32/save_f32/print_tensor)
+        print("\n== [45/45] v1.32.0: B2 P0 @grad scalar-from-tensor reject + B1 outlined N=24 loop (OOM wall) + B3 load_f32/save_f32/print_tensor ===")
+        v132_ok = True
+        v132_info = {}
+        env_v132 = dict(base_env)
+        env_v132["KERNA_THREADS"] = "1"
+
+        # 45a) B1: N=24 BSEG @grad loop runtime, determinism, arena_peak == memplan
+        v132_b1_src = ROOT / "tests" / "test_v132_b1_loop24.krn"
+        v132_b1_bin = td / "test_v132_b1_loop24"
+        v132v = {}
+        v132_b1_runs = False
+        rb1 = run([KERNAC, "build", str(v132_b1_src), "-o", str(v132_b1_bin)], env=base_env, timeout=600)
+        if rb1.returncode == 0:
+            rrb1 = run([str(v132_b1_bin)], env=env_v132, timeout=180)
+            v132_b1_runs = (rrb1.returncode == 0 and "V132_B1_DONE" in rrb1.stdout)
+            for ln in rrb1.stdout.splitlines():
+                if ln.startswith(("emitted", "built:")):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    v132v[m.group(1)] = m.group(2)
+        else:
+            print(rb1.stderr[-1500:])
+
+        def _f132(k):
+            try:
+                return float(v132v.get(k, "nan"))
+            except Exception:
+                return float("nan")
+
+        mp132 = run([KERNAC, "check", str(v132_b1_src), "--print-mem-plan"], env=base_env, timeout=120)
+        mm132 = re.search(r"peak arena usage \(static sim\)\s*:\s*([\d,]+) B", mp132.stdout)
+        v132_plan = int(mm132.group(1).replace(",", "")) if mm132 else -1
+        v132_b1_checks = {
+            "runs": v132_b1_runs,
+            "loss_live": math.isfinite(_f132("V132_B1_LOSS")) and _f132("V132_B1_LOSS") > 0.0,
+            "d_w1_w2_live": abs(_f132("V132_B1_DW1")) > 1.0e-4 and abs(_f132("V132_B1_DW2")) > 1.0e-4,
+            "d_w1_max": abs(_f132("V132_B1_DW1_MAX")) > 1.0e-4,
+            "deterministic": v132_b1_runs and abs(_f132("V132_B1_DET")) <= 0.0,
+            "finite": v132v.get("V132_B1_FIN") == "true",
+            "arena_plan_eq": (v132_plan > 0 and abs(_f132("V132_B1_PEAK") - v132_plan) < 0.5),
+        }
+        v132_b1_ok = all(v132_b1_checks.values())
+        v132_info["b1_runtime"] = {"passed": v132_b1_ok, "checks": v132_b1_checks, "plan_peak": v132_plan,
+                                   "arena_peak": _f132("V132_B1_PEAK"), "keys": v132v}
+        print(f"{'PASS' if v132_b1_ok else 'FAIL'}  v1.32 B1 N=24 @grad loop runtime (outlined helpers; arena_peak==memplan {v132_plan} B): {v132_b1_checks} keys={v132v}")
+        if not v132_b1_ok:
+            v132_ok = False
+            failures.append("v1.32 B1 N=24 runtime")
+
+        # 45b) verify-grad on the outlined N=24 loop (gate 1e-4) and the B2
+        # positive control (non-differentiated tensor parameter read, gate 1e-5)
+        v132_vg_specs = [
+            (str(v132_b1_src), "bseg24_loss", 1.0e-4),
+            (str(ROOT / "tests" / "test_v132_b2_allow.krn"), "scalar_read_nondiff_loss", 1.0e-5),
+        ]
+        v132_vg = {}
+        v132_vg_ok = True
+        for relp, gname, gate in v132_vg_specs:
+            rv = run([KERNAC, "verify-grad", relp, "-o", str(td / ("v132_vg_" + gname))], env=env_v132, timeout=2400)
+            rec = {"pass": False, "max_abs_err": None, "gate": gate, "rc": rv.returncode}
+            for ln in rv.stdout.splitlines():
+                if ln.startswith("VERIFY_GRAD " + gname + " "):
+                    mv = re.search(r"max_abs_err=([0-9.eE+-]+).* (PASS|FAIL)$", ln)
+                    if mv:
+                        rec["max_abs_err"] = float(mv.group(1))
+                        rec["pass"] = (mv.group(2) == "PASS" and float(mv.group(1)) <= gate)
+            if "ALL_GRAD_CHECKS_PASSED" not in rv.stdout:
+                rec["pass"] = False
+            v132_vg[gname] = rec
+            if not rec["pass"]:
+                v132_vg_ok = False
+                print(rv.stdout[-2000:])
+                print(rv.stderr[-1200:])
+        print(f"{'PASS' if v132_vg_ok else 'FAIL'}  v1.32 verify-grad (B1 outlined N=24 bseg24_loss gate <=1e-4, B2 allow scalar_read_nondiff_loss gate <=1e-5): {v132_vg}")
+        if not v132_vg_ok:
+            v132_ok = False
+            failures.append("v1.32 verify-grad")
+        v132_info["verify_grad"] = {"passed": v132_vg_ok, "fns": v132_vg}
+
+        # 45c) B2/B3 check-time negatives + B2 check==build consistency + allow control
+        v132_neg_specs = [
+            ("test_v132_bad_grad_scalar_at.krn", "scalar let 's' reads tensor 'z' inside @grad", ":7:"),
+            ("test_v132_bad_grad_scalar_sum.krn", "scalar let 's' reads tensor 'z' inside @grad", ":7:"),
+            ("test_v132_bad_grad_scalar_arg.krn", "scalar argument of scale() reads tensor 'z' inside @grad", ":5:"),
+            ("test_v132_bad_load_shape.krn", "load_f32 rows argument 3 does not match the annotated tensor shape [4, 8]", ":4:"),
+            ("test_v132_bad_load_noanno.krn", "cannot infer tensor shape for load_f32(); add a tensor type annotation", ":3:"),
+            ("test_v132_bad_load_path.krn", "load_f32 path must be a string, got i32", ":3:"),
+            ("test_v132_bad_save_arg.krn", "save_f32 requires a tensor, got i32", ":3:"),
+            ("test_v132_bad_print_tensor.krn", "print_tensor count must be i32, got f32", ":4:"),
+        ]
+        v132_neg = {}
+        v132_neg_ok = True
+        for fname, needle, loc in v132_neg_specs:
+            rn = run([KERNAC, "check", str(ROOT / "tests" / fname)], env=base_env, timeout=120)
+            okn = (rn.returncode != 0 and needle in (rn.stderr or "") and loc in (rn.stderr or ""))
+            v132_neg[fname + ":check"] = {"passed": okn, "diagnostic": (rn.stderr or "").strip()}
+            if not okn:
+                v132_neg_ok = False
+        for fname in ("test_v132_bad_grad_scalar_at.krn", "test_v132_bad_grad_scalar_sum.krn"):
+            rbn = run([KERNAC, "build", str(ROOT / "tests" / fname), "-o", str(td / ("neg_" + fname[:-4]))], env=base_env, timeout=120)
+            okbn = (rbn.returncode != 0 and "reads tensor 'z' inside @grad" in (rbn.stderr or ""))
+            v132_neg[fname + ":build"] = {"passed": okbn, "diagnostic": (rbn.stderr or "").strip()}
+            if not okbn:
+                v132_neg_ok = False
+        rpos = run([KERNAC, "check", str(ROOT / "tests" / "test_v132_b2_allow.krn")], env=base_env, timeout=120)
+        v132_neg["test_v132_b2_allow.krn:check"] = {"passed": rpos.returncode == 0, "diagnostic": (rpos.stdout or "").strip()}
+        v132_neg_ok = v132_neg_ok and rpos.returncode == 0
+        v132_info["negatives_compile"] = {"passed": v132_neg_ok, "cases": v132_neg}
+        print(f"{'PASS' if v132_neg_ok else 'FAIL'}  v1.32 B2/B3 check-time diagnostics ({len(v132_neg_specs)} negatives + 2 build-fail + allow control): {v132_neg}")
+        if not v132_neg_ok:
+            v132_ok = False
+            failures.append("v1.32 compile-time diagnostics")
+
+        # 45d) B3 real-data roundtrip: write deterministic f32 binaries, load_f32,
+        # print_tensor (head 8 / head 3), matmul, save_f32, reload roundtrip,
+        # 60-step sgd training on the loaded X/Y, plus runtime kerna_fatal guards.
+        io_dir = td / "v132_io"
+        io_dir.mkdir()
+        _a = [math.sin(i * 0.37) * 0.8 for i in range(32)]
+        _b = [math.cos(i * 0.23) * 0.7 for i in range(32)]
+        _x = [float(((k % 5) - 2) * 0.25) for k in range(32)]
+        _wt = [0.5, -1.0, 0.75, 0.25]
+        _y = [sum(_x[r * 4 + c] * _wt[c] for c in range(4)) for r in range(8)]
+        def _wr(name, vals):
+            (io_dir / name).write_bytes(struct.pack("<%df" % len(vals), *vals))
+        _wr("v132_a.bin", _a)
+        _wr("v132_b.bin", _b)
+        _wr("v132_x.bin", _x)
+        _wr("v132_y.bin", _y)
+        _wr("v132_short.bin", _a[:24])
+        v132_io_bin = td / "test_v132_io"
+        rio = run([KERNAC, "build", str(ROOT / "tests" / "test_v132_io.krn"), "-o", str(v132_io_bin)], env=base_env, timeout=300)
+        v132_iov = {}
+        v132_io_runs = False
+        io_lines = []
+        if rio.returncode == 0:
+            rrio = run([str(v132_io_bin)], env=env_v132, timeout=180, cwd=str(io_dir))
+            v132_io_runs = (rrio.returncode == 0 and "V132_IO_DONE" in rrio.stdout)
+            io_lines = rrio.stdout.splitlines()
+            for ln in io_lines:
+                if ln.startswith(("emitted", "built:")) or ln.startswith("Tensor["):
+                    continue
+                for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=([-+0-9.eEa-z]+)", ln):
+                    v132_iov[m.group(1)] = m.group(2)
+        else:
+            print(rio.stderr[-1500:])
+
+        def _fio(k):
+            try:
+                return float(v132_iov.get(k, "nan"))
+            except Exception:
+                return float("nan")
+
+        # print_tensor format: Tensor[4, 8]{v0, ..., v7, ...} then head-3 variant
+        pt_lines = [ln for ln in io_lines if ln.startswith("Tensor[")]
+        pv = {}
+        pt_ok = len(pt_lines) == 2
+        for idx, exp_n in enumerate((8, 3)):
+            if idx >= len(pt_lines):
+                pt_ok = False
+                continue
+            m = re.match(r"^Tensor\[4, 8\]\{(.*)\}$", pt_lines[idx])
+            if not m:
+                pt_ok = False
+                continue
+            parts = [p.strip() for p in m.group(1).split(",")]
+            vals = parts[:-1]
+            ok_pt = (len(vals) == exp_n and parts[-1] == "...")
+            try:
+                ok_pt = ok_pt and all(abs(float(vals[i]) - _a[i]) <= 1.0e-5 * max(1.0, abs(_a[i])) for i in range(exp_n))
+            except Exception:
+                ok_pt = False
+            pv["head%d" % exp_n] = ok_pt
+            pt_ok = pt_ok and ok_pt
+        # reference matmul a[4,8] @ b[8,4] in float64
+        _refc = [[sum(_a[i * 8 + k] * _b[k * 4 + j] for k in range(8)) for j in range(4)] for i in range(4)]
+        cbin = io_dir / "v132_c.bin"
+        c_ok = False
+        c_bytes_ok = (cbin.exists() and cbin.stat().st_size == 64)
+        c_maxdiff = None
+        if c_bytes_ok:
+            cf = struct.unpack("<16f", cbin.read_bytes())
+            c_maxdiff = max(abs(cf[i * 4 + j] - _refc[i][j]) for i in range(4) for j in range(4))
+            c_ok = c_maxdiff <= 1.0e-4
+        v132_io_checks = {
+            "runs": v132_io_runs,
+            "print_tensor": pt_ok,
+            "print_parts": pv,
+            "sum_matches": abs(_fio("V132_IO_SUM") - sum(_a)) <= 1.0e-4,
+            "c00_matches": abs(_fio("V132_IO_C00") - _refc[0][0]) <= 1.0e-4,
+            "reload_roundtrip_zero": v132_iov.get("V132_IO_RT") == "0",
+            "finite": v132_iov.get("V132_IO_FIN") == "true",
+            "save_bytes_and_matmul": bool(c_bytes_ok and c_ok),
+            "train_loss_drops": (math.isfinite(_fio("V132_IO_L0")) and abs(_fio("V132_IO_L0") - 0.24951171875) <= 1.0e-5
+                                 and math.isfinite(_fio("V132_IO_L1")) and _fio("V132_IO_L1") <= 0.002
+                                 and _fio("V132_IO_L1") < _fio("V132_IO_L0") / 50.0),
+            "train_w_moved": abs(_fio("V132_IO_W_MAX") - 1.0375) <= 0.02,
+        }
+        # runtime kerna_fatal guards (shape, byte length, missing file)
+        io_rt_neg = {}
+        io_rt_ok = True
+        for fname, msg in (
+            ("test_v132_io_badshape.krn", "load_f32: shape arguments do not match the annotated tensor shape"),
+            ("test_v132_io_badlen.krn", "load_f32: file byte length mismatch"),
+            ("test_v132_io_missing.krn", "load_f32: cannot open file"),
+        ):
+            rbb = run([KERNAC, "build", str(ROOT / "tests" / fname), "-o", str(td / fname[:-4])], env=base_env, timeout=300)
+            okb = False
+            diag = ""
+            if rbb.returncode == 0:
+                rrb = run([str(td / fname[:-4])], env=env_v132, timeout=60, cwd=str(io_dir))
+                diag = (rrb.stderr or "").strip()
+                okb = (rrb.returncode != 0 and msg in diag and "V132_UNEXPECTED" not in (rrb.stdout or ""))
+            else:
+                diag = (rbb.stderr or "").strip()
+            io_rt_neg[fname] = {"passed": okb, "diagnostic": diag}
+            io_rt_ok = io_rt_ok and okb
+        v132_io_checks["runtime_guards"] = bool(io_rt_ok)
+        v132_io_ok = all(v132_io_checks.values())
+        v132_info["io"] = {"passed": v132_io_ok, "checks": v132_io_checks, "keys": v132_iov,
+                           "c_maxdiff": c_maxdiff, "runtime_guards": io_rt_neg}
+        print(f"{'PASS' if v132_io_ok else 'FAIL'}  v1.32 B3 real-data I/O roundtrip (load_f32/print_tensor/matmul/save_f32/reload + 60-step sgd on loaded X,Y + 3 runtime guards): {v132_io_checks} keys={v132_iov} neg={io_rt_neg}")
+        if not v132_io_ok:
+            v132_ok = False
+            failures.append("v1.32 B3 real-data I/O")
+
+        v132_ok = v132_ok and v132_b1_ok and v132_vg_ok and v132_neg_ok and v132_io_ok
+        results["v1320"] = {"passed": v132_ok, **v132_info}
+        print(f"{'PASS' if v132_ok else 'FAIL'}  v1.32.0 section (B2 P0 + B1 outlined N=24 + B3 binary I/O): b1_runtime={v132_b1_ok} verify_grad={v132_vg_ok} diagnostics={v132_neg_ok} io={v132_io_ok}")
+        if not v132_ok:
+            failures.append("v1.32.0 section")
 
         results["passed"] = len(failures) == 0
         results["failures"] = failures

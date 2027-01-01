@@ -1,0 +1,6 @@
+// v1.32.0 (B3) negative fixture — print_tensor count must be i32.
+fn main() -> i32 {
+    let t: Tensor<f32, [4, 4]> = zeros();
+    print_tensor(t, 2.5);
+    return 0;
+}

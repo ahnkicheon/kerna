@@ -1,0 +1,15 @@
+// v1.32.0 (B2) negative fixture — R25b probe32: a scalar `let` bound to
+// tensor_sum(z) reads a differentiated tensor.  v1.31.0 passed check/build
+// and produced a silently wrong gradient (verify-grad 7.0e-3 FAIL, sign
+// flipped); v1.32.0 rejects it at check time.
+@grad(z)
+fn sum_scalar_loss(z: Tensor<f32, [4, 8]>, target: Tensor<f32, [4, 8]>) -> Tensor<f32, [1]> {
+    let s = tensor_sum(z);
+    let y = scale(z, s);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -42,6 +42,15 @@ v1.31.0 extensions:
   * P3 tensor math: elementwise `exp` / `log` / `div` (broadcast), axis
     reductions `row_mean` ([M,N] -> [M,1]) / `col_mean` ([M,N] -> [1,N]) and
     `layernorm(x, eps)` ([M,N] -> [M,N], per-row mean/variance normalization).
+
+v1.32.0 (B2, P0 trust fix):
+  * a scalar `let` (or any scalar argument position) inside @grad that reads a
+    tensor derived from a differentiated parameter is now rejected at `check`
+    time.  Such reads (e.g. `let s = tensor_at(z, 0); scale(z, s)` or
+    `let s = tensor_sum(z)`) were previously folded as compile-time constants:
+    the gradient dropped the d s / d z term and produced silently wrong
+    numbers.  Reads of a non-differentiated tensor *parameter* used as a
+    scalar stay allowed (they are genuinely constant w.r.t. the grad params).
 """
 
 from .ast import KernaError, Node
@@ -85,6 +94,7 @@ class SSAVal:
         self.arg_types = []
         self.var_cname = f"s{vid}"
         self.adj_cname = f"a{vid}"
+        self.tainted = False            # v1.32.0: depends on a differentiated param
 
 
 class GradPlan:
@@ -135,8 +145,56 @@ def build_plan(fn, fn_info, sema):
 
     def add_val(name, op, ty, inputs, node, alpha_expr=None):
         v = SSAVal(len(plan.values), name, op, ty, inputs, node, alpha_expr)
+        # v1.32.0 (B2): a value is "tainted" when it depends on a parameter
+        # listed in @grad(...).  Scalar positions may not read tainted tensors.
+        if op == "param":
+            v.tainted = name in plan.grad_param_names
+        else:
+            v.tainted = any(plan.values[i].tainted for i in inputs)
         plan.values.append(v)
         return v.id
+
+    def tensor_idents(node):
+        """Collect Ident nodes naming a tensor binding visible in this @grad body."""
+        found = []
+
+        def walk(n):
+            if isinstance(n, Node):
+                if n.kind == "Ident" and n.name in plan.var_ssa:
+                    found.append(n)
+                for kk, vv in n.__dict__.items():
+                    if kk in ("kind", "line", "col"):
+                        continue
+                    walk(vv)
+            elif isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+
+        walk(node)
+        return found
+
+    def check_scalar_expr(expr, what, node):
+        """v1.32.0 (B2): scalar positions must not read differentiated tensors.
+
+        Scalar `let` bindings and scalar arguments are substituted into the
+        generated kernel calls as compile-time scalar expressions; a tensor
+        read there (tensor_at / tensor_sum / max_abs ...) is NOT differentiated,
+        so the gradient silently dropped that path.  Reject it at check time.
+        A non-differentiated tensor *parameter* read stays legal: it is
+        constant with respect to the grad parameters, so its derivative is 0.
+        """
+        for ident in tensor_idents(expr):
+            vid = plan.var_ssa[ident.name]
+            if plan.values[vid].tainted:
+                err(f"scalar {what} reads tensor '{ident.name}' inside @grad, which depends on a "
+                    f"differentiated parameter; tensor-derived scalars are folded as constants and would "
+                    f"silently drop their gradient (use a differentiable tensor op such as "
+                    f"tensor_row/tensor_col/tensor_slice instead)", node)
+            if plan.values[vid].op != "param":
+                err(f"scalar {what} reads derived tensor '{ident.name}' inside @grad; only scalar "
+                    f"constants, scalar parameters or non-differentiated tensor parameters may be read "
+                    f"as scalars inside @grad", node)
+        return expr
 
     # Parameters: tensor parameters become SSA values in declaration order;
     # scalar parameters (v1.29.0) are non-differentiable runtime values already
@@ -214,21 +272,21 @@ def build_plan(fn, fn_info, sema):
         eps_expr = None
         if op == "scale":
             tensor_args = [expr.args[0]]
-            alpha_expr = subst(expr.args[1])
+            alpha_expr = check_scalar_expr(subst(expr.args[1]), f"argument of {op}()", expr)
         elif op == "rope":
             tensor_args = [expr.args[0]]
             if len(expr.args) > 1:
-                period_expr = subst(expr.args[1])
+                period_expr = check_scalar_expr(subst(expr.args[1]), f"argument of {op}()", expr)
         elif op == "flash_attn_rope":
             tensor_args = list(expr.args[:3])
             if len(expr.args) > 3:
-                period_expr = subst(expr.args[3])
+                period_expr = check_scalar_expr(subst(expr.args[3]), f"argument of {op}()", expr)
             if len(expr.args) > 4:
-                scale_expr = subst(expr.args[4])
+                scale_expr = check_scalar_expr(subst(expr.args[4]), f"argument of {op}()", expr)
             if len(expr.args) > 5:
-                causal_expr = subst(expr.args[5])
+                causal_expr = check_scalar_expr(subst(expr.args[5]), f"argument of {op}()", expr)
             if len(expr.args) > 6:
-                hq_expr = subst(expr.args[6])
+                hq_expr = check_scalar_expr(subst(expr.args[6]), f"argument of {op}()", expr)
         elif op == "gdn2_scan":
             # (q, k, v, eb, ww, wd, H): six tensor operands + the H literal.
             tensor_args = list(expr.args[:6])
@@ -239,7 +297,7 @@ def build_plan(fn, fn_info, sema):
             # (x, i): one tensor operand + a scalar i32 index expression
             # (literal, unrolled loop variable, scalar let or scalar param).
             tensor_args = [expr.args[0]]
-            index_expr = subst(expr.args[1])
+            index_expr = check_scalar_expr(subst(expr.args[1]), f"argument of {op}()", expr)
         elif op == "reshape":
             # (x): the target shape is the SSA value's static type (from the
             #  caller's type annotation); element count was checked by sema.
@@ -250,12 +308,12 @@ def build_plan(fn, fn_info, sema):
             # let or scalar param). The result shape is the SSA value's static
             # type (literal bounds folded by sema, runtime bounds annotated).
             tensor_args = [expr.args[0]]
-            slice_exprs = [subst(expr.args[1]), subst(expr.args[2]),
-                           subst(expr.args[3]), subst(expr.args[4])]
+            slice_exprs = [check_scalar_expr(subst(expr.args[i]), f"argument of {op}()", expr)
+                           for i in (1, 2, 3, 4)]
         elif op == "layernorm":
             # (x, eps): one tensor operand + an f32 scalar expression.
             tensor_args = [expr.args[0]]
-            eps_expr = subst(expr.args[1])
+            eps_expr = check_scalar_expr(subst(expr.args[1]), f"argument of {op}()", expr)
         inputs = []
         atypes = []
         for a in tensor_args:
@@ -302,6 +360,7 @@ def build_plan(fn, fn_info, sema):
                         err(f"@grad scalar binding '{st.name}' has unsupported type {ty}", st)
                     resolved = subst(st.init)
                     name = st.name
+                    check_scalar_expr(resolved, f"let '{name}'", st)
                     had = name in env_scalar
                     undo.append(("scalar", name, had, env_scalar.get(name)))
                     env_scalar[name] = resolved

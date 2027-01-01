@@ -1,0 +1,5 @@
+// v1.32.0 (B3) negative fixture — load_f32 path must be a string.
+fn main() -> i32 {
+    let a: Tensor<f32, [4, 8]> = load_f32(1, 4, 8);
+    return 0;
+}

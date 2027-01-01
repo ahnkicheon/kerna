@@ -53,6 +53,8 @@ TENSOR_RESULT_BUILTINS = {
     # expr_alloc, since the scalar libm wrappers share the name)
     "tensor_slice", "exp", "log", "div",
     "row_mean", "col_mean", "layernorm",
+    # v1.32 real-data loader (fresh arena slab sized by the annotated shape)
+    "load_f32",
 }
 
 # Builtins that emit a loop/control-flow internally but allocate nothing in
@@ -69,6 +71,8 @@ NO_ARENA_BUILTINS = {
     "gdn_tree_slots",
     # v1.9 primitives (no arena allocation; heap scratch outside the arena)
     "bf16_hw_enabled",
+    # v1.32 B3 binary writer + bounded tensor print (no arena allocation)
+    "save_f32", "print_tensor",
 }
 
 

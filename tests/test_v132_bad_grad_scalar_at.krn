@@ -1,0 +1,15 @@
+// v1.32.0 (B2) negative fixture — R25b probe31: a scalar `let` bound to
+// tensor_at(z, 0) reads a differentiated tensor.  v1.31.0 passed check/build
+// and produced a silently wrong gradient (verify-grad 8.8e-3 FAIL); v1.32.0
+// rejects it at check time.
+@grad(z)
+fn at_scalar_loss(z: Tensor<f32, [4, 8]>, target: Tensor<f32, [4, 8]>) -> Tensor<f32, [1]> {
+    let s = tensor_at(z, 0);
+    let y = scale(z, s);
+    let loss = mse_loss(y, target);
+    return loss;
+}
+
+fn main() -> i32 {
+    return 0;
+}
