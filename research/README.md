@@ -15,14 +15,14 @@ AGPL-3.0-only + No Anthropic.
 | Folder | Contents |
 |---|---|
 | [`architecture/`](architecture/) | [`BLUEPRINT_5T_1T_EQUIV.md`](architecture/BLUEPRINT_5T_1T_EQUIV.md) — the `Kerna-5T` blueprint (5T parameters, ≤1T-class active compute, 1.00 TB at 5-trit 1.6016 b/w) |
-| [`reports/`](reports/) | Sanitized round reports **R29–R49** (2027-01-01): measurements, self-doubt audits, verdicts |
+| [`reports/`](reports/) | Sanitized round reports **R29–R51** (2027-01-01–02): measurements, self-doubt audits, verdicts |
 | [`kernacore_v0/`](kernacore_v0/) | `Kerna-Core v0` reference code from **R38** — one runnable architecture, `python3 tests/test_core.py` → **17/17 PASS** (`torch 2.16 CPU`, ~4 CPU-s) |
 
 All rounds ran **at zero cost (`₩0`) on local CPU** (torch, 1 thread per process, no network) on
 **synthetic toy worlds**; none of the numbers below is a claim about natural-language LLMs at scale.
 Every report keeps its **negative verdicts** next to its positive ones.
 
-## Milestone index — R29 → R49
+## Milestone index — R29 → R51
 
 | Round | Theme | Headline verified outcome (3 seeds unless noted) |
 |---|---|---|
@@ -47,6 +47,7 @@ Every report keeps its **negative verdicts** next to its positive ones.
 | **R47** | **Auto-RSI v2** — plateau re-trigger (post-promote re-arm) + gradient/EFE adaptive probation gate + small DGM-H stepping-stone archive, same 3-domain stream and 11,700 layer-step budget as R44 | mechanism **works**: 9 plateau probes → 2 L3→L4 growths (both honestly ROLLBACK by the harness gate → MILO ledger 3), all growths step-0 max\|Δlogit\| = 0.0 exact, archive restore 1× (val_loss 2.4054 < parent 2.4130), regression check 6/0 fail, 24 runs unattended, 143/143 tests. **`auto_rsi_v2` performance `REJECT`**: **0.8274±0.1457 [worst 0.7218]** < `auto_rsi_v1` 0.8595 [0.7348] < `fixed_small` 0.8814 [0.7870] << **`periodic_grow` 0.9952±0.0081 [0.9859]**; `auto_rsi_v2_notrig` ≡ v1 bit-identical (slope/EFE gate net effect 0); `fix480` 0.8916 [0.7329]; loss comes from re-triggered L4 attempts rolled back. matched-flops ALLOW (8 claims, 4 win). · [report](reports/R47_Auto_RSI_v2_2027-01-01.md) |
 | **R48** | **R45 tax removal** (`−λ` falsification penalty · FCR-constrained τ · EFE active lookup · strict unseen-suffix 3-hop) + **`PinForge` L0 `μ_K` DC-centering independent audit** | **P1-1 FCR-constrained τ `CONDITIONAL`**: same γ0.5 model `fcr05` known **0.901 [0.778]** · cov 0.301 · ood_fact 0.865 · FCR 0.056 [0.072]; `fcr02` known 0.851 · FCR 0.029 [0.039] — FCR bought, not tax removed. **P1-2 `−λ` vs `+γ` `CONDITIONAL`**: best frontier `λ0.50_fcr05` known **0.951 [0.852]** · FCR **0.045 [0.057]** · cov 0.293. **P1-3 EFE lookup**: 1 verification lookup + softmax selection **ADOPT** (known 1.000, FCR 0.000, OOD fact 1.000; categorical IG ≡ softmax argmax proven, agree 1.000) · pure EFE-IG exploration **REJECT**. **P2 PinForge**: “L0 DC 99.8%” **REJECT** (not reproduced: NoPE L0 0.642, L2 0.985 highest; RoPE L0 0.045, L1 0.504); `μ_K` centering **ADOPT** (NoPE 2-bit rotated Key MSE 0.10945→0.01117 = **9.8×↓**, 4-bit 8.9×↓; RoPE 1.67×↓; per-layer prediction vs measurement matches); ΔCE **CONDITIONAL** (RoPE 2-bit 0.465→0.287 T512); peak **CONDITIONAL** (streaming 0.465× fp16; naive restore 1.456× peak inversion); metadata **ADOPT** (D=16 2-bit 3.016 bpd = 5.31×). Part 2 overall **CONDITIONAL ADOPT**. matched-flops ALLOW (204 claims, 108 win). 24/24 + 9/9 tests. · [report](reports/R48_Tax_Removal_and_PinForge_Audit_2027-01-01.md) |
 | **R49** | **Inventions v2** — H1b exact-join top-k provenance gate · H1c prior fallback · H2b amortized last-token null projection | **H1b `ADOPT`**: exact-entity hop query + top-k deterministic integer key match → KNOWN recall **0.5600 → 1.0000** [1.0000], FCR **0.0000** [0.0000] (same model softmax_tau 0.0896 [0.1017]), precision **1.0000** [1.0000], all verified hops match at rank 1 (k>1 adds 0 recall, +0.2% lookup FLOPs); same-model top-k ablation only k4 0.6030 / k16 0.8144 → gain is the exact-join query. **H1c prior fallback `ADOPT`**: HYPOTHESIS util **0.0759 → 0.1088 [0.0687]** vs PCFP prior 0.1069 (tie recovered). **H2b `ADOPT`**: mean ABC **0.9899 [0.9697]** vs R46 0.9663 [0.9192], replay_0 0.4058, replay_50 0.9933 [0.9798] (honest miss); forgetting A/B 0.0000/0.0000; projection overhead **+0.0373× [0.0373×]** (R46 +0.7444× → 20× lower, ≤0.10× goal); random-sketch basis no gain. H1b × H2b sanity: regression 0 (ans acc 0.3217→0.3217, max\|Δ\| 2.26e-5, new domain 0.050→0.983). matched-flops ALLOW (15 claims, 9 win). 218/218 tests. · [report](reports/R49_Inventions_v2_2027-01-01.md) |
+| **R51** | **Grok 5 loop-RL high-variance reproduction** + **`ReAscent` duel** (Part 1) · **Sapience versioned K-Cartridge + conditional routing** (Part 2) | **Part 1**: grad-norm step SNR 2.09(k1) → 1.29(k4) → 1.26(k6) (matched-FLOPs) but fold SNR flat 0.412/0.414/0.444 → **CONDITIONAL** (partial reproduction); Grok 5 recipe **CONDITIONAL ADOPT (loops only)**: 3/4 cells win (k4 mr 0.520 vs naive 0.434, k4 mf 0.416 vs 0.385, k6 mr 0.386 vs 0.342; k6 mf 0.293 vs 0.305 loss; k1 tie); `ReAscent` **REJECT** (6/6 cells below naive — no 3-round plateau existed); loop-vs-nonloop **REJECT** at this scale (matched-FLOPs k1 0.865 vs k4 0.385 / k6 0.305). **Part 2 Sapience 3/3 ADOPT**: `is_current`-only replay stale **0.000 [0.000]** vs generic replay 0.444 [0.667] / volume-matched 0.389, latest **1.000** vs 0.926/0.843, forgetting 0.000 vs 0.833; read-only versioned K-Cartridge (**0 gradient steps** T2/T3) stale 0.000 · latest 1.000 · new domain 1.000 · arithmetic 1.000; conditional routing **1.000 [1.000]** vs always-on full memory 0.642 [0.620] (**+35.8 pp**), always-on current 0.694, always-on blend 0.901; filter-off stale **1.000** → version flag load-bearing. → `runtime/kerna_sapience.h` (`kerna_vcart_*`, v1.41.0); 1000/1000 lab tests. · [report](reports/R51_Grok5_LoopRL_ReAscent_Sapience_2027-01-02.md) |
 
 ## Design rules that survived (and what did not)
 
@@ -100,7 +101,7 @@ Bundled results: `research/kernacore_v0/results/r38_summary_2027-01-01.json`,
 
 ## Scope and what is not here
 
-- R29–R37 and R39–R49 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
+- R29–R37 and R39–R51 lab code is **not** bundled — their reports are the verified summaries (setup, tables, audits,
   verdicts); only R38's core code is in this repository.
 - No model weights, checkpoints or cartridges of any kind. See [`NOTICE.md`](NOTICE.md).
 - All results are synthetic toy-world results (≤ ~0.5M-parameter models, ≤ 16-token sequences).

@@ -10201,6 +10201,169 @@ def main():
         if not v140_ok:
             failures.append("v1.40.0 section")
 
+        # ==================================================================
+        # 54) v1.41.0 — Sapience-style versioned K-Cartridge + conditional
+        #     query routing (R51 Part 2): is_current / superseded flags,
+        #     generation epochs, zero-step upsert, per-query fact gate,
+        #     optional is_current replay filter (`kerna_vcart_*`,
+        #     runtime/kerna_sapience.h; no compiler change, no new builtin)
+        # ==================================================================
+        v141_ok = True
+        v141_info = {}
+        cc141 = find_compiler(args.cc)
+        v141c_ok = False
+        v141c_info = {}
+        if cc141 is None:
+            v141_ok = False
+            failures.append("v1.41 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.41.0 section")
+        else:
+            src141 = ROOT / "tests" / "test_v141_sapience.c"
+            bin141 = td / "test_v141_sapience"
+            cmd141 = compiler_cmd(cc141) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src141), "-o", str(bin141), "-lm"]
+            pb141 = run(cmd141, env=base_env, timeout=600)
+            if pb141.returncode != 0:
+                v141_ok = False
+                failures.append("v1.41 sapience C test build")
+                print(pb141.stderr[-2500:])
+            else:
+                e141 = dict(base_env)
+                e141["KERNA_THREADS"] = "1"
+                r141 = run([str(bin141)], env=e141, timeout=900)
+                gk = {}
+                for ln in r141.stdout.splitlines():
+                    if ln.startswith("V141_") and "=" in ln:
+                        for tok in ln.split():
+                            if "=" in tok and tok.startswith("V141_"):
+                                k, v = tok.split("=", 1)
+                                gk[k.strip()] = v
+                def _f141(k, d="nan"):
+                    try:
+                        return float(gk.get(k, d))
+                    except Exception:
+                        return float(d)
+                def _i141(k, d="-1"):
+                    try:
+                        return int(float(gk.get(k, d)))
+                    except Exception:
+                        return int(d)
+                checks141c = {
+                    "rc_zero": r141.returncode == 0 and "V141_SAPIENCE_TESTS_PASS" in r141.stdout,
+                    "fails_zero": _i141("V141_FAILS") == 0,
+                    "tests_ge_300": _i141("V141_TESTS", "0") >= 300,
+                    "leak_current_zero": (_i141("V141_SUPERSEDED_LEAK_CUR") == 0
+                                          and _i141("V141_SUPERSEDED_LEAK_N") == 72
+                                          and _f141("V141_STALE_CURRENT") == 0.0),
+                    "leak_control_100pct": (_i141("V141_SUPERSEDED_LEAK_CTL") == 72
+                                            and _f141("V141_STALE_CONTROL") == 1.0),
+                    "latest_1_000": _f141("V141_LATEST_ACC") == 1.0,
+                    "updated_current_1_000": _f141("V141_UPDATED_CURRENT_ACC") == 1.0,
+                    "unchanged_preserved_1_000": _f141("V141_UNCHANGED_ACC") == 1.0,
+                    "zero_step_updates": (_i141("V141_ZERO_STEP_UPDATES") == 0
+                                          and _i141("V141_UPSERT_COUNT") == 49),
+                    "replay_current_filter": (_i141("V141_REPLAY_CURRENT_ROWS") == 216
+                                              and _i141("V141_REPLAY_CURRENT_SUPERSEDED") == 0
+                                              and _i141("V141_REPLAY_FILTERED_STALE") == 0),
+                    "replay_all_control": (_i141("V141_REPLAY_ALL_ROWS") == 252
+                                           and _i141("V141_REPLAY_ALL_SUPERSEDED") == 36
+                                           and _i141("V141_REPLAY_GENERIC_STALE") == 36),
+                    "routing_conditional_1_000": (_f141("V141_ROUTING_CONDITIONAL") == 1.0
+                                                  and _f141("V141_FACT_CONDITIONAL") == 1.0
+                                                  and _f141("V141_ARITH_CONDITIONAL") == 1.0),
+                    "routing_conditional_full_0_889": (
+                        abs(_f141("V141_ROUTING_CONDITIONAL_FULL") - 0.8888888889) < 1e-6
+                        and _f141("V141_STALE_COND_FULL") == 1.0),
+                    "routing_always_full_baseline": (0.40 < _f141("V141_ROUTING_ALWAYS_FULL") < 0.75
+                                                     and _f141("V141_STALE_ALWAYS_FULL") > 0.2
+                                                     and _f141("V141_ARITH_ALWAYS_FULL") < 0.25),
+                    "routing_always_current_baseline": (0.55 < _f141("V141_ROUTING_ALWAYS_CURRENT") < 0.80
+                                                        and _f141("V141_STALE_ALWAYS_CURRENT") == 0.0
+                                                        and _f141("V141_ARITH_ALWAYS_CURRENT") < 0.25),
+                    "routing_gain": (_f141("V141_ROUTING_GAIN_FULL") >= 0.25
+                                     and _f141("V141_ROUTING_GAIN_CURRENT") >= 0.20),
+                    "reader_only_facts_fail": (_f141("V141_ROUTING_READER_ONLY") < 0.5
+                                               and _f141("V141_ARITH_ALWAYS_CURRENT") < 0.25),
+                    "arena_delta_zero": _i141("V141_ARENA_DELTA") == 0,
+                    "pool_4t_bitexact": (_i141("V141_POOL_THREADS", "0") == 4
+                                         and _i141("V141_POOL_DIFF") == 0
+                                         and _i141("V141_POOL_QUERIES") == 1760),
+                    "stress_growth": (_i141("V141_STRESS_ROWS") == 6004
+                                      and _i141("V141_STRESS_CURRENT") == 5004
+                                      and _i141("V141_STRESS_SUPERSEDED") == 1000
+                                      and _i141("V141_STRESS_LEAK_CUR") == 0
+                                      and _i141("V141_STRESS_LEAK_CTL") == 1000
+                                      and _i141("V141_STRESS_MISS_HITS") == 0),
+                }
+                v141c_ok = all(checks141c.values())
+                v141c_info = {
+                    "passed": bool(v141c_ok), "checks": checks141c,
+                    "tests": _i141("V141_TESTS", "0"), "fails": _i141("V141_FAILS"),
+                    "leak_cur": _i141("V141_SUPERSEDED_LEAK_CUR"),
+                    "leak_ctl": _i141("V141_SUPERSEDED_LEAK_CTL"),
+                    "leak_n": _i141("V141_SUPERSEDED_LEAK_N"),
+                    "latest_acc": _f141("V141_LATEST_ACC"),
+                    "updated_current_acc": _f141("V141_UPDATED_CURRENT_ACC"),
+                    "unchanged_acc": _f141("V141_UNCHANGED_ACC"),
+                    "stale_current": _f141("V141_STALE_CURRENT"),
+                    "stale_control": _f141("V141_STALE_CONTROL"),
+                    "zero_step_updates": _i141("V141_ZERO_STEP_UPDATES"),
+                    "replay_current_rows": _i141("V141_REPLAY_CURRENT_ROWS"),
+                    "replay_current_superseded": _i141("V141_REPLAY_CURRENT_SUPERSEDED"),
+                    "replay_all_rows": _i141("V141_REPLAY_ALL_ROWS"),
+                    "replay_all_superseded": _i141("V141_REPLAY_ALL_SUPERSEDED"),
+                    "replay_generic_stale": _i141("V141_REPLAY_GENERIC_STALE"),
+                    "routing_conditional": _f141("V141_ROUTING_CONDITIONAL"),
+                    "routing_conditional_full": _f141("V141_ROUTING_CONDITIONAL_FULL"),
+                    "routing_always_full": _f141("V141_ROUTING_ALWAYS_FULL"),
+                    "routing_always_current": _f141("V141_ROUTING_ALWAYS_CURRENT"),
+                    "routing_reader_only": _f141("V141_ROUTING_READER_ONLY"),
+                    "stale_conditional": _f141("V141_STALE_CONDITIONAL"),
+                    "stale_cond_full": _f141("V141_STALE_COND_FULL"),
+                    "stale_always_full": _f141("V141_STALE_ALWAYS_FULL"),
+                    "stale_always_current": _f141("V141_STALE_ALWAYS_CURRENT"),
+                    "arith_conditional": _f141("V141_ARITH_CONDITIONAL"),
+                    "arith_always_full": _f141("V141_ARITH_ALWAYS_FULL"),
+                    "arith_always_current": _f141("V141_ARITH_ALWAYS_CURRENT"),
+                    "fact_conditional": _f141("V141_FACT_CONDITIONAL"),
+                    "fact_always_full": _f141("V141_FACT_ALWAYS_FULL"),
+                    "fact_always_current": _f141("V141_FACT_ALWAYS_CURRENT"),
+                    "routing_gain_full": _f141("V141_ROUTING_GAIN_FULL"),
+                    "routing_gain_current": _f141("V141_ROUTING_GAIN_CURRENT"),
+                    "pool_threads": _i141("V141_POOL_THREADS", "0"),
+                    "pool_diff": _i141("V141_POOL_DIFF"),
+                    "pool_queries": _i141("V141_POOL_QUERIES"),
+                    "arena_delta": _i141("V141_ARENA_DELTA"),
+                    "stress_rows": _i141("V141_STRESS_ROWS"),
+                    "stress_current": _i141("V141_STRESS_CURRENT"),
+                    "stress_superseded": _i141("V141_STRESS_SUPERSEDED"),
+                    "stress_leak_cur": _i141("V141_STRESS_LEAK_CUR"),
+                    "stress_leak_ctl": _i141("V141_STRESS_LEAK_CTL"),
+                }
+                if not v141c_ok:
+                    v141_ok = False
+                    failures.append("v1.41 sapience C test")
+                    print(r141.stdout[-2500:])
+                    print("v141c checks:", checks141c)
+                print(f"{'PASS' if v141c_ok else 'FAIL'}  test_v141_sapience.c: {v141c_info['tests']} checks, "
+                      f"superseded leak cur/ctl {v141c_info['leak_cur']}/{v141c_info['leak_ctl']} of {v141c_info['leak_n']}, "
+                      f"latest/unchanged {v141c_info['latest_acc']:.3f}/{v141c_info['unchanged_acc']:.3f}, "
+                      f"routing conditional {v141c_info['routing_conditional']:.3f} vs always_full "
+                      f"{v141c_info['routing_always_full']:.3f} / always_current {v141c_info['routing_always_current']:.3f} "
+                      f"(cond_full {v141c_info['routing_conditional_full']:.3f}, stale {v141c_info['stale_cond_full']:.3f}), "
+                      f"replay current {v141c_info['replay_current_rows']} rows / 0 superseded, "
+                      f"4T==1T diff {v141c_info['pool_diff']}/{v141c_info['pool_queries']} q, "
+                      f"arena Δ {v141c_info['arena_delta']}, stress {v141c_info['stress_rows']} rows")
+                results["v1410_sapience_c"] = v141c_info
+
+        v141_ok = v141_ok and v141c_ok
+        v141_info = {"sapience_c": v141c_info}
+        results["v1410"] = {"passed": bool(v141_ok), **v141_info}
+        print(f"{'PASS' if v141_ok else 'FAIL'}  v1.41.0 section (Sapience versioned K-Cartridge: is_current/superseded, generation, zero-step upsert, conditional routing, is_current replay filter, R51 report)")
+        if not v141_ok:
+            failures.append("v1.41.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

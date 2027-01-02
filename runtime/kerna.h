@@ -18155,4 +18155,12 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_wavefit.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.41.0: Sapience-style versioned K-Cartridge runtime helper               */
+/* (kerna_vcart_* — is_current/superseded versions, generation epochs,       */
+/*  zero-step upsert, per-query fact gate conditional routing, optional      */
+/*  is_current replay filter; clean-room C11, heap only -> arena delta 0).   */
+/* ------------------------------------------------------------------------- */
+#include "kerna_sapience.h"
+
 #endif /* KERNA_H */
