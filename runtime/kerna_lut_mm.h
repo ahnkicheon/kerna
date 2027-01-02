@@ -412,57 +412,59 @@ static void lut_mm_auto(const lut_mat_t *L, const dense_mat_t *D,
 #endif
 
 /* ------------------------------------------------------------------ */
+/* v1.42.0 constant-LUT hygiene (Strata #12918 lesson: never build a    */
+/* lookup table at runtime or with AVX instructions before main).  The  */
+/* balanced-ternary digit tables and their hierarchical code indices are */
+/* now `static const` compile-time initializers in .rodata — no mutable */
+/* globals, no lazy init loop, no constructor, no pre-main SIMD code.   */
+/* Values are bit-identical to the v1.20-v1.41 runtime builder          */
+/* (verified in tests/test_v142_btc_ssm.c: LUT table parity + asm/.rodata*/
+/* hygiene check).                                                       */
+/* ------------------------------------------------------------------ */
 /* Balanced-ternary digit tables: g_digits[t][v] = t-th trit of v       */
 /* (v = sum_t g_digits[t][v] * 3^(4-t)), zero for v >= 122.             */
-/* ------------------------------------------------------------------ */
-static int16_t g_digits[5][LUT_TABLE_STRIDE] __attribute__((aligned(64)));
-static int g_digits_ready = 0;
+static const int16_t g_digits[5][128] __attribute__((aligned(64))) = {
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 },
+    { 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, 0, 0, 0, 0, 0, 0 },
+};
 /* v0.3 hierarchical table-build constant vectors (32 int16 lanes each):
  *   u-code 0..26 = (d0+1)*9 + (d1+1)*3 + (d2+1)  -> digits d0,d1,d2
  *   w-code 0..8  = (d3+1)*3 + (d4+1)             -> digits d3,d4
  *   g_idxu[g][i] / g_idxw[g][i] = codes of v = 32*g + i
  * so T_v = T_u[ucode] + T_w[wcode] can be assembled with two VPERMW
  * instead of five multiplies + adds per 32-entry group. */
-static int16_t g_u32[3][32] __attribute__((aligned(64)));
-static int16_t g_w32[2][32] __attribute__((aligned(64)));
-static int16_t g_idxu[4][32] __attribute__((aligned(64)));
-static int16_t g_idxw[4][32] __attribute__((aligned(64)));
+static const int16_t g_u32[3][32] __attribute__((aligned(64))) = {
+    { -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 },
+    { -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0 },
+    { -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, 0, 0, 0, 0, 0 },
+};
 
+static const int16_t g_w32[2][32] __attribute__((aligned(64))) = {
+    { -1, -1, -1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { -1, 0, 1, -1, 0, 1, -1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+static const int16_t g_idxu[4][32] __attribute__((aligned(64))) = {
+    { 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16 },
+    { 17, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20 },
+    { 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24 },
+    { 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 13, 13, 13, 13, 13, 13 },
+};
+
+static const int16_t g_idxw[4][32] __attribute__((aligned(64))) = {
+    { 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4 },
+    { 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+    { 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 4, 4, 4, 4, 4, 4 },
+};
+
+/* v1.42.0: kept as a no-op API shim for existing callers; every table is a
+ * compile-time const in .rodata, so there is nothing to initialise. */
 static void lut_mm_init(void)
 {
-    if (g_digits_ready) return;
-    memset(g_digits, 0, sizeof(g_digits));
-    for (int v = 0; v <= LUT_BYTE_MAX; v++) {
-        int rem = v;
-        for (int t = 4; t >= 0; t--) {
-            int r = rem % 3; /* rem >= 0 here */
-            int d = (r == 0) ? 0 : (r == 1 ? 1 : -1);
-            g_digits[t][v] = (int16_t)d;
-            rem = (rem - d) / 3;
-        }
-    }
-    memset(g_u32, 0, sizeof(g_u32));
-    memset(g_w32, 0, sizeof(g_w32));
-    memset(g_idxu, 0, sizeof(g_idxu));
-    memset(g_idxw, 0, sizeof(g_idxw));
-    for (int c = 0; c < 27; c++) {
-        g_u32[0][c] = (int16_t)(c / 9 - 1);
-        g_u32[1][c] = (int16_t)((c % 9) / 3 - 1);
-        g_u32[2][c] = (int16_t)(c % 3 - 1);
-    }
-    for (int c = 0; c < 9; c++) {
-        g_w32[0][c] = (int16_t)(c / 3 - 1);
-        g_w32[1][c] = (int16_t)(c % 3 - 1);
-    }
-    /* v = 122..127 are padding: g_digits is zero there -> codes (13,4) -> 0. */
-    for (int v = 0; v < LUT_TABLE_STRIDE; v++) {
-        const int u = ((int)g_digits[0][v] + 1) * 9 + ((int)g_digits[1][v] + 1) * 3
-                    + ((int)g_digits[2][v] + 1);
-        const int w = ((int)g_digits[3][v] + 1) * 3 + ((int)g_digits[4][v] + 1);
-        g_idxu[v >> 5][v & 31] = (int16_t)u;
-        g_idxw[v >> 5][v & 31] = (int16_t)w;
-    }
-    g_digits_ready = 1;
 }
 
 static void *aligned_alloc64(size_t bytes)
@@ -748,23 +750,45 @@ static void i2_mat_free(i2_mat_t *m)
     m->M = m->K = m->Kpad = m->nblocks = 0;
 }
 
-/* 256-entry decode LUT: one packed byte -> 4 int8 trits (as bytes). */
-static uint32_t g_i2_lut[256] __attribute__((aligned(64)));
-static int g_i2_lut_ready = 0;
+/* 256-entry decode LUT: one packed byte -> 4 int8 trits (as bytes).
+ * v1.42.0: compile-time `static const` in .rodata (was built at runtime). */
+static const uint32_t g_i2_lut[256] __attribute__((aligned(64))) = {
+    0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u, 0x00000100u, 0x00000101u, 0x000001FFu, 0x00000100u,
+    0x0000FF00u, 0x0000FF01u, 0x0000FFFFu, 0x0000FF00u, 0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u,
+    0x00010000u, 0x00010001u, 0x000100FFu, 0x00010000u, 0x00010100u, 0x00010101u, 0x000101FFu, 0x00010100u,
+    0x0001FF00u, 0x0001FF01u, 0x0001FFFFu, 0x0001FF00u, 0x00010000u, 0x00010001u, 0x000100FFu, 0x00010000u,
+    0x00FF0000u, 0x00FF0001u, 0x00FF00FFu, 0x00FF0000u, 0x00FF0100u, 0x00FF0101u, 0x00FF01FFu, 0x00FF0100u,
+    0x00FFFF00u, 0x00FFFF01u, 0x00FFFFFFu, 0x00FFFF00u, 0x00FF0000u, 0x00FF0001u, 0x00FF00FFu, 0x00FF0000u,
+    0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u, 0x00000100u, 0x00000101u, 0x000001FFu, 0x00000100u,
+    0x0000FF00u, 0x0000FF01u, 0x0000FFFFu, 0x0000FF00u, 0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u,
+    0x01000000u, 0x01000001u, 0x010000FFu, 0x01000000u, 0x01000100u, 0x01000101u, 0x010001FFu, 0x01000100u,
+    0x0100FF00u, 0x0100FF01u, 0x0100FFFFu, 0x0100FF00u, 0x01000000u, 0x01000001u, 0x010000FFu, 0x01000000u,
+    0x01010000u, 0x01010001u, 0x010100FFu, 0x01010000u, 0x01010100u, 0x01010101u, 0x010101FFu, 0x01010100u,
+    0x0101FF00u, 0x0101FF01u, 0x0101FFFFu, 0x0101FF00u, 0x01010000u, 0x01010001u, 0x010100FFu, 0x01010000u,
+    0x01FF0000u, 0x01FF0001u, 0x01FF00FFu, 0x01FF0000u, 0x01FF0100u, 0x01FF0101u, 0x01FF01FFu, 0x01FF0100u,
+    0x01FFFF00u, 0x01FFFF01u, 0x01FFFFFFu, 0x01FFFF00u, 0x01FF0000u, 0x01FF0001u, 0x01FF00FFu, 0x01FF0000u,
+    0x01000000u, 0x01000001u, 0x010000FFu, 0x01000000u, 0x01000100u, 0x01000101u, 0x010001FFu, 0x01000100u,
+    0x0100FF00u, 0x0100FF01u, 0x0100FFFFu, 0x0100FF00u, 0x01000000u, 0x01000001u, 0x010000FFu, 0x01000000u,
+    0xFF000000u, 0xFF000001u, 0xFF0000FFu, 0xFF000000u, 0xFF000100u, 0xFF000101u, 0xFF0001FFu, 0xFF000100u,
+    0xFF00FF00u, 0xFF00FF01u, 0xFF00FFFFu, 0xFF00FF00u, 0xFF000000u, 0xFF000001u, 0xFF0000FFu, 0xFF000000u,
+    0xFF010000u, 0xFF010001u, 0xFF0100FFu, 0xFF010000u, 0xFF010100u, 0xFF010101u, 0xFF0101FFu, 0xFF010100u,
+    0xFF01FF00u, 0xFF01FF01u, 0xFF01FFFFu, 0xFF01FF00u, 0xFF010000u, 0xFF010001u, 0xFF0100FFu, 0xFF010000u,
+    0xFFFF0000u, 0xFFFF0001u, 0xFFFF00FFu, 0xFFFF0000u, 0xFFFF0100u, 0xFFFF0101u, 0xFFFF01FFu, 0xFFFF0100u,
+    0xFFFFFF00u, 0xFFFFFF01u, 0xFFFFFFFFu, 0xFFFFFF00u, 0xFFFF0000u, 0xFFFF0001u, 0xFFFF00FFu, 0xFFFF0000u,
+    0xFF000000u, 0xFF000001u, 0xFF0000FFu, 0xFF000000u, 0xFF000100u, 0xFF000101u, 0xFF0001FFu, 0xFF000100u,
+    0xFF00FF00u, 0xFF00FF01u, 0xFF00FFFFu, 0xFF00FF00u, 0xFF000000u, 0xFF000001u, 0xFF0000FFu, 0xFF000000u,
+    0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u, 0x00000100u, 0x00000101u, 0x000001FFu, 0x00000100u,
+    0x0000FF00u, 0x0000FF01u, 0x0000FFFFu, 0x0000FF00u, 0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u,
+    0x00010000u, 0x00010001u, 0x000100FFu, 0x00010000u, 0x00010100u, 0x00010101u, 0x000101FFu, 0x00010100u,
+    0x0001FF00u, 0x0001FF01u, 0x0001FFFFu, 0x0001FF00u, 0x00010000u, 0x00010001u, 0x000100FFu, 0x00010000u,
+    0x00FF0000u, 0x00FF0001u, 0x00FF00FFu, 0x00FF0000u, 0x00FF0100u, 0x00FF0101u, 0x00FF01FFu, 0x00FF0100u,
+    0x00FFFF00u, 0x00FFFF01u, 0x00FFFFFFu, 0x00FFFF00u, 0x00FF0000u, 0x00FF0001u, 0x00FF00FFu, 0x00FF0000u,
+    0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u, 0x00000100u, 0x00000101u, 0x000001FFu, 0x00000100u,
+    0x0000FF00u, 0x0000FF01u, 0x0000FFFFu, 0x0000FF00u, 0x00000000u, 0x00000001u, 0x000000FFu, 0x00000000u,
+};
 
 static void i2_lut_init(void)
 {
-    if (g_i2_lut_ready) return;
-    for (int byte = 0; byte < 256; byte++) {
-        uint32_t v = 0;
-        for (int j = 0; j < 4; j++) {
-            unsigned c = ((unsigned)byte >> (2 * j)) & 3u;
-            uint8_t t = (uint8_t)(c == 1u ? 1 : (c == 2u ? 0xFF : 0));
-            v |= (uint32_t)t << (8 * j);
-        }
-        g_i2_lut[byte] = v;
-    }
-    g_i2_lut_ready = 1;
 }
 
 static void i2_decode_to_dense(const i2_mat_t *src, dense_mat_t *dst)

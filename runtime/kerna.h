@@ -18163,4 +18163,12 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_sapience.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.42.0: BTc-SSM multiscale shift-add recurrence runtime operator          */
+/* (kerna_btc_ssm_* — Q12 fixed point, 0 multiply / 0 float / 0 data branch, */
+/*  1-op round-to-nearest decay, 1-bit polarity input, AVX-512/AVX2 paths    */
+/*  bit-identical to the scalar fallback; 4*D state bytes, arena delta 0).   */
+/* ------------------------------------------------------------------------- */
+#include "kerna_btc_ssm.h"
+
 #endif /* KERNA_H */

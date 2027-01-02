@@ -10364,6 +10364,285 @@ def main():
         if not v141_ok:
             failures.append("v1.41.0 section")
 
+
+        # ==================================================================
+        # 55) v1.42.0 — BTc-SSM multiscale shift-add recurrence runtime helper
+        #     (runtime/kerna_btc_ssm.h: Q12 fixed point, 0 multiply / 0 float /
+        #     no data-dependent branch, 1-op round-to-nearest decay, 1-bit
+        #     polarity input, AVX-512/AVX2 + scalar bit-identical, 4T==1T,
+        #     D=4096 = 16 KiB state, arena delta 0) + constant-LUT hygiene
+        #     (runtime/kerna_lut_mm.h static const tables, no pre-main init)
+        # ==================================================================
+        v142_ok = True
+        v142_info = {}
+        cc142 = find_compiler(args.cc)
+        v142c_ok = False
+        v142c_info = {}
+        if cc142 is None:
+            v142_ok = False
+            failures.append("v1.42 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.42.0 section")
+        else:
+            src142 = ROOT / "tests" / "test_v142_btc_ssm.c"
+            bin142 = td / "test_v142_btc_ssm"
+            cmd142 = compiler_cmd(cc142) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src142), "-o", str(bin142), "-lm"]
+            pb142 = run(cmd142, env=base_env, timeout=600)
+            asm142_ok = False
+            asm142_info = {}
+            lut142_ok = False
+            lut142_info = {}
+            checks142c = {}
+            if pb142.returncode != 0:
+                v142_ok = False
+                failures.append("v1.42 btc-ssm C test build")
+                print(pb142.stderr[-2500:])
+            else:
+                def _parse_v142(stdout):
+                    d = {}
+                    for ln in stdout.splitlines():
+                        if ln.startswith("V142_") and "=" in ln:
+                            for tok in ln.split():
+                                if tok.startswith("V142_") and "=" in tok:
+                                    k, v = tok.split("=", 1)
+                                    d[k.strip()] = v
+                    return d
+                e142 = dict(base_env)
+                e142["KERNA_THREADS"] = "1"
+                r142 = run([str(bin142)], env=e142, timeout=900)
+                gk = _parse_v142(r142.stdout)
+                e142s = dict(e142)
+                e142s["KERNA_SIMD"] = "scalar"
+                r142s = run([str(bin142)], env=e142s, timeout=900)
+                gks = _parse_v142(r142s.stdout)
+                def _f142(d, k, dv="nan"):
+                    try:
+                        return float(d.get(k, dv))
+                    except Exception:
+                        return float(dv)
+                def _i142(d, k, dv="-1"):
+                    try:
+                        return int(float(d.get(k, dv)))
+                    except Exception:
+                        return int(dv)
+                ratio = _f142(gk, "V142_BIAS_RATIO")
+                cos_r = _f142(gk, "V142_COS_RNE")
+                cos_t = _f142(gk, "V142_COS_TRUNC")
+                bias_r = _f142(gk, "V142_BIAS_RNE")
+                bias_t = _f142(gk, "V142_BIAS_TRUNC")
+                simd_comp = _i142(gk, "V142_SIMD_COMPILED", "0")
+                checks142c = {
+                    "rc_zero": r142.returncode == 0 and "V142_BTC_SSM_TESTS_PASS" in r142.stdout,
+                    "scalar_rc_zero": r142s.returncode == 0 and "V142_BTC_SSM_TESTS_PASS" in r142s.stdout,
+                    "fails_zero": _i142(gk, "V142_FAILS") == 0 and _i142(gks, "V142_FAILS") == 0,
+                    "tests_ge_170": _i142(gk, "V142_TESTS", "0") >= 170,
+                    "recur_exact": (_i142(gk, "V142_RECUR_BAD") == 0
+                                    and _i142(gk, "V142_RECUR_CHECKS", "0") >= 50000),
+                    "simd_scalar_bitexact": (_i142(gk, "V142_SIMD_DIFF") == 0
+                                             and _i142(gks, "V142_SIMD_DIFF") == 0
+                                             and _i142(gk, "V142_SIMD_CLASSES") == 25),
+                    "simd_path_switch": ((_i142(gk, "V142_SIMD_PATH", "0") == simd_comp)
+                                         and _i142(gks, "V142_SIMD_PATH") == 0),
+                    "traj_hash_simd_eq_scalar": (gk.get("V142_TRAJ_HASH", "a") != "a"
+                                                 and gk.get("V142_TRAJ_HASH") == gks.get("V142_TRAJ_HASH")),
+                    "bias_steps_16384": (_i142(gk, "V142_BIAS_STEPS") == 16384
+                                         and _i142(gk, "V142_BIAS_D") == 4096),
+                    "bias_rne_small": abs(bias_r) < 5.0e-4,
+                    "bias_trunc_large": bias_t > 1.0e-3,
+                    "bias_ratio_ge_8": ratio >= 8.0,
+                    "cos_rne_gt_0_9999": cos_r > 0.9999,
+                    "cos_rne_gt_trunc": cos_r > cos_t,
+                    "state_16kib": (_i142(gk, "V142_STATE_BYTES_D4096", "0") == 16384
+                                    and _i142(gk, "V142_STATE_STRUCT_BYTES", "999") <= 32),
+                    "canary_ok": _i142(gk, "V142_CANARY_OK") == 1,
+                    "bench_d4096": (_i142(gk, "V142_BENCH_D") == 4096
+                                    and _i142(gk, "V142_BENCH_STEPS") == 20000
+                                    and _f142(gk, "V142_BENCH_US_PER_STEP") > 0.0),
+                    "pool_4t_1t": (_i142(gk, "V142_POOL_THREADS", "0") == 4
+                                   and _i142(gk, "V142_POOL_DIFF") == 0
+                                   and _i142(gk, "V142_POOL_STEPS") == 64
+                                   and _i142(gk, "V142_POOL_ELEMS") == 4096),
+                    "arena_delta_zero": _i142(gk, "V142_ARENA_DELTA") == 0,
+                    "lut_tables_const_equal": (_i142(gk, "V142_LUT_TABLE_DIFF") == 0
+                                               and _i142(gk, "V142_LUT_INIT_NOOP") == 1
+                                               and _i142(gk, "V142_LUT_MATMUL_DIFF") == 0
+                                               and _i142(gk, "V142_I2_DECODE_DIFF") == 0),
+                }
+
+                # ---- static contract: -S assembly of the inner step kernels ----
+                asm142 = td / "test_v142_btc_ssm.s"
+                cmd142s = compiler_cmd(cc142) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                                  "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                  "-S", str(src142), "-o", str(asm142)]
+                pa142 = run(cmd142s, env=base_env, timeout=600)
+                bad_re = re.compile(
+                    r"\b(i?mul[lq]?|i?div[lq]?|v?pmul\w*|v?fmadd\w*|v?fmsub\w*|v?fmul\w*|"
+                    r"v?mul[ps][sd]|v?add[ps][sd]|v?sub[ps][sd]|v?div[ps][sd]|v?sqrt[ps][sd]|"
+                    r"sqrts[sd]|v?cvt[a-z0-9_]*[ps][sd]|cvt[a-z0-9_]*[ps][sd]|"
+                    r"v?max[ps][sd]|v?min[ps][sd]|v?comis[sd]|v?ucomis[sd])\b")
+                kern_names = []
+                kern_bad = []
+                kern_imm_ok = True
+                if pa142.returncode == 0 and asm142.exists():
+                    lines142 = asm142.read_text(errors="replace").splitlines()
+                    bodies = {}
+                    cur = None
+                    for ln in lines142:
+                        mm = re.match(r"^(kerna_btc_kernel_[A-Za-z0-9_]+):", ln)
+                        if mm:
+                            cur = mm.group(1)
+                            bodies[cur] = []
+                            continue
+                        if cur is not None and re.match(r"^[A-Za-z_][A-Za-z0-9_.$]*:", ln):
+                            cur = None
+                            continue
+                        if cur is not None:
+                            bodies[cur].append(ln)
+                    for name, body in bodies.items():
+                        insts = []
+                        for ln in body:
+                            t = ln.split("#")[0].strip()
+                            if not t or t.startswith("."):
+                                continue
+                            mi = re.match(r"^([a-z][a-z0-9]*)", t)
+                            if mi:
+                                insts.append(mi.group(1))
+                        if not insts:
+                            continue
+                        kern_names.append(name)
+                        for mn in insts:
+                            if bad_re.fullmatch(mn):
+                                kern_bad.append((name, mn))
+                        if "_avx512_" in name:
+                            if "vpsrad" not in insts or "vpsravd" in insts:
+                                kern_imm_ok = False
+                asm142_ok = (pa142.returncode == 0 and len(kern_names) >= 2
+                             and len(kern_bad) == 0 and kern_imm_ok)
+                if simd_comp == 512:
+                    asm142_ok = asm142_ok and sum(1 for n in kern_names if "_avx512_" in n) == 5
+                asm142_info = {"passed": bool(asm142_ok), "kernels": len(kern_names),
+                               "forbidden": kern_bad[:8], "imm_shift_ok": bool(kern_imm_ok),
+                               "kernel_names": kern_names}
+                checks142c["asm_static_contract"] = asm142_ok
+
+                # ---- LUT constant hygiene static probes ----
+                lut_probe = td / "lut_probe.c"
+                lut_probe.write_text('#include "kerna.h"\n'
+                                     'int main(int argc, char **argv){ const int i = argc & 127; (void)argv;\n'
+                                     '  return (int)g_digits[0][i] + (int)g_u32[0][i & 31] + (int)g_w32[0][i & 31]\n'
+                                     '       + (int)g_idxu[0][i & 31] + (int)g_idxw[0][i & 31] + (int)g_i2_lut[i | 128]; }\n')
+                lut_neg = td / "lut_neg.c"
+                lut_neg.write_text('#include "kerna.h"\n'
+                                   'void f(void){ g_digits[0][0] = 1; g_i2_lut[0] = 2u; g_u32[0][0] = 3; }\n')
+                lut_s = td / "lut_probe.s"
+                lut_o = td / "lut_probe.o"
+                p_lut_s = run(compiler_cmd(cc142) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                     "-I", str(ROOT / "runtime"), "-S", str(lut_probe),
+                                                     "-o", str(lut_s)], env=base_env, timeout=300)
+                p_lut_o = run(compiler_cmd(cc142) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                     "-I", str(ROOT / "runtime"), "-c", str(lut_probe),
+                                                     "-o", str(lut_o)], env=base_env, timeout=300)
+                p_lut_neg = run(compiler_cmd(cc142) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                       "-I", str(ROOT / "runtime"), "-c", str(lut_neg),
+                                                       "-o", str(td / "lut_neg.o")], env=base_env, timeout=300)
+                rodata_ok = False
+                no_ctor_ok = False
+                if p_lut_s.returncode == 0 and lut_s.exists():
+                    sec = None
+                    secs = {}
+                    init_array = False
+                    for ln in lut_s.read_text(errors="replace").splitlines():
+                        st = ln.strip()
+                        if st.startswith(".section"):
+                            sec = st
+                            if "init_array" in st:
+                                init_array = True
+                        mm = re.match(r"^(g_digits|g_u32|g_w32|g_idxu|g_idxw|g_i2_lut):", st)
+                        if mm:
+                            secs[mm.group(1)] = sec or ""
+                    rodata_ok = (len(secs) == 6
+                                 and all("rodata" in v and "bss" not in v for v in secs.values()))
+                    no_ctor_ok = not init_array
+                hdr_ctor = False
+                for hp in (ROOT / "runtime").glob("*.h"):
+                    try:
+                        if re.search(r"__attribute__\s*\(\s*\(\s*constructor", hp.read_text(errors="replace")):
+                            hdr_ctor = True
+                    except Exception:
+                        pass
+                lut142_ok = (p_lut_s.returncode == 0 and p_lut_o.returncode == 0
+                             and p_lut_neg.returncode != 0 and rodata_ok and no_ctor_ok and not hdr_ctor)
+                lut142_info = {"passed": bool(lut142_ok), "probe_compile": p_lut_s.returncode == 0,
+                               "rodata_ok": bool(rodata_ok), "const_write_rejected": p_lut_neg.returncode != 0,
+                               "no_init_array": bool(no_ctor_ok), "no_ctor_attr": not hdr_ctor}
+                checks142c["lut_const_hygiene"] = lut142_ok
+
+                v142c_ok = all(checks142c.values())
+                v142c_info = {
+                    "passed": bool(v142c_ok), "checks": checks142c,
+                    "tests": _i142(gk, "V142_TESTS", "0"), "fails": _i142(gk, "V142_FAILS"),
+                    "recur_checks": _i142(gk, "V142_RECUR_CHECKS", "0"),
+                    "recur_bad": _i142(gk, "V142_RECUR_BAD"),
+                    "simd_compiled": simd_comp,
+                    "simd_path": _i142(gk, "V142_SIMD_PATH", "0"),
+                    "simd_classes": _i142(gk, "V142_SIMD_CLASSES", "0"),
+                    "simd_diff": _i142(gk, "V142_SIMD_DIFF"),
+                    "traj_hash": gk.get("V142_TRAJ_HASH", ""),
+                    "traj_hash_scalar": gks.get("V142_TRAJ_HASH", ""),
+                    "bias_steps": _i142(gk, "V142_BIAS_STEPS"),
+                    "bias_d": _i142(gk, "V142_BIAS_D"),
+                    "bias_rne": bias_r, "bias_trunc": bias_t, "bias_ratio": ratio,
+                    "cos_rne": cos_r, "cos_trunc": cos_t,
+                    "bias_rne_shift2_6": gk.get("V142_BIAS_RNE_SHIFT2_6", ""),
+                    "bias_trunc_shift2_6": gk.get("V142_BIAS_TRUNC_SHIFT2_6", ""),
+                    "state_bytes_d4096": _i142(gk, "V142_STATE_BYTES_D4096"),
+                    "state_struct_bytes": _i142(gk, "V142_STATE_STRUCT_BYTES"),
+                    "canary_ok": _i142(gk, "V142_CANARY_OK"),
+                    "bench_d": _i142(gk, "V142_BENCH_D"),
+                    "bench_steps": _i142(gk, "V142_BENCH_STEPS"),
+                    "bench_us_per_step": _f142(gk, "V142_BENCH_US_PER_STEP"),
+                    "bench_us_per_step_scalar": _f142(gks, "V142_BENCH_US_PER_STEP"),
+                    "bench_path": _i142(gk, "V142_BENCH_PATH"),
+                    "pool_threads": _i142(gk, "V142_POOL_THREADS", "0"),
+                    "pool_diff": _i142(gk, "V142_POOL_DIFF"),
+                    "pool_steps": _i142(gk, "V142_POOL_STEPS"),
+                    "pool_elems": _i142(gk, "V142_POOL_ELEMS"),
+                    "arena_delta": _i142(gk, "V142_ARENA_DELTA"),
+                    "lut_table_diff": _i142(gk, "V142_LUT_TABLE_DIFF"),
+                    "lut_matmul_diff": _i142(gk, "V142_LUT_MATMUL_DIFF"),
+                    "i2_decode_diff": _i142(gk, "V142_I2_DECODE_DIFF"),
+                    "asm": asm142_info, "lut": lut142_info,
+                }
+                if not v142c_ok:
+                    v142_ok = False
+                    failures.append("v1.42 btc-ssm C test")
+                    print(r142.stdout[-2500:])
+                    print("v142c checks:", checks142c)
+                print(f"{'PASS' if v142c_ok else 'FAIL'}  test_v142_btc_ssm.c: {v142c_info['tests']} checks, "
+                      f"recur {v142c_info['recur_bad']}/{v142c_info['recur_checks']} bad, "
+                      f"simd path {v142c_info['simd_path']} (compiled {v142c_info['simd_compiled']}) "
+                      f"classes {v142c_info['simd_classes']} diff {v142c_info['simd_diff']}, "
+                      f"traj {v142c_info['traj_hash']} == scalar {v142c_info['traj_hash_scalar']}, "
+                      f"bias rne/trunc {v142c_info['bias_rne']:+.6f}/{v142c_info['bias_trunc']:+.6f} "
+                      f"ratio {v142c_info['bias_ratio']:.2f}x cos {v142c_info['cos_rne']:.9f}, "
+                      f"state {v142c_info['state_bytes_d4096']} B, bench {v142c_info['bench_us_per_step']:.4f} us/step "
+                      f"(scalar {v142c_info['bench_us_per_step_scalar']:.4f}), "
+                      f"4T==1T diff {v142c_info['pool_diff']}/{v142c_info['pool_elems']}x{v142c_info['pool_steps']}, "
+                      f"arena Δ {v142c_info['arena_delta']}, "
+                      f"asm kernels {asm142_info.get('kernels', 0)} forbidden {len(asm142_info.get('forbidden', []))}, "
+                      f"lut const rodata {lut142_info.get('rodata_ok')} reject-write {lut142_info.get('const_write_rejected')}")
+                results["v1420_btc_ssm_c"] = v142c_info
+
+        v142_ok = v142_ok and v142c_ok
+        v142_info = {"btc_ssm_c": v142c_info}
+        results["v1420"] = {"passed": bool(v142_ok), **v142_info}
+        print(f"{'PASS' if v142_ok else 'FAIL'}  v1.42.0 section (BTc-SSM multiscale shift-add recurrence: Q12 0-mul/0-float inner step, "
+              f"1-op round-to-nearest decay, 1-bit polarity input, AVX-512/AVX2==scalar, 4T==1T, D=4096 16 KiB, "
+              f"constant-LUT hygiene, R52 report)")
+        if not v142_ok:
+            failures.append("v1.42.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
