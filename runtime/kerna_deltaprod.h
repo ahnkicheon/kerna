@@ -1,5 +1,21 @@
 /* ------------------------------------------------------------------------- */
-/* Kerna v1.44.0: runtime/kerna_deltaprod.h                                   */
+/* Kerna v1.44.0/v1.45.0: runtime/kerna_deltaprod.h                           */
+/*                                                                            */
+/* v1.45.0 adds fused single-pass AVX-512 fast paths for d = 16 / 32 / 64     */
+/* (nh = 1..4) — see the "v1.45.0 fused fast paths" block below.  They keep   */
+/* the exact per-element operation order of the v1.44.0 kernels, so outputs   */
+/* are BIT-IDENTICAL to v1.44.0 (scalar == AVX2 == AVX-512, 4T == 1T) while   */
+/* removing redundant passes over the state and hiding FMA latency chains:    */
+/*   - d=16: the whole 16x16 state lives in 16 zmm registers for the step     */
+/*     (one load pass + one store pass per token);                           */
+/*   - d=32/64: the 2 / 4 row blocks are interleaved (independent FMA        */
+/*     chains), the key-axis decay is folded into the first factor's dot     */
+/*     and axpy (rounded mul identical to the v1.44.0 colscale pass), and    */
+/*     the last factor's axpy + write + readout are fused into one pass      */
+/*     (each intermediate fma result is rounded exactly as before).          */
+/* The active SIMD tier now comes from the v1.45.0 runtime dispatch layer     */
+/* (kerna_dispatch_arch: CPUID/XGETBV + KERNA_SIMD=scalar|avx2|avx512 cap),   */
+/* so a -march=native binary never executes AVX-512 on a non-AVX-512 host.    */
 /*                                                                            */
 /* DeltaProduct — rank-n_h Householder-product recurrent state operator, pure */
 /* C11 (clean-room re-derivation of the DeltaProduct idea, R56 /             */
@@ -125,14 +141,22 @@ static size_t kerna_dp_state_bytes(int d)
 }
 
 /* Active SIMD path: 0 portable scalar, 2 AVX2, 512 AVX-512.
- * KERNA_SIMD=scalar|0|off forces 0 through kerna_simd_enabled(). */
+ * v1.45.0: the tier comes from the universal dispatch layer's runtime arch
+ * detection (kerna_dispatch_arch: CPUID/XGETBV + compiled tier + env cap
+ * KERNA_SIMD=scalar|avx2|avx512), with kerna_simd_enabled() still the scalar
+ * kill switch.  This keeps -march=native binaries SIGILL-free on older CPUs
+ * and makes KERNA_SIMD=avx2 force the AVX2 kernels on an AVX-512 host. */
 static int kerna_dp_simd_path(void)
 {
-#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
-    if (kerna_simd_enabled()) return 512;
+#if !defined(KERNA_NO_SIMD)
+    if (!kerna_simd_enabled()) return 0;
+    const int lvl = kerna_dispatch_arch_simd_level(kerna_dispatch_arch());
+#if KERNA_HAS_AVX512
+    if (lvl >= 512) return 512;
 #endif
-#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
-    if (kerna_simd_enabled()) return 2;
+#if KERNA_HAS_AVX2
+    if (lvl >= 2) return 2;
+#endif
 #endif
     return 0;
 }
@@ -387,6 +411,207 @@ static void kerna_dp_colouter_avx512(float *S, int d, const float *vv,
 #endif /* KERNA_HAS_AVX512 */
 
 /* ------------------------------------------------------------------------- */
+/* v1.45.0 fused fast paths for d = 16 / 32 / 64 (AVX-512, nh = 1..4)          */
+/*                                                                            */
+/* Bit-exactness contract: every element goes through the same rounded       */
+/* operations in the same order as the v1.44.0 kernels — decay mul (rounded), */
+/* dot over c = 0..d-1 in ascending order with fmaf, axpy fmaf, write fmaf,   */
+/* readout dot fmaf.  Fusing only removes memory passes/calls, never          */
+/* re-associates an accumulation: 0 differing bits vs v1.44.0 verified in     */
+/* tests/test_v145_dispatch.c (state + Y, all d/nh/alpha arms).              */
+/*   - d = 16: whole 16x16 state held in 16 zmm registers (one pass load/     */
+/*     store per token);                                                     */
+/*   - d = 32 (NB=2) / d = 64 (NB=4): all row blocks interleaved in every     */
+/*     column loop so the NB independent FMA chains hide each other's         */
+/*     latency (the v1.44.0 kernel serialised row blocks r0 one after the     */
+/*     other); decay is folded into factor 0's dot+axpy and the last         */
+/*     factor's axpy + write + readout are one column pass.                  */
+/* ------------------------------------------------------------------------- */
+#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
+
+static void kerna_dp_fast_d16_avx512(float *restrict S, const float *restrict q,
+                                     const float *restrict v,
+                                     const float *restrict alpha, int nh,
+                                     const float *const *k,
+                                     const float *restrict beta, float beta_w,
+                                     float *restrict y)
+{
+    __m512 s[16];
+#pragma unroll
+    for (int c = 0; c < 16; c++) s[c] = _mm512_loadu_ps(S + c * 16);
+    if (alpha) {
+#pragma unroll
+        for (int c = 0; c < 16; c++)
+            s[c] = _mm512_mul_ps(s[c], _mm512_set1_ps(alpha[c]));
+    }
+    for (int i = 0; i < nh; i++) {
+        const float *ki = k[i];
+        __m512 acc = _mm512_setzero_ps();
+#pragma unroll
+        for (int c = 0; c < 16; c++)
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(ki[c]), s[c], acc);
+        const float bi = beta[i];
+#pragma unroll
+        for (int c = 0; c < 16; c++)
+            s[c] = _mm512_fmadd_ps(_mm512_set1_ps(-(bi * ki[c])), acc, s[c]);
+    }
+    {
+        const float *k1 = k[0];
+        const __m512 vv = _mm512_loadu_ps(v);
+#pragma unroll
+        for (int c = 0; c < 16; c++)
+            s[c] = _mm512_fmadd_ps(_mm512_set1_ps(beta_w * k1[c]), vv, s[c]);
+    }
+#pragma unroll
+    for (int c = 0; c < 16; c++) _mm512_storeu_ps(S + c * 16, s[c]);
+    {
+        __m512 acc = _mm512_setzero_ps();
+#pragma unroll
+        for (int c = 0; c < 16; c++)
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(q[c]), s[c], acc);
+        _mm512_storeu_ps(y, acc);
+    }
+}
+
+#define KERNA_DP_DEFINE_FUSED_AVX512(NAME, NB)                                 \
+static void NAME(float *restrict S, int d, const float *restrict q,            \
+                 const float *restrict v, const float *restrict alpha, int nh, \
+                 const float *const *k, const float *restrict beta,            \
+                 float beta_w, float *restrict y)                              \
+{                                                                              \
+    __m512 acc[NB], vv[NB];                                                    \
+    for (int kk = 0; kk < NB; kk++) vv[kk] = _mm512_loadu_ps(v + kk * 16);    \
+    /* factor 0 with the key-axis decay folded in (nh > 1 only; nh == 1 is   \
+     * handled by the last-factor block below so no factor runs twice). */    \
+    if (nh > 1) {                                                              \
+        const float *ki = k[0];                                                \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm512_setzero_ps();         \
+        if (alpha) {                                                           \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 av = _mm512_set1_ps(alpha[c]);                    \
+                const __m512 kv = _mm512_set1_ps(ki[c]);                       \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    __m512 x = _mm512_loadu_ps(S + (size_t)c * d + kk * 16);   \
+                    x = _mm512_mul_ps(x, av);                                  \
+                    acc[kk] = _mm512_fmadd_ps(kv, x, acc[kk]);                 \
+                }                                                              \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 kv = _mm512_set1_ps(ki[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm512_fmadd_ps(kv,                              \
+                        _mm512_loadu_ps(S + (size_t)c * d + kk * 16), acc[kk]);\
+            }                                                                  \
+        }                                                                      \
+        const float bi = beta[0];                                              \
+        if (alpha) {                                                           \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 av = _mm512_set1_ps(alpha[c]);                    \
+                const __m512 mv = _mm512_set1_ps(-(bi * ki[c]));               \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    float *col = S + (size_t)c * d + kk * 16;                  \
+                    __m512 x = _mm512_mul_ps(_mm512_loadu_ps(col), av);        \
+                    _mm512_storeu_ps(col, _mm512_fmadd_ps(mv, acc[kk], x));    \
+                }                                                              \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 mv = _mm512_set1_ps(-(bi * ki[c]));               \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    float *col = S + (size_t)c * d + kk * 16;                  \
+                    _mm512_storeu_ps(col, _mm512_fmadd_ps(mv, acc[kk],         \
+                                          _mm512_loadu_ps(col)));              \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    /* middle factors 1..nh-2: dot pass + axpy pass */                         \
+    for (int i = 1; i < nh - 1; i++) {                                         \
+        const float *ki = k[i];                                                \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm512_setzero_ps();         \
+        for (int c = 0; c < d; c++) {                                          \
+            const __m512 kv = _mm512_set1_ps(ki[c]);                           \
+            for (int kk = 0; kk < NB; kk++)                                    \
+                acc[kk] = _mm512_fmadd_ps(kv,                                  \
+                    _mm512_loadu_ps(S + (size_t)c * d + kk * 16), acc[kk]);    \
+        }                                                                      \
+        const float bi = beta[i];                                              \
+        for (int c = 0; c < d; c++) {                                          \
+            const __m512 mv = _mm512_set1_ps(-(bi * ki[c]));                   \
+            for (int kk = 0; kk < NB; kk++) {                                  \
+                float *col = S + (size_t)c * d + kk * 16;                      \
+                _mm512_storeu_ps(col, _mm512_fmadd_ps(mv, acc[kk],             \
+                                      _mm512_loadu_ps(col)));                  \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    /* last factor: dot pass + fused (axpy + write + readout) pass */          \
+    {                                                                          \
+        const float *kl = k[nh - 1];                                           \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm512_setzero_ps();         \
+        if (nh == 1 && alpha) {                                                \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 av = _mm512_set1_ps(alpha[c]);                    \
+                const __m512 kv = _mm512_set1_ps(kl[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm512_fmadd_ps(kv,                              \
+                        _mm512_mul_ps(_mm512_loadu_ps(S + (size_t)c * d + kk * 16), av), acc[kk]); \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < d; c++) {                                      \
+                const __m512 kv = _mm512_set1_ps(kl[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm512_fmadd_ps(kv,                              \
+                        _mm512_loadu_ps(S + (size_t)c * d + kk * 16), acc[kk]);\
+            }                                                                  \
+        }                                                                      \
+        const float bl = beta[nh - 1];                                         \
+        const float *k1 = k[0];                                                \
+        __m512 yacc[NB];                                                       \
+        for (int kk = 0; kk < NB; kk++) yacc[kk] = _mm512_setzero_ps();        \
+        for (int c = 0; c < d; c++) {                                          \
+            const __m512 mv = _mm512_set1_ps(-(bl * kl[c]));                   \
+            const __m512 wv = _mm512_set1_ps(beta_w * k1[c]);                  \
+            const __m512 qv = _mm512_set1_ps(q[c]);                            \
+            for (int kk = 0; kk < NB; kk++) {                                  \
+                float *col = S + (size_t)c * d + kk * 16;                      \
+                __m512 x = _mm512_loadu_ps(col);                               \
+                if (nh == 1 && alpha)                                          \
+                    x = _mm512_mul_ps(x, _mm512_set1_ps(alpha[c]));            \
+                x = _mm512_fmadd_ps(mv, acc[kk], x);                           \
+                x = _mm512_fmadd_ps(wv, vv[kk], x);                            \
+                _mm512_storeu_ps(col, x);                                      \
+                yacc[kk] = _mm512_fmadd_ps(qv, x, yacc[kk]);                   \
+            }                                                                  \
+        }                                                                      \
+        for (int kk = 0; kk < NB; kk++)                                        \
+            _mm512_storeu_ps(y + kk * 16, yacc[kk]);                           \
+    }                                                                          \
+}
+
+KERNA_DP_DEFINE_FUSED_AVX512(kerna_dp_fast_nb2_avx512, 2)
+KERNA_DP_DEFINE_FUSED_AVX512(kerna_dp_fast_nb4_avx512, 4)
+
+/* v1.45.0 fast-path diagnostic: 16 / 32 / 64 when the fused AVX-512 kernel
+ * is active for this d, else 0 (generic v1.44.0 path). */
+static int kerna_dp_fast_kind(int d)
+{
+    if (kerna_dp_simd_path() != 512) return 0;
+    if (d == 16 || d == 32 || d == 64) return d;
+    return 0;
+}
+
+#endif /* KERNA_HAS_AVX512 && !KERNA_NO_SIMD */
+#if !(KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD))
+static int kerna_dp_fast_kind(int d)
+{
+    (void)d;
+    return 0;
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
 /* One-token step kernels (one per SIMD tier, generated from the same body)   */
 /* ------------------------------------------------------------------------- */
 
@@ -437,8 +662,21 @@ static void kerna_dp_step_dispatch(float *S, int d, const float *q, const float 
                                    const float *alpha, int nh, const float *const *k,
                                    const float *beta, float beta_w, float *y, int path)
 {
-#if KERNA_HAS_AVX512
+#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
     if (path == 512) {
+        /* v1.45.0 fused fast paths (bit-identical to the generic kernel). */
+        if (d == 16) {
+            kerna_dp_fast_d16_avx512(S, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
+        if (d == 32) {
+            kerna_dp_fast_nb2_avx512(S, d, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
+        if (d == 64) {
+            kerna_dp_fast_nb4_avx512(S, d, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
         kerna_dp_step_avx512(S, d, q, v, alpha, nh, k, beta, beta_w, y);
         return;
     }
@@ -542,6 +780,8 @@ static void kerna_dp_scan_worker(void *argp, int tid, int nth)
 {
     kerna_dp_scan_job_t *jb = (kerna_dp_scan_job_t *)argp;
     const int H = jb->H, d = jb->d, T = jb->T, nh = jb->nh;
+    /* v1.45.0: select the fast kernel once per worker, not per token. */
+    const int fast = (jb->path == 512 && (d == 16 || d == 32 || d == 64));
     for (int h = tid; h < H; h += nth) {
         float *S = jb->S + (size_t)h * (size_t)d * (size_t)d;
         for (int t = 0; t < T; t++) {
@@ -554,6 +794,19 @@ static void kerna_dp_scan_worker(void *argp, int tid, int nth)
                 k[i] = jb->K + (th * (size_t)nh + (size_t)i) * (size_t)d;
             const float *beta = jb->Beta + th * (size_t)nh;
             float *y = jb->Y + th * (size_t)d;
+#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
+            if (fast) {
+                if (d == 16)
+                    kerna_dp_fast_d16_avx512(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                else if (d == 32)
+                    kerna_dp_fast_nb2_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                else
+                    kerna_dp_fast_nb4_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                continue;
+            }
+#else
+            (void)fast;
+#endif
             kerna_dp_step_dispatch(S, d, q, v, alpha, nh, k, beta, jb->beta_w,
                                    y, jb->path);
         }

@@ -18182,11 +18182,25 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 #include "kerna_reglut.h"
 
 /* ------------------------------------------------------------------------- */
+/* v1.45.0: universal regime dispatch layer (kerna_dispatch_* — target-axis   */
+/* runtime detection + regime-axis LUT path selector + adaptive pool_spin     */
+/* hint + kerna_dispatch_summary diagnostics; pure C11, lazy 1x atomic cache, */
+/* no .init_array / pre-main SIMD, env KERNA_SIMD=scalar|avx2|avx512 cap,     */
+/* ARM NEON / portable scalar guarded branches). Included after kerna_reglut.h */
+/* (uses kerna_lut_mm_dispatch_pool / kerna_reglut_matmul5_pool) and before   */
+/* kerna_deltaprod.h (the v1.45.0 DeltaProduct fast path consults the         */
+/* effective arch).                                                           */
+/* ------------------------------------------------------------------------- */
+#include "kerna_dispatch.h"
+
+/* ------------------------------------------------------------------------- */
 /* v1.44.0: DeltaProduct rank-n_h Householder-product recurrent state operator */
 /* (kerna_dp_* — H_i = I - beta_i k_i k_i^T, S <- (S diag(alpha)) H_1..H_nh  */
 /*  + beta_w v k_1^T, y = S q, applied as O(n_h d^2) rank-1 row operations   */
 /*  (no dense d x d product matrix), AVX-512/AVX2/scalar bit-identical,      */
 /*  4T head-split pool == 1T bit-exact, arena delta 0; clean-room C11).      */
+/* v1.45.0: fused single-pass register-resident fast paths for d=16/32/64     */
+/* (nh=1..4, bit-identical to the v1.44.0 kernels; see kerna_deltaprod.h).    */
 /* Also defines the v1.44.0 two-world lut_mm 4T dispatch helper              */
 /* kerna_lut_mm_dispatch_pool in kerna_reglut.h (N < workers -> RegLUT        */
 /* output-row split, N >= workers -> existing lut_mm token split).            */

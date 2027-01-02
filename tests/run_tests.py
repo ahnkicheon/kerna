@@ -11113,6 +11113,326 @@ def main():
         if not v144_ok:
             failures.append("v1.44.0 section")
 
+        # ==================================================================
+        # 58) v1.45.0 — universal regime dispatch layer (runtime/kerna_dispatch.h:
+        #     target-axis runtime detection + regime-axis LUT path selector +
+        #     adaptive pool_spin hint + kerna_dispatch_summary + ARM guards) +
+        #     DeltaProduct d=16/32/64 fused fast paths (v1.44->v1.45 parity
+        #     0 diffs, f64 <= 1e-6, SIMD==scalar, 4T==1T, 15-pair benchmark)
+        # ==================================================================
+        v145_ok = True
+        v145_info = {}
+        cc145 = find_compiler(args.cc)
+        v145_t_ok = False
+        if cc145 is None:
+            v145_ok = False
+            failures.append("v1.45 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.45.0 section")
+        else:
+            def _parse_v145(stdout, prefix="V145_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i145(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f145(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            src145 = ROOT / "tests" / "test_v145_dispatch.c"
+            bin145 = td / "test_v145_dispatch"
+            cmd145 = compiler_cmd(cc145) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                            "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                            str(src145), "-o", str(bin145), "-lm"]
+            pb145 = run(cmd145, env=base_env, timeout=600)
+            if pb145.returncode != 0:
+                v145_ok = False
+                failures.append("v1.45 dispatch C test build")
+                print(pb145.stderr[-2500:])
+            else:
+                e145 = dict(base_env)
+                e145["KERNA_THREADS"] = "1"
+                r145 = run([str(bin145)], env=e145, timeout=1200)
+                gd = _parse_v145(r145.stdout)
+                e145s = dict(base_env)
+                e145s["KERNA_SIMD"] = "scalar"
+                e145s["V145_QUICK"] = "1"
+                e145s["KERNA_THREADS"] = "1"
+                r145s = run([str(bin145)], env=e145s, timeout=1200)
+                gs = _parse_v145(r145s.stdout)
+                bin145_a2 = td / "test_v145_dispatch_avx2"
+                cmd145_a2 = compiler_cmd(cc145) + ["-std=c11", "-O3", "-funroll-loops", "-march=haswell",
+                                                   "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(src145), "-o", str(bin145_a2), "-lm"]
+                pb145_a2 = run(cmd145_a2, env=base_env, timeout=600)
+                r145_a2 = None
+                if pb145_a2.returncode == 0:
+                    e145_a2 = dict(base_env)
+                    e145_a2["V145_QUICK"] = "1"
+                    e145_a2["KERNA_THREADS"] = "1"
+                    r145_a2 = run([str(bin145_a2)], env=e145_a2, timeout=1200)
+                ga = _parse_v145(r145_a2.stdout) if r145_a2 is not None else {}
+
+                # ---- static hygiene: no .init_array, no constructor attribute,
+                #      no SIMD instruction in the runtime arch probe ----
+                probe145 = td / "disp145_probe.c"
+                probe145.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ const int i = argc & 255; (void)argv;\n'
+                                    '  int (*volatile fp)(void) = kerna_dispatch_probe_hw;\n'
+                                    '  kerna_arch_t (*volatile fa)(void) = kerna_dispatch_arch;\n'
+                                    '  kerna_arch_t (*volatile fh)(void) = kerna_dispatch_hw_arch;\n'
+                                    '  kerna_dispatch_summary_t s;\n'
+                                    '  kerna_dispatch_summary(256 + i, 256, 4, 4, KERNA_SPIN_AUTO, &s);\n'
+                                    '  return (int)fa() + (int)s.path + s.spin_hint\n'
+                                    '       + kerna_dispatch_arch_simd_level(fh()) + fp(); }\n')
+                probe145_s = td / "disp145_probe.s"
+                p145s = run(compiler_cmd(cc145) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe145),
+                                                   "-o", str(probe145_s)], env=base_env, timeout=300)
+                no_init_arr = False
+                no_detect_simd = False
+                if p145s.returncode == 0 and probe145_s.exists():
+                    asm_txt = probe145_s.read_text(errors="replace")
+                    no_init_arr = ("init_array" not in asm_txt)
+                    simd_hit = False
+                    found_fn = False
+                    for fn in ("kerna_dispatch_probe_hw", "kerna_dispatch_arch",
+                               "kerna_dispatch_hw_arch", "kerna_dispatch_select_ex"):
+                        m = re.search(r"^%s:[^\n]*\n(.*?)^\.Lfunc_end" % re.escape(fn), asm_txt, re.S | re.M)
+                        if m:
+                            found_fn = True
+                            for ln in m.group(1).splitlines():
+                                st = ln.strip()
+                                if st.startswith("#") or st.startswith(".") or st.startswith("//"):
+                                    continue
+                                if re.search(r"\b(ymm|zmm)\d|vfmadd|vpxor|vperm|vmovdq", st):
+                                    simd_hit = True
+                    no_detect_simd = (not simd_hit) and found_fn
+                hdr_ctor145 = False
+                for hp in (ROOT / "runtime").glob("*.h"):
+                    try:
+                        if re.search(r"__attribute__\s*\(\s*\(\s*constructor", hp.read_text(errors="replace")):
+                            hdr_ctor145 = True
+                    except Exception:
+                        pass
+                static145_ok = (p145s.returncode == 0 and no_init_arr and not hdr_ctor145 and no_detect_simd)
+
+                cksum_ref = gd.get("V145_DP_CHECKSUM", "")
+                checksum_eq = (cksum_ref != "" and gd.get("V145_DP_CHECKSUM_SCALAR") == cksum_ref
+                               and gd.get("V145_DP_CHECKSUM_AVX2") == cksum_ref
+                               and gs.get("V145_DP_CHECKSUM") == cksum_ref
+                               and ga.get("V145_DP_CHECKSUM") == cksum_ref)
+                bench_ok = True
+                bench_vals = {}
+                for dd in (16, 32, 64):
+                    sp = _f145(gd, f"V145_DP_BENCH_SPEEDUP_{dd}")
+                    v144us = _f145(gd, f"V145_DP_BENCH_V144_US_{dd}")
+                    v145us = _f145(gd, f"V145_DP_BENCH_FAST_US_{dd}")
+                    wins = _i145(gd, f"V145_DP_BENCH_WINS_{dd}", "0")
+                    bench_vals[str(dd)] = {"speedup": sp, "v144_us": v144us, "v145_us": v145us, "wins": wins}
+                    if not (math.isfinite(sp) and sp > 1.05 and math.isfinite(v144us) and v144us > 0.0
+                            and math.isfinite(v145us) and v145us > 0.0 and wins >= 9):
+                        bench_ok = False
+
+                checks145 = {
+                    "rc_zero": r145.returncode == 0 and "V145_DISPATCH_TESTS_PASS" in r145.stdout,
+                    "scalar_rc_zero": r145s.returncode == 0 and "V145_DISPATCH_TESTS_PASS" in r145s.stdout,
+                    "avx2_rc_zero": (pb145_a2.returncode == 0 and r145_a2 is not None
+                                     and r145_a2.returncode == 0
+                                     and "V145_DISPATCH_TESTS_PASS" in r145_a2.stdout),
+                    "fails_zero": (_i145(gd, "V145_FAILS") == 0 and _i145(gs, "V145_FAILS") == 0
+                                   and _i145(ga, "V145_FAILS") == 0),
+                    "tests_ge_280": _i145(gd, "V145_TESTS", "0") >= 280,
+                    "static_hygiene": static145_ok,
+                    # D1 arch detection (native host: AVX-512 VBMI)
+                    "arch_hw_avx512": _i145(gd, "V145_ARCH_HW") >= 3,
+                    "arch_default": (_i145(gd, "V145_ARCH_DEFAULT") >= 3
+                                     and _i145(gd, "V145_ARCH_DEFAULT") <= _i145(gd, "V145_ARCH_HW")
+                                     and _i145(gd, "V145_ARCH_DEFAULT_LEVEL") == 512),
+                    "env_scalar": (_i145(gd, "V145_ENV_SCALAR_ARCH") == 0
+                                   and _i145(gd, "V145_ENV_SCALAR_DPPATH") == 0),
+                    "env_avx2": (_i145(gd, "V145_ENV_AVX2_ARCH") == 2
+                                 and _i145(gd, "V145_ENV_AVX2_DPPATH") == 2),
+                    "env_avx512": (_i145(gd, "V145_ENV_AVX512_ARCH") >= 3
+                                   and _i145(gd, "V145_ENV_AVX512_DPPATH") == 512),
+                    "env_invalid_ignored": _i145(gd, "V145_ENV_INVALID_IGNORED") == 1,
+                    "lazy_cache": (_i145(gd, "V145_ARCH_CACHE_HOLD") == 1
+                                   and _i145(gd, "V145_ARCH_AFTER_RESET") == 0),
+                    "thread_agree": (_i145(gd, "V145_ARCH_THREAD_AGREE") == 1
+                                     and _i145(gd, "V145_ARCH_THREAD_LEVEL") == 512),
+                    # D2 regime boundaries (native VBMI)
+                    "boundaries": (
+                        _i145(gd, "V145_B_SINGLE_SMALL_PATH") == 0
+                        and _i145(gd, "V145_B_SINGLE_LARGE_PATH") == 1
+                        and _i145(gd, "V145_B_SMALLBATCH_SMALL_PATH") == 0
+                        and _i145(gd, "V145_B_SMALLBATCH_LARGE_PATH") == 1
+                        and _i145(gd, "V145_B_LARGEBATCH_SMALL_PATH") == 0
+                        and _i145(gd, "V145_B_LARGEBATCH_LARGE_PATH") == 2
+                        and _i145(gd, "V145_B_W1_PATH") == 0
+                        and _i145(gd, "V145_B_AVX2_LARGE_PATH") == 1
+                        and _i145(gd, "V145_B_AVX2_VBMI") == 0
+                        and _i145(gd, "V145_B_SCALAR_LARGE_PATH") == 0),
+                    "workers_eff": (_i145(gd, "V145_B_WORKERS_EFF_N1") == 4
+                                    and _i145(gd, "V145_B_WORKERS_EFF_N2") == 4
+                                    and _i145(gd, "V145_B_WORKERS_EFF_N8") == 4
+                                    and _i145(gd, "V145_B_W1_WEFF") == 1
+                                    and _i145(gd, "V145_B_W8_N4_PATH") == 1
+                                    and _i145(gd, "V145_B_W8_N8_WEFF") == 8),
+                    "regime_classes": (_i145(gd, "V145_B_REGIME_SMALL") == 0
+                                       and _i145(gd, "V145_B_REGIME_2048_1") == 1
+                                       and _i145(gd, "V145_B_REGIME_DRAM") == 2
+                                       and _i145(gd, "V145_B_L1_L2_CROSS") == 1
+                                       and _i145(gd, "V145_B_L2_DRAM_CROSS") == 1
+                                       and _i145(gd, "V145_B_NCLASS_SMALL") == 1
+                                       and _i145(gd, "V145_B_NCLASS_LARGE") == 2),
+                    "ws_pins": (_i145(gd, "V145_WS_64_1") == 1396
+                                and _i145(gd, "V145_WS_512_1") == 57037
+                                and _i145(gd, "V145_WS_1024_1") == 218932),
+                    "select_agree": _i145(gd, "V145_SELECT_AGREE") == 1,
+                    "regime_grid": (_i145(gd, "V145_REGIME_CASES", "0") >= 400
+                                    and _i145(gd, "V145_REGIME_L1", "0") > 0
+                                    and _i145(gd, "V145_REGIME_L2", "0") > 0
+                                    and _i145(gd, "V145_REGIME_DRAM", "0") > 0
+                                    and _i145(gd, "V145_PATH_SINGLE", "0") > 0
+                                    and _i145(gd, "V145_PATH_ROW", "0") > 0
+                                    and _i145(gd, "V145_PATH_TOKEN", "0") > 0),
+                    "spin_hints": (_i145(gd, "V145_SPIN_AUTO_ZERO_ALL") == 1
+                                   and _i145(gd, "V145_SPIN_LOWLAT_OK") == 1
+                                   and _i145(gd, "V145_SPIN_ZERO_ALL") == 1
+                                   and _i145(gd, "V145_SPIN_UNKNOWN_AUTO") == 1),
+                    # D4 auto executor + spin=0 pool safety
+                    "auto_exec": (_i145(gd, "V145_AUTO_POOL_THREADS") == 4
+                                  and _i145(gd, "V145_AUTO_CASES", "0") >= 5
+                                  and _i145(gd, "V145_AUTO_ELEMS", "0") >= 20000
+                                  and _i145(gd, "V145_AUTO_DIFF") == 0
+                                  and _i145(gd, "V145_AUTO_PARTS_MASK") == 7
+                                  and _i145(gd, "V145_AUTO_SPIN_HINT_ZERO") == 1),
+                    "auto_scalar_avx2": (_i145(gd, "V145_AUTO_AVX2_DIFF") == 0
+                                         and _i145(gd, "V145_AUTO_AVX2_PATH") in (1, 2)
+                                         and _i145(gd, "V145_AUTO_SCALAR_PATH") == 0
+                                         and _i145(gd, "V145_AUTO_SCALAR_DIFF") == 0),
+                    # D5-D8 DeltaProduct
+                    "dp_fast_kinds": (_i145(gd, "V145_DP_SIMD_PATH") == 512
+                                      and _i145(gd, "V145_DP_FAST_KIND_16") == 16
+                                      and _i145(gd, "V145_DP_FAST_KIND_32") == 32
+                                      and _i145(gd, "V145_DP_FAST_KIND_64") == 64
+                                      and _i145(gd, "V145_DP_FAST_KIND_17") == 0
+                                      and _i145(gd, "V145_DP_FAST_KIND_33") == 0),
+                    "dp_parity_v144": (_i145(gd, "V145_DP_PARITY_SHAPES", "0") >= 48
+                                       and _i145(gd, "V145_DP_PARITY_ELEMS", "0") >= 30000
+                                       and _i145(gd, "V145_DP_PARITY_DIFF") == 0),
+                    "dp_simd_scalar": (_i145(gd, "V145_DP_SIMD_DIFF") == 0
+                                       and _i145(gd, "V145_DP_SIMD_ELEMS", "0") >= 20000
+                                       and checksum_eq),
+                    "dp_f64": (_i145(gd, "V145_DP_F64_FIXTURES", "0") >= 10
+                               and _f145(gd, "V145_DP_F64_STATE_MAX_REL") <= 1.0e-6
+                               and _f145(gd, "V145_DP_F64_OUT_MAX_REL") <= 1.0e-6),
+                    "dp_pool_4t": (_i145(gd, "V145_DP_POOL_THREADS") == 4
+                                   and _i145(gd, "V145_DP_POOL_DIFF") == 0
+                                   and _i145(gd, "V145_DP_POOL_ELEMS", "0") >= 20000
+                                   and _i145(gd, "V145_DP_POOL_CALLS", "0") >= 8),
+                    "dp_arena_canary": (_i145(gd, "V145_DP_ARENA_DELTA") == 0
+                                        and _i145(gd, "V145_DP_CANARY_OK") == 1),
+                    "dp_bench": (_i145(gd, "V145_DP_BENCH_RUNS", "0") >= 3
+                                 and _i145(gd, "V145_DP_BENCH_PARITY_DIFF") == 0
+                                 and bench_ok),
+                    # scalar-env and AVX2-only build behaviour
+                    "scalar_env_run": (_i145(gs, "V145_DP_SIMD_PATH") == 0
+                                       and _i145(gs, "V145_FAILS") == 0),
+                    "avx2_build": (_i145(ga, "V145_ARCH_DEFAULT") == 2
+                                   and _i145(ga, "V145_ENV_SCALAR_ARCH") == 0
+                                   and _i145(ga, "V145_ENV_AVX2_ARCH") == 2
+                                   and _i145(ga, "V145_ENV_AVX512_ARCH") == 2
+                                   and _i145(ga, "V145_B_LARGEBATCH_LARGE_PATH") == 1
+                                   and _i145(ga, "V145_AUTO_PARTS_MASK") == 3
+                                   and _i145(ga, "V145_AUTO_DIFF") == 0
+                                   and _i145(ga, "V145_DP_SIMD_PATH") == 2
+                                   and _i145(ga, "V145_DP_FAST_KIND_16") == 0
+                                   and _i145(ga, "V145_FAILS") == 0),
+                }
+                v145_t_ok = all(checks145.values())
+                bench_keys = {}
+                for dd in (16, 32, 64):
+                    bench_keys[f"speedup_{dd}"] = _f145(gd, f"V145_DP_BENCH_SPEEDUP_{dd}")
+                    bench_keys[f"wins_{dd}"] = _i145(gd, f"V145_DP_BENCH_WINS_{dd}", "0")
+                    bench_keys[f"v144_us_{dd}"] = _f145(gd, f"V145_DP_BENCH_V144_US_{dd}")
+                    bench_keys[f"fast_us_{dd}"] = _f145(gd, f"V145_DP_BENCH_FAST_US_{dd}")
+                    bench_keys[f"fast_us_per_step_{dd}"] = _f145(gd, f"V145_DP_BENCH_FAST_US_PER_STEP_{dd}")
+                    bench_keys[f"v144_us_per_step_{dd}"] = _f145(gd, f"V145_DP_BENCH_V144_US_PER_STEP_{dd}")
+                v145_info = {
+                    "passed": bool(v145_t_ok), "checks": checks145,
+                    "tests": _i145(gd, "V145_TESTS", "0"), "fails": _i145(gd, "V145_FAILS"),
+                    "arch_hw": _i145(gd, "V145_ARCH_HW"), "arch_default": _i145(gd, "V145_ARCH_DEFAULT"),
+                    "arch_default_name": gd.get("V145_ARCH_DEFAULT_NAME", ""),
+                    "env_scalar_arch": _i145(gd, "V145_ENV_SCALAR_ARCH"),
+                    "env_avx2_arch": _i145(gd, "V145_ENV_AVX2_ARCH"),
+                    "env_avx512_arch": _i145(gd, "V145_ENV_AVX512_ARCH"),
+                    "regime_cases": _i145(gd, "V145_REGIME_CASES", "0"),
+                    "path_single": _i145(gd, "V145_PATH_SINGLE", "0"),
+                    "path_row": _i145(gd, "V145_PATH_ROW", "0"),
+                    "path_token": _i145(gd, "V145_PATH_TOKEN", "0"),
+                    "auto_cases": _i145(gd, "V145_AUTO_CASES", "0"),
+                    "auto_elems": _i145(gd, "V145_AUTO_ELEMS", "0"),
+                    "auto_diff": _i145(gd, "V145_AUTO_DIFF"),
+                    "auto_parts_mask": _i145(gd, "V145_AUTO_PARTS_MASK"),
+                    "dp_parity_shapes": _i145(gd, "V145_DP_PARITY_SHAPES", "0"),
+                    "dp_parity_elems": _i145(gd, "V145_DP_PARITY_ELEMS", "0"),
+                    "dp_parity_diff": _i145(gd, "V145_DP_PARITY_DIFF"),
+                    "dp_checksum": cksum_ref,
+                    "dp_simd_diff": _i145(gd, "V145_DP_SIMD_DIFF"),
+                    "dp_simd_elems": _i145(gd, "V145_DP_SIMD_ELEMS", "0"),
+                    "dp_f64_fixtures": _i145(gd, "V145_DP_F64_FIXTURES", "0"),
+                    "dp_f64_state_max_rel": _f145(gd, "V145_DP_F64_STATE_MAX_REL"),
+                    "dp_f64_out_max_rel": _f145(gd, "V145_DP_F64_OUT_MAX_REL"),
+                    "dp_pool_diff": _i145(gd, "V145_DP_POOL_DIFF"),
+                    "dp_pool_elems": _i145(gd, "V145_DP_POOL_ELEMS", "0"),
+                    "dp_arena_delta": _i145(gd, "V145_DP_ARENA_DELTA"),
+                    "dp_canary_ok": _i145(gd, "V145_DP_CANARY_OK"),
+                    "static": {"no_init_array": bool(no_init_arr), "no_ctor_attr": not hdr_ctor145,
+                               "detect_no_simd_asm": bool(no_detect_simd)},
+                    "bench": bench_vals,
+                    "bench_summary": bench_keys,
+                    "avx2_build": {"arch_default": _i145(ga, "V145_ARCH_DEFAULT"),
+                                   "dp_simd_path": _i145(ga, "V145_DP_SIMD_PATH"),
+                                   "checksum": ga.get("V145_DP_CHECKSUM", "")},
+                }
+                if not v145_t_ok:
+                    v145_ok = False
+                    failures.append("v1.45 dispatch C test")
+                    print(r145.stdout[-3000:])
+                    print("v145 checks:", {k: v for k, v in checks145.items() if not v})
+                print(f"{'PASS' if v145_t_ok else 'FAIL'}  test_v145_dispatch.c: {v145_info['tests']} checks, "
+                      f"arch {v145_info['arch_default_name']} (hw {v145_info['arch_hw']}, env scalar/avx2/avx512 "
+                      f"{v145_info['env_scalar_arch']}/{v145_info['env_avx2_arch']}/{v145_info['env_avx512_arch']}), "
+                      f"regime grid {v145_info['regime_cases']} single/row/token "
+                      f"{v145_info['path_single']}/{v145_info['path_row']}/{v145_info['path_token']}, "
+                      f"auto {v145_info['auto_cases']} cases {v145_info['auto_elems']} elems diff {v145_info['auto_diff']}, "
+                      f"dp v144 parity {v145_info['dp_parity_shapes']} shapes/{v145_info['dp_parity_elems']} elems "
+                      f"diff {v145_info['dp_parity_diff']}, checksum {v145_info['dp_checksum']}, "
+                      f"f64 rel {v145_info['dp_f64_state_max_rel']:.3e}/{v145_info['dp_f64_out_max_rel']:.3e}, "
+                      f"4T==1T {v145_info['dp_pool_diff']}/{v145_info['dp_pool_elems']}, arena Δ {v145_info['dp_arena_delta']}, "
+                      f"bench x{bench_keys['speedup_16']:.2f}/x{bench_keys['speedup_32']:.2f}/x{bench_keys['speedup_64']:.2f} "
+                      f"(wins {bench_keys['wins_16']}/{bench_keys['wins_32']}/{bench_keys['wins_64']} of 15)")
+                results["v1450_dispatch_c"] = v145_info
+
+        v145_ok = v145_t_ok and cc145 is not None
+        results["v1450"] = {"passed": bool(v145_ok), **v145_info}
+        print(f"{'PASS' if v145_ok else 'FAIL'}  v1.45.0 section (universal regime dispatch layer: runtime arch "
+              f"detection avx512vbmi/avx512f/avx2/neon/scalar + env cap, regime-axis LUT path selector, "
+              f"adaptive pool_spin hint, summary diagnostics, ARM guards; DeltaProduct d=16/32/64 fused fast "
+              f"paths bit-identical to v1.44.0, f64 <= 1e-6, 4T==1T, arena delta 0, 15-pair benchmark; R57 report)")
+        if not v145_ok:
+            failures.append("v1.45.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
