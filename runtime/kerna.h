@@ -18240,4 +18240,21 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_expert_cache.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.48.0: Muon NS5 Newton-Schulz helper (kerna_muon_* — 5-step quintic     */
+/* polar orthogonalisation of the R65 Muon update: AVX-512/AVX2 column-lane  */
+/* fast paths bit-identical to the scalar reference, 4T pool == 1T, caller    */
+/* scratch only -> arena delta 0; wd_scale shrinkage-rate matching helpers). */
+/* ------------------------------------------------------------------------- */
+#include "kerna_muon.h"
+
+/* ------------------------------------------------------------------------- */
+/* v1.48.0: 2DSD Shared-KV Looped-Pass Slot helper (kerna_2dsd_* — R64       */
+/* Part 3 ADOPT: ONE fp16 K/V cache backing K looped passes (-(K-1)/K bytes, */
+/* -75% at K=4), staged draft tail inside the same buffer, deterministic     */
+/* commit/rollback indices for greedy speculative verification; caller       */
+/* memory only -> arena delta 0).                                            */
+/* ------------------------------------------------------------------------- */
+#include "kerna_2dsd_kv.h"
+
 #endif /* KERNA_H */

@@ -12040,6 +12040,323 @@ def main():
         if not v147_ok:
             failures.append("v1.47.0 section")
 
+        # ==================================================================
+        # 61) v1.48.0 — Muon NS5 helper (runtime/kerna_muon.h: R65 quintic
+        #     Newton-Schulz X <- aX + (bA + cA^2)X, A=XX^T, 5 steps, AVX-512/
+        #     AVX2 column-lane fast paths bit-identical to the scalar
+        #     reference, 4T pool == 1T, arena delta 0, fp64 reference +
+        #     orthogonality check, R65 wd_scale shrinkage-rate matching)
+        #     + 2DSD Shared-KV Looped-Pass Slot helper (runtime/
+        #     kerna_2dsd_kv.h: R64 Part 3 ADOPT single fp16 KV cache backing
+        #     K looped passes -(K-1)/K bytes, staged draft tail in the same
+        #     buffer, deterministic commit/rollback indices, 100% greedy
+        #     parity L=32..2048) + R64/R65 sanitized reports (R29-R65)
+        # ==================================================================
+        v148_ok = True
+        v148_info = {}
+        cc148 = find_compiler(args.cc)
+        v148_t_ok = False
+        if cc148 is None:
+            v148_ok = False
+            failures.append("v1.48 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.48.0 section")
+        else:
+            def _parse_v148(stdout, prefix="V148_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i148(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f148(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            src148 = ROOT / "tests" / "test_v148_muon_2dsd.c"
+            bin148 = td / "test_v148_muon_2dsd"
+            # Strict IEEE evaluation order (-ffp-contract=off, no -ffast-math):
+            # scalar == SIMD bit-exactness and the naive-NS5 parity compare
+            # need identical rounding (fast-math allows reassociation/FMA).
+            cmd148 = compiler_cmd(cc148) + ["-std=c11", "-O2", "-march=native",
+                                            "-ffp-contract=off", "-pthread", "-w",
+                                            "-I", str(ROOT / "runtime"),
+                                            str(src148), "-o", str(bin148), "-lm"]
+            pb148 = run(cmd148, env=base_env, timeout=600)
+            if pb148.returncode != 0:
+                v148_ok = False
+                failures.append("v1.48 muon/2dsd C test build")
+                print(pb148.stderr[-2500:])
+            else:
+                e148 = dict(base_env)
+                e148["KERNA_THREADS"] = "4"
+                r148 = run([str(bin148)], env=e148, timeout=1200)
+                g = _parse_v148(r148.stdout)
+                e148q = dict(base_env)
+                e148q["KERNA_THREADS"] = "4"
+                e148q["V148_QUICK"] = "1"
+                r148q = run([str(bin148)], env=e148q, timeout=1200)
+                gq = _parse_v148(r148q.stdout)
+
+                # ---- static hygiene: no .init_array, no constructor attr, no
+                #      heap calls in the two headers, const table in .rodata ----
+                probe148 = td / "muon148_probe.c"
+                probe148.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ (void)argv; const int i = argc & 255;\n'
+                                    '  const volatile float *cp = &kerna_muon_ns5_coef[i % 3];\n'
+                                    '  const volatile char *pn = kerna_2dsd_policy_name();\n'
+                                    '  float xs[16] = {0}; float X[16] = {0};\n'
+                                    '  kerna_muon_ns5_f32(X, 4, 4, xs);\n'
+                                    '  kerna_2dsd_plan_t pl; int dr[4] = {1,2,3,4}, vr[4] = {2,3,4,5};\n'
+                                    '  kerna_2dsd_plan_greedy(0, 4, 1, dr, vr, &pl);\n'
+                                    '  kerna_2dsd_cache_t c; (void)c;\n'
+                                    '  return (int)cp[0] + (int)pn[0] + (int)sizeof(kerna_2dsd_cache_t) + (int)sizeof(pl)\n'
+                                    '       + (int)kerna_2dsd_cache_bytes(48, 32) + (int)kerna_muon_ns5_scratch_floats(64, 64)\n'
+                                    '       + (int)kerna_muon_ns5_flops(4, 4, 5) + kerna_muon_version() + kerna_2dsd_version(); }\n')
+                probe148_s = td / "muon148_probe.s"
+                p148s = run(compiler_cmd(cc148) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe148),
+                                                   "-o", str(probe148_s)], env=base_env, timeout=300)
+                no_init_arr = False
+                rodata_table = False
+                if p148s.returncode == 0 and probe148_s.exists():
+                    asm_txt = probe148_s.read_text(errors="replace")
+                    no_init_arr = ("init_array" not in asm_txt)
+                    ro = re.search(r"\.section\s+\.rodata[^\n]*\n(.*?)(?=\n\t\.section|\Z)",
+                                   asm_txt, re.S)
+                    ro_txt = ro.group(1) if ro else ""
+                    rodata_table = ("kerna_muon_ns5_coef:" in ro_txt)
+                hdr_ctor148 = False
+                hdr_malloc148 = False
+                hdr_const148 = False
+                for hn in ("kerna_muon.h", "kerna_2dsd_kv.h"):
+                    hp = ROOT / "runtime" / hn
+                    try:
+                        ht = hp.read_text(errors="replace")
+                    except Exception:
+                        ht = ""
+                    if re.search(r"__attribute__\s*\(\s*\(\s*constructor", ht):
+                        hdr_ctor148 = True
+                    if re.search(r"\b(malloc|calloc|realloc)\s*\(|\bfree\s*\(", ht):
+                        hdr_malloc148 = True
+                try:
+                    hm148 = (ROOT / "runtime" / "kerna_muon.h").read_text(errors="replace")
+                    hdr_const148 = ("static const float kerna_muon_ns5_coef" in hm148)
+                except Exception:
+                    hdr_const148 = False
+                static148_ok = bool(p148s.returncode == 0 and no_init_arr and rodata_table
+                                    and not hdr_ctor148 and not hdr_malloc148 and hdr_const148)
+
+                checks148 = {
+                    "rc_zero": r148.returncode == 0 and "V148_MUON_2DSD_TESTS_PASS" in r148.stdout,
+                    "quick_rc_zero": (r148q.returncode == 0
+                                      and "V148_MUON_2DSD_TESTS_PASS" in r148q.stdout),
+                    "fails_zero": (_i148(g, "V148_FAILS") == 0 and _i148(gq, "V148_FAILS") == 0),
+                    "tests_ge_80": _i148(g, "V148_TESTS", "0") >= 80,
+                    "static_hygiene": static148_ok,
+                    # D1 tables + guards
+                    "muon_tables": (_i148(g, "V148_MUON_VERSION") == 14800
+                                    and _i148(g, "V148_MUON_COEF_OK") == 1
+                                    and _i148(g, "V148_MUON_SCRATCH_SQ") == 20480
+                                    and _i148(g, "V148_MUON_SCRATCH_RECT") == 8192
+                                    and _i148(g, "V148_MUON_GUARDS") == 1),
+                    # D2 fp64 reference + orthogonality
+                    "muon_fp64": (_i148(g, "V148_MUON_FIXTURES", "0") >= 10
+                                  and _f148(g, "V148_MUON_F64_REL_MAX") < 1e-4
+                                  and _f148(g, "V148_MUON_ORTH_RMS_MAX") < 0.16
+                                  and _f148(g, "V148_MUON_ORTH_MAX_MAX") < 0.55
+                                  and _f148(g, "V148_MUON_ORTH_F64_DIFF") < 1e-3
+                                  and _i148(g, "V148_MUON_ZERO_OK") == 1),
+                    # D3 SIMD == scalar == avx2 bit-exact
+                    "muon_bitexact": (_i148(g, "V148_MUON_PATH_SCALAR") == 0
+                                      and _i148(g, "V148_MUON_BITDIFF_SCALAR") == 0
+                                      and _i148(g, "V148_MUON_BITDIFF_AVX2") == 0
+                                      and _i148(g, "V148_MUON_SIMD_ELEMS", "0") >= 20000
+                                      and _i148(g, "V148_MUON_PATH_DEFAULT", "-1") >= 0
+                                      and (_i148(g, "V148_MUON_SIMD_AVX2_AVAIL") == 0
+                                           or _i148(g, "V148_MUON_PATH_AVX2") == 2)),
+                    # D4 4T pool == 1T + arena
+                    "muon_pool": (_i148(g, "V148_MUON_POOL_THREADS") == 4
+                                  and _i148(g, "V148_MUON_POOL_DIFF") == 0
+                                  and _i148(g, "V148_MUON_POOL_ELEMS", "0") >= 20000
+                                  and _i148(g, "V148_MUON_POOL_CALLS", "0") >= 6
+                                  and _i148(g, "V148_MUON_ARENA_DELTA") == 0
+                                  and _i148(g, "V148_MUON_CANARY_OK") == 1),
+                    # D5 R65 wd_scale + FLOPs accounting
+                    "muon_wd": (_i148(g, "V148_MUON_WD_OK") == 1
+                                and _f148(g, "V148_MUON_WD_MATCH_REL") < 1e-5
+                                and _f148(g, "V148_MUON_WD_REFINE_REL") < 1e-6
+                                and _f148(g, "V148_MUON_WD_SELF_REL") < 1e-5
+                                and abs(_f148(g, "V148_MUON_NS5_FLOPS_64") - 7864320.0) < 1e-6
+                                and abs(_f148(g, "V148_MUON_NS5_FLOPS_32x64") - 1638400.0) < 1e-6
+                                and abs(_f148(g, "V148_MUON_FLOPS_PER_TOKEN_12x64") - 46080.0) < 1e-3),
+                    # D6 paired bench: reported honestly, no speed threshold
+                    "muon_bench": (_i148(g, "V148_MUON_BENCH_RUNS", "0") >= 30
+                                   and _i148(g, "V148_MUON_BENCH_PARITY_DIFF") == 0
+                                   and _f148(g, "V148_MUON_BENCH_FAST_US") > 0
+                                   and _f148(g, "V148_MUON_BENCH_NAIVE_US") > 0
+                                   and math.isfinite(_f148(g, "V148_MUON_BENCH_FAST_US"))
+                                   and math.isfinite(_f148(g, "V148_MUON_BENCH_NAIVE_US"))
+                                   and math.isfinite(_f148(g, "V148_MUON_BENCH_SPEEDUP"))),
+                    # Q1 2DSD byte accounting == R64 Part 3
+                    "2dsd_bytes": (_i148(g, "V148_2DSD_SH32") == 6144
+                                   and _i148(g, "V148_2DSD_SH128") == 18432
+                                   and _i148(g, "V148_2DSD_SH512") == 67584
+                                   and _i148(g, "V148_2DSD_SH2048") == 264192
+                                   and _i148(g, "V148_2DSD_SEP32") == 24576
+                                   and _i148(g, "V148_2DSD_SEP128") == 73728
+                                   and _i148(g, "V148_2DSD_SEP512") == 270336
+                                   and _i148(g, "V148_2DSD_SEP2048") == 1056768
+                                   and _i148(g, "V148_2DSD_SAVED_L2048") == 792576
+                                   and abs(_f148(g, "V148_2DSD_RATIO") - 0.75) < 1e-9
+                                   and _i148(g, "V148_2DSD_STAGE_OVERHEAD") == 512),
+                    # Q2 mechanics + deterministic commit/rollback indices
+                    "2dsd_mech": (_i148(g, "V148_2DSD_VERSION_OK") == 1
+                                  and _i148(g, "V148_2DSD_PLAN_CASES", "0") >= 4
+                                  and _i148(g, "V148_2DSD_MECH_OK") == 1
+                                  and _i148(g, "V148_2DSD_COUNTERS_OK") == 1
+                                  and _i148(g, "V148_2DSD_GUARDS_OK") == 1
+                                  and _i148(g, "V148_2DSD_SAME_BUFFER_OK") == 1),
+                    # Q3 100% greedy parity L=32..2048 + replay
+                    "2dsd_parity": (_i148(g, "V148_2DSD_PARITY_CONTEXTS") == 4
+                                    and _i148(g, "V148_2DSD_PARITY_RUNS") == 12
+                                    and _i148(g, "V148_2DSD_PARITY_TOKENS") == 192
+                                    and _i148(g, "V148_2DSD_PARITY_MISMATCH") == 0
+                                    and abs(_f148(g, "V148_2DSD_PARITY_RATE") - 1.0) < 1e-9
+                                    and _i148(g, "V148_2DSD_ACCEPTED", "0") > 0
+                                    and _i148(g, "V148_2DSD_CORRECTIONS", "0") > 0
+                                    and _i148(g, "V148_2DSD_ROLLBACKS", "0") > 0
+                                    and _f148(g, "V148_2DSD_ACCEPT_RATE") > 0.0
+                                    and _f148(g, "V148_2DSD_ACCEPT_RATE") < 1.0
+                                    and _i148(g, "V148_2DSD_REPLAY_OK") == 1
+                                    and _i148(g, "V148_2DSD_DISTINCT_RUNS", "0") >= 1),
+                    # Q4 arena delta / canary
+                    "2dsd_arena": (_i148(g, "V148_2DSD_ARENA_DELTA") == 0
+                                   and _i148(g, "V148_2DSD_CANARY_OK") == 1),
+                }
+                v148_t_ok = all(checks148.values())
+                v148_info = {
+                    "passed": bool(v148_t_ok), "checks": checks148,
+                    "tests": _i148(g, "V148_TESTS", "0"), "fails": _i148(g, "V148_FAILS"),
+                    "static": {"no_init_array": bool(no_init_arr), "rodata_table": bool(rodata_table),
+                               "no_ctor_attr": not hdr_ctor148, "no_heap_calls": not hdr_malloc148,
+                               "const_table": bool(hdr_const148)},
+                    "muon": {
+                        "version": _i148(g, "V148_MUON_VERSION"),
+                        "scratch_sq": _i148(g, "V148_MUON_SCRATCH_SQ"),
+                        "scratch_rect": _i148(g, "V148_MUON_SCRATCH_RECT"),
+                        "fixtures": _i148(g, "V148_MUON_FIXTURES", "0"),
+                        "f64_rel_max": _f148(g, "V148_MUON_F64_REL_MAX"),
+                        "orth_rms_max": _f148(g, "V148_MUON_ORTH_RMS_MAX"),
+                        "orth_max_max": _f148(g, "V148_MUON_ORTH_MAX_MAX"),
+                        "orth_f64_diff": _f148(g, "V148_MUON_ORTH_F64_DIFF"),
+                        "path_default": _i148(g, "V148_MUON_PATH_DEFAULT"),
+                        "path_scalar": _i148(g, "V148_MUON_PATH_SCALAR"),
+                        "path_avx2": _i148(g, "V148_MUON_PATH_AVX2"),
+                        "simd_elems": _i148(g, "V148_MUON_SIMD_ELEMS", "0"),
+                        "bitdiff_scalar": _i148(g, "V148_MUON_BITDIFF_SCALAR"),
+                        "bitdiff_avx2": _i148(g, "V148_MUON_BITDIFF_AVX2"),
+                        "avx2_avail": _i148(g, "V148_MUON_SIMD_AVX2_AVAIL"),
+                        "checksum": g.get("V148_MUON_CHECKSUM", ""),
+                        "pool_threads": _i148(g, "V148_MUON_POOL_THREADS"),
+                        "pool_calls": _i148(g, "V148_MUON_POOL_CALLS", "0"),
+                        "pool_elems": _i148(g, "V148_MUON_POOL_ELEMS", "0"),
+                        "pool_diff": _i148(g, "V148_MUON_POOL_DIFF"),
+                        "arena_delta": _i148(g, "V148_MUON_ARENA_DELTA"),
+                        "canary_ok": _i148(g, "V148_MUON_CANARY_OK"),
+                        "wd_ok": _i148(g, "V148_MUON_WD_OK"),
+                        "wd_match_rel": _f148(g, "V148_MUON_WD_MATCH_REL"),
+                        "wd_refine_rel": _f148(g, "V148_MUON_WD_REFINE_REL"),
+                        "wd_self_rel": _f148(g, "V148_MUON_WD_SELF_REL"),
+                        "wd_scaled": _f148(g, "V148_MUON_WD_SCALED"),
+                        "shrink_ratio": _f148(g, "V148_MUON_SHRINK_RATIO"),
+                        "ns5_flops_64": _f148(g, "V148_MUON_NS5_FLOPS_64"),
+                        "flops_per_token_12x64": _f148(g, "V148_MUON_FLOPS_PER_TOKEN_12x64"),
+                        "bench_runs": _i148(g, "V148_MUON_BENCH_RUNS", "0"),
+                        "bench_parity_diff": _i148(g, "V148_MUON_BENCH_PARITY_DIFF"),
+                        "bench_fast_us": _f148(g, "V148_MUON_BENCH_FAST_US"),
+                        "bench_naive_us": _f148(g, "V148_MUON_BENCH_NAIVE_US"),
+                        "bench_speedup": _f148(g, "V148_MUON_BENCH_SPEEDUP"),
+                        "bench_wins": _i148(g, "V148_MUON_BENCH_WINS", "0"),
+                    },
+                    "twodsd": {
+                        "sh32": _i148(g, "V148_2DSD_SH32"), "sh128": _i148(g, "V148_2DSD_SH128"),
+                        "sh512": _i148(g, "V148_2DSD_SH512"), "sh2048": _i148(g, "V148_2DSD_SH2048"),
+                        "sep32": _i148(g, "V148_2DSD_SEP32"), "sep128": _i148(g, "V148_2DSD_SEP128"),
+                        "sep512": _i148(g, "V148_2DSD_SEP512"), "sep2048": _i148(g, "V148_2DSD_SEP2048"),
+                        "saved_l2048": _i148(g, "V148_2DSD_SAVED_L2048"),
+                        "ratio": _f148(g, "V148_2DSD_RATIO"),
+                        "stage_overhead": _i148(g, "V148_2DSD_STAGE_OVERHEAD"),
+                        "live_ratio": _f148(g, "V148_2DSD_LIVE_RATIO"),
+                        "plan_cases": _i148(g, "V148_2DSD_PLAN_CASES", "0"),
+                        "mech_ok": _i148(g, "V148_2DSD_MECH_OK"),
+                        "counters_ok": _i148(g, "V148_2DSD_COUNTERS_OK"),
+                        "guards_ok": _i148(g, "V148_2DSD_GUARDS_OK"),
+                        "same_buffer_ok": _i148(g, "V148_2DSD_SAME_BUFFER_OK"),
+                        "parity_contexts": _i148(g, "V148_2DSD_PARITY_CONTEXTS", "0"),
+                        "parity_runs": _i148(g, "V148_2DSD_PARITY_RUNS", "0"),
+                        "parity_tokens": _i148(g, "V148_2DSD_PARITY_TOKENS", "0"),
+                        "parity_mismatch": _i148(g, "V148_2DSD_PARITY_MISMATCH"),
+                        "parity_rate": _f148(g, "V148_2DSD_PARITY_RATE"),
+                        "accept_rate": _f148(g, "V148_2DSD_ACCEPT_RATE"),
+                        "accepted": _i148(g, "V148_2DSD_ACCEPTED", "0"),
+                        "drafts": _i148(g, "V148_2DSD_DRAFTS", "0"),
+                        "corrections": _i148(g, "V148_2DSD_CORRECTIONS", "0"),
+                        "rollbacks": _i148(g, "V148_2DSD_ROLLBACKS", "0"),
+                        "replay_ok": _i148(g, "V148_2DSD_REPLAY_OK"),
+                        "distinct_runs": _i148(g, "V148_2DSD_DISTINCT_RUNS", "0"),
+                        "arena_delta": _i148(g, "V148_2DSD_ARENA_DELTA"),
+                        "canary_ok": _i148(g, "V148_2DSD_CANARY_OK"),
+                    },
+                }
+                if not v148_t_ok:
+                    v148_ok = False
+                    failures.append("v1.48 muon/2dsd C test")
+                    print(r148.stdout[-3000:])
+                    print("v148 checks:", {k: v for k, v in checks148.items() if not v})
+                print(f"{'PASS' if v148_t_ok else 'FAIL'}  test_v148_muon_2dsd.c: "
+                      f"{v148_info['tests']} checks, MUON NS5 fp64 rel "
+                      f"{v148_info['muon']['f64_rel_max']:.3e}, orth rms/max "
+                      f"{v148_info['muon']['orth_rms_max']:.4f}/{v148_info['muon']['orth_max_max']:.4f}, "
+                      f"paths default/scalar/avx2 {v148_info['muon']['path_default']}/"
+                      f"{v148_info['muon']['path_scalar']}/{v148_info['muon']['path_avx2']}, "
+                      f"bitdiff scalar/avx2 {v148_info['muon']['bitdiff_scalar']}/"
+                      f"{v148_info['muon']['bitdiff_avx2']} of {v148_info['muon']['simd_elems']} elems, "
+                      f"pool 4T==1T {v148_info['muon']['pool_diff']}/{v148_info['muon']['pool_elems']}, "
+                      f"arena Δ {v148_info['muon']['arena_delta']}, wd match rel "
+                      f"{v148_info['muon']['wd_match_rel']:.2e}, flops64 "
+                      f"{v148_info['muon']['ns5_flops_64']:.0f}, bench fast/naive us "
+                      f"{v148_info['muon']['bench_fast_us']:.1f}/{v148_info['muon']['bench_naive_us']:.1f} "
+                      f"x{v148_info['muon']['bench_speedup']:.2f} (wins {v148_info['muon']['bench_wins']}/15, "
+                      f"parity diff {v148_info['muon']['bench_parity_diff']}); 2DSD L2048 shared/sep B "
+                      f"{v148_info['twodsd']['sh2048']}/{v148_info['twodsd']['sep2048']} "
+                      f"ratio {v148_info['twodsd']['ratio']:.2f} stage+{v148_info['twodsd']['stage_overhead']} B, "
+                      f"plan cases {v148_info['twodsd']['plan_cases']}, parity "
+                      f"{v148_info['twodsd']['parity_tokens']} tokens mismatch "
+                      f"{v148_info['twodsd']['parity_mismatch']} ({v148_info['twodsd']['parity_rate']:.6f}), "
+                      f"accept {v148_info['twodsd']['accept_rate']:.4f} "
+                      f"(acc {v148_info['twodsd']['accepted']}/draft {v148_info['twodsd']['drafts']}, "
+                      f"corr {v148_info['twodsd']['corrections']}, rollback {v148_info['twodsd']['rollbacks']}), "
+                      f"replay {v148_info['twodsd']['replay_ok']}, arena Δ {v148_info['twodsd']['arena_delta']}")
+                results["v1480_muon_2dsd_c"] = v148_info
+
+        v148_ok = v148_t_ok and cc148 is not None
+        results["v1480"] = {"passed": bool(v148_ok), **v148_info}
+        print(f"{'PASS' if v148_ok else 'FAIL'}  v1.48.0 section (Muon NS5 helper: R65 quintic NS5, "
+              f"AVX-512/AVX2==scalar bit-exact, 4T==1T, arena Δ 0, fp64 reference + orthogonality, "
+              f"wd_scale shrinkage matching, paired bench vs naive scalar; 2DSD Shared-KV helper: "
+              f"single fp16 cache -(K-1)/K bytes, staged draft tail, deterministic commit/rollback "
+              f"indices, 100% greedy parity L=32..2048; R64/R65 reports)")
+        if not v148_ok:
+            failures.append("v1.48.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
