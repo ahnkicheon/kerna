@@ -18181,4 +18181,16 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_reglut.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.44.0: DeltaProduct rank-n_h Householder-product recurrent state operator */
+/* (kerna_dp_* — H_i = I - beta_i k_i k_i^T, S <- (S diag(alpha)) H_1..H_nh  */
+/*  + beta_w v k_1^T, y = S q, applied as O(n_h d^2) rank-1 row operations   */
+/*  (no dense d x d product matrix), AVX-512/AVX2/scalar bit-identical,      */
+/*  4T head-split pool == 1T bit-exact, arena delta 0; clean-room C11).      */
+/* Also defines the v1.44.0 two-world lut_mm 4T dispatch helper              */
+/* kerna_lut_mm_dispatch_pool in kerna_reglut.h (N < workers -> RegLUT        */
+/* output-row split, N >= workers -> existing lut_mm token split).            */
+/* ------------------------------------------------------------------------- */
+#include "kerna_deltaprod.h"
+
 #endif /* KERNA_H */

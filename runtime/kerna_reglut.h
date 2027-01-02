@@ -1375,6 +1375,92 @@ static int kerna_reglut_matmul5_pool(KernaCtx *ctx, const lut_mat_t *W,
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* v1.44.0: two-world 4T dispatch helper for the 5-trit int8 -> int32 decode  */
+/* / small-batch path (same I/O as kerna_reglut_matmul5).                     */
+/*                                                                            */
+/* v1.43.0 measured on this host (15 paired runs):                            */
+/*   - N = 1, 4T: RegLUT output-row-split pool x1.87 (15/15) vs the per-token */
+/*     lut_mm token-split pool (which cannot occupy more than N workers);     */
+/*   - N >= 4, 4T: the existing lut_mm token-split pool (lut_mm_vbmi_ws on a  */
+/*     disjoint token range per worker, each worker its own lut_mm_ws_t) is   */
+/*     x1.04-x1.12 faster than RegLUT's tile pool (RegLUT x0.89-x0.96).       */
+/* So the helper takes the faster world per regime:                           */
+/*   N <  workers -> output-row split via kerna_reglut_matmul5_pool (RegLUT)  */
+/*   N >= workers -> token split via lut_mm_vbmi_ws (existing lut_mm kernel)  */
+/* 1T / small work: token loop on 1 thread (lut_mm_vbmi_ws, the 1T winner)    */
+/* when AVX-512 VBMI is active; AVX2-only / scalar builds fall back to RegLUT */
+/* (AVX2 or portable scalar) exact path.  Both worlds compute the exact      */
+/* integer sum Y[t][r] = sum_k trit[r][k] * X[t][k], so the outputs are       */
+/* bit-identical (0 diffs in tests/test_v144_lutdispatch.c).                  */
+/* Returns 0 on success, -1 on invalid input (same checks as                 */
+/* kerna_reglut_matmul5).                                                     */
+static int kerna_lut_mm_dispatch_row_split(int N, int nth)
+{
+    return (nth > 1 && N < nth) ? 1 : 0;
+}
+
+#if KERNA_REGLUT_HAS_VBMI
+/* Zero-initialised per-worker workspaces (equivalent to lut_mm_ws_init);
+ * lut_mm_vbmi_ws grows them on first use.  One slot per pool thread. */
+static lut_mm_ws_t g_kerna_lutd_tok_ws[KERNA_REGLUT_WS_SLOTS];
+
+typedef struct {
+    const lut_mat_t *W;
+    const int8_t *X;
+    int N;
+    int32_t *Y;
+} kerna_lutd_tok_job_t;
+
+/* Existing lut_mm token-split worker: token range [t0, t1) per worker. */
+static void kerna_lutd_tok_worker(void *argp, int tid, int nth)
+{
+    kerna_lutd_tok_job_t *jb = (kerna_lutd_tok_job_t *)argp;
+    int t0, t1;
+    kerna_split_range(jb->N, tid, nth, &t0, &t1);
+    if (t1 <= t0) return;
+    const int slot = (tid >= 0 && tid < KERNA_REGLUT_WS_SLOTS) ? tid : 0;
+    lut_mm_ws_t *ws = &g_kerna_lutd_tok_ws[slot];
+    const int M = jb->W->M, K = jb->W->K;
+    for (int t = t0; t < t1; t++)
+        lut_mm_vbmi_ws(jb->W, jb->X + (size_t)t * (size_t)K,
+                       jb->Y + (size_t)t * (size_t)M, ws);
+}
+#endif /* KERNA_REGLUT_HAS_VBMI */
+
+static int kerna_lut_mm_dispatch_pool(KernaCtx *ctx, const lut_mat_t *W,
+                                      const int8_t *X, int N, int32_t *Y,
+                                      kerna_reglut_ws_t *rws)
+{
+    if (kerna_reglut5_checks(W, X, N, Y) != 0) return -1;
+    const int path = kerna_reglut_simd_path();
+    if (path == 512) {
+#if KERNA_REGLUT_HAS_VBMI
+        const long long work = (long long)W->M * (long long)N * (long long)W->K;
+        const int pooled = (ctx && ctx->pool && ctx->threads > 1
+                            && work >= kerna_par_min_work());
+        const int nth = pooled
+            ? ((ctx->threads < KERNA_REGLUT_WS_SLOTS) ? ctx->threads : KERNA_REGLUT_WS_SLOTS)
+            : 1;
+        if (pooled && kerna_lut_mm_dispatch_row_split(N, nth))
+            return kerna_reglut_matmul5_pool(ctx, W, X, N, Y, rws);
+        kerna_lutd_tok_job_t jb = { W, X, N, Y };
+        if (pooled)
+            kerna_pool_run_n(ctx->pool, kerna_lutd_tok_worker, &jb, nth);
+        else
+            kerna_lutd_tok_worker(&jb, 0, 1);
+        return 0;
+#else
+        return kerna_reglut_matmul5(W, X, N, Y, rws);
+#endif
+    }
+    /* AVX2 / scalar: no lut_mm SIMD int32 kernel exists -> RegLUT exact path. */
+    const long long work = (long long)W->M * (long long)N * (long long)W->K;
+    if (ctx && ctx->pool && ctx->threads > 1 && work >= kerna_par_min_work())
+        return kerna_reglut_matmul5_pool(ctx, W, X, N, Y, rws);
+    return kerna_reglut_matmul5(W, X, N, Y, rws);
+}
+
 static int kerna_reglut_matmul2_pool(KernaCtx *ctx, const i2_mat_t *W2,
                                      const int8_t *X, int N, int32_t *Y,
                                      kerna_reglut_ws_t *ws)

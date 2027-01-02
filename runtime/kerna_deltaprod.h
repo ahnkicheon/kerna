@@ -1,0 +1,596 @@
+/* ------------------------------------------------------------------------- */
+/* Kerna v1.44.0: runtime/kerna_deltaprod.h                                   */
+/*                                                                            */
+/* DeltaProduct — rank-n_h Householder-product recurrent state operator, pure */
+/* C11 (clean-room re-derivation of the DeltaProduct idea, R56 /             */
+/* dl.acm.org/doi/10.52202/085713-5141 — no external code copied; every      */
+/* entry point is static, one translation unit). Included by runtime/kerna.h  */
+/* after the pool / arena helpers (needs KernaCtx, kerna_split_range,         */
+/* kerna_pool_run_n, kerna_par_min_work and kerna_simd_enabled).             */
+/*                                                                            */
+/* Operator (one head, state S in R^{d x d}, float32):                        */
+/*                                                                            */
+/*   H_i    = I - beta_i * k_i k_i^T          (i = 1 .. n_h, n_h in 1..4)    */
+/*   A_t    = H_1 H_2 ... H_{n_h}                                            */
+/*   S_t    = (S_{t-1} diag(alpha_t)) A_t + beta_w * v_t k_{t,1}^T           */
+/*   y_t    = S_t q_t                                                        */
+/*                                                                            */
+/* State layout: S[c*d + r], i.e. S[r][c] of the value-by-key matrix (row r =*/
+/* value coordinate, column c = key coordinate) stored COLUMN-MAJOR: each    */
+/* contiguous d-float block is one key channel's vector over the value       */
+/* coordinates.  Row vectors are right-multiplied by the Householder factors.*/
+/* Without decay (alpha = 1), n_h = 1 and an L2-normalised key with          */
+/* beta_1 = beta_w = beta this is exactly the Gated Delta Rule (GDN /        */
+/* rank-1 delta) update in transposed layout: S_t^T = (I - beta k k^T)        */
+/* S_{t-1}^T + beta k v^T (the gdn2_scan step with b = w = beta, a = 1).     */
+/*                                                                            */
+/* Cost: every Householder factor is applied directly to the rows of S as a  */
+/* rank-1 vector operation (dot(S_row, k) per row, then column axpy          */
+/* S[c][:] += (-beta k[c]) * dot[:]) = O(d^2) per factor — the product matrix */
+/* A_t is NEVER formed and no d x d dense matrix multiply (O(d^3)) is done.  */
+/* One token step is O((n_h + 3) d^2): n_h Householder factors, optional      */
+/* column decay, one outer-product write, and the readout y = S q.            */
+/*                                                                            */
+/* SIMD layout (column-major makes every inner step a pure lane-wise FMA):    */
+/*   - a dot product with a vector is accumulated over columns c = 0..d-1:    */
+/*     acc[rows] = fma(k[c], column c, acc) — each SIMD lane is one value    */
+/*     coordinate, no horizontal reduction at all;                           */
+/*   - every Householder / decay / write update is one lane-wise FMA or      */
+/*     multiply per state element;                                           */
+/*   - AVX-512 processes 16 value rows per block (masked tail for d % 16),   */
+/*     AVX2 8 rows per block (masked-free since row tails are scalar),       */
+/*     portable scalar one row at a time — every path performs the same      */
+/*     per-element sequence c = 0,1,...,d-1 of fused multiply-adds, so       */
+/*     AVX-512 == AVX2 == scalar is BIT-IDENTICAL (0 differing bits)         */
+/*     (verified across default / KERNA_SIMD=scalar / AVX2-only builds).     */
+/*   - KERNA_SIMD=scalar|0|off forces the scalar path via kerna_simd_enabled.*/
+/*                                                                            */
+/* API (all return 0 on success, -1 on invalid input):                        */
+/*   kerna_dp_state_bytes(int d) -> size_t        d*d*4 bytes (0 if d <= 0)  */
+/*   kerna_dp_simd_path() -> int                  0 scalar / 2 AVX2 / 512    */
+/*   kerna_dp_state_init(st, d)                   heap state (zeroed)       */
+/*   kerna_dp_state_init_buf(st, S, d)            caller buffer (NOT zeroed) */
+/*   kerna_dp_state_free(st)                      zeroes struct (DF safe)   */
+/*   kerna_dp_state_reset(st)                     zero the state            */
+/*   kerna_dp_step(st, q, v, alpha, nh, k, beta, beta_w, y)                  */
+/*       one token step; alpha == NULL means no decay; k is nh pointers to   */
+/*       [d] key vectors (k[0] is the write key k_1); beta[nh] strengths;   */
+/*       y = S_t q_t (y must not overlap S / q / v / alpha / k[i])           */
+/*   kerna_dp_step_rank1(st, q, k, v, beta, beta_w, alpha, y)                */
+/*       convenience wrapper: nh = 1, k[0] = k, beta[0] = beta               */
+/*   kerna_dp_readout(st, q, y)                   y = S q without a step    */
+/*   kerna_dp_scan_pool(ctx, S, H, d, T, Q, V, Alpha, nh, K, Beta, beta_w,   */
+/*                      Y)                                                    */
+/*       scan T tokens over H independent heads (states S [H][d][d] in the   */
+/*       column-major layout above, Q/V/Alpha/Y [T][H][d], K [T][H][nh][d],  */
+/*       Beta [T][H][nh]; Alpha may be NULL).  Heads are independent, so the */
+/*       pool splits heads (a batch of B single-head sequences is H = B):    */
+/*       4T == 1T bit-exact.                                                  */
+/*                                                                            */
+/* Contract:                                                                  */
+/*   - state buffers are heap (state_init) or caller-owned (state_init_buf); */
+/*     the KernaCtx arena is never touched -> arena delta 0;                 */
+/*   - guards: NULL state / q / v / y / k / beta, non-live or freed state,  */
+/*     d <= 0 or d > KERNA_DP_MAX_D (256, stack scratch cap), nh outside     */
+/*     [1..4], k[i] == NULL, y aliasing another buffer,                     */
+/*     scan NULL / H <= 0 / d <= 0 / T <= 0 / nh outside [1..4] -> -1;      */
+/*     state_free is double-free safe and zeroes the struct;                */
+/*   - beta_i is the raw Householder strength in H_i = I - beta_i k_i k_i^T  */
+/*     (with an L2-normalised key, beta_i = 2 means an exact reflection;    */
+/*     R56 uses beta = sigma in (0,1) as strength 2*sigma in (0,2));        */
+/*   - no training, no projection layers, no decay/sigmoid parameterisation: */
+/*     callers pass ready per-token q, v, alpha, k, beta (as in R56 the     */
+/*     model's projections produce them); the CFDN vector-memory hybrid of  */
+/*     R56 is not part of this operator (honest scope).                     */
+/*                                                                            */
+/* A4 3-cycle expressiveness (why rank-1 cannot replace rank-2): a 3-cycle  */
+/* permutation P on three coordinates is a product of two transpositions,    */
+/* and a transposition (i j) is the exact Householder reflection with       */
+/* beta = 2 and k = (e_i - e_j)/sqrt(2).  Therefore two Householder factors  */
+/* (n_h = 2) represent P exactly (S = I -> P, P^3 = I), while any single     */
+/* factor H = I - beta k k^T has rank(H - I) = 1 and for unit k stays at     */
+/* Frobenius distance sqrt(beta^2 - 3 beta + 6) >= sqrt(15)/2 ~ 1.9365      */
+/* from a 3-cycle (beta in R; verified numerically in test_v144_deltaprod).  */
+/* ------------------------------------------------------------------------- */
+#ifndef KERNA_DELTAPROD_H
+#define KERNA_DELTAPROD_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define KERNA_DP_MAX_NH 4
+#define KERNA_DP_MAX_D  256           /* max d (stack scratch cap)     */
+#define KERNA_DP_MAGIC  0x44505244u   /* "DPRD" live-state guard */
+
+typedef struct {
+    float *S;       /* d*d state, column-major: S[c*d + r], c key, r value  */
+    int d;          /* head dimension (> 0)                                  */
+    int owns;       /* 1 = heap allocation owned by this struct              */
+    uint32_t magic; /* KERNA_DP_MAGIC when live                              */
+} kerna_dp_state_t;
+
+/* ------------------------------------------------------------------------- */
+/* Geometry + guards                                                          */
+/* ------------------------------------------------------------------------- */
+
+static size_t kerna_dp_state_bytes(int d)
+{
+    if (d <= 0) return 0;
+    if ((size_t)d > (size_t)-1 / sizeof(float)) return 0;
+    if ((size_t)d > (size_t)-1 / (sizeof(float) * (size_t)d)) return 0;
+    return (size_t)d * (size_t)d * sizeof(float);
+}
+
+/* Active SIMD path: 0 portable scalar, 2 AVX2, 512 AVX-512.
+ * KERNA_SIMD=scalar|0|off forces 0 through kerna_simd_enabled(). */
+static int kerna_dp_simd_path(void)
+{
+#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
+    if (kerna_simd_enabled()) return 512;
+#endif
+#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
+    if (kerna_simd_enabled()) return 2;
+#endif
+    return 0;
+}
+
+static int kerna_dp_state_ok(const kerna_dp_state_t *st)
+{
+    return st && st->magic == KERNA_DP_MAGIC && st->S && st->d > 0;
+}
+
+static int kerna_dp_state_init(kerna_dp_state_t *st, int d)
+{
+    if (!st) return -1;
+    memset(st, 0, sizeof(*st));
+    const size_t bytes = kerna_dp_state_bytes(d);
+    if (bytes == 0) return -1;
+    float *S = (float *)calloc(1, bytes);
+    if (!S) return -1;
+    st->S = S;
+    st->d = d;
+    st->owns = 1;
+    st->magic = KERNA_DP_MAGIC;
+    return 0;
+}
+
+static int kerna_dp_state_init_buf(kerna_dp_state_t *st, float *S, int d)
+{
+    if (!st) return -1;
+    memset(st, 0, sizeof(*st));
+    if (!S) return -1;
+    if (kerna_dp_state_bytes(d) == 0) return -1;
+    st->S = S;
+    st->d = d;
+    st->owns = 0;
+    st->magic = KERNA_DP_MAGIC;
+    return 0;
+}
+
+static void kerna_dp_state_free(kerna_dp_state_t *st)
+{
+    if (!st) return;
+    if (st->S && st->owns) free(st->S);
+    memset(st, 0, sizeof(*st));
+}
+
+static int kerna_dp_state_reset(kerna_dp_state_t *st)
+{
+    if (!kerna_dp_state_ok(st)) return -1;
+    const size_t bytes = kerna_dp_state_bytes(st->d);
+    if (bytes == 0) return -1;
+    memset(st->S, 0, bytes);
+    return 0;
+}
+
+/* Byte-range overlap test for the no-alias contract (uintptr_t arithmetic). */
+static int kerna_dp_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    if (!a || !b || an == 0 || bn == 0) return 0;
+    const uintptr_t pa = (uintptr_t)a, pb = (uintptr_t)b;
+    return (pa < pb + bn) && (pb < pa + an);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scalar kernels (portable C11; also the KERNA_SIMD=scalar path)             */
+/* ------------------------------------------------------------------------- */
+/* Column-major: S[c*d + r].  Each row r accumulates its dot over c = 0..d-1
+ * in increasing order with fmaf(), matching lane r of the SIMD paths. */
+
+static void kerna_dp_dot_scalar(const float *S, int d, const float *vec, float *out)
+{
+    for (int r = 0; r < d; r++) {
+        float acc = 0.0f;
+        for (int c = 0; c < d; c++)
+            acc = fmaf(vec[c], S[(size_t)c * (size_t)d + (size_t)r], acc);
+        out[r] = acc;
+    }
+}
+
+/* S[c][r] += (m[c]) * dot[r] for every column c and row r. */
+static void kerna_dp_colaxpy_scalar(float *S, int d, const float *dot,
+                                    const float *m)
+{
+    for (int r = 0; r < d; r++) {
+        const float dr = dot[r];
+        for (int c = 0; c < d; c++)
+            S[(size_t)c * (size_t)d + (size_t)r] =
+                fmaf(m[c], dr, S[(size_t)c * (size_t)d + (size_t)r]);
+    }
+}
+
+/* S[c][:] *= alpha[c] */
+static void kerna_dp_colscale_scalar(float *S, int d, const float *alpha)
+{
+    for (int c = 0; c < d; c++) {
+        const float a = alpha[c];
+        float *col = S + (size_t)c * (size_t)d;
+        for (int r = 0; r < d; r++) col[r] = col[r] * a;
+    }
+}
+
+/* S[c][:] += m[c] * vv[:] */
+static void kerna_dp_colouter_scalar(float *S, int d, const float *vv,
+                                     const float *m)
+{
+    for (int c = 0; c < d; c++) {
+        const float mc = m[c];
+        float *col = S + (size_t)c * (size_t)d;
+        for (int r = 0; r < d; r++) col[r] = fmaf(mc, vv[r], col[r]);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* AVX2 kernels: 8 value rows per block (row tails scalar fmaf)               */
+/* ------------------------------------------------------------------------- */
+#if KERNA_HAS_AVX2
+static void kerna_dp_dot_avx2(const float *S, int d, const float *vec, float *out)
+{
+    int r0 = 0;
+    for (; r0 + 8 <= d; r0 += 8) {
+        __m256 acc = _mm256_setzero_ps();
+        for (int c = 0; c < d; c++)
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(vec[c]),
+                                  _mm256_loadu_ps(S + (size_t)c * d + r0), acc);
+        _mm256_storeu_ps(out + r0, acc);
+    }
+    for (int r = r0; r < d; r++) {
+        float acc = 0.0f;
+        for (int c = 0; c < d; c++)
+            acc = fmaf(vec[c], S[(size_t)c * d + (size_t)r], acc);
+        out[r] = acc;
+    }
+}
+
+static void kerna_dp_colaxpy_avx2(float *S, int d, const float *dot,
+                                  const float *m)
+{
+    int r0 = 0;
+    for (; r0 + 8 <= d; r0 += 8) {
+        const __m256 dv = _mm256_loadu_ps(dot + r0);
+        for (int c = 0; c < d; c++) {
+            float *col = S + (size_t)c * d + r0;
+            __m256 x = _mm256_loadu_ps(col);
+            _mm256_storeu_ps(col, _mm256_fmadd_ps(_mm256_set1_ps(m[c]), dv, x));
+        }
+    }
+    for (int r = r0; r < d; r++) {
+        const float dr = dot[r];
+        for (int c = 0; c < d; c++)
+            S[(size_t)c * d + (size_t)r] = fmaf(m[c], dr, S[(size_t)c * d + (size_t)r]);
+    }
+}
+
+static void kerna_dp_colscale_avx2(float *S, int d, const float *alpha)
+{
+    for (int c = 0; c < d; c++) {
+        float *col = S + (size_t)c * d;
+        const __m256 av = _mm256_set1_ps(alpha[c]);
+        int r0 = 0;
+        for (; r0 + 8 <= d; r0 += 8)
+            _mm256_storeu_ps(col + r0, _mm256_mul_ps(_mm256_loadu_ps(col + r0), av));
+        for (int r = r0; r < d; r++) col[r] = col[r] * alpha[c];
+    }
+}
+
+static void kerna_dp_colouter_avx2(float *S, int d, const float *vv,
+                                   const float *m)
+{
+    int r0 = 0;
+    for (; r0 + 8 <= d; r0 += 8) {
+        const __m256 vv8 = _mm256_loadu_ps(vv + r0);
+        for (int c = 0; c < d; c++) {
+            float *col = S + (size_t)c * d + r0;
+            __m256 x = _mm256_loadu_ps(col);
+            _mm256_storeu_ps(col, _mm256_fmadd_ps(_mm256_set1_ps(m[c]), vv8, x));
+        }
+    }
+    for (int r = r0; r < d; r++) {
+        const float vr = vv[r];
+        for (int c = 0; c < d; c++)
+            S[(size_t)c * d + (size_t)r] = fmaf(m[c], vr, S[(size_t)c * d + (size_t)r]);
+    }
+}
+#endif /* KERNA_HAS_AVX2 */
+
+/* ------------------------------------------------------------------------- */
+/* AVX-512 kernels: 16 value rows per block (masked tail for d % 16)          */
+/* ------------------------------------------------------------------------- */
+#if KERNA_HAS_AVX512
+static inline __mmask16 kerna_dp_mask16(int nr)
+{
+    return (nr >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << nr) - 1u);
+}
+
+static void kerna_dp_dot_avx512(const float *S, int d, const float *vec, float *out)
+{
+    for (int r0 = 0; r0 < d; r0 += 16) {
+        const int nr = (d - r0 < 16) ? (d - r0) : 16;
+        const __mmask16 mk = kerna_dp_mask16(nr);
+        __m512 acc = _mm512_setzero_ps();
+        for (int c = 0; c < d; c++)
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(vec[c]),
+                                  _mm512_maskz_loadu_ps(mk, S + (size_t)c * d + r0),
+                                  acc);
+        _mm512_mask_storeu_ps(out + r0, mk, acc);
+    }
+}
+
+static void kerna_dp_colaxpy_avx512(float *S, int d, const float *dot,
+                                    const float *m)
+{
+    for (int r0 = 0; r0 < d; r0 += 16) {
+        const int nr = (d - r0 < 16) ? (d - r0) : 16;
+        const __mmask16 mk = kerna_dp_mask16(nr);
+        const __m512 dv = _mm512_maskz_loadu_ps(mk, dot + r0);
+        for (int c = 0; c < d; c++) {
+            float *col = S + (size_t)c * d + r0;
+            __m512 x = _mm512_maskz_loadu_ps(mk, col);
+            _mm512_mask_storeu_ps(col, mk,
+                _mm512_fmadd_ps(_mm512_set1_ps(m[c]), dv, x));
+        }
+    }
+}
+
+static void kerna_dp_colscale_avx512(float *S, int d, const float *alpha)
+{
+    for (int c = 0; c < d; c++) {
+        float *col = S + (size_t)c * d;
+        const __m512 av = _mm512_set1_ps(alpha[c]);
+        for (int r0 = 0; r0 < d; r0 += 16) {
+            const int nr = (d - r0 < 16) ? (d - r0) : 16;
+            const __mmask16 mk = kerna_dp_mask16(nr);
+            _mm512_mask_storeu_ps(col + r0, mk,
+                _mm512_mul_ps(_mm512_maskz_loadu_ps(mk, col + r0), av));
+        }
+    }
+}
+
+static void kerna_dp_colouter_avx512(float *S, int d, const float *vv,
+                                     const float *m)
+{
+    for (int r0 = 0; r0 < d; r0 += 16) {
+        const int nr = (d - r0 < 16) ? (d - r0) : 16;
+        const __mmask16 mk = kerna_dp_mask16(nr);
+        const __m512 vv16 = _mm512_maskz_loadu_ps(mk, vv + r0);
+        for (int c = 0; c < d; c++) {
+            float *col = S + (size_t)c * d + r0;
+            __m512 x = _mm512_maskz_loadu_ps(mk, col);
+            _mm512_mask_storeu_ps(col, mk,
+                _mm512_fmadd_ps(_mm512_set1_ps(m[c]), vv16, x));
+        }
+    }
+}
+#endif /* KERNA_HAS_AVX512 */
+
+/* ------------------------------------------------------------------------- */
+/* One-token step kernels (one per SIMD tier, generated from the same body)   */
+/* ------------------------------------------------------------------------- */
+
+#define KERNA_DP_DEFINE_STEP(NAME, DOTFN, COLAXPYFN, COLSCALEFN, COLOUTERFN)   \
+static void NAME(float *S, int d, const float *q, const float *v,              \
+                 const float *alpha, int nh, const float *const *k,             \
+                 const float *beta, float beta_w, float *y)                     \
+{                                                                              \
+    float dot[KERNA_DP_MAX_D];                                                 \
+    float m[KERNA_DP_MAX_D];                                                   \
+    /* 1. key-axis decay of the previous state: S[c][:] *= alpha[c] */         \
+    if (alpha) COLSCALEFN(S, d, alpha);                                        \
+    /* 2. Householder product A = H_1 H_2 ... H_nh on the row vectors:        \
+     *    S <- S H_i  with  H_i = I - beta_i k_i k_i^T                         \
+     *    dot[r] = S_row_r . k_i ;  S[c][r] += (-beta_i k_i[c]) dot[r] */      \
+    for (int i = 0; i < nh; i++) {                                             \
+        const float *ki = k[i];                                                \
+        const float bi = beta[i];                                              \
+        DOTFN(S, d, ki, dot);                                                  \
+        for (int c = 0; c < d; c++) m[c] = -(bi * ki[c]);                      \
+        COLAXPYFN(S, d, dot, m);                                               \
+    }                                                                          \
+    /* 3. write: S <- S + beta_w v k_1^T  (column c += (beta_w k_1[c]) v) */   \
+    {                                                                          \
+        const float *k1 = k[0];                                                \
+        for (int c = 0; c < d; c++) m[c] = beta_w * k1[c];                     \
+        COLOUTERFN(S, d, v, m);                                                \
+    }                                                                          \
+    /* 4. readout: y = S q */                                                  \
+    DOTFN(S, d, q, y);                                                         \
+}
+
+KERNA_DP_DEFINE_STEP(kerna_dp_step_scalar, kerna_dp_dot_scalar,
+                     kerna_dp_colaxpy_scalar, kerna_dp_colscale_scalar,
+                     kerna_dp_colouter_scalar)
+#if KERNA_HAS_AVX2
+KERNA_DP_DEFINE_STEP(kerna_dp_step_avx2, kerna_dp_dot_avx2,
+                     kerna_dp_colaxpy_avx2, kerna_dp_colscale_avx2,
+                     kerna_dp_colouter_avx2)
+#endif
+#if KERNA_HAS_AVX512
+KERNA_DP_DEFINE_STEP(kerna_dp_step_avx512, kerna_dp_dot_avx512,
+                     kerna_dp_colaxpy_avx512, kerna_dp_colscale_avx512,
+                     kerna_dp_colouter_avx512)
+#endif
+
+static void kerna_dp_step_dispatch(float *S, int d, const float *q, const float *v,
+                                   const float *alpha, int nh, const float *const *k,
+                                   const float *beta, float beta_w, float *y, int path)
+{
+#if KERNA_HAS_AVX512
+    if (path == 512) {
+        kerna_dp_step_avx512(S, d, q, v, alpha, nh, k, beta, beta_w, y);
+        return;
+    }
+#endif
+#if KERNA_HAS_AVX2
+    if (path == 2) {
+        kerna_dp_step_avx2(S, d, q, v, alpha, nh, k, beta, beta_w, y);
+        return;
+    }
+#endif
+    (void)path;
+    kerna_dp_step_scalar(S, d, q, v, alpha, nh, k, beta, beta_w, y);
+}
+
+/* Readout kernels y = S q: the dot-product kernels already produce y. */
+#if KERNA_HAS_AVX512
+static void kerna_dp_readout_avx512(const float *S, int d, const float *q, float *y)
+{ kerna_dp_dot_avx512(S, d, q, y); }
+#endif
+#if KERNA_HAS_AVX2
+static void kerna_dp_readout_avx2(const float *S, int d, const float *q, float *y)
+{ kerna_dp_dot_avx2(S, d, q, y); }
+#endif
+static void kerna_dp_readout_scalar(const float *S, int d, const float *q, float *y)
+{ kerna_dp_dot_scalar(S, d, q, y); }
+
+static void kerna_dp_readout_dispatch(const float *S, int d, const float *q,
+                                      float *y, int path)
+{
+#if KERNA_HAS_AVX512
+    if (path == 512) { kerna_dp_readout_avx512(S, d, q, y); return; }
+#endif
+#if KERNA_HAS_AVX2
+    if (path == 2) { kerna_dp_readout_avx2(S, d, q, y); return; }
+#endif
+    (void)path;
+    kerna_dp_readout_scalar(S, d, q, y);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static int kerna_dp_step(kerna_dp_state_t *st, const float *q, const float *v,
+                         const float *alpha, int nh, const float *const *k,
+                         const float *beta, float beta_w, float *y)
+{
+    if (!kerna_dp_state_ok(st) || !q || !v || !y || !k || !beta) return -1;
+    if (nh < 1 || nh > KERNA_DP_MAX_NH) return -1;
+    if (st->d > KERNA_DP_MAX_D) return -1; /* stack scratch cap */
+    for (int i = 0; i < nh; i++) if (!k[i]) return -1;
+    const int d = st->d;
+    const size_t vb = (size_t)d * sizeof(float);
+    const size_t sb = kerna_dp_state_bytes(d);
+    if (kerna_dp_overlap(y, vb, st->S, sb)) return -1;
+    if (kerna_dp_overlap(y, vb, q, vb)) return -1;
+    if (kerna_dp_overlap(y, vb, v, vb)) return -1;
+    if (alpha && kerna_dp_overlap(y, vb, alpha, vb)) return -1;
+    for (int i = 0; i < nh; i++)
+        if (kerna_dp_overlap(y, vb, k[i], vb)) return -1;
+    const int path = kerna_dp_simd_path();
+    kerna_dp_step_dispatch(st->S, d, q, v, alpha, nh, k, beta, beta_w, y, path);
+    return 0;
+}
+
+static int kerna_dp_step_rank1(kerna_dp_state_t *st, const float *q, const float *k,
+                               const float *v, float beta, float beta_w,
+                               const float *alpha, float *y)
+{
+    if (!k) return -1;
+    const float *kp[1] = { k };
+    const float b[1] = { beta };
+    return kerna_dp_step(st, q, v, alpha, 1, kp, b, beta_w, y);
+}
+
+static int kerna_dp_readout(const kerna_dp_state_t *st, const float *q, float *y)
+{
+    if (!kerna_dp_state_ok(st) || !q || !y) return -1;
+    const int d = st->d;
+    const size_t vb = (size_t)d * sizeof(float);
+    if (kerna_dp_overlap(y, vb, st->S, kerna_dp_state_bytes(d))) return -1;
+    if (kerna_dp_overlap(y, vb, q, vb)) return -1;
+    kerna_dp_readout_dispatch(st->S, d, q, y, kerna_dp_simd_path());
+    return 0;
+}
+
+typedef struct {
+    int H, d, T, nh;
+    float *S;
+    const float *Q, *V, *Alpha;
+    const float *K;
+    const float *Beta;
+    float beta_w;
+    float *Y;
+    int path;
+} kerna_dp_scan_job_t;
+
+/* Pool worker: heads h = tid, tid + nth, ... run their token loop serially.
+ * Different heads never share state or output rows -> 4T == 1T bit-exact. */
+static void kerna_dp_scan_worker(void *argp, int tid, int nth)
+{
+    kerna_dp_scan_job_t *jb = (kerna_dp_scan_job_t *)argp;
+    const int H = jb->H, d = jb->d, T = jb->T, nh = jb->nh;
+    for (int h = tid; h < H; h += nth) {
+        float *S = jb->S + (size_t)h * (size_t)d * (size_t)d;
+        for (int t = 0; t < T; t++) {
+            const size_t th = (size_t)t * (size_t)H + (size_t)h;
+            const float *q = jb->Q + th * (size_t)d;
+            const float *v = jb->V + th * (size_t)d;
+            const float *alpha = jb->Alpha ? jb->Alpha + th * (size_t)d : NULL;
+            const float *k[KERNA_DP_MAX_NH];
+            for (int i = 0; i < nh; i++)
+                k[i] = jb->K + (th * (size_t)nh + (size_t)i) * (size_t)d;
+            const float *beta = jb->Beta + th * (size_t)nh;
+            float *y = jb->Y + th * (size_t)d;
+            kerna_dp_step_dispatch(S, d, q, v, alpha, nh, k, beta, jb->beta_w,
+                                   y, jb->path);
+        }
+    }
+}
+
+static int kerna_dp_scan_pool(KernaCtx *ctx, float *S, int H, int d, int T,
+                              const float *Q, const float *V, const float *Alpha,
+                              int nh, const float *K, const float *Beta,
+                              float beta_w, float *Y)
+{
+    if (!S || !Q || !V || !K || !Beta || !Y) return -1;
+    if (H <= 0 || d <= 0 || T <= 0 || nh < 1 || nh > KERNA_DP_MAX_NH) return -1;
+    if (d > KERNA_DP_MAX_D) return -1;
+    /* size overflow guard for the flat element counts */
+    if ((size_t)H > (size_t)-1 / sizeof(float) / (size_t)d ||
+        (size_t)H > (size_t)-1 / sizeof(float) / (size_t)d / (size_t)d) return -1;
+    if ((size_t)T > (size_t)-1 / ((size_t)H * (size_t)d * sizeof(float))) return -1;
+    if ((size_t)T > (size_t)-1 / ((size_t)H * (size_t)nh * (size_t)d * sizeof(float))) return -1;
+    kerna_dp_scan_job_t jb;
+    jb.H = H; jb.d = d; jb.T = T; jb.nh = nh;
+    jb.S = S; jb.Q = Q; jb.V = V; jb.Alpha = Alpha;
+    jb.K = K; jb.Beta = Beta; jb.beta_w = beta_w; jb.Y = Y;
+    jb.path = kerna_dp_simd_path();
+    const long long work = (long long)T * (long long)H * (long long)(nh + 3)
+                         * (long long)d * (long long)d;
+    const int pooled = (ctx && ctx->pool && ctx->threads > 1 && H > 1
+                        && work >= kerna_par_min_work());
+    if (pooled) {
+        int nth = (ctx->threads < H) ? ctx->threads : H;
+        if (nth > 1) {
+            kerna_pool_run_n(ctx->pool, kerna_dp_scan_worker, &jb, nth);
+            return 0;
+        }
+    }
+    kerna_dp_scan_worker(&jb, 0, 1);
+    return 0;
+}
+
+#endif /* KERNA_DELTAPROD_H */

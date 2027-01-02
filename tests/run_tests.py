@@ -10835,6 +10835,284 @@ def main():
         if not v143_ok:
             failures.append("v1.43.0 section")
 
+
+        # ==================================================================
+        # 57) v1.44.0 — DeltaProduct rank-n_h Householder recurrence
+        #     (runtime/kerna_deltaprod.h, kerna_dp_*) + two-world 4T lut_mm
+        #     dispatch (kerna_lut_mm_dispatch_pool in runtime/kerna_reglut.h):
+        #     N < workers -> RegLUT row-split pool, N >= workers -> existing
+        #     lut_mm token-split pool; 15-pair 4T benchmarks
+        # ==================================================================
+        v144_ok = True
+        v144_info = {}
+        cc144 = find_compiler(args.cc)
+        v144_dp_ok = False
+        v144_dp_info = {}
+        v144_ld_ok = False
+        v144_ld_info = {}
+        if cc144 is None:
+            v144_ok = False
+            failures.append("v1.44 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.44.0 section")
+        else:
+            def _parse_v144(stdout, prefix="V144_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i144(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f144(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            # ---------------- DeltaProduct C test -------------------------
+            src144dp = ROOT / "tests" / "test_v144_deltaprod.c"
+            bin144dp = td / "test_v144_deltaprod"
+            cmd144dp = compiler_cmd(cc144) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                              "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                              str(src144dp), "-o", str(bin144dp), "-lm"]
+            pb144dp = run(cmd144dp, env=base_env, timeout=600)
+            if pb144dp.returncode != 0:
+                v144_ok = False
+                failures.append("v1.44 deltaprod C test build")
+                print(pb144dp.stderr[-2500:])
+            else:
+                e144dp = dict(base_env)
+                e144dp["KERNA_THREADS"] = "1"
+                r144dp = run([str(bin144dp)], env=e144dp, timeout=900)
+                gdp = _parse_v144(r144dp.stdout, "V144_")
+                e144dps = dict(e144dp)
+                e144dps["KERNA_SIMD"] = "scalar"
+                e144dps["V144_QUICK"] = "1"
+                r144dps = run([str(bin144dp)], env=e144dps, timeout=900)
+                gdps = _parse_v144(r144dps.stdout, "V144_")
+                bin144dp_a2 = td / "test_v144_deltaprod_avx2"
+                cmd144dp_a2 = compiler_cmd(cc144) + ["-std=c11", "-O3", "-funroll-loops", "-march=haswell",
+                                                    "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                    str(src144dp), "-o", str(bin144dp_a2), "-lm"]
+                pb144dp_a2 = run(cmd144dp_a2, env=base_env, timeout=600)
+                r144dp_a2 = None
+                if pb144dp_a2.returncode == 0:
+                    e144dp_a2 = dict(e144dp)
+                    e144dp_a2["V144_QUICK"] = "1"
+                    r144dp_a2 = run([str(bin144dp_a2)], env=e144dp_a2, timeout=900)
+                gdpa = _parse_v144(r144dp_a2.stdout, "V144_") if r144dp_a2 is not None else {}
+                dp_bench_ok = True
+                dp_bench_vals = {}
+                for md in ("1T", "4T"):
+                    for dd in (16, 32, 64):
+                        kd = f"V144_BENCH_US_PER_STEP_DP_{md}_{dd}"
+                        kg = f"V144_BENCH_US_PER_STEP_GDN2_{md}_{dd}"
+                        ko = f"V144_BENCH_OVERHEAD_{md}_{dd}"
+                        vd_, vg_, vo_ = _f144(gdp, kd), _f144(gdp, kg), _f144(gdp, ko)
+                        dp_bench_vals[f"{md}_{dd}"] = {"dp_us_per_step": vd_, "gdn2_us_per_step": vg_,
+                                                       "overhead": vo_}
+                        if not (math.isfinite(vd_) and vd_ > 0.0 and math.isfinite(vg_) and vg_ > 0.0
+                                and math.isfinite(vo_) and vo_ > 0.0):
+                            dp_bench_ok = False
+                dp_checks = {
+                    "rc_zero": r144dp.returncode == 0 and "V144_DELTAPROD_TESTS_PASS" in r144dp.stdout,
+                    "scalar_rc_zero": r144dps.returncode == 0 and "V144_DELTAPROD_TESTS_PASS" in r144dps.stdout,
+                    "avx2_rc_zero": (pb144dp_a2.returncode == 0 and r144dp_a2 is not None
+                                     and r144dp_a2.returncode == 0
+                                     and "V144_DELTAPROD_TESTS_PASS" in r144dp_a2.stdout),
+                    "fails_zero": (_i144(gdp, "V144_FAILS") == 0 and _i144(gdps, "V144_FAILS") == 0
+                                   and _i144(gdpa, "V144_FAILS") == 0),
+                    "tests_ge_300": _i144(gdp, "V144_TESTS", "0") >= 300,
+                    "f64_fixtures": _i144(gdp, "V144_F64_FIXTURES", "0") >= 24,
+                    "f64_state_rel": _f144(gdp, "V144_F64_STATE_MAX_REL") <= 5.0e-5,
+                    "f64_out_rel": _f144(gdp, "V144_F64_OUT_MAX_REL") <= 5.0e-5,
+                    "rank1_fixtures": _i144(gdp, "V144_RANK1_FIXTURES", "0") >= 12,
+                    "rank1_rel": _f144(gdp, "V144_RANK1_MAX_REL") <= 5.0e-5,
+                    "a4_rank2": (_i144(gdp, "V144_A4_RANK") == 1
+                                 and _f144(gdp, "V144_A4_RANK2_ERR") <= 1.0e-5
+                                 and _f144(gdp, "V144_A4_CYCLE3_ERR") <= 1.0e-5),
+                    "a4_rank1_min": _f144(gdp, "V144_A4_RANK1_MIN_DIST") >= 1.9,
+                    "simd_path_switch": (_i144(gdp, "V144_SIMD_PATH", "0") in (512, 2)
+                                         and _i144(gdps, "V144_SIMD_PATH") == 0
+                                         and _i144(gdpa, "V144_SIMD_PATH", "-9") == 2),
+                    "checksum_eq": (gdp.get("V144_CHECKSUM", "a") != "a"
+                                    and gdp.get("V144_CHECKSUM") == gdps.get("V144_CHECKSUM")
+                                    == gdpa.get("V144_CHECKSUM")),
+                    "simd_diff_zero": (_i144(gdp, "V144_SIMD_DIFF") == 0
+                                       and _i144(gdp, "V144_SIMD_ELEMS", "0") >= 10000),
+                    "pool_4t_1t": (_i144(gdp, "V144_POOL_THREADS", "0") == 4
+                                   and _i144(gdp, "V144_POOL_DIFF") == 0
+                                   and _i144(gdp, "V144_POOL_ELEMS", "0") >= 20000
+                                   and _i144(gdp, "V144_POOL_CALLS", "0") >= 8),
+                    "arena_delta_zero": _i144(gdp, "V144_ARENA_DELTA") == 0,
+                    "canary_ok": _i144(gdp, "V144_CANARY_OK") == 1,
+                    "bench_runs": (_i144(gdp, "V144_BENCH_RUNS", "0") >= 6
+                                   and _i144(gdp, "V144_BENCH_PARITY_DIFF") == 0),
+                    "bench_values": dp_bench_ok,
+                }
+                v144_dp_ok = all(dp_checks.values())
+                v144_dp_info = {
+                    "passed": bool(v144_dp_ok), "checks": dp_checks,
+                    "tests": _i144(gdp, "V144_TESTS", "0"), "fails": _i144(gdp, "V144_FAILS"),
+                    "simd_path": _i144(gdp, "V144_SIMD_PATH", "0"),
+                    "checksum": gdp.get("V144_CHECKSUM", ""),
+                    "checksum_scalar": gdps.get("V144_CHECKSUM", ""),
+                    "checksum_avx2": gdpa.get("V144_CHECKSUM", ""),
+                    "f64_fixtures": _i144(gdp, "V144_F64_FIXTURES", "0"),
+                    "f64_state_max_rel": _f144(gdp, "V144_F64_STATE_MAX_REL"),
+                    "f64_out_max_rel": _f144(gdp, "V144_F64_OUT_MAX_REL"),
+                    "f64_out_max_abs": _f144(gdp, "V144_F64_OUT_MAX_ABS"),
+                    "rank1_fixtures": _i144(gdp, "V144_RANK1_FIXTURES", "0"),
+                    "rank1_max_rel": _f144(gdp, "V144_RANK1_MAX_REL"),
+                    "a4_rank2_err": _f144(gdp, "V144_A4_RANK2_ERR"),
+                    "a4_cycle3_err": _f144(gdp, "V144_A4_CYCLE3_ERR"),
+                    "a4_rank1_min_dist": _f144(gdp, "V144_A4_RANK1_MIN_DIST"),
+                    "simd_diff": _i144(gdp, "V144_SIMD_DIFF"),
+                    "simd_elems": _i144(gdp, "V144_SIMD_ELEMS", "0"),
+                    "pool_threads": _i144(gdp, "V144_POOL_THREADS", "0"),
+                    "pool_diff": _i144(gdp, "V144_POOL_DIFF"),
+                    "pool_elems": _i144(gdp, "V144_POOL_ELEMS", "0"),
+                    "pool_calls": _i144(gdp, "V144_POOL_CALLS", "0"),
+                    "arena_delta": _i144(gdp, "V144_ARENA_DELTA"),
+                    "canary_ok": _i144(gdp, "V144_CANARY_OK"),
+                    "bench_runs": _i144(gdp, "V144_BENCH_RUNS", "0"),
+                    "bench_parity_diff": _i144(gdp, "V144_BENCH_PARITY_DIFF"),
+                    "bench": dp_bench_vals,
+                }
+                if not v144_dp_ok:
+                    v144_ok = False
+                    failures.append("v1.44 deltaprod C test")
+                    print(r144dp.stdout[-3000:])
+                    print("v144 dp checks:", {k: v for k, v in dp_checks.items() if not v})
+                print(f"{'PASS' if v144_dp_ok else 'FAIL'}  test_v144_deltaprod.c: {v144_dp_info['tests']} checks, "
+                      f"f64 {v144_dp_info['f64_fixtures']} fixtures state/out rel "
+                      f"{v144_dp_info['f64_state_max_rel']:.3e}/{v144_dp_info['f64_out_max_rel']:.3e}, "
+                      f"rank1 {v144_dp_info['rank1_fixtures']} fixtures rel {v144_dp_info['rank1_max_rel']:.3e}, "
+                      f"A4 rank2 err {v144_dp_info['a4_rank2_err']:.3e} cycle3 {v144_dp_info['a4_cycle3_err']:.3e} "
+                      f"rank1 min dist {v144_dp_info['a4_rank1_min_dist']:.4f}, "
+                      f"checksum {v144_dp_info['checksum']} == scalar {v144_dp_info['checksum_scalar']} "
+                      f"== avx2 {v144_dp_info['checksum_avx2']}, simd path {v144_dp_info['simd_path']}, "
+                      f"4T==1T diff {v144_dp_info['pool_diff']}/{v144_dp_info['pool_elems']} elems, "
+                      f"arena Δ {v144_dp_info['arena_delta']}, bench runs {v144_dp_info['bench_runs']}")
+                results["v1440_deltaprod_c"] = v144_dp_info
+
+            # ---------------- lut_mm 4T dispatch C test -------------------
+            src144ld = ROOT / "tests" / "test_v144_lutdispatch.c"
+            bin144ld = td / "test_v144_lutdispatch"
+            cmd144ld = compiler_cmd(cc144) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                              "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                              str(src144ld), "-o", str(bin144ld), "-lm"]
+            pb144ld = run(cmd144ld, env=base_env, timeout=600)
+            if pb144ld.returncode != 0:
+                v144_ok = False
+                failures.append("v1.44 lutdispatch C test build")
+                print(pb144ld.stderr[-2500:])
+            else:
+                e144ld = dict(base_env)
+                e144ld["KERNA_THREADS"] = "4"
+                r144ld = run([str(bin144ld)], env=e144ld, timeout=900)
+                gld = _parse_v144(r144ld.stdout, "V144L_")
+                e144lds = dict(e144ld)
+                e144lds["KERNA_SIMD"] = "scalar"
+                e144lds["V144L_QUICK"] = "1"
+                r144lds = run([str(bin144ld)], env=e144lds, timeout=900)
+                glds = _parse_v144(r144lds.stdout, "V144L_")
+                bin144ld_a2 = td / "test_v144_lutdispatch_avx2"
+                cmd144ld_a2 = compiler_cmd(cc144) + ["-std=c11", "-O3", "-funroll-loops", "-march=haswell",
+                                                    "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                    str(src144ld), "-o", str(bin144ld_a2), "-lm"]
+                pb144ld_a2 = run(cmd144ld_a2, env=base_env, timeout=600)
+                r144ld_a2 = None
+                if pb144ld_a2.returncode == 0:
+                    e144ld_a2 = dict(e144ld)
+                    e144ld_a2["V144L_QUICK"] = "1"
+                    r144ld_a2 = run([str(bin144ld_a2)], env=e144ld_a2, timeout=900)
+                glda = _parse_v144(r144ld_a2.stdout, "V144L_") if r144ld_a2 is not None else {}
+                ld_ratio_keys = [k for k in gld if k.startswith("V144L_RATIO_")]
+                ld_ratio_ok = (len(ld_ratio_keys) >= 20
+                               and all(math.isfinite(_f144(gld, k)) and _f144(gld, k) > 0.0
+                                       for k in ld_ratio_keys))
+                ld_checks = {
+                    "rc_zero": r144ld.returncode == 0 and "V144L_LUTDISPATCH_TESTS_PASS" in r144ld.stdout,
+                    "scalar_rc_zero": r144lds.returncode == 0 and "V144L_LUTDISPATCH_TESTS_PASS" in r144lds.stdout,
+                    "avx2_rc_zero": (pb144ld_a2.returncode == 0 and r144ld_a2 is not None
+                                     and r144ld_a2.returncode == 0
+                                     and "V144L_LUTDISPATCH_TESTS_PASS" in r144ld_a2.stdout),
+                    "fails_zero": (_i144(gld, "V144L_FAILS") == 0 and _i144(glds, "V144L_FAILS") == 0
+                                   and _i144(glda, "V144L_FAILS") == 0),
+                    "tests_ge_100": _i144(gld, "V144L_TESTS", "0") >= 100,
+                    "parity": (_i144(gld, "V144L_PARITY_SHAPES", "0") >= 6
+                               and _i144(gld, "V144L_PARITY_ELEMS", "0") >= 5000
+                               and _i144(gld, "V144L_PARITY_DIFF") == 0),
+                    "branches": (_i144(gld, "V144L_BRANCH_ROW", "0") > 0
+                                 and _i144(gld, "V144L_BRANCH_TOK", "0") > 0),
+                    "t3_branch_transition": (_i144(gld, "V144L_T3_DIFF") == 0
+                                             and _i144(gld, "V144L_T3_ELEMS", "0") >= 5000),
+                    "simd_path_switch": (_i144(gld, "V144L_SIMD_PATH", "0") in (512, 2)
+                                         and _i144(glds, "V144L_SIMD_PATH") == 0
+                                         and _i144(glda, "V144L_SIMD_PATH", "-9") == 2),
+                    "checksum_eq": (gld.get("V144L_CHECKSUM", "a") != "a"
+                                    and gld.get("V144L_CHECKSUM") == glds.get("V144L_CHECKSUM")
+                                    == glda.get("V144L_CHECKSUM")),
+                    "simd_diff_zero": (_i144(gld, "V144L_SIMD_DIFF") == 0
+                                       and _i144(gld, "V144L_SIMD_ELEMS", "0") >= 2000),
+                    "arena_delta_zero": _i144(gld, "V144L_ARENA_DELTA") == 0,
+                    "canary_ok": _i144(gld, "V144L_CANARY_OK") == 1,
+                    "bench_runs": (_i144(gld, "V144L_BENCH_RUNS", "0") >= 20
+                                   and _i144(gld, "V144L_BENCH_PARITY_DIFF") == 0),
+                    "bench_ratio_keys": ld_ratio_ok,
+                }
+                v144_ld_ok = all(ld_checks.values())
+                v144_ld_info = {
+                    "passed": bool(v144_ld_ok), "checks": ld_checks,
+                    "tests": _i144(gld, "V144L_TESTS", "0"), "fails": _i144(gld, "V144L_FAILS"),
+                    "simd_path": _i144(gld, "V144L_SIMD_PATH", "0"),
+                    "checksum": gld.get("V144L_CHECKSUM", ""),
+                    "checksum_scalar": glds.get("V144L_CHECKSUM", ""),
+                    "checksum_avx2": glda.get("V144L_CHECKSUM", ""),
+                    "parity_shapes": _i144(gld, "V144L_PARITY_SHAPES", "0"),
+                    "parity_elems": _i144(gld, "V144L_PARITY_ELEMS", "0"),
+                    "parity_diff": _i144(gld, "V144L_PARITY_DIFF"),
+                    "branch_row": _i144(gld, "V144L_BRANCH_ROW", "0"),
+                    "branch_tok": _i144(gld, "V144L_BRANCH_TOK", "0"),
+                    "t3_diff": _i144(gld, "V144L_T3_DIFF"),
+                    "simd_diff": _i144(gld, "V144L_SIMD_DIFF"),
+                    "simd_elems": _i144(gld, "V144L_SIMD_ELEMS", "0"),
+                    "arena_delta": _i144(gld, "V144L_ARENA_DELTA"),
+                    "canary_ok": _i144(gld, "V144L_CANARY_OK"),
+                    "bench_runs": _i144(gld, "V144L_BENCH_RUNS", "0"),
+                    "bench_parity_diff": _i144(gld, "V144L_BENCH_PARITY_DIFF"),
+                    "ratios": {k: _f144(gld, k) for k in sorted(ld_ratio_keys)},
+                }
+                if not v144_ld_ok:
+                    v144_ok = False
+                    failures.append("v1.44 lutdispatch C test")
+                    print(r144ld.stdout[-3000:])
+                    print("v144 ld checks:", {k: v for k, v in ld_checks.items() if not v})
+                print(f"{'PASS' if v144_ld_ok else 'FAIL'}  test_v144_lutdispatch.c: {v144_ld_info['tests']} checks, "
+                      f"parity {v144_ld_info['parity_shapes']} shapes / {v144_ld_info['parity_elems']} elems 0 diffs, "
+                      f"branch row/tok {v144_ld_info['branch_row']}/{v144_ld_info['branch_tok']}, "
+                      f"checksum {v144_ld_info['checksum']} == scalar {v144_ld_info['checksum_scalar']} "
+                      f"== avx2 {v144_ld_info['checksum_avx2']}, 4T==1T t3 diff {v144_ld_info['t3_diff']}, "
+                      f"arena Δ {v144_ld_info['arena_delta']}, bench runs {v144_ld_info['bench_runs']}")
+                results["v1440_lutdispatch_c"] = v144_ld_info
+
+        v144_ok = v144_dp_ok and v144_ld_ok and cc144 is not None
+        v144_info = {"deltaprod_c": v144_dp_info, "lutdispatch_c": v144_ld_info}
+        results["v1440"] = {"passed": bool(v144_ok), **v144_info}
+        print(f"{'PASS' if v144_ok else 'FAIL'}  v1.44.0 section (DeltaProduct rank-n_h Householder recursion: "
+              f"O(n_h d^2) rank-1 application, AVX-512/AVX2/scalar bit-identical, f64 dense parity, "
+              f"n_h=1 GDN parity, A4 3-cycle, 4T==1T, arena delta 0, gdn2_scan paired benchmark; "
+              f"two-world 4T lut_mm dispatch N<thr row-split / N>=thr token-split, 15-pair benchmark; "
+              f"R55/R56 reports)")
+        if not v144_ok:
+            failures.append("v1.44.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
