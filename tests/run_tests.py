@@ -11433,6 +11433,307 @@ def main():
         if not v145_ok:
             failures.append("v1.45.0 section")
 
+        # ==================================================================
+        # 59) v1.46.0 — DeltaProduct AVX2 fused fast paths (d=16/32/64,
+        #     nh=1..4, bit-identical to v1.44.0/v1.45.0: parity 0 diffs vs
+        #     scalar AND v1.44.0 AVX2 generic, checksum pin, 15-pair AVX2
+        #     benchmark) + RegLUT KERNA_SIMD=avx2 consistency (kerna_reglut_
+        #     simd_path follows kerna_dispatch_arch) + Core v2.1 selective
+        #     precision metadata helper (runtime/kerna_corev21.h)
+        # ==================================================================
+        v146_ok = True
+        v146_info = {}
+        cc146 = find_compiler(args.cc)
+        v146_t_ok = False
+        if cc146 is None:
+            v146_ok = False
+            failures.append("v1.46 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.46.0 section")
+        else:
+            def _parse_v146(stdout, prefix="V146_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i146(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f146(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            src146 = ROOT / "tests" / "test_v146_avx2.c"
+            bin146 = td / "test_v146_avx2"
+            cmd146 = compiler_cmd(cc146) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                            "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                            str(src146), "-o", str(bin146), "-lm"]
+            pb146 = run(cmd146, env=base_env, timeout=600)
+            if pb146.returncode != 0:
+                v146_ok = False
+                failures.append("v1.46 avx2/corev21 C test build")
+                print(pb146.stderr[-2500:])
+            else:
+                e146 = dict(base_env)
+                e146["KERNA_THREADS"] = "1"
+                r146 = run([str(bin146)], env=e146, timeout=1200)
+                gd = _parse_v146(r146.stdout)
+                e146s = dict(base_env)
+                e146s["KERNA_SIMD"] = "scalar"
+                e146s["V146_QUICK"] = "1"
+                e146s["KERNA_THREADS"] = "1"
+                r146s = run([str(bin146)], env=e146s, timeout=1200)
+                gs = _parse_v146(r146s.stdout)
+                bin146_a2 = td / "test_v146_avx2_haswell"
+                cmd146_a2 = compiler_cmd(cc146) + ["-std=c11", "-O3", "-funroll-loops", "-march=haswell",
+                                                   "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                   str(src146), "-o", str(bin146_a2), "-lm"]
+                pb146_a2 = run(cmd146_a2, env=base_env, timeout=600)
+                r146_a2 = None
+                if pb146_a2.returncode == 0:
+                    e146_a2 = dict(base_env)
+                    e146_a2["V146_QUICK"] = "1"
+                    e146_a2["KERNA_THREADS"] = "1"
+                    r146_a2 = run([str(bin146_a2)], env=e146_a2, timeout=1200)
+                ga = _parse_v146(r146_a2.stdout) if r146_a2 is not None else {}
+
+                # ---- static hygiene: no .init_array, no constructor attribute,
+                #      no SIMD instruction in the runtime arch probe ----
+                probe146 = td / "disp146_probe.c"
+                probe146.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ const int i = argc & 255; (void)argv;\n'
+                                    '  int (*volatile fp)(void) = kerna_dispatch_probe_hw;\n'
+                                    '  kerna_arch_t (*volatile fa)(void) = kerna_dispatch_arch;\n'
+                                    '  kerna_arch_t (*volatile fh)(void) = kerna_dispatch_hw_arch;\n'
+                                    '  kerna_dispatch_summary_t s;\n'
+                                    '  kerna_dispatch_summary(512 + i, 512, 8, 4, KERNA_SPIN_AUTO, &s);\n'
+                                    '  kerna_corev21_plan_t pl; kerna_corev21_plan_default(KERNA_COREV21_MODULE_SEQ, &pl);\n'
+                                    '  return (int)fa() + (int)s.path + s.spin_hint\n'
+                                    '       + kerna_dispatch_arch_simd_level(fh()) + fp()\n'
+                                    '       + (int)pl.fp32_mask + kerna_reglut_simd_path() + kerna_dp_fast_kind_avx2(16); }\n')
+                probe146_s = td / "disp146_probe.s"
+                p146s = run(compiler_cmd(cc146) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe146),
+                                                   "-o", str(probe146_s)], env=base_env, timeout=300)
+                no_init_arr = False
+                no_detect_simd = False
+                if p146s.returncode == 0 and probe146_s.exists():
+                    asm_txt = probe146_s.read_text(errors="replace")
+                    no_init_arr = ("init_array" not in asm_txt)
+                    simd_hit = False
+                    found_fn = False
+                    for fn in ("kerna_dispatch_probe_hw", "kerna_dispatch_arch",
+                               "kerna_dispatch_hw_arch", "kerna_dispatch_select_ex"):
+                        m = re.search(r"^%s:[^\n]*\n(.*?)^\.Lfunc_end" % re.escape(fn), asm_txt, re.S | re.M)
+                        if m:
+                            found_fn = True
+                            for ln in m.group(1).splitlines():
+                                st = ln.strip()
+                                if st.startswith("#") or st.startswith(".") or st.startswith("//"):
+                                    continue
+                                if re.search(r"\b(ymm|zmm)\d|vfmadd|vpxor|vperm|vmovdq", st):
+                                    simd_hit = True
+                    no_detect_simd = (not simd_hit) and found_fn
+                hdr_ctor146 = False
+                for hp in (ROOT / "runtime").glob("*.h"):
+                    try:
+                        if re.search(r"__attribute__\s*\(\s*\(\s*constructor", hp.read_text(errors="replace")):
+                            hdr_ctor146 = True
+                    except Exception:
+                        pass
+                static146_ok = (p146s.returncode == 0 and no_init_arr and not hdr_ctor146 and no_detect_simd)
+
+                ck146_ref = gd.get("V146_DP_CHECKSUM", "")
+                checksum146_eq = (ck146_ref == "eb61e33058a60365"
+                                  and gd.get("V146_DP_CHECKSUM_SCALAR") == ck146_ref
+                                  and gd.get("V146_DP_CHECKSUM_AVX2") == ck146_ref
+                                  and gs.get("V146_DP_CHECKSUM") == ck146_ref
+                                  and ga.get("V146_DP_CHECKSUM") == ck146_ref)
+                bench146_ok = True
+                bench146_vals = {}
+                for dd in (16, 32, 64):
+                    sp = _f146(gd, f"V146_DP_BENCH_SPEEDUP_{dd}")
+                    ref_us = _f146(gd, f"V146_DP_BENCH_V144_US_{dd}")
+                    fast_us = _f146(gd, f"V146_DP_BENCH_FAST_US_{dd}")
+                    wins = _i146(gd, f"V146_DP_BENCH_WINS_{dd}", "0")
+                    bench146_vals[str(dd)] = {"speedup": sp, "v144_avx2_us": ref_us,
+                                              "v146_avx2_us": fast_us, "wins": wins}
+                    if not (math.isfinite(sp) and sp > 1.05 and math.isfinite(ref_us) and ref_us > 0.0
+                            and math.isfinite(fast_us) and fast_us > 0.0 and wins >= 9):
+                        bench146_ok = False
+
+                checks146 = {
+                    "rc_zero": r146.returncode == 0 and "V146_AVX2_COREV21_TESTS_PASS" in r146.stdout,
+                    "scalar_rc_zero": r146s.returncode == 0 and "V146_AVX2_COREV21_TESTS_PASS" in r146s.stdout,
+                    "avx2_rc_zero": (pb146_a2.returncode == 0 and r146_a2 is not None
+                                     and r146_a2.returncode == 0
+                                     and "V146_AVX2_COREV21_TESTS_PASS" in r146_a2.stdout),
+                    "fails_zero": (_i146(gd, "V146_FAILS") == 0 and _i146(gs, "V146_FAILS") == 0
+                                   and _i146(ga, "V146_FAILS") == 0),
+                    "tests_ge_275": _i146(gd, "V146_TESTS", "0") >= 275,
+                    "static_hygiene": static146_ok,
+                    # D1 tier diagnostics
+                    "tier_default_native": (_i146(gd, "V146_ARCH_DEFAULT") >= 3
+                                            and _i146(gd, "V146_DEFAULT_DP_PATH") == 512
+                                            and _i146(gd, "V146_DEFAULT_REGLUT_PATH") == 512),
+                    "tier_env_avx2": (_i146(gd, "V146_AVX2_ARCH") == 2
+                                      and _i146(gd, "V146_AVX2_DP_PATH") == 2
+                                      and _i146(gd, "V146_AVX2_REGLUT_PATH") == 2
+                                      and _i146(gd, "V146_AVX2_FASTKIND_16") == 16
+                                      and _i146(gd, "V146_AVX2_FASTKIND_32") == 32
+                                      and _i146(gd, "V146_AVX2_FASTKIND_64") == 64
+                                      and _i146(gd, "V146_AVX2_FASTKIND_AVX512_16") == 0
+                                      and _i146(gd, "V146_AVX2_FASTKIND_BAD") == 0
+                                      and _i146(gd, "V146_AVX2_VBMI") == 0
+                                      and _i146(gd, "V146_AVX2_SUMMARY_PATH_N8") == 1),
+                    "tier_env_scalar": (_i146(gd, "V146_SCALAR_DP_FASTKIND_16") == 0
+                                        and _i146(gd, "V146_SCALAR_REGLUT_PATH") == 0),
+                    "scalar_env_start": (_i146(gs, "V146_START_DP_PATH") == 0
+                                         and _i146(gs, "V146_START_REGLUT_PATH") == 0),
+                    # D2 AVX2 fast parity
+                    "parity_shapes": (_i146(gd, "V146_DP_PARITY_SHAPES", "0") >= 48
+                                      and _i146(gd, "V146_DP_PARITY_ELEMS", "0") >= 30000
+                                      and _i146(gd, "V146_DP_PARITY_DIFF") == 0
+                                      and _i146(gd, "V146_DP_V144AVX2_DIFF") == 0
+                                      and _i146(gd, "V146_DP_FAST_ACTIVE") == 1),
+                    # D3 checksum + SIMD==scalar
+                    "checksum_eq": checksum146_eq,
+                    "simd_scalar": (_i146(gd, "V146_SIMD_DIFF") == 0
+                                    and _i146(gd, "V146_SIMD_ELEMS", "0") >= 20000),
+                    # D4 f64
+                    "f64": (_i146(gd, "V146_DP_F64_FIXTURES", "0") >= 10
+                            and _f146(gd, "V146_DP_F64_STATE_MAX_REL") <= 1.0e-6
+                            and _f146(gd, "V146_DP_F64_OUT_MAX_REL") <= 1.0e-6),
+                    # D5 pool / arena / canary
+                    "pool_4t": (_i146(gd, "V146_DP_POOL_THREADS") == 4
+                                and _i146(gd, "V146_DP_POOL_DIFF") == 0
+                                and _i146(gd, "V146_DP_POOL_ELEMS", "0") >= 20000
+                                and _i146(gd, "V146_DP_POOL_CALLS", "0") >= 8),
+                    "arena_canary": (_i146(gd, "V146_DP_ARENA_DELTA") == 0
+                                     and _i146(gd, "V146_DP_CANARY_OK") == 1),
+                    # D6 paired AVX2 benchmark
+                    "dp_bench": (_i146(gd, "V146_DP_BENCH_RUNS", "0") >= 3
+                                 and _i146(gd, "V146_DP_BENCH_PARITY_DIFF") == 0
+                                 and bench146_ok),
+                    # D7 RegLUT honours KERNA_SIMD=avx2
+                    "reglut_avx2": (_i146(gd, "V146_AVX2_REGLUT_PATH_D7") == 2
+                                    and _i146(gd, "V146_AUTO_AVX2_CASES", "0") >= 3
+                                    and _i146(gd, "V146_AUTO_AVX2_ELEMS", "0") >= 2000
+                                    and _i146(gd, "V146_AUTO_AVX2_DIFF") == 0
+                                    and (_i146(gd, "V146_AUTO_AVX2_PARTS_MASK") & 3) == 3
+                                    and _i146(gd, "V146_REGLUT2_AVX2_DIFF") == 0),
+                    "reglut_scalar_default": (_i146(gd, "V146_AUTO_SCALAR_PATH") == 0
+                                              and _i146(gd, "V146_AUTO_SCALAR_DIFF") == 0
+                                              and _i146(gd, "V146_SCALAR_REGLUT_PATH_D7") == 0
+                                              and _i146(gd, "V146_DEFAULT_REGLUT_PATH_D7") == 512
+                                              and _i146(gd, "V146_AUTO_DEFAULT_DIFF") == 0),
+                    # D8 Core v2.1 helper
+                    "corev21": (_i146(gd, "V146_COREV21_LEAF_OK") == 1
+                                and _i146(gd, "V146_COREV21_PLAN_BYTES") == 16
+                                and _i146(gd, "V146_COREV21_PROTECTED") == 3
+                                and _i146(gd, "V146_COREV21_AUDIT_FP32") == 3
+                                and _i146(gd, "V146_COREV21_AUDIT_TRIT5") == 8
+                                and _i146(gd, "V146_COREV21_VIOL") == 1
+                                and _i146(gd, "V146_COREV21_PLAN_CHECK_OK") == 1),
+                    # AVX2-only build behaviour
+                    "avx2_build": (_i146(ga, "V146_ARCH_DEFAULT") == 2
+                                   and _i146(ga, "V146_DEFAULT_DP_PATH") == 2
+                                   and _i146(ga, "V146_DEFAULT_REGLUT_PATH") == 2
+                                   and _i146(ga, "V146_AVX2_FASTKIND_16") == 16
+                                   and _i146(ga, "V146_AVX2_FASTKIND_32") == 32
+                                   and _i146(ga, "V146_AVX2_FASTKIND_64") == 64
+                                   and _i146(ga, "V146_AVX2_FASTKIND_AVX512_16") == 0
+                                   and _i146(ga, "V146_AVX2_VBMI") == 0
+                                   and _i146(ga, "V146_AVX2_SUMMARY_PATH_N8") == 1
+                                   and _i146(ga, "V146_DEFAULT_TIER_PATH") == 2
+                                   and _i146(ga, "V146_AUTO_DEFAULT_PATH") == 1
+                                   and _i146(ga, "V146_AUTO_DEFAULT_DIFF") == 0
+                                   and _i146(ga, "V146_DEFAULT_REGLUT_PATH_D7") == 2
+                                   and _i146(ga, "V146_FAILS") == 0),
+                }
+                v146_t_ok = all(checks146.values())
+                bench146_keys = {}
+                for dd in (16, 32, 64):
+                    bench146_keys[f"speedup_{dd}"] = _f146(gd, f"V146_DP_BENCH_SPEEDUP_{dd}")
+                    bench146_keys[f"wins_{dd}"] = _i146(gd, f"V146_DP_BENCH_WINS_{dd}", "0")
+                    bench146_keys[f"v144_us_{dd}"] = _f146(gd, f"V146_DP_BENCH_V144_US_{dd}")
+                    bench146_keys[f"fast_us_{dd}"] = _f146(gd, f"V146_DP_BENCH_FAST_US_{dd}")
+                    bench146_keys[f"fast_us_per_step_{dd}"] = _f146(gd, f"V146_DP_BENCH_FAST_US_PER_STEP_{dd}")
+                    bench146_keys[f"v144_us_per_step_{dd}"] = _f146(gd, f"V146_DP_BENCH_V144_US_PER_STEP_{dd}")
+                v146_info = {
+                    "passed": bool(v146_t_ok), "checks": checks146,
+                    "tests": _i146(gd, "V146_TESTS", "0"), "fails": _i146(gd, "V146_FAILS"),
+                    "arch_default": _i146(gd, "V146_ARCH_DEFAULT"),
+                    "default_dp_path": _i146(gd, "V146_DEFAULT_DP_PATH"),
+                    "default_reglut_path": _i146(gd, "V146_DEFAULT_REGLUT_PATH"),
+                    "env_avx2_dp_path": _i146(gd, "V146_AVX2_DP_PATH"),
+                    "env_avx2_reglut_path": _i146(gd, "V146_AVX2_REGLUT_PATH"),
+                    "dp_parity_shapes": _i146(gd, "V146_DP_PARITY_SHAPES", "0"),
+                    "dp_parity_elems": _i146(gd, "V146_DP_PARITY_ELEMS", "0"),
+                    "dp_parity_diff": _i146(gd, "V146_DP_PARITY_DIFF"),
+                    "dp_v144avx2_diff": _i146(gd, "V146_DP_V144AVX2_DIFF"),
+                    "dp_checksum": ck146_ref,
+                    "dp_simd_diff": _i146(gd, "V146_SIMD_DIFF"),
+                    "dp_simd_elems": _i146(gd, "V146_SIMD_ELEMS", "0"),
+                    "dp_f64_fixtures": _i146(gd, "V146_DP_F64_FIXTURES", "0"),
+                    "dp_f64_state_max_rel": _f146(gd, "V146_DP_F64_STATE_MAX_REL"),
+                    "dp_f64_out_max_rel": _f146(gd, "V146_DP_F64_OUT_MAX_REL"),
+                    "dp_pool_diff": _i146(gd, "V146_DP_POOL_DIFF"),
+                    "dp_pool_elems": _i146(gd, "V146_DP_POOL_ELEMS", "0"),
+                    "dp_arena_delta": _i146(gd, "V146_DP_ARENA_DELTA"),
+                    "dp_canary_ok": _i146(gd, "V146_DP_CANARY_OK"),
+                    "auto_avx2_cases": _i146(gd, "V146_AUTO_AVX2_CASES", "0"),
+                    "auto_avx2_elems": _i146(gd, "V146_AUTO_AVX2_ELEMS", "0"),
+                    "auto_avx2_diff": _i146(gd, "V146_AUTO_AVX2_DIFF"),
+                    "auto_avx2_parts_mask": _i146(gd, "V146_AUTO_AVX2_PARTS_MASK"),
+                    "corev21_plan_bytes": _i146(gd, "V146_COREV21_PLAN_BYTES"),
+                    "corev21_audit_fp32": _i146(gd, "V146_COREV21_AUDIT_FP32"),
+                    "corev21_audit_trit5": _i146(gd, "V146_COREV21_AUDIT_TRIT5"),
+                    "static": {"no_init_array": bool(no_init_arr), "no_ctor_attr": not hdr_ctor146,
+                               "detect_no_simd_asm": bool(no_detect_simd)},
+                    "bench": bench146_vals,
+                    "bench_summary": bench146_keys,
+                    "avx2_build": {"arch_default": _i146(ga, "V146_ARCH_DEFAULT"),
+                                   "default_dp_path": _i146(ga, "V146_DEFAULT_DP_PATH"),
+                                   "default_reglut_path": _i146(ga, "V146_DEFAULT_REGLUT_PATH"),
+                                   "checksum": ga.get("V146_DP_CHECKSUM", "")},
+                }
+                if not v146_t_ok:
+                    v146_ok = False
+                    failures.append("v1.46 avx2/corev21 C test")
+                    print(r146.stdout[-3000:])
+                    print("v146 checks:", {k: v for k, v in checks146.items() if not v})
+                print(f"{'PASS' if v146_t_ok else 'FAIL'}  test_v146_avx2.c: {v146_info['tests']} checks, "
+                      f"tier default dp/reglut {v146_info['default_dp_path']}/{v146_info['default_reglut_path']} "
+                      f"env-avx2 {v146_info['env_avx2_dp_path']}/{v146_info['env_avx2_reglut_path']}, "
+                      f"avx2 fast parity {v146_info['dp_parity_shapes']} shapes/"
+                      f"{v146_info['dp_parity_elems']} elems diff {v146_info['dp_parity_diff']} "
+                      f"(v144-avx2 {v146_info['dp_v144avx2_diff']}), checksum {v146_info['dp_checksum']}, "
+                      f"f64 rel {v146_info['dp_f64_state_max_rel']:.3e}/{v146_info['dp_f64_out_max_rel']:.3e}, "
+                      f"4T==1T {v146_info['dp_pool_diff']}/{v146_info['dp_pool_elems']}, arena Δ {v146_info['dp_arena_delta']}, "
+                      f"bench x{bench146_keys['speedup_16']:.2f}/x{bench146_keys['speedup_32']:.2f}/"
+                      f"x{bench146_keys['speedup_64']:.2f} "
+                      f"(wins {bench146_keys['wins_16']}/{bench146_keys['wins_32']}/{bench146_keys['wins_64']} of 15), "
+                      f"reglut-avx2 auto {v146_info['auto_avx2_cases']} cases {v146_info['auto_avx2_elems']} elems "
+                      f"diff {v146_info['auto_avx2_diff']}, corev21 {v146_info['corev21_audit_fp32']} fp32 / "
+                      f"{v146_info['corev21_audit_trit5']} trit5")
+                results["v1460_avx2_corev21_c"] = v146_info
+
+        v146_ok = v146_t_ok and cc146 is not None
+        results["v1460"] = {"passed": bool(v146_ok), **v146_info}
+        print(f"{'PASS' if v146_ok else 'FAIL'}  v1.46.0 section (DeltaProduct AVX2 fused fast paths d=16/32/64 "
+              f"bit-identical to v1.44.0 scalar & AVX2 generic, 15-pair AVX2 benchmark; RegLUT honours "
+              f"KERNA_SIMD=avx2 via kerna_dispatch_arch; Core v2.1 selective precision metadata helper "
+              f"wq/wk/wu FP32 mask; R58/R60/R61 reports)")
+        if not v146_ok:
+            failures.append("v1.46.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

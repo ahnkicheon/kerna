@@ -1,5 +1,14 @@
 /* ------------------------------------------------------------------------- */
-/* Kerna v1.44.0/v1.45.0: runtime/kerna_deltaprod.h                           */
+/* Kerna v1.44.0/v1.45.0/v1.46.0: runtime/kerna_deltaprod.h                   */
+/*                                                                            */
+/* v1.46.0 adds fused single-pass AVX2 fast paths for d = 16 / 32 / 64        */
+/* (nh = 1..4) — the same fused/interleaved scheme as the v1.45.0 AVX-512     */
+/* paths, with 8-float ymm lanes (d=16 NB=2, d=32 NB=4 interleaved; d=64      */
+/* dot over all 8 blocks then axpy/fused passes in two 4-block groups).       */
+/* Bit-identical to the v1.44.0 AVX2 kernel (0 differing bits, verified in    */
+/* tests/test_v146_avx2.c); active when kerna_dp_simd_path() == 2            */
+/* (AVX2-only build or KERNA_SIMD=avx2 on an AVX-512 host) — selected by     */
+/* kerna_dp_fast_kind_avx2().                                                */
 /*                                                                            */
 /* v1.45.0 adds fused single-pass AVX-512 fast paths for d = 16 / 32 / 64     */
 /* (nh = 1..4) — see the "v1.45.0 fused fast paths" block below.  They keep   */
@@ -612,6 +621,284 @@ static int kerna_dp_fast_kind(int d)
 #endif
 
 /* ------------------------------------------------------------------------- */
+/* v1.46.0 fused fast paths for d = 16 / 32 / 64 (AVX2, nh = 1..4)            */
+/*                                                                            */
+/* Same bit-exactness contract as the AVX-512 block above: every element      */
+/* performs the identical rounded operations in the identical order as the   */
+/* v1.44.0 AVX2 kernels (kerna_dp_step_avx2) — decay mul, dot over c=0..d-1   */
+/* ascending with fma, axpy fma, write fma, readout dot fma.  Only memory     */
+/* passes are removed and independent row-block FMA chains interleaved.       */
+/*   - d = 16 (NB=2) / d = 32 (NB=4): all 8-row blocks interleaved in every   */
+/*     column loop;                                                          */
+/*   - d = 64: dot accumulates all 8 blocks at once (8 independent chains),   */
+/*     axpy / fused last pass run in two 4-block groups (register budget).   */
+/* ------------------------------------------------------------------------- */
+#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
+
+#define KERNA_DP_DEFINE_FUSED_AVX2(NAME, NB, D)                                \
+static void NAME(float *restrict S, const float *restrict q,                   \
+                 const float *restrict v, const float *restrict alpha, int nh, \
+                 const float *const *k, const float *restrict beta,            \
+                 float beta_w, float *restrict y)                              \
+{                                                                              \
+    __m256 acc[NB], vv[NB];                                                    \
+    for (int kk = 0; kk < NB; kk++) vv[kk] = _mm256_loadu_ps(v + kk * 8);     \
+    if (nh > 1) {                                                              \
+        const float *ki = k[0];                                                \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm256_setzero_ps();         \
+        if (alpha) {                                                           \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 av = _mm256_set1_ps(alpha[c]);                    \
+                const __m256 kv = _mm256_set1_ps(ki[c]);                       \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    __m256 x = _mm256_loadu_ps(S + (size_t)c * D + kk * 8);    \
+                    x = _mm256_mul_ps(x, av);                                  \
+                    acc[kk] = _mm256_fmadd_ps(kv, x, acc[kk]);                 \
+                }                                                              \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 kv = _mm256_set1_ps(ki[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm256_fmadd_ps(kv,                              \
+                        _mm256_loadu_ps(S + (size_t)c * D + kk * 8), acc[kk]); \
+            }                                                                  \
+        }                                                                      \
+        const float bi = beta[0];                                              \
+        if (alpha) {                                                           \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 av = _mm256_set1_ps(alpha[c]);                    \
+                const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));               \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    float *col = S + (size_t)c * D + kk * 8;                   \
+                    __m256 x = _mm256_mul_ps(_mm256_loadu_ps(col), av);        \
+                    _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk], x));    \
+                }                                                              \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));               \
+                for (int kk = 0; kk < NB; kk++) {                              \
+                    float *col = S + (size_t)c * D + kk * 8;                   \
+                    _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk],         \
+                                          _mm256_loadu_ps(col)));              \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    for (int i = 1; i < nh - 1; i++) {                                         \
+        const float *ki = k[i];                                                \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm256_setzero_ps();         \
+        for (int c = 0; c < D; c++) {                                          \
+            const __m256 kv = _mm256_set1_ps(ki[c]);                           \
+            for (int kk = 0; kk < NB; kk++)                                    \
+                acc[kk] = _mm256_fmadd_ps(kv,                                  \
+                    _mm256_loadu_ps(S + (size_t)c * D + kk * 8), acc[kk]);     \
+        }                                                                      \
+        const float bi = beta[i];                                              \
+        for (int c = 0; c < D; c++) {                                          \
+            const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));                   \
+            for (int kk = 0; kk < NB; kk++) {                                  \
+                float *col = S + (size_t)c * D + kk * 8;                       \
+                _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk],             \
+                                      _mm256_loadu_ps(col)));                  \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    {                                                                          \
+        const float *kl = k[nh - 1];                                           \
+        for (int kk = 0; kk < NB; kk++) acc[kk] = _mm256_setzero_ps();         \
+        if (nh == 1 && alpha) {                                                \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 av = _mm256_set1_ps(alpha[c]);                    \
+                const __m256 kv = _mm256_set1_ps(kl[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm256_fmadd_ps(kv,                              \
+                        _mm256_mul_ps(_mm256_loadu_ps(S + (size_t)c * D + kk * 8), av), acc[kk]); \
+            }                                                                  \
+        } else {                                                               \
+            for (int c = 0; c < D; c++) {                                      \
+                const __m256 kv = _mm256_set1_ps(kl[c]);                       \
+                for (int kk = 0; kk < NB; kk++)                                \
+                    acc[kk] = _mm256_fmadd_ps(kv,                              \
+                        _mm256_loadu_ps(S + (size_t)c * D + kk * 8), acc[kk]); \
+            }                                                                  \
+        }                                                                      \
+        const float bl = beta[nh - 1];                                         \
+        const float *k1 = k[0];                                                \
+        __m256 yacc[NB];                                                       \
+        for (int kk = 0; kk < NB; kk++) yacc[kk] = _mm256_setzero_ps();        \
+        for (int c = 0; c < D; c++) {                                          \
+            const __m256 mv = _mm256_set1_ps(-(bl * kl[c]));                   \
+            const __m256 wv = _mm256_set1_ps(beta_w * k1[c]);                  \
+            const __m256 qv = _mm256_set1_ps(q[c]);                            \
+            for (int kk = 0; kk < NB; kk++) {                                  \
+                float *col = S + (size_t)c * D + kk * 8;                       \
+                __m256 x = _mm256_loadu_ps(col);                               \
+                if (nh == 1 && alpha)                                          \
+                    x = _mm256_mul_ps(x, _mm256_set1_ps(alpha[c]));            \
+                x = _mm256_fmadd_ps(mv, acc[kk], x);                           \
+                x = _mm256_fmadd_ps(wv, vv[kk], x);                            \
+                _mm256_storeu_ps(col, x);                                      \
+                yacc[kk] = _mm256_fmadd_ps(qv, x, yacc[kk]);                   \
+            }                                                                  \
+        }                                                                      \
+        for (int kk = 0; kk < NB; kk++)                                        \
+            _mm256_storeu_ps(y + kk * 8, yacc[kk]);                            \
+    }                                                                          \
+}
+
+KERNA_DP_DEFINE_FUSED_AVX2(kerna_dp_fast_d16_avx2, 2, 16)
+KERNA_DP_DEFINE_FUSED_AVX2(kerna_dp_fast_nb4_avx2, 4, 32)
+
+/* d = 64: dot over all 8 row blocks at once; axpy / fused last pass run in
+ * two 4-block groups so the live vector set stays inside the 16 ymm regs. */
+static void kerna_dp_fast_d64_avx2(float *restrict S, const float *restrict q,
+                                   const float *restrict v,
+                                   const float *restrict alpha, int nh,
+                                   const float *const *k,
+                                   const float *restrict beta, float beta_w,
+                                   float *restrict y)
+{
+    __m256 acc[8], vv[8];
+    for (int kk = 0; kk < 8; kk++) vv[kk] = _mm256_loadu_ps(v + kk * 8);
+    if (nh > 1) {
+        const float *ki = k[0];
+        for (int kk = 0; kk < 8; kk++) acc[kk] = _mm256_setzero_ps();
+        if (alpha) {
+            for (int c = 0; c < 64; c++) {
+                const __m256 av = _mm256_set1_ps(alpha[c]);
+                const __m256 kv = _mm256_set1_ps(ki[c]);
+                for (int kk = 0; kk < 8; kk++) {
+                    __m256 x = _mm256_loadu_ps(S + (size_t)c * 64 + kk * 8);
+                    x = _mm256_mul_ps(x, av);
+                    acc[kk] = _mm256_fmadd_ps(kv, x, acc[kk]);
+                }
+            }
+        } else {
+            for (int c = 0; c < 64; c++) {
+                const __m256 kv = _mm256_set1_ps(ki[c]);
+                for (int kk = 0; kk < 8; kk++)
+                    acc[kk] = _mm256_fmadd_ps(kv,
+                        _mm256_loadu_ps(S + (size_t)c * 64 + kk * 8), acc[kk]);
+            }
+        }
+        const float bi = beta[0];
+        if (alpha) {
+            for (int hb = 0; hb < 2; hb++) {
+                for (int c = 0; c < 64; c++) {
+                    const __m256 av = _mm256_set1_ps(alpha[c]);
+                    const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));
+                    for (int j = 0; j < 4; j++) {
+                        const int kk = hb * 4 + j;
+                        float *col = S + (size_t)c * 64 + kk * 8;
+                        __m256 x = _mm256_mul_ps(_mm256_loadu_ps(col), av);
+                        _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk], x));
+                    }
+                }
+            }
+        } else {
+            for (int hb = 0; hb < 2; hb++) {
+                for (int c = 0; c < 64; c++) {
+                    const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));
+                    for (int j = 0; j < 4; j++) {
+                        const int kk = hb * 4 + j;
+                        float *col = S + (size_t)c * 64 + kk * 8;
+                        _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk],
+                                              _mm256_loadu_ps(col)));
+                    }
+                }
+            }
+        }
+    }
+    for (int i = 1; i < nh - 1; i++) {
+        const float *ki = k[i];
+        for (int kk = 0; kk < 8; kk++) acc[kk] = _mm256_setzero_ps();
+        for (int c = 0; c < 64; c++) {
+            const __m256 kv = _mm256_set1_ps(ki[c]);
+            for (int kk = 0; kk < 8; kk++)
+                acc[kk] = _mm256_fmadd_ps(kv,
+                    _mm256_loadu_ps(S + (size_t)c * 64 + kk * 8), acc[kk]);
+        }
+        const float bi = beta[i];
+        for (int hb = 0; hb < 2; hb++) {
+            for (int c = 0; c < 64; c++) {
+                const __m256 mv = _mm256_set1_ps(-(bi * ki[c]));
+                for (int j = 0; j < 4; j++) {
+                    const int kk = hb * 4 + j;
+                    float *col = S + (size_t)c * 64 + kk * 8;
+                    _mm256_storeu_ps(col, _mm256_fmadd_ps(mv, acc[kk],
+                                          _mm256_loadu_ps(col)));
+                }
+            }
+        }
+    }
+    {
+        const float *kl = k[nh - 1];
+        for (int kk = 0; kk < 8; kk++) acc[kk] = _mm256_setzero_ps();
+        if (nh == 1 && alpha) {
+            for (int c = 0; c < 64; c++) {
+                const __m256 av = _mm256_set1_ps(alpha[c]);
+                const __m256 kv = _mm256_set1_ps(kl[c]);
+                for (int kk = 0; kk < 8; kk++)
+                    acc[kk] = _mm256_fmadd_ps(kv,
+                        _mm256_mul_ps(_mm256_loadu_ps(S + (size_t)c * 64 + kk * 8), av), acc[kk]);
+            }
+        } else {
+            for (int c = 0; c < 64; c++) {
+                const __m256 kv = _mm256_set1_ps(kl[c]);
+                for (int kk = 0; kk < 8; kk++)
+                    acc[kk] = _mm256_fmadd_ps(kv,
+                        _mm256_loadu_ps(S + (size_t)c * 64 + kk * 8), acc[kk]);
+            }
+        }
+        const float bl = beta[nh - 1];
+        const float *k1 = k[0];
+        for (int hb = 0; hb < 2; hb++) {
+            __m256 yacc[4];
+            for (int j = 0; j < 4; j++) yacc[j] = _mm256_setzero_ps();
+            for (int c = 0; c < 64; c++) {
+                const __m256 mv = _mm256_set1_ps(-(bl * kl[c]));
+                const __m256 wv = _mm256_set1_ps(beta_w * k1[c]);
+                const __m256 qv = _mm256_set1_ps(q[c]);
+                for (int j = 0; j < 4; j++) {
+                    const int kk = hb * 4 + j;
+                    float *col = S + (size_t)c * 64 + kk * 8;
+                    __m256 x = _mm256_loadu_ps(col);
+                    if (nh == 1 && alpha)
+                        x = _mm256_mul_ps(x, _mm256_set1_ps(alpha[c]));
+                    x = _mm256_fmadd_ps(mv, acc[kk], x);
+                    x = _mm256_fmadd_ps(wv, vv[kk], x);
+                    _mm256_storeu_ps(col, x);
+                    yacc[j] = _mm256_fmadd_ps(qv, x, yacc[j]);
+                }
+            }
+            for (int j = 0; j < 4; j++)
+                _mm256_storeu_ps(y + (hb * 4 + j) * 8, yacc[j]);
+        }
+    }
+}
+
+/* v1.46.0 AVX2 fast-path diagnostic: 16 / 32 / 64 when the fused AVX2 kernel
+ * is active for this d (simd path == 2), else 0 (generic v1.44.0 AVX2 or
+ * AVX-512 path). */
+static int kerna_dp_fast_kind_avx2(int d)
+{
+    if (kerna_dp_simd_path() != 2) return 0;
+    if (d == 16 || d == 32 || d == 64) return d;
+    return 0;
+}
+
+#endif /* KERNA_HAS_AVX2 && !KERNA_NO_SIMD */
+#if !(KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD))
+static int kerna_dp_fast_kind_avx2(int d)
+{
+    (void)d;
+    return 0;
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
 /* One-token step kernels (one per SIMD tier, generated from the same body)   */
 /* ------------------------------------------------------------------------- */
 
@@ -681,8 +968,21 @@ static void kerna_dp_step_dispatch(float *S, int d, const float *q, const float 
         return;
     }
 #endif
-#if KERNA_HAS_AVX2
+#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
     if (path == 2) {
+        /* v1.46.0 fused AVX2 fast paths (bit-identical to the generic kernel). */
+        if (d == 16) {
+            kerna_dp_fast_d16_avx2(S, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
+        if (d == 32) {
+            kerna_dp_fast_nb4_avx2(S, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
+        if (d == 64) {
+            kerna_dp_fast_d64_avx2(S, q, v, alpha, nh, k, beta, beta_w, y);
+            return;
+        }
         kerna_dp_step_avx2(S, d, q, v, alpha, nh, k, beta, beta_w, y);
         return;
     }
@@ -780,8 +1080,11 @@ static void kerna_dp_scan_worker(void *argp, int tid, int nth)
 {
     kerna_dp_scan_job_t *jb = (kerna_dp_scan_job_t *)argp;
     const int H = jb->H, d = jb->d, T = jb->T, nh = jb->nh;
-    /* v1.45.0: select the fast kernel once per worker, not per token. */
-    const int fast = (jb->path == 512 && (d == 16 || d == 32 || d == 64));
+    /* v1.45.0/v1.46.0: select the fast kernel once per worker, not per token.
+     * path 512 -> fused AVX-512 (v1.45.0); path 2 -> fused AVX2 (v1.46.0). */
+    const int fast = ((jb->path == 512 || jb->path == 2)
+                      && (d == 16 || d == 32 || d == 64));
+    (void)fast;
     for (int h = tid; h < H; h += nth) {
         float *S = jb->S + (size_t)h * (size_t)d * (size_t)d;
         for (int t = 0; t < T; t++) {
@@ -794,19 +1097,30 @@ static void kerna_dp_scan_worker(void *argp, int tid, int nth)
                 k[i] = jb->K + (th * (size_t)nh + (size_t)i) * (size_t)d;
             const float *beta = jb->Beta + th * (size_t)nh;
             float *y = jb->Y + th * (size_t)d;
-#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
             if (fast) {
-                if (d == 16)
-                    kerna_dp_fast_d16_avx512(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
-                else if (d == 32)
-                    kerna_dp_fast_nb2_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
-                else
-                    kerna_dp_fast_nb4_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
-                continue;
-            }
-#else
-            (void)fast;
+#if KERNA_HAS_AVX512 && !defined(KERNA_NO_SIMD)
+                if (jb->path == 512) {
+                    if (d == 16)
+                        kerna_dp_fast_d16_avx512(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    else if (d == 32)
+                        kerna_dp_fast_nb2_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    else
+                        kerna_dp_fast_nb4_avx512(S, d, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    continue;
+                }
 #endif
+#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
+                if (jb->path == 2) {
+                    if (d == 16)
+                        kerna_dp_fast_d16_avx2(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    else if (d == 32)
+                        kerna_dp_fast_nb4_avx2(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    else
+                        kerna_dp_fast_d64_avx2(S, q, v, alpha, nh, k, beta, jb->beta_w, y);
+                    continue;
+                }
+#endif
+            }
             kerna_dp_step_dispatch(S, d, q, v, alpha, nh, k, beta, jb->beta_w,
                                    y, jb->path);
         }

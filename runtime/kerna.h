@@ -18172,25 +18172,33 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 #include "kerna_btc_ssm.h"
 
 /* ------------------------------------------------------------------------- */
+/* v1.45.0: universal regime dispatch layer (kerna_dispatch_* — target-axis   */
+/* runtime detection + regime-axis LUT path selector + adaptive pool_spin     */
+/* hint + kerna_dispatch_summary diagnostics; pure C11, lazy 1x atomic cache, */
+/* no .init_array / pre-main SIMD, env KERNA_SIMD=scalar|avx2|avx512 cap,     */
+/* ARM NEON / portable scalar guarded branches). v1.46.0: included BEFORE     */
+/* kerna_reglut.h so kerna_reglut_simd_path() consults kerna_dispatch_arch()   */
+/* (KERNA_SIMD=avx2 caps RegLUT's VBMI worker on a native build too); its     */
+/* executor section is emitted by the second include below (after             */
+/* kerna_reglut.h) because it uses kerna_lut_mm_dispatch_pool /               */
+/* kerna_reglut_matmul5_pool. Also before kerna_deltaprod.h (the v1.45.0/     */
+/* v1.46.0 DeltaProduct fast paths consult the effective arch).               */
+/* ------------------------------------------------------------------------- */
+#include "kerna_dispatch.h"
+
+/* ------------------------------------------------------------------------- */
 /* v1.43.0: RegLUT register-blocked, tile-shared 5-trit / 2-bit ternary LUT   */
 /* batch (prefill) kernel (kerna_reglut_* — shared L1 table per token tile,  */
 /* weight reuse across tokens, register-resident partial sums, AVX-512 VBMI */
 /* / AVX2 / scalar bit-identical, 4T==1T, arena delta 0; clean-room C11).    */
 /* Uses lut_mat_t/i2_mat_t, the compile-time digit tables and the VBMI       */
 /* radix-32 table builder from kerna_lut_mm.h (included above).              */
+/* v1.46.0: kerna_reglut_simd_path() follows kerna_dispatch_arch().          */
 /* ------------------------------------------------------------------------- */
 #include "kerna_reglut.h"
 
-/* ------------------------------------------------------------------------- */
-/* v1.45.0: universal regime dispatch layer (kerna_dispatch_* — target-axis   */
-/* runtime detection + regime-axis LUT path selector + adaptive pool_spin     */
-/* hint + kerna_dispatch_summary diagnostics; pure C11, lazy 1x atomic cache, */
-/* no .init_array / pre-main SIMD, env KERNA_SIMD=scalar|avx2|avx512 cap,     */
-/* ARM NEON / portable scalar guarded branches). Included after kerna_reglut.h */
-/* (uses kerna_lut_mm_dispatch_pool / kerna_reglut_matmul5_pool) and before   */
-/* kerna_deltaprod.h (the v1.45.0 DeltaProduct fast path consults the         */
-/* effective arch).                                                           */
-/* ------------------------------------------------------------------------- */
+/* v1.46.0: second include of kerna_dispatch.h — emits the executor section
+ * (kerna_lut_mm_dispatch_auto) now that kerna_reglut.h is defined. */
 #include "kerna_dispatch.h"
 
 /* ------------------------------------------------------------------------- */
@@ -18206,5 +18214,13 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* output-row split, N >= workers -> existing lut_mm token split).            */
 /* ------------------------------------------------------------------------- */
 #include "kerna_deltaprod.h"
+
+/* ------------------------------------------------------------------------- */
+/* v1.46.0: Kerna-Core v2.1 selective-precision metadata helper              */
+/* (kerna_corev21_* — wq/wk/wu FP32 mask / tensor-name classification, zero   */
+/* weight data, pure C11; encodes R61 Part 3's verified +23.6pt A4 rule:      */
+/* wq,wk,wu are never quantized to 5-trit; ROLM stays all-targets 5-trit).   */
+/* ------------------------------------------------------------------------- */
+#include "kerna_corev21.h"
 
 #endif /* KERNA_H */

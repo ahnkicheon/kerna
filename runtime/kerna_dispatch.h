@@ -1,5 +1,5 @@
 /* ------------------------------------------------------------------------- */
-/* Kerna v1.45.0: runtime/kerna_dispatch.h                                    */
+/* Kerna v1.45.0/v1.46.0: runtime/kerna_dispatch.h                            */
 /*                                                                            */
 /* Universal regime dispatch layer — pure C11, one translation unit, static   */
 /* helpers only (included by runtime/kerna.h after kerna_reglut.h and before  */
@@ -95,6 +95,12 @@
 /*       (bit-identical integer output across all paths; diag may be NULL);    */
 /*       available when kerna_reglut.h was included before this header         */
 /*       (always true through kerna.h).                                        */
+/*                                                                            */
+/* v1.46.0: the header is split into two preprocessing sections so kerna.h      */
+/* can include the target/regime layer BEFORE kerna_reglut.h (kerna_reglut_    */
+/* simd_path() now honours kerna_dispatch_arch(), i.e. KERNA_SIMD=avx2 caps    */
+/* RegLUT's VBMI worker on a native build too) and include it a second time    */
+/* AFTER kerna_reglut.h to emit the executor below (KERNA_DISPATCH_EXEC_H).    */
 /* ------------------------------------------------------------------------- */
 #ifndef KERNA_DISPATCH_H
 #define KERNA_DISPATCH_H
@@ -514,14 +520,19 @@ static int kerna_dispatch_summary(int M, int K, int N, int workers, int spin_mod
     return 0;
 }
 
+#endif /* KERNA_DISPATCH_H */
+
 /* ------------------------------------------------------------------------- */
 /* Executor: run the selected world with the existing kernels                 */
 /* ------------------------------------------------------------------------- */
-/* Available when kerna_reglut.h (and kerna_lut_mm.h) were included first —
- * true through runtime/kerna.h.  All paths compute the exact integer
- * Y[t][r] = sum_k trit[r][k] * X[t][k], so the output is bit-identical
- * whichever branch is selected (4T == 1T too). */
-#if defined(KERNA_REGLUT_H) && defined(KERNA_LUT_MM_H)
+/* Second section (v1.46.0): emitted on any inclusion pass where both this
+ * header's target/regime layer (KERNA_DISPATCH_H, may be defined by an
+ * earlier #include) and kerna_reglut.h / kerna_lut_mm.h are visible.  All
+ * paths compute the exact integer Y[t][r] = sum_k trit[r][k] * X[t][k], so
+ * the output is bit-identical whichever branch is selected (4T == 1T too). */
+#if defined(KERNA_DISPATCH_H) && !defined(KERNA_DISPATCH_EXEC_H) \
+    && defined(KERNA_REGLUT_H) && defined(KERNA_LUT_MM_H)
+#define KERNA_DISPATCH_EXEC_H
 static int kerna_lut_mm_dispatch_auto(KernaCtx *ctx, const lut_mat_t *W,
                                       const int8_t *X, int N, int32_t *Y,
                                       kerna_reglut_ws_t *rws,
@@ -570,6 +581,4 @@ static int kerna_lut_mm_dispatch_auto(KernaCtx *ctx, const lut_mat_t *W,
     /* Fallback: exact RegLUT path. */
     return kerna_reglut_matmul5_pool(ctx, W, X, N, Y, rws);
 }
-#endif /* KERNA_REGLUT_H && KERNA_LUT_MM_H */
-
-#endif /* KERNA_DISPATCH_H */
+#endif /* KERNA_DISPATCH_EXEC_H */

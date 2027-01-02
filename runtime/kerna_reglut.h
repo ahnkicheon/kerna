@@ -267,16 +267,38 @@ static void kerna_reglut_ws_free(kerna_reglut_ws_t *ws)
 }
 
 /* Active SIMD path: 0 portable scalar, 2 AVX2, 512 AVX-512 VBMI.
- * KERNA_SIMD=scalar|0|off forces 0 through kerna_simd_enabled(). */
+ * KERNA_SIMD=scalar|0|off forces 0 through kerna_simd_enabled().
+ * v1.46.0: when the universal dispatch layer is visible (kerna.h includes
+ * kerna_dispatch.h before this header) the tier comes from
+ * kerna_dispatch_arch() — min(hardware, compiled tier, env cap) — so
+ * KERNA_SIMD=avx2 really forces the AVX2 RegLUT kernels on a native AVX-512
+ * build (v1.45.0 limitation fixed) and a -march=native binary never executes
+ * AVX-512 VBMI on a host without it. */
 static int kerna_reglut_simd_path(void)
 {
-#if KERNA_HAS_AVX512 && defined(__AVX512VBMI__) && !defined(KERNA_NO_SIMD)
-    if (kerna_simd_enabled()) return 512;
+#if defined(KERNA_NO_SIMD)
+    return 0;
+#else
+    if (!kerna_simd_enabled()) return 0;
+#if defined(KERNA_DISPATCH_H)
+    const int lvl = kerna_dispatch_arch_simd_level(kerna_dispatch_arch());
+#if KERNA_HAS_AVX512 && defined(__AVX512VBMI__)
+    if (lvl >= 512) return 512;
 #endif
-#if KERNA_HAS_AVX2 && !defined(KERNA_NO_SIMD)
-    if (kerna_simd_enabled()) return 2;
+#if KERNA_HAS_AVX2
+    if (lvl >= 2) return 2;
 #endif
     return 0;
+#else
+#if KERNA_HAS_AVX512 && defined(__AVX512VBMI__)
+    return 512;
+#endif
+#if KERNA_HAS_AVX2
+    return 2;
+#endif
+    return 0;
+#endif
+#endif
 }
 
 /* Token-tile mode: 0 auto, 4 -> (NT=4,R=1), 2 -> (NT=2,R=2), 1 -> (NT=1,R=4)
