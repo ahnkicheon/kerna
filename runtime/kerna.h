@@ -18223,4 +18223,21 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_corev21.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.47.0: Unified LUT Signed-Digit K/V helper (kerna_sdkv_* — 2/3-plane    */
+/* signed-digit K/V packing + query-derived block LUT dot + sign-add value    */
+/* accumulation with NO dense FP16/FP32 K/V buffer; R59 Part 2 CONDITIONAL    */
+/* ADOPT for peak memory 0.392x/0.548x fp16 and -90.6% multiplies; pure C11, */
+/* static const tables in .rodata, caller buffers only -> arena delta 0).     */
+/* ------------------------------------------------------------------------- */
+#include "kerna_sdkv.h"
+
+/* ------------------------------------------------------------------------- */
+/* v1.47.0: LRU Temporal Expert Cache helper (kerna_ec_* — fixed-arena,      */
+/* zero-malloc per-layer LRU slot table + open-addressing hash, deterministic */
+/* hit/miss/evict counters, R62 Part 2 ADOPT: cap-8 LRU hit 0.666 / -66.6%   */
+/* analytic expert bytes; pure C11, caller buffers only -> arena delta 0).    */
+/* ------------------------------------------------------------------------- */
+#include "kerna_expert_cache.h"
+
 #endif /* KERNA_H */

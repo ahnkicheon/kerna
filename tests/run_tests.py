@@ -11734,6 +11734,312 @@ def main():
         if not v146_ok:
             failures.append("v1.46.0 section")
 
+        # ==================================================================
+        # 60) v1.47.0 — Unified LUT Signed-Digit K/V helper (runtime/
+        #     kerna_sdkv.h: 2/3-plane signed-digit K/V packing + query-derived
+        #     block LUT dot + sign-add value accumulation, no dense K/V
+        #     buffer; bit-exact vs naive decoded-digit reference across 20
+        #     shapes, 4T==1T, arena delta 0, accounting == R59 0.392x/0.548x
+        #     fp16) + LRU Temporal Expert Cache helper (runtime/
+        #     kerna_expert_cache.h: fixed-arena zero-malloc LRU + open-
+        #     addressing hash, R62 simulate_cache reference equivalence, cap
+        #     sweep hit accounting) + R59/R62/R63 sanitized reports
+        # ==================================================================
+        v147_ok = True
+        v147_info = {}
+        cc147 = find_compiler(args.cc)
+        v147_t_ok = False
+        if cc147 is None:
+            v147_ok = False
+            failures.append("v1.47 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.47.0 section")
+        else:
+            def _parse_v147(stdout, prefix="V147_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i147(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f147(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            src147 = ROOT / "tests" / "test_v147_sdkv_cache.c"
+            bin147 = td / "test_v147_sdkv_cache"
+            # Strict IEEE evaluation order (-ffp-contract=off, no -ffast-math):
+            # the LUT-vs-naive bit-exact contract compares two different code
+            # arrangements and needs identical rounding order (fast-math would
+            # allow reassociation of the sums).
+            cmd147 = compiler_cmd(cc147) + ["-std=c11", "-O2", "-march=native",
+                                            "-ffp-contract=off", "-pthread", "-w",
+                                            "-I", str(ROOT / "runtime"),
+                                            str(src147), "-o", str(bin147), "-lm"]
+            pb147 = run(cmd147, env=base_env, timeout=600)
+            if pb147.returncode != 0:
+                v147_ok = False
+                failures.append("v1.47 sdkv/cache C test build")
+                print(pb147.stderr[-2500:])
+            else:
+                e147 = dict(base_env)
+                e147["KERNA_THREADS"] = "1"
+                r147 = run([str(bin147)], env=e147, timeout=1200)
+                g = _parse_v147(r147.stdout)
+                e147q = dict(base_env)
+                e147q["KERNA_THREADS"] = "1"
+                e147q["V147_QUICK"] = "1"
+                r147q = run([str(bin147)], env=e147q, timeout=1200)
+                gq = _parse_v147(r147q.stdout)
+
+                # ---- static hygiene: no .init_array, no constructor attr, no
+                #      heap calls in the two headers, const tables in .rodata ----
+                probe147 = td / "sdkv147_probe.c"
+                probe147.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ (void)argv; const int i = argc & 255;\n'
+                                    '  const volatile int8_t *p = &kerna_sdkv_digit_tab[i % 81][0];\n'
+                                    '  const volatile uint8_t *q3 = &kerna_sdkv_pow3[i % 4];\n'
+                                    '  kerna_expert_cache_t ec; kerna_sdkv_mem_t m;\n'
+                                    '  kerna_sdkv_mem_account(256, 64, 32, 2, &m);\n'
+                                    '  return (int)p[0] + (int)p[3] + (int)q3[0] + (int)kerna_ec_arena_bytes(8)\n'
+                                    '       + (int)m.peak_bytes + (int)sizeof(kerna_ec_slot_t) + kerna_sdkv_version()\n'
+                                    '       + (int)sizeof(kerna_sdkv_cache_t) + kerna_ec_version() + (ec.cap = 0); }\n')
+                probe147_s = td / "sdkv147_probe.s"
+                p147s = run(compiler_cmd(cc147) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe147),
+                                                   "-o", str(probe147_s)], env=base_env, timeout=300)
+                no_init_arr = False
+                rodata_tables = False
+                if p147s.returncode == 0 and probe147_s.exists():
+                    asm_txt = probe147_s.read_text(errors="replace")
+                    no_init_arr = ("init_array" not in asm_txt)
+                    ro = re.search(r"\.section\s+\.rodata[^\n]*\n(.*?)(?=\n\t\.section|\Z)",
+                                   asm_txt, re.S)
+                    ro_txt = ro.group(1) if ro else ""
+                    rodata_tables = ("kerna_sdkv_digit_tab:" in ro_txt
+                                     and "kerna_sdkv_pow3:" in ro_txt)
+                hdr_ctor147 = False
+                hdr_malloc147 = False
+                hdr_tables147 = False
+                for hn in ("kerna_sdkv.h", "kerna_expert_cache.h"):
+                    hp = ROOT / "runtime" / hn
+                    try:
+                        ht = hp.read_text(errors="replace")
+                    except Exception:
+                        ht = ""
+                    if re.search(r"__attribute__\s*\(\s*\(\s*constructor", ht):
+                        hdr_ctor147 = True
+                    if re.search(r"\b(malloc|calloc|realloc)\s*\(|\bfree\s*\(", ht):
+                        hdr_malloc147 = True
+                try:
+                    hs147 = (ROOT / "runtime" / "kerna_sdkv.h").read_text(errors="replace")
+                    hdr_tables147 = ("static const int8_t kerna_sdkv_digit_tab" in hs147
+                                     and "static const uint8_t kerna_sdkv_pow3" in hs147)
+                except Exception:
+                    hdr_tables147 = False
+                static147_ok = bool(p147s.returncode == 0 and no_init_arr and rodata_tables
+                                    and not hdr_ctor147 and not hdr_malloc147 and hdr_tables147)
+
+                checks147 = {
+                    "rc_zero": r147.returncode == 0 and "V147_SDKV_CACHE_TESTS_PASS" in r147.stdout,
+                    "quick_rc_zero": (r147q.returncode == 0
+                                      and "V147_SDKV_CACHE_TESTS_PASS" in r147q.stdout),
+                    "fails_zero": (_i147(g, "V147_FAILS") == 0 and _i147(gq, "V147_FAILS") == 0),
+                    "tests_ge_260": _i147(g, "V147_TESTS", "0") >= 260,
+                    "static_hygiene": static147_ok,
+                    # D1/D2 tables + encode
+                    "tables_encode": (_i147(g, "V147_DIGIT_OK") == 1
+                                      and _i147(g, "V147_TABLE_BYTES") == 324
+                                      and _i147(g, "V147_ENCODE_CASES", "0") >= 10
+                                      and _i147(g, "V147_ENC_CODES_OK") == 1
+                                      and _i147(g, "V147_ENC_SCALES_OK") == 1
+                                      and _f147(g, "V147_ENC_REL2_P3") < _f147(g, "V147_ENC_REL2_P2")
+                                      and _f147(g, "V147_ENC_REL2_P3") < 0.35),
+                    # D3 bit-exact vs naive decoded-digit reference
+                    "score_bitexact": (_i147(g, "V147_SCORE_SHAPES", "0") >= 20
+                                       and _i147(g, "V147_SCORE_ELEMS", "0") >= 20000
+                                       and _i147(g, "V147_SCORE_DIFF") == 0),
+                    "accum_bitexact": (_i147(g, "V147_ACCUM_SHAPES", "0") >= 20
+                                       and _i147(g, "V147_ACCUM_ELEMS", "0") >= 10000
+                                       and _i147(g, "V147_ACCUM_DIFF") == 0),
+                    "attention_cos": (_i147(g, "V147_ATTN_FIXTURES", "0") >= 3
+                                      and _f147(g, "V147_ATTN_COS_MIN") >= 0.995),
+                    # D4 4T pool == 1T / arena
+                    "pool_4t": (_i147(g, "V147_POOL_THREADS") == 4
+                                and _i147(g, "V147_POOL_DIFF") == 0
+                                and _i147(g, "V147_POOL_ELEMS", "0") >= 20000
+                                and _i147(g, "V147_POOL_CALLS", "0") >= 6),
+                    "arena_delta": _i147(g, "V147_ARENA_DELTA") == 0,
+                    # D5 memory / arithmetic accounting == R59 Part 2
+                    "mem_r59": (_i147(g, "V147_MEM_P2_PEAK") == 25664
+                                and abs(_f147(g, "V147_MEM_P2_RATIO") - 0.3916015625) < 1e-6
+                                and _i147(g, "V147_MEM_P3_PEAK") == 35904
+                                and abs(_f147(g, "V147_MEM_P3_RATIO") - 0.5478515625) < 1e-6
+                                and _i147(g, "V147_MEM_INV") == 0
+                                and abs(_f147(g, "V147_MEM_BITS_P2") - 5.0) < 1e-6
+                                and abs(_f147(g, "V147_MEM_BITS_P3") - 7.5) < 1e-6
+                                and _i147(g, "V147_LUT_BYTES") == 5184
+                                and abs(_f147(g, "V147_MEM_N64_P2") - 0.62890625) < 1e-6
+                                and abs(_f147(g, "V147_MEM_N64_P3") - 0.78515625) < 1e-6
+                                and abs(_f147(g, "V147_MEM_N1024_P2") - 0.332275390625) < 1e-6
+                                and abs(_f147(g, "V147_MEM_N1024_P3") - 0.488525390625) < 1e-6),
+                    "arith_r59": (_i147(g, "V147_ARITH_P2_MUL") == 2048
+                                  and _i147(g, "V147_ARITH_P2_ADD") == 43904
+                                  and _i147(g, "V147_ARITH_P2_LK") == 8192
+                                  and _i147(g, "V147_ARITH_P2_ARITH") == 45952
+                                  and _i147(g, "V147_ARITH_P3_MUL") == 3072
+                                  and _i147(g, "V147_ARITH_P3_ADD") == 64896
+                                  and _i147(g, "V147_ARITH_P3_LK") == 12288
+                                  and _i147(g, "V147_ARITH_P3_ARITH") == 67968
+                                  and abs(_f147(g, "V147_ARITH_P2_RATIO") - 0.701172) < 1e-5
+                                  and abs(_f147(g, "V147_ARITH_P3_RATIO") - 1.037109) < 1e-5
+                                  and abs(_f147(g, "V147_ARITH_P2_MULRATIO") - 0.0625) < 1e-9
+                                  and abs(_f147(g, "V147_ARITH_P3_MULRATIO") - 0.09375) < 1e-9),
+                    # D6 paired bench: reported honestly, no speed threshold
+                    "bench": (_i147(g, "V147_BENCH_RUNS", "0") >= 30
+                              and _i147(g, "V147_BENCH_PARITY_DIFF") == 0
+                              and _f147(g, "V147_BENCH_P2_LUT_US") > 0
+                              and _f147(g, "V147_BENCH_P2_DENSE_US") > 0
+                              and _f147(g, "V147_BENCH_P3_LUT_US") > 0
+                              and _f147(g, "V147_BENCH_P3_DENSE_US") > 0
+                              and math.isfinite(_f147(g, "V147_BENCH_P2_LUT_US"))
+                              and math.isfinite(_f147(g, "V147_BENCH_P3_LUT_US"))),
+                    # E1/E2 expert cache init + LRU semantics
+                    "ec_init_lru": (_i147(g, "V147_EC_HT_OK") == 1
+                                    and _i147(g, "V147_EC_LRU_OK") == 1
+                                    and _i147(g, "V147_EC_TIEBREAK_OK") == 1
+                                    and _i147(g, "V147_EC_BATCH_OK") == 1),
+                    # E3 independent R62 simulate_cache reference equivalence
+                    "ec_ref": (_i147(g, "V147_EC_REF_CASES", "0") >= 18
+                               and _i147(g, "V147_EC_REF_ACCESSES", "0") >= 50000
+                               and _i147(g, "V147_EC_REF_DIFF") == 0),
+                    # E4 R62-style hit accounting + byte formula + replay
+                    "ec_r62_hits": (_f147(g, "V147_EC_HIT_C0") == 0.0
+                                    and _i147(g, "V147_EC_HIT_MONO") == 1
+                                    and _f147(g, "V147_EC_HIT_C8") >= 0.40
+                                    and _f147(g, "V147_EC_HIT_C8") <= 0.95
+                                    and _f147(g, "V147_EC_HIT_C16") > _f147(g, "V147_EC_HIT_C4")
+                                    and _f147(g, "V147_EC_BYTES_CAP8_TOK") > 0.0
+                                    and _i147(g, "V147_EC_REPLAY_OK") == 1),
+                    # E5 arena delta / canary
+                    "ec_arena": (_i147(g, "V147_EC_ARENA_DELTA") == 0
+                                 and _i147(g, "V147_EC_CANARY_OK") == 1),
+                }
+                v147_t_ok = all(checks147.values())
+                v147_info = {
+                    "passed": bool(v147_t_ok), "checks": checks147,
+                    "tests": _i147(g, "V147_TESTS", "0"), "fails": _i147(g, "V147_FAILS"),
+                    "static": {"no_init_array": bool(no_init_arr), "rodata_tables": bool(rodata_tables),
+                               "no_ctor_attr": not hdr_ctor147, "no_heap_calls": not hdr_malloc147,
+                               "const_tables": bool(hdr_tables147)},
+                    "encode_cases": _i147(g, "V147_ENCODE_CASES", "0"),
+                    "enc_rel2_p2": _f147(g, "V147_ENC_REL2_P2"),
+                    "enc_rel2_p3": _f147(g, "V147_ENC_REL2_P3"),
+                    "score_shapes": _i147(g, "V147_SCORE_SHAPES", "0"),
+                    "score_elems": _i147(g, "V147_SCORE_ELEMS", "0"),
+                    "score_diff": _i147(g, "V147_SCORE_DIFF"),
+                    "accum_shapes": _i147(g, "V147_ACCUM_SHAPES", "0"),
+                    "accum_elems": _i147(g, "V147_ACCUM_ELEMS", "0"),
+                    "accum_diff": _i147(g, "V147_ACCUM_DIFF"),
+                    "attn_cos_min": _f147(g, "V147_ATTN_COS_MIN"),
+                    "pool_threads": _i147(g, "V147_POOL_THREADS"),
+                    "pool_diff": _i147(g, "V147_POOL_DIFF"),
+                    "pool_elems": _i147(g, "V147_POOL_ELEMS", "0"),
+                    "pool_calls": _i147(g, "V147_POOL_CALLS", "0"),
+                    "arena_delta": _i147(g, "V147_ARENA_DELTA"),
+                    "mem_p2_peak": _i147(g, "V147_MEM_P2_PEAK"),
+                    "mem_p2_ratio": _f147(g, "V147_MEM_P2_RATIO"),
+                    "mem_p3_peak": _i147(g, "V147_MEM_P3_PEAK"),
+                    "mem_p3_ratio": _f147(g, "V147_MEM_P3_RATIO"),
+                    "mem_inv": _i147(g, "V147_MEM_INV"),
+                    "mem_bits_p2": _f147(g, "V147_MEM_BITS_P2"),
+                    "mem_bits_p3": _f147(g, "V147_MEM_BITS_P3"),
+                    "lut_bytes": _i147(g, "V147_LUT_BYTES"),
+                    "mem_n64_p2": _f147(g, "V147_MEM_N64_P2"),
+                    "mem_n64_p3": _f147(g, "V147_MEM_N64_P3"),
+                    "mem_n1024_p2": _f147(g, "V147_MEM_N1024_P2"),
+                    "mem_n1024_p3": _f147(g, "V147_MEM_N1024_P3"),
+                    "arith_p2_mul": _i147(g, "V147_ARITH_P2_MUL"),
+                    "arith_p2_add": _i147(g, "V147_ARITH_P2_ADD"),
+                    "arith_p2_lk": _i147(g, "V147_ARITH_P2_LK"),
+                    "arith_p2_arith": _i147(g, "V147_ARITH_P2_ARITH"),
+                    "arith_p2_ratio": _f147(g, "V147_ARITH_P2_RATIO"),
+                    "arith_p2_mulratio": _f147(g, "V147_ARITH_P2_MULRATIO"),
+                    "arith_p3_mul": _i147(g, "V147_ARITH_P3_MUL"),
+                    "arith_p3_add": _i147(g, "V147_ARITH_P3_ADD"),
+                    "arith_p3_lk": _i147(g, "V147_ARITH_P3_LK"),
+                    "arith_p3_arith": _i147(g, "V147_ARITH_P3_ARITH"),
+                    "arith_p3_ratio": _f147(g, "V147_ARITH_P3_RATIO"),
+                    "arith_p3_mulratio": _f147(g, "V147_ARITH_P3_MULRATIO"),
+                    "bench_runs": _i147(g, "V147_BENCH_RUNS", "0"),
+                    "bench_parity_diff": _i147(g, "V147_BENCH_PARITY_DIFF"),
+                    "bench_p2_lut_us": _f147(g, "V147_BENCH_P2_LUT_US"),
+                    "bench_p2_dense_us": _f147(g, "V147_BENCH_P2_DENSE_US"),
+                    "bench_p2_ratio": _f147(g, "V147_BENCH_P2_RATIO"),
+                    "bench_p2_wins": _i147(g, "V147_BENCH_P2_WINS", "0"),
+                    "bench_p3_lut_us": _f147(g, "V147_BENCH_P3_LUT_US"),
+                    "bench_p3_dense_us": _f147(g, "V147_BENCH_P3_DENSE_US"),
+                    "bench_p3_ratio": _f147(g, "V147_BENCH_P3_RATIO"),
+                    "bench_p3_wins": _i147(g, "V147_BENCH_P3_WINS", "0"),
+                    "ec_ht_ok": _i147(g, "V147_EC_HT_OK"),
+                    "ec_bytes_cap8": _i147(g, "V147_EC_BYTES_CAP8"),
+                    "ec_ref_cases": _i147(g, "V147_EC_REF_CASES", "0"),
+                    "ec_ref_accesses": _i147(g, "V147_EC_REF_ACCESSES", "0"),
+                    "ec_ref_diff": _i147(g, "V147_EC_REF_DIFF"),
+                    "ec_hit": {
+                        "c0": _f147(g, "V147_EC_HIT_C0"), "c1": _f147(g, "V147_EC_HIT_C1"),
+                        "c2": _f147(g, "V147_EC_HIT_C2"), "c4": _f147(g, "V147_EC_HIT_C4"),
+                        "c8": _f147(g, "V147_EC_HIT_C8"), "c16": _f147(g, "V147_EC_HIT_C16"),
+                    },
+                    "ec_hit_mono": _i147(g, "V147_EC_HIT_MONO"),
+                    "ec_bytes_cap8_tok": _f147(g, "V147_EC_BYTES_CAP8_TOK"),
+                    "ec_replay_ok": _i147(g, "V147_EC_REPLAY_OK"),
+                    "ec_arena_delta": _i147(g, "V147_EC_ARENA_DELTA"),
+                    "ec_canary_ok": _i147(g, "V147_EC_CANARY_OK"),
+                }
+                if not v147_t_ok:
+                    v147_ok = False
+                    failures.append("v1.47 sdkv/cache C test")
+                    print(r147.stdout[-3000:])
+                    print("v147 checks:", {k: v for k, v in checks147.items() if not v})
+                print(f"{'PASS' if v147_t_ok else 'FAIL'}  test_v147_sdkv_cache.c: "
+                      f"{v147_info['tests']} checks, SDKV bit-exact scores "
+                      f"{v147_info['score_shapes']} shapes/{v147_info['score_elems']} elem diff "
+                      f"{v147_info['score_diff']}, accum {v147_info['accum_shapes']} shapes/"
+                      f"{v147_info['accum_elems']} elem diff {v147_info['accum_diff']}, "
+                      f"attn cos {v147_info['attn_cos_min']:.6f}, 4T==1T "
+                      f"{v147_info['pool_diff']}/{v147_info['pool_elems']}, arena Δ "
+                      f"{v147_info['arena_delta']}, mem P2/P3 peak {v147_info['mem_p2_peak']}/"
+                      f"{v147_info['mem_p3_peak']} B ({v147_info['mem_p2_ratio']:.3f}x/"
+                      f"{v147_info['mem_p3_ratio']:.3f}x fp16, inv {v147_info['mem_inv']}), "
+                      f"arith P2/P3 {v147_info['arith_p2_arith']:.0f}/{v147_info['arith_p3_arith']:.0f} "
+                      f"ops ({v147_info['arith_p2_ratio']:.3f}x/{v147_info['arith_p3_ratio']:.3f}x), "
+                      f"bench LUT/dense us P2 {v147_info['bench_p2_lut_us']:.1f}/"
+                      f"{v147_info['bench_p2_dense_us']:.1f} P3 {v147_info['bench_p3_lut_us']:.1f}/"
+                      f"{v147_info['bench_p3_dense_us']:.1f} (parity diff "
+                      f"{v147_info['bench_parity_diff']}), EC ref {v147_info['ec_ref_cases']} cases/"
+                      f"{v147_info['ec_ref_accesses']} accesses diff {v147_info['ec_ref_diff']}, "
+                      f"hit cap8 {v147_info['ec_hit']['c8']:.4f} / bytes {v147_info['ec_bytes_cap8_tok']:.0f} B/tok, "
+                      f"hit monotonic {v147_info['ec_hit_mono']}, replay {v147_info['ec_replay_ok']}, "
+                      f"EC arena Δ {v147_info['ec_arena_delta']}")
+                results["v1470_sdkv_cache_c"] = v147_info
+
+        v147_ok = v147_t_ok and cc147 is not None
+        results["v1470"] = {"passed": bool(v147_ok), **v147_info}
+        print(f"{'PASS' if v147_ok else 'FAIL'}  v1.47.0 section (Unified LUT Signed-Digit K/V helper "
+              f"2/3-plane 0.392x/0.548x fp16 peak, bit-exact vs naive decoded-digit reference, "
+              f"R59 accounting; LRU Temporal Expert Cache helper fixed-arena O(1) LRU, "
+              f"R62 simulate_cache reference equivalence, cap sweep hit accounting; R59/R62/R63 reports)")
+        if not v147_ok:
+            failures.append("v1.47.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 
