@@ -1,0 +1,340 @@
+{
+  "version": "v1.43.0",
+  "release": "Phase 53 — RegLUT register-blocked, tile-shared 5-trit / 2-bit ternary LUT batch kernel (runtime/kerna_reglut.h) + R53/R54 reports",
+  "date": "2027-01-02",
+  "cost": "KRW 0 (local CPU only, no network), PII 0, weights 0, private knowledge base 0",
+  "host": {
+    "cpu_model": "AMD EPYC 9R45 96-Core Processor",
+    "logical_cpus": 4,
+    "note": "shared 4-vCPU host; loadavg recorded during standalone benchmark run",
+    "loadavg_during_benchmark": [
+      "1.30",
+      "2.47",
+      "3.38"
+    ],
+    "compiler": "zig cc 0.17.1 (clang)",
+    "flags": "-std=c11 -O3 -funroll-loops -march=native -ffast-math -pthread",
+    "avx2_only_build": "-march=haswell (path 2)",
+    "scalar_env": "KERNA_SIMD=scalar (path 0)"
+  },
+  "kernel": {
+    "tables": "G=32-block LUT group per token tile: Q/R int8 halves 256 B per token·block, built once per group and shared across all output-row tiles (64-row chunks); per-worker L1-sized slot (KERNA_REGLUT_WS_SLOTS=8)",
+    "accumulators": "int8 Q/R over 6 blocks -> int16 tlo/thi over 32 blocks -> int32 flush into Y (register-resident, no L1 spill, single Y pass)",
+    "tiles": "4x1 / 2x2 (auto, 1T) / 1x4; pool: 4x1 for N/4>=threads, 1x4 when N>=threads, row-split N<threads",
+    "token_tiles": "NT up to 4 tokens per weight load (abs/mask once, 4 table permutes per token)",
+    "pool": "whole token tiles per worker (per-worker table slots, no synchronisation); N<workers -> output-row split with duplicated small tile table; bit-exact 4T==1T",
+    "two_bit": "row-major i2_mat_t repacked block-major once per call (ws->repack2); code 3 -> zero"
+  },
+  "correctness": {
+    "test": "tests/test_v143_reglut.c",
+    "checks": 281,
+    "fails": 0,
+    "parity_shapes": 75,
+    "parity_elements": 75753,
+    "diffs_5trit": 0,
+    "diffs_2bit": 0,
+    "diffs_cross": 0,
+    "diffs_vs_lut_mm_and_naive": 0,
+    "crafted_2bit_code3_diffs": 0,
+    "adversarial_diffs": 0,
+    "zero_weight_diffs": 0,
+    "simd_path_default": 512,
+    "checksum_simd_eq_scalar_eq_avx2": "95e94c1418ecc2ac",
+    "pool_threads": 4,
+    "pool_diff": 0,
+    "pool_elements": 32162,
+    "pool_calls": 14,
+    "arena_delta_bytes": 0,
+    "canary_ok": 1,
+    "const_tables_diff": 0,
+    "compile_fail_suite": "61/61",
+    "full_suite": "56/56 ALL_TESTS_PASSED"
+  },
+  "paired_benchmark": {
+    "method": "in-process, 15 interleaved pairs (order alternates per repetition), median of per-pair ratios base_us/reglut_us; 2 warmup calls per arm; outputs compared 0 diffs each arm",
+    "baseline_1t": "kerna_lut_mm.h lut_mm_vbmi_ws (existing per-token kernel)",
+    "baseline_4t": "token-split kerna_pool_run worker calling lut_mm_vbmi_ws per token (same decomposition as kerna_lut_worker)",
+    "naive": "scalar triple-loop trit matmul over int8 activations (512x512 only)",
+    "bench_runs": 25,
+    "parity_diff": 0,
+    "results": [
+      {
+        "mode": "1T",
+        "shape": "512x512",
+        "N": 1,
+        "reglut_us": 1.22,
+        "base_us": 1.13,
+        "paired_ratio": 0.925,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "512x512",
+        "N": 1,
+        "reglut_us": 3999.86,
+        "base_us": 3999.65,
+        "paired_ratio": 1.0,
+        "wins": "9/15",
+        "bad": 0
+      },
+      {
+        "mode": "NAIVE_1T",
+        "shape": "512x512",
+        "N": 1,
+        "reglut_us": 1.11,
+        "base_us": 5.13,
+        "paired_ratio": 4.63,
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "512x512",
+        "N": 4,
+        "reglut_us": 4.19,
+        "base_us": 4.1,
+        "paired_ratio": 0.979,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "512x512",
+        "N": 4,
+        "reglut_us": 3998.78,
+        "base_us": 3999.6,
+        "paired_ratio": 1.0,
+        "wins": "6/15",
+        "bad": 0
+      },
+      {
+        "mode": "NAIVE_1T",
+        "shape": "512x512",
+        "N": 4,
+        "reglut_us": 4.26,
+        "base_us": 20.87,
+        "paired_ratio": 4.9,
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "512x512",
+        "N": 16,
+        "reglut_us": 16.83,
+        "base_us": 16.58,
+        "paired_ratio": 0.989,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "512x512",
+        "N": 16,
+        "reglut_us": 4.64,
+        "base_us": 4.45,
+        "paired_ratio": 0.959,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "NAIVE_1T",
+        "shape": "512x512",
+        "N": 16,
+        "reglut_us": 17.19,
+        "base_us": 84.07,
+        "paired_ratio": 4.89,
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "512x512",
+        "N": 32,
+        "reglut_us": 34.35,
+        "base_us": 33.94,
+        "paired_ratio": 0.982,
+        "wins": "1/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "512x512",
+        "N": 32,
+        "reglut_us": 9.17,
+        "base_us": 8.78,
+        "paired_ratio": 0.959,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "NAIVE_1T",
+        "shape": "512x512",
+        "N": 32,
+        "reglut_us": 33.82,
+        "base_us": 166.84,
+        "paired_ratio": 4.94,
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "512x512",
+        "N": 64,
+        "reglut_us": 67.48,
+        "base_us": 66.34,
+        "paired_ratio": 0.988,
+        "wins": "3/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "512x512",
+        "N": 64,
+        "reglut_us": 18.42,
+        "base_us": 17.17,
+        "paired_ratio": 0.934,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "NAIVE_1T",
+        "shape": "512x512",
+        "N": 64,
+        "reglut_us": 69.06,
+        "base_us": 344.41,
+        "paired_ratio": 4.92,
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "1024x1024",
+        "N": 1,
+        "reglut_us": 3.67,
+        "base_us": 3.44,
+        "paired_ratio": 0.935,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 1,
+        "reglut_us": 1.83,
+        "base_us": 3.41,
+        "paired_ratio": 1.87,
+        "wins": "15/15",
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "1024x1024",
+        "N": 4,
+        "reglut_us": 13.73,
+        "base_us": 13.3,
+        "paired_ratio": 0.968,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 4,
+        "reglut_us": 4.04,
+        "base_us": 3.64,
+        "paired_ratio": 0.901,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "1024x1024",
+        "N": 16,
+        "reglut_us": 55.35,
+        "base_us": 52.94,
+        "paired_ratio": 0.956,
+        "wins": "1/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 16,
+        "reglut_us": 15.45,
+        "base_us": 13.69,
+        "paired_ratio": 0.887,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "1024x1024",
+        "N": 32,
+        "reglut_us": 113.94,
+        "base_us": 106.74,
+        "paired_ratio": 0.941,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 32,
+        "reglut_us": 30.23,
+        "base_us": 27.02,
+        "paired_ratio": 0.894,
+        "wins": "0/15",
+        "bad": 0
+      },
+      {
+        "mode": "1T",
+        "shape": "1024x1024",
+        "N": 64,
+        "reglut_us": 214.69,
+        "base_us": 208.29,
+        "paired_ratio": 0.969,
+        "wins": "1/15",
+        "bad": 0
+      },
+      {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 64,
+        "reglut_us": 61.39,
+        "base_us": 55.0,
+        "paired_ratio": 0.897,
+        "wins": "0/15",
+        "bad": 0
+      }
+    ],
+    "summary": {
+      "1T_vs_lut_mm_vbmi_ws_ratio_range": [
+        0.925,
+        0.989
+      ],
+      "4T_vs_token_split_pool_ratio_range": [
+        0.887,
+        1.87
+      ],
+      "naive_512_ratio_range": [
+        4.63,
+        4.94
+      ],
+      "4T_N1_1024": {
+        "mode": "4T",
+        "shape": "1024x1024",
+        "N": 1,
+        "reglut_us": 1.83,
+        "base_us": 3.41,
+        "paired_ratio": 1.87,
+        "wins": "15/15",
+        "bad": 0
+      }
+    },
+    "honest_limits": [
+      "1T is parity (x0.93-x0.99), not the research note's speedup: Kerna's existing lut_mm_vbmi_ws already keeps narrow partial sums in registers; RegLUT's token-tile weight reuse and single-pass Y flush buy <=1%.",
+      "4T loses 5-10% at N>=4 vs the token-split pool; it wins only at N=1 (x1.87, 15/15) where output-row splitting uses workers that token splitting cannot.",
+      "Cross-thread shared-table (barrier) worker was prototyped and rejected: barrier stalls outweighed the duplicated L1 table build; shipped pool uses per-worker tables.",
+      "Two 512x512 N=1/N=4 4T pairs hit ~4 ms host-preemption outliers in both arms (ratio 1.00) — recorded as measured.",
+      "2-bit repack cost is included per call but no 2-bit benchmark row is claimed (benchmark covers 5-trit).",
+      "Single shared-host measurement (loadavg 2.4-3.9); no claim for other CPUs or scalar/AVX2 absolute throughput beyond bit-exactness."
+    ]
+  }
+}

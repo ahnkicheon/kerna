@@ -10643,6 +10643,198 @@ def main():
         if not v142_ok:
             failures.append("v1.42.0 section")
 
+        # ==================================================================
+        # 56) v1.43.0 — RegLUT register-blocked, tile-shared 5-trit / 2-bit
+        #     ternary LUT batch (prefill) kernel (runtime/kerna_reglut.h):
+        #     shared L1 tables per token tile, weight reuse across tokens,
+        #     register-resident partial sums, AVX-512 VBMI / AVX2 / scalar
+        #     bit-identical, 4T==1T, arena delta 0; paired benchmark 1T & 4T
+        #     vs kerna_lut_mm and naive loop
+        # ==================================================================
+        v143_ok = True
+        v143_info = {}
+        cc143 = find_compiler(args.cc)
+        v143c_ok = False
+        v143c_info = {}
+        if cc143 is None:
+            v143_ok = False
+            failures.append("v1.43 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.43.0 section")
+        else:
+            src143 = ROOT / "tests" / "test_v143_reglut.c"
+            bin143 = td / "test_v143_reglut"
+            cmd143 = compiler_cmd(cc143) + ["-std=c11", "-O3", "-funroll-loops", "-march=native",
+                                             "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                             str(src143), "-o", str(bin143), "-lm"]
+            pb143 = run(cmd143, env=base_env, timeout=600)
+            checks143 = {}
+            asm143_info = {}
+            if pb143.returncode != 0:
+                v143_ok = False
+                failures.append("v1.43 reglut C test build")
+                print(pb143.stderr[-2500:])
+            else:
+                def _parse_v143(stdout):
+                    d = {}
+                    for ln in stdout.splitlines():
+                        for tok in ln.split():
+                            if tok.startswith("V143_") and "=" in tok:
+                                k, v = tok.split("=", 1)
+                                d[k.strip()] = v
+                    return d
+                def _i143(d, k, dv="-1"):
+                    try:
+                        return int(float(d.get(k, dv)))
+                    except Exception:
+                        return int(dv)
+                def _f143(d, k, dv="nan"):
+                    try:
+                        return float(d.get(k, dv))
+                    except Exception:
+                        return float(dv)
+                e143 = dict(base_env)
+                e143["KERNA_THREADS"] = "1"
+                r143 = run([str(bin143)], env=e143, timeout=900)
+                gk = _parse_v143(r143.stdout)
+                e143s = dict(e143)
+                e143s["KERNA_SIMD"] = "scalar"
+                e143s["V143_QUICK"] = "1"
+                r143s = run([str(bin143)], env=e143s, timeout=900)
+                gks = _parse_v143(r143s.stdout)
+                # AVX2-only build (no AVX-512 path compiled in): -march=haswell
+                bin143a = td / "test_v143_reglut_avx2"
+                cmd143a = compiler_cmd(cc143) + ["-std=c11", "-O3", "-funroll-loops", "-march=haswell",
+                                                  "-ffast-math", "-pthread", "-w", "-I", str(ROOT / "runtime"),
+                                                  str(src143), "-o", str(bin143a), "-lm"]
+                pb143a = run(cmd143a, env=base_env, timeout=600)
+                r143a = None
+                if pb143a.returncode == 0:
+                    e143a = dict(e143)
+                    e143a["V143_QUICK"] = "1"
+                    r143a = run([str(bin143a)], env=e143a, timeout=900)
+                gka = _parse_v143(r143a.stdout) if r143a is not None else {}
+
+                # ---- static contract: constant tables live in .rodata ----
+                probe143 = td / "reglut_probe.c"
+                probe143.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ const int i = argc & 255; (void)argv;\n'
+                                    '  return (int)g_reglut_i2_code[i] + (int)g_reglut_i2_code32[i]\n'
+                                    '       + (int)g_reglut_i2_digits[0][i & 127] + (int)g_reglut_i2_digits[3][i & 127]; }\n')
+                probe143_s = td / "reglut_probe.s"
+                p143s = run(compiler_cmd(cc143) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe143),
+                                                   "-o", str(probe143_s)], env=base_env, timeout=300)
+                ro_ok = False
+                no_ctor_ok = False
+                if p143s.returncode == 0 and probe143_s.exists():
+                    sec143 = None
+                    seen143 = {}
+                    init_arr143 = False
+                    for ln in probe143_s.read_text(errors="replace").splitlines():
+                        st = ln.strip()
+                        if st.startswith(".section"):
+                            sec143 = st
+                            if "init_array" in st:
+                                init_arr143 = True
+                        mm = re.match(r"^(g_reglut_i2_code|g_reglut_i2_code32|g_reglut_i2_digits):", st)
+                        if mm:
+                            seen143[mm.group(1)] = sec143 or ""
+                    ro_ok = (len(seen143) == 3
+                             and all("rodata" in v and "bss" not in v for v in seen143.values()))
+                    no_ctor_ok = not init_arr143
+                hdr_ctor143 = False
+                for hp in (ROOT / "runtime").glob("*.h"):
+                    try:
+                        if re.search(r"__attribute__\s*\(\s*\(\s*constructor", hp.read_text(errors="replace")):
+                            hdr_ctor143 = True
+                    except Exception:
+                        pass
+                asm143_ok = (p143s.returncode == 0 and ro_ok and no_ctor_ok and not hdr_ctor143)
+                asm143_info = {"passed": bool(asm143_ok), "rodata_ok": bool(ro_ok),
+                               "no_init_array": bool(no_ctor_ok), "no_ctor_attr": not hdr_ctor143}
+                checks143["const_tables_rodata"] = asm143_ok
+
+                ratio_keys = [k for k in gk if k.startswith("V143_RATIO_")]
+                ratio_ok = (len(ratio_keys) >= 20
+                            and all(math.isfinite(_f143(gk, k)) and _f143(gk, k) > 0.0
+                                    for k in ratio_keys))
+                checks143.update({
+                    "rc_zero": r143.returncode == 0 and "V143_REGLUT_TESTS_PASS" in r143.stdout,
+                    "scalar_rc_zero": r143s.returncode == 0 and "V143_REGLUT_TESTS_PASS" in r143s.stdout,
+                    "fails_zero": _i143(gk, "V143_FAILS") == 0 and _i143(gks, "V143_FAILS") == 0,
+                    "tests_ge_200": _i143(gk, "V143_TESTS", "0") >= 200,
+                    "parity_elems": _i143(gk, "V143_PARITY_ELEMS", "0") >= 50000,
+                    "parity_shapes": _i143(gk, "V143_PARITY_SHAPES", "0") >= 60,
+                    "parity_zero_diffs": (_i143(gk, "V143_PARITY_DIFF5") == 0
+                                          and _i143(gk, "V143_PARITY_DIFF2") == 0
+                                          and _i143(gk, "V143_PARITY_DIFFCROSS") == 0
+                                          and _i143(gk, "V143_PARITY_VDIFF") == 0
+                                          and _i143(gk, "V143_CRAFTED2_DIFF") == 0
+                                          and _i143(gk, "V143_ADV_DIFF") == 0
+                                          and _i143(gk, "V143_ZERO_DIFF") == 0),
+                    "simd_path_switch": (_i143(gk, "V143_SIMD_PATH", "0") in (512, 2)
+                                         and _i143(gks, "V143_SIMD_PATH") == 0),
+                    "checksum_simd_eq_scalar": (gk.get("V143_CHECKSUM", "a") != "a"
+                                                and gk.get("V143_CHECKSUM") == gks.get("V143_CHECKSUM")),
+                    "pool_4t_1t": (_i143(gk, "V143_POOL_THREADS", "0") == 4
+                                   and _i143(gk, "V143_POOL_DIFF") == 0
+                                   and _i143(gk, "V143_POOL_ELEMS", "0") >= 30000
+                                   and _i143(gk, "V143_POOL_CALLS", "0") >= 12),
+                    "arena_delta_zero": _i143(gk, "V143_ARENA_DELTA") == 0,
+                    "canary_ok": _i143(gk, "V143_CANARY_OK") == 1,
+                    "const_tables_ok": _i143(gk, "V143_CONST_DIFF") == 0,
+                    "bench_runs": (_i143(gk, "V143_BENCH_RUNS", "0") >= 20
+                                   and _i143(gk, "V143_BENCH_PARITY_DIFF") == 0),
+                    "bench_ratios_positive": ratio_ok,
+                    "avx2_build": (pb143a.returncode == 0 and r143a is not None
+                                   and r143a.returncode == 0
+                                   and "V143_REGLUT_TESTS_PASS" in r143a.stdout),
+                    "avx2_path_2": _i143(gka, "V143_SIMD_PATH", "-9") == 2,
+                    "checksum_avx2_eq_simd": (gka.get("V143_CHECKSUM", "a") != "a"
+                                              and gka.get("V143_CHECKSUM") == gk.get("V143_CHECKSUM")),
+                    "avx2_pool_4t": (_i143(gka, "V143_POOL_THREADS", "0") == 4
+                                     and _i143(gka, "V143_POOL_DIFF") == 0),
+                })
+                v143c_ok = all(checks143.values())
+                v143c_info = {
+                    "passed": bool(v143c_ok), "checks": checks143,
+                    "tests": _i143(gk, "V143_TESTS", "0"), "fails": _i143(gk, "V143_FAILS"),
+                    "simd_path": _i143(gk, "V143_SIMD_PATH", "0"),
+                    "checksum": gk.get("V143_CHECKSUM", ""),
+                    "checksum_scalar": gks.get("V143_CHECKSUM", ""),
+                    "checksum_avx2": gka.get("V143_CHECKSUM", ""),
+                    "parity_shapes": _i143(gk, "V143_PARITY_SHAPES", "0"),
+                    "parity_elems": _i143(gk, "V143_PARITY_ELEMS", "0"),
+                    "pool_diff": _i143(gk, "V143_POOL_DIFF"), "pool_elems": _i143(gk, "V143_POOL_ELEMS", "0"),
+                    "pool_calls": _i143(gk, "V143_POOL_CALLS", "0"),
+                    "arena_delta": _i143(gk, "V143_ARENA_DELTA"),
+                    "bench_runs": _i143(gk, "V143_BENCH_RUNS", "0"),
+                    "ratios": {k: _f143(gk, k) for k in sorted(ratio_keys)},
+                    "asm": asm143_info,
+                }
+                if not v143c_ok:
+                    v143_ok = False
+                    failures.append("v1.43 reglut C test")
+                    print(r143.stdout[-3000:])
+                    print("v143 checks:", {k: v for k, v in checks143.items() if not v})
+                print(f"{'PASS' if v143c_ok else 'FAIL'}  test_v143_reglut.c: {v143c_info['tests']} checks, "
+                      f"parity {v143c_info['parity_shapes']} shapes / {v143c_info['parity_elems']} elems 0 diffs, "
+                      f"checksum {v143c_info['checksum']} == scalar {v143c_info['checksum_scalar']} "
+                      f"== avx2 {v143c_info['checksum_avx2']}, simd path {v143c_info['simd_path']}/0/2, "
+                      f"4T==1T diff {v143c_info['pool_diff']}/{v143c_info['pool_elems']} elems, "
+                      f"arena Δ {v143c_info['arena_delta']}, bench runs {v143c_info['bench_runs']}, "
+                      f"const rodata {asm143_info.get('rodata_ok')}")
+                results["v1430_reglut_c"] = v143c_info
+
+        v143_ok = v143_ok and v143c_ok
+        v143_info = {"reglut_c": v143c_info}
+        results["v1430"] = {"passed": bool(v143_ok), **v143_info}
+        print(f"{'PASS' if v143_ok else 'FAIL'}  v1.43.0 section (RegLUT register-blocked tile-shared 5-trit/2-bit LUT batch kernel: "
+              f"shared L1 tables per token tile, weight reuse across tokens, AVX-512 VBMI/AVX2/scalar bit-identical, "
+              f"4T==1T, arena delta 0, paired 1T/4T benchmark, R53/R54 reports)")
+        if not v143_ok:
+            failures.append("v1.43.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

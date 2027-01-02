@@ -18171,4 +18171,14 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_btc_ssm.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.43.0: RegLUT register-blocked, tile-shared 5-trit / 2-bit ternary LUT   */
+/* batch (prefill) kernel (kerna_reglut_* — shared L1 table per token tile,  */
+/* weight reuse across tokens, register-resident partial sums, AVX-512 VBMI */
+/* / AVX2 / scalar bit-identical, 4T==1T, arena delta 0; clean-room C11).    */
+/* Uses lut_mat_t/i2_mat_t, the compile-time digit tables and the VBMI       */
+/* radix-32 table builder from kerna_lut_mm.h (included above).              */
+/* ------------------------------------------------------------------------- */
+#include "kerna_reglut.h"
+
 #endif /* KERNA_H */
