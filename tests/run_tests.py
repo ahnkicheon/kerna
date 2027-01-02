@@ -12357,6 +12357,360 @@ def main():
         if not v148_ok:
             failures.append("v1.48.0 section")
 
+        # ==================================================================
+        # 62) v1.49.0 — BLT Cue-Aware Byte Patcher helper (runtime/
+        #     kerna_cue_patch.h: R66 Part 1b ADOPT fixed-budget 2-byte cue
+        #     table detector (=, $, :, operator/value transitions) vs entropy
+        #     fallback, static const .rodata tables, budget cap enforcement,
+        #     caller scratch -> arena delta 0, 4T == 1T plan, R66 400-line
+        #     coverage win reproduced exactly: cue 754/1200 overall, 375/796
+        #     after '=', 379/404 after '$' vs entropy 0/1200)
+        #     + RowNorm LM-Head Optimizer helper (runtime/kerna_rownorm.h:
+        #     R66 Part 2a ADOPT PRN(G) = P RN(P G), S_RN = -(eta/2) PRN with
+        #     D(S) <= eta, AVX-512/AVX2 fast paths bit-identical to scalar,
+        #     4T pool == 1T, arena delta 0, fp64 parity, row-diameter/Hilbert
+        #     metrics, honest paired bench vs naive scalar) + R66 sanitized
+        #     report (R29-R66)
+        # ==================================================================
+        v149_ok = True
+        v149_info = {}
+        cc149 = find_compiler(args.cc)
+        v149_t_ok = False
+        if cc149 is None:
+            v149_ok = False
+            failures.append("v1.49 C test (no C compiler)")
+            print("FAIL  no C compiler for v1.49.0 section")
+        else:
+            def _parse_v149(stdout, prefix="V149_"):
+                d = {}
+                for ln in stdout.splitlines():
+                    for tok in ln.split():
+                        if tok.startswith(prefix) and "=" in tok:
+                            k, v = tok.split("=", 1)
+                            d[k.strip()] = v
+                return d
+            def _i149(d, k, dv="-999"):
+                try:
+                    return int(float(d.get(k, dv)))
+                except Exception:
+                    return int(dv)
+            def _f149(d, k, dv="nan"):
+                try:
+                    return float(d.get(k, dv))
+                except Exception:
+                    return float(dv)
+
+            src149 = ROOT / "tests" / "test_v149_cue_rownorm.c"
+            bin149 = td / "test_v149_cue_rownorm"
+            # Strict IEEE evaluation order (-ffp-contract=off): scalar == SIMD
+            # bit-exactness and the naive-PRN parity compare need identical
+            # rounding (fast-math allows reassociation/FMA).
+            cmd149 = compiler_cmd(cc149) + ["-std=c11", "-O2", "-march=native",
+                                            "-ffp-contract=off", "-pthread", "-w",
+                                            "-I", str(ROOT / "runtime"),
+                                            str(src149), "-o", str(bin149), "-lm"]
+            pb149 = run(cmd149, env=base_env, timeout=600)
+            if pb149.returncode != 0:
+                v149_ok = False
+                failures.append("v1.49 cue/rownorm C test build")
+                print(pb149.stderr[-2500:])
+            else:
+                e149 = dict(base_env)
+                e149["KERNA_THREADS"] = "4"
+                r149 = run([str(bin149)], env=e149, timeout=1200)
+                g = _parse_v149(r149.stdout)
+                e149q = dict(base_env)
+                e149q["KERNA_THREADS"] = "4"
+                e149q["V149_QUICK"] = "1"
+                r149q = run([str(bin149)], env=e149q, timeout=1200)
+                gq = _parse_v149(r149q.stdout)
+
+                # ---- static hygiene: no .init_array, no constructor attr, no
+                #      heap calls in the headers, const cue tables in .rodata ----
+                probe149 = td / "cue149_probe.c"
+                probe149.write_text('#include "kerna.h"\n'
+                                    'int main(int argc, char **argv){ (void)argv; const int i = argc & 255;\n'
+                                    '  const volatile uint8_t *cl = &kerna_cue_class[i];\n'
+                                    '  const volatile float *ct = &kerna_cue_table[i % 19][0];\n'
+                                    '  const volatile float *ce = &kerna_cue_entropy[i % 19][0];\n'
+                                    '  float b[64] = {0}, scr[64], R[64], A[64]; int32_t off[8];\n'
+                                    '  int n = kerna_cue_line_starts((const uint8_t*)"1+2=3;", 6, 0, 3, off, 8, scr);\n'
+                                    '  kerna_cue_stats_t st; kerna_cue_plan_fixed((const uint8_t*)"1+2=3;", 1, 6, 0, 3, off, 8, scr, &st);\n'
+                                    '  int p = kerna_rownorm_prn_f32(b, 4, 4, R, scr);\n'
+                                    '  int a = kerna_rownorm_apply_f32(A, b, 4, 4, 0.01f, 0.01f, 0.0f, R, scr);\n'
+                                    '  return (int)cl[0] + (int)ct[0] + (int)ce[0] + n + p + a\n'
+                                    '       + kerna_cue_version() + kerna_rownorm_version()\n'
+                                    '       + (int)kerna_cue_budget(32, 0.1) + (int)kerna_rownorm_scratch_floats(32, 48)\n'
+                                    '       + (int)kerna_cue_pool_scratch_floats(33, 4) + (int)kerna_rownorm_flops(32, 48)\n'
+                                    '       + (int)kerna_rownorm_row_diameter(R, 4, 4)\n'
+                                    '       + (int)kerna_rownorm_hilbert_rms(R, 4, 4, b, 1)\n'
+                                    '       + (int)kerna_rownorm_row_mean_max(R, 4, 4) + (int)st.starts; }\n')
+                probe149_s = td / "cue149_probe.s"
+                p149s = run(compiler_cmd(cc149) + ["-std=c11", "-O2", "-march=native", "-w",
+                                                   "-I", str(ROOT / "runtime"), "-S", str(probe149),
+                                                   "-o", str(probe149_s)], env=base_env, timeout=300)
+                no_init_arr = False
+                rodata_tables = False
+                if p149s.returncode == 0 and probe149_s.exists():
+                    asm_txt = probe149_s.read_text(errors="replace")
+                    no_init_arr = ("init_array" not in asm_txt)
+                    ro_blocks = re.findall(r"\.section\s+\.rodata[^\n]*\n(.*?)(?=\n\t\.section|\Z)",
+                                           asm_txt, re.S)
+                    ro_txt = "\n".join(ro_blocks)
+                    rodata_tables = ("\nkerna_cue_table:" in ro_txt
+                                     and "\nkerna_cue_entropy:" in ro_txt
+                                     and "\nkerna_cue_class:" in ro_txt)
+                hdr_ctor149 = False
+                hdr_malloc149 = False
+                hdr_const149 = False
+                for hn in ("kerna_cue_patch.h", "kerna_rownorm.h"):
+                    hp = ROOT / "runtime" / hn
+                    try:
+                        ht = hp.read_text(errors="replace")
+                    except Exception:
+                        ht = ""
+                    if re.search(r"__attribute__\s*\(\s*\(\s*constructor", ht):
+                        hdr_ctor149 = True
+                    if re.search(r"\b(malloc|calloc|realloc)\s*\(|\bfree\s*\(", ht):
+                        hdr_malloc149 = True
+                try:
+                    hc149 = (ROOT / "runtime" / "kerna_cue_patch.h").read_text(errors="replace")
+                    hdr_const149 = ("static const float kerna_cue_table[19][19]" in hc149
+                                    and "static const float kerna_cue_entropy[19][19]" in hc149
+                                    and "static const uint8_t kerna_cue_class[256]" in hc149)
+                except Exception:
+                    hdr_const149 = False
+                static149_ok = bool(p149s.returncode == 0 and no_init_arr and rodata_tables
+                                    and not hdr_ctor149 and not hdr_malloc149 and hdr_const149)
+
+                checks149 = {
+                    "rc_zero": r149.returncode == 0 and "V149_CUE_ROWNORM_TESTS_PASS" in r149.stdout,
+                    "quick_rc_zero": (r149q.returncode == 0
+                                      and "V149_CUE_ROWNORM_TESTS_PASS" in r149q.stdout),
+                    "fails_zero": (_i149(g, "V149_FAILS") == 0 and _i149(gq, "V149_FAILS") == 0),
+                    "tests_ge_100": _i149(g, "V149_TESTS", "0") >= 100,
+                    "static_hygiene": static149_ok,
+                    # C1 tables / classes / budget
+                    "cue_tables": (_i149(g, "V149_CUE_VERSION") == 14900
+                                   and _i149(g, "V149_CUE_CLASS_OK") == 1
+                                   and abs(_f149(g, "V149_CUE_TABLE_TOP") - 0.999837) < 1e-5
+                                   and abs(_f149(g, "V149_CUE_ENT_DEFAULT") - 4.087462841) < 1e-5
+                                   and _i149(g, "V149_CUE_BUDGET_OK") == 1
+                                   and _i149(g, "V149_CUE_BUDGET_32_10") == 3
+                                   and _i149(g, "V149_CUE_SCORE_OK") == 1),
+                    # C2 R66 coverage reproduction (exact counts)
+                    "cue_r66_cue": (_i149(g, "V149_CUE_CUE_OVERALL_HIT") == 754
+                                    and _i149(g, "V149_CUE_CUE_OVERALL_TOT") == 1200
+                                    and _i149(g, "V149_CUE_CUE_EQ_HIT") == 375
+                                    and _i149(g, "V149_CUE_CUE_EQ_TOT") == 796
+                                    and _i149(g, "V149_CUE_CUE_DOLLAR_HIT") == 379
+                                    and _i149(g, "V149_CUE_CUE_DOLLAR_TOT") == 404
+                                    and _i149(g, "V149_CUE_CUE_CTRL_HIT") == 0
+                                    and _i149(g, "V149_CUE_CUE_CTRL_TOT") == 1200
+                                    and abs(_f149(g, "V149_CUE_CUE_OVERALL_RATIO") - 0.628333) < 1e-5
+                                    and abs(_f149(g, "V149_CUE_CUE_EQ_RATIO") - 0.471106) < 1e-5
+                                    and abs(_f149(g, "V149_CUE_CUE_DOLLAR_RATIO") - 0.938119) < 1e-5),
+                    "cue_r66_entropy": (_i149(g, "V149_CUE_ENT_OVERALL_HIT") == 0
+                                        and _i149(g, "V149_CUE_ENT_OVERALL_TOT") == 1200
+                                        and _i149(g, "V149_CUE_ENT_EQ_HIT") == 0
+                                        and _i149(g, "V149_CUE_ENT_DOLLAR_HIT") == 0
+                                        and _i149(g, "V149_CUE_ENT_CTRL_HIT") == 218
+                                        and _i149(g, "V149_CUE_ENT_CTRL_TOT") == 1200
+                                        and abs(_f149(g, "V149_CUE_ENT_CTRL_RATIO") - 0.181667) < 1e-5),
+                    "cue_r66_marker": (_i149(g, "V149_CUE_MARK_OVERALL_HIT") == 800
+                                       and _i149(g, "V149_CUE_MARK_EQ_HIT") == 528
+                                       and _i149(g, "V149_CUE_MARK_DOLLAR_HIT") == 272
+                                       and abs(_f149(g, "V149_CUE_MARK_OVERALL_RATIO") - 0.666667) < 1e-5),
+                    # C3 budget cap / guards / replay / mixed stream
+                    "cue_rules": (_i149(g, "V149_CUE_GUARDS_OK") == 1
+                                  and _i149(g, "V149_CUE_BUDGET_CAP_OK") == 1
+                                  and _i149(g, "V149_CUE_REPLAY_OK") == 1
+                                  and _i149(g, "V149_CUE_MIXED_OK") == 1
+                                  and _i149(g, "V149_CUE_VALID_LEN_OK") == 1
+                                  and _i149(g, "V149_CUE_PLAN_CAP_OK") == 1),
+                    # C4 4T pool == 1T + arena
+                    "cue_pool": (_i149(g, "V149_CUE_POOL_THREADS") == 4
+                                 and _i149(g, "V149_CUE_POOL_CALLS", "0") >= 3
+                                 and _i149(g, "V149_CUE_POOL_OFFS") == 3600
+                                 and _i149(g, "V149_CUE_POOL_DIFF") == 0
+                                 and _i149(g, "V149_CUE_ARENA_DELTA") == 0
+                                 and _i149(g, "V149_CUE_CANARY_OK") == 1),
+                    # R1 RowNorm tables / guards
+                    "rn_tables": (_i149(g, "V149_RN_VERSION") == 14900
+                                  and _i149(g, "V149_RN_SCRATCH_32x48") == 80
+                                  and _i149(g, "V149_RN_SCRATCH_64x64") == 128
+                                  and _i149(g, "V149_RN_GUARDS_OK") == 1),
+                    # R2 fp64 parity + R66 geometry properties
+                    "rn_fp64": (_i149(g, "V149_RN_FIXTURES") == 8
+                                and _f149(g, "V149_RN_F64_REL_MAX") < 1e-4
+                                and _i149(g, "V149_RN_F64_ELEMS", "0") >= 10000
+                                and _i149(g, "V149_RN_ZERO_ROW_OK") == 1
+                                and _f149(g, "V149_RN_MEAN_MAX") < 1e-5
+                                and _f149(g, "V149_RN_SHIFT_MAX") < 1e-4
+                                and _f149(g, "V149_RN_SCALE_MAX") < 1e-5),
+                    "rn_geometry": (_f149(g, "V149_RN_DIAM_PRN") <= 2.00001
+                                    and _f149(g, "V149_RN_DIAM_PRN") > 0.5
+                                    and _i149(g, "V149_RN_DIAM_BOUND_OK") == 1
+                                    and _f149(g, "V149_RN_DIAM_STEP_ETA") <= 1.0001
+                                    and _i149(g, "V149_RN_APPLY_OK") == 1
+                                    and _f149(g, "V149_RN_APPLY_DIAM_RATIO") <= 1.0001
+                                    and _f149(g, "V149_RN_HILBERT_SHIFT") < 1e-12
+                                    and _f149(g, "V149_RN_HILBERT_MANUAL_DIFF") < 1e-6),
+                    # R3 SIMD == scalar == avx2 bit-exact
+                    "rn_bitexact": (_i149(g, "V149_RN_PATH_SCALAR") == 0
+                                    and _i149(g, "V149_RN_BITDIFF_SCALAR") == 0
+                                    and _i149(g, "V149_RN_BITDIFF_AVX2") == 0
+                                    and _i149(g, "V149_RN_SIMD_ELEMS", "0") >= 10000
+                                    and _i149(g, "V149_RN_PATH_DEFAULT", "-1") >= 0
+                                    and (_i149(g, "V149_RN_SIMD_AVX2_AVAIL") == 0
+                                         or _i149(g, "V149_RN_PATH_AVX2") == 2)),
+                    # R4 4T pool == 1T + arena
+                    "rn_pool": (_i149(g, "V149_RN_POOL_THREADS") == 4
+                                and _i149(g, "V149_RN_POOL_CALLS", "0") >= 5
+                                and _i149(g, "V149_RN_POOL_ELEMS", "0") >= 10000
+                                and _i149(g, "V149_RN_POOL_DIFF") == 0
+                                and _i149(g, "V149_RN_POOL_APPLY_DIFF") == 0
+                                and _i149(g, "V149_RN_ARENA_DELTA") == 0
+                                and _i149(g, "V149_RN_CANARY_OK") == 1),
+                    # R5 analytic O(V*d) FLOPs accounting
+                    "rn_flops": (abs(_f149(g, "V149_RN_FLOPS_32x48") - 12416.0) < 1e-6
+                                 and abs(_f149(g, "V149_RN_FLOPS_64x64") - 32960.0) < 1e-6),
+                    # R6 paired bench: reported honestly, no speed threshold
+                    "rn_bench": (_i149(g, "V149_RN_BENCH_RUNS", "0") >= 30
+                                 and _i149(g, "V149_RN_BENCH_PARITY_DIFF") == 0
+                                 and _f149(g, "V149_RN_BENCH_FAST_US") > 0
+                                 and _f149(g, "V149_RN_BENCH_NAIVE_US") > 0
+                                 and math.isfinite(_f149(g, "V149_RN_BENCH_FAST_US"))
+                                 and math.isfinite(_f149(g, "V149_RN_BENCH_NAIVE_US"))
+                                 and math.isfinite(_f149(g, "V149_RN_BENCH_SPEEDUP"))),
+                }
+                v149_t_ok = all(checks149.values())
+                v149_info = {
+                    "passed": bool(v149_t_ok), "checks": checks149,
+                    "tests": _i149(g, "V149_TESTS", "0"), "fails": _i149(g, "V149_FAILS"),
+                    "static": {"no_init_array": bool(no_init_arr), "rodata_tables": bool(rodata_tables),
+                               "no_ctor_attr": not hdr_ctor149, "no_heap_calls": not hdr_malloc149,
+                               "const_tables": bool(hdr_const149)},
+                    "cue": {
+                        "version": _i149(g, "V149_CUE_VERSION"),
+                        "table_top": _f149(g, "V149_CUE_TABLE_TOP"),
+                        "ent_default": _f149(g, "V149_CUE_ENT_DEFAULT"),
+                        "budget_32_10": _i149(g, "V149_CUE_BUDGET_32_10"),
+                        "corpus_lines": _i149(g, "V149_CUE_CORPUS_LINES"),
+                        "cue_overall": [_i149(g, "V149_CUE_CUE_OVERALL_HIT"), _i149(g, "V149_CUE_CUE_OVERALL_TOT")],
+                        "cue_eq": [_i149(g, "V149_CUE_CUE_EQ_HIT"), _i149(g, "V149_CUE_CUE_EQ_TOT")],
+                        "cue_dollar": [_i149(g, "V149_CUE_CUE_DOLLAR_HIT"), _i149(g, "V149_CUE_CUE_DOLLAR_TOT")],
+                        "cue_ctrl": [_i149(g, "V149_CUE_CUE_CTRL_HIT"), _i149(g, "V149_CUE_CUE_CTRL_TOT")],
+                        "cue_overall_ratio": _f149(g, "V149_CUE_CUE_OVERALL_RATIO"),
+                        "cue_eq_ratio": _f149(g, "V149_CUE_CUE_EQ_RATIO"),
+                        "cue_dollar_ratio": _f149(g, "V149_CUE_CUE_DOLLAR_RATIO"),
+                        "ent_overall": [_i149(g, "V149_CUE_ENT_OVERALL_HIT"), _i149(g, "V149_CUE_ENT_OVERALL_TOT")],
+                        "ent_eq_hit": _i149(g, "V149_CUE_ENT_EQ_HIT"),
+                        "ent_dollar_hit": _i149(g, "V149_CUE_ENT_DOLLAR_HIT"),
+                        "ent_ctrl": [_i149(g, "V149_CUE_ENT_CTRL_HIT"), _i149(g, "V149_CUE_ENT_CTRL_TOT")],
+                        "ent_ctrl_ratio": _f149(g, "V149_CUE_ENT_CTRL_RATIO"),
+                        "mark_overall": _i149(g, "V149_CUE_MARK_OVERALL_HIT"),
+                        "mark_eq": _i149(g, "V149_CUE_MARK_EQ_HIT"),
+                        "mark_dollar": _i149(g, "V149_CUE_MARK_DOLLAR_HIT"),
+                        "guards_ok": _i149(g, "V149_CUE_GUARDS_OK"),
+                        "budget_cap_ok": _i149(g, "V149_CUE_BUDGET_CAP_OK"),
+                        "replay_ok": _i149(g, "V149_CUE_REPLAY_OK"),
+                        "mixed_ok": _i149(g, "V149_CUE_MIXED_OK"),
+                        "valid_len_ok": _i149(g, "V149_CUE_VALID_LEN_OK"),
+                        "plan_cap_ok": _i149(g, "V149_CUE_PLAN_CAP_OK"),
+                        "pool_threads": _i149(g, "V149_CUE_POOL_THREADS"),
+                        "pool_calls": _i149(g, "V149_CUE_POOL_CALLS", "0"),
+                        "pool_offs": _i149(g, "V149_CUE_POOL_OFFS"),
+                        "pool_diff": _i149(g, "V149_CUE_POOL_DIFF"),
+                        "arena_delta": _i149(g, "V149_CUE_ARENA_DELTA"),
+                        "canary_ok": _i149(g, "V149_CUE_CANARY_OK"),
+                    },
+                    "rownorm": {
+                        "version": _i149(g, "V149_RN_VERSION"),
+                        "scratch_32x48": _i149(g, "V149_RN_SCRATCH_32x48"),
+                        "scratch_64x64": _i149(g, "V149_RN_SCRATCH_64x64"),
+                        "fixtures": _i149(g, "V149_RN_FIXTURES"),
+                        "f64_rel_max": _f149(g, "V149_RN_F64_REL_MAX"),
+                        "f64_elems": _i149(g, "V149_RN_F64_ELEMS", "0"),
+                        "mean_max": _f149(g, "V149_RN_MEAN_MAX"),
+                        "shift_max": _f149(g, "V149_RN_SHIFT_MAX"),
+                        "scale_max": _f149(g, "V149_RN_SCALE_MAX"),
+                        "diam_prn": _f149(g, "V149_RN_DIAM_PRN"),
+                        "diam_step_eta": _f149(g, "V149_RN_DIAM_STEP_ETA"),
+                        "zero_row_ok": _i149(g, "V149_RN_ZERO_ROW_OK"),
+                        "diam_bound_ok": _i149(g, "V149_RN_DIAM_BOUND_OK"),
+                        "hilbert_shift": _f149(g, "V149_RN_HILBERT_SHIFT"),
+                        "hilbert_manual_diff": _f149(g, "V149_RN_HILBERT_MANUAL_DIFF"),
+                        "apply_ok": _i149(g, "V149_RN_APPLY_OK"),
+                        "apply_diam_ratio": _f149(g, "V149_RN_APPLY_DIAM_RATIO"),
+                        "path_default": _i149(g, "V149_RN_PATH_DEFAULT"),
+                        "path_scalar": _i149(g, "V149_RN_PATH_SCALAR"),
+                        "path_avx2": _i149(g, "V149_RN_PATH_AVX2"),
+                        "simd_elems": _i149(g, "V149_RN_SIMD_ELEMS", "0"),
+                        "bitdiff_scalar": _i149(g, "V149_RN_BITDIFF_SCALAR"),
+                        "bitdiff_avx2": _i149(g, "V149_RN_BITDIFF_AVX2"),
+                        "avx2_avail": _i149(g, "V149_RN_SIMD_AVX2_AVAIL"),
+                        "checksum": g.get("V149_RN_CHECKSUM"),
+                        "pool_threads": _i149(g, "V149_RN_POOL_THREADS"),
+                        "pool_calls": _i149(g, "V149_RN_POOL_CALLS", "0"),
+                        "pool_elems": _i149(g, "V149_RN_POOL_ELEMS", "0"),
+                        "pool_diff": _i149(g, "V149_RN_POOL_DIFF"),
+                        "pool_apply_diff": _i149(g, "V149_RN_POOL_APPLY_DIFF"),
+                        "arena_delta": _i149(g, "V149_RN_ARENA_DELTA"),
+                        "canary_ok": _i149(g, "V149_RN_CANARY_OK"),
+                        "flops_32x48": _f149(g, "V149_RN_FLOPS_32x48"),
+                        "flops_64x64": _f149(g, "V149_RN_FLOPS_64x64"),
+                        "bench_runs": _i149(g, "V149_RN_BENCH_RUNS", "0"),
+                        "bench_parity_diff": _i149(g, "V149_RN_BENCH_PARITY_DIFF"),
+                        "bench_fast_us": _f149(g, "V149_RN_BENCH_FAST_US"),
+                        "bench_naive_us": _f149(g, "V149_RN_BENCH_NAIVE_US"),
+                        "bench_speedup": _f149(g, "V149_RN_BENCH_SPEEDUP"),
+                        "bench_wins": _i149(g, "V149_RN_BENCH_WINS"),
+                    },
+                }
+                if not v149_t_ok:
+                    v149_ok = False
+                    failures.append("v1.49 cue/rownorm C test")
+                    print(r149.stdout[-3000:])
+                    print("v149 checks:", {k: v for k, v in checks149.items() if not v})
+                print(f"{'PASS' if v149_t_ok else 'FAIL'}  test_v149_cue_rownorm.c: "
+                      f"{v149_info['tests']} checks, CUE cue {v149_info['cue']['cue_overall'][0]}/"
+                      f"{v149_info['cue']['cue_overall'][1]} (eq {v149_info['cue']['cue_eq'][0]}/"
+                      f"{v149_info['cue']['cue_eq'][1]}, $ {v149_info['cue']['cue_dollar'][0]}/"
+                      f"{v149_info['cue']['cue_dollar'][1]}) vs entropy "
+                      f"{v149_info['cue']['ent_overall'][0]}/{v149_info['cue']['ent_overall'][1]} "
+                      f"(ctrl {v149_info['cue']['ent_ctrl'][0]}/{v149_info['cue']['ent_ctrl'][1]}), "
+                      f"marker {v149_info['cue']['mark_overall']}; pool 4T==1T diff "
+                      f"{v149_info['cue']['pool_diff']} of {v149_info['cue']['pool_offs']}, arena Δ "
+                      f"{v149_info['cue']['arena_delta']}; RN fp64 rel "
+                      f"{v149_info['rownorm']['f64_rel_max']:.3e} ({v149_info['rownorm']['fixtures']} "
+                      f"fixtures/{v149_info['rownorm']['f64_elems']} elems), paths default/scalar/avx2 "
+                      f"{v149_info['rownorm']['path_default']}/{v149_info['rownorm']['path_scalar']}/"
+                      f"{v149_info['rownorm']['path_avx2']}, bitdiff scalar/avx2 "
+                      f"{v149_info['rownorm']['bitdiff_scalar']}/{v149_info['rownorm']['bitdiff_avx2']} "
+                      f"of {v149_info['rownorm']['simd_elems']} elems, pool 4T==1T "
+                      f"{v149_info['rownorm']['pool_diff']}/{v149_info['rownorm']['pool_apply_diff']} "
+                      f"of {v149_info['rownorm']['pool_elems']}, arena Δ "
+                      f"{v149_info['rownorm']['arena_delta']}, D(PRN) "
+                      f"{v149_info['rownorm']['diam_prn']:.4f}, D(S)/eta "
+                      f"{v149_info['rownorm']['diam_step_eta']:.4f}, bench fast/naive us "
+                      f"{v149_info['rownorm']['bench_fast_us']:.3f}/"
+                      f"{v149_info['rownorm']['bench_naive_us']:.3f} "
+                      f"x{v149_info['rownorm']['bench_speedup']:.2f} (wins "
+                      f"{v149_info['rownorm']['bench_wins']}/15, parity diff "
+                      f"{v149_info['rownorm']['bench_parity_diff']})")
+                results["v1490_cue_rownorm_c"] = v149_info
+
+        v149_ok = v149_t_ok and cc149 is not None
+        results["v1490"] = {"passed": bool(v149_ok), **v149_info}
+        print(f"{'PASS' if v149_ok else 'FAIL'}  v1.49.0 section (BLT cue-aware byte patcher "
+              f"helper: R66 400-line coverage win reproduced exactly, static const .rodata cue/entropy "
+              f"tables, budget cap enforcement, 4T==1T plan, arena Δ 0; RowNorm LM-head helper: PRN=P RN(P G), "
+              f"D(S_RN)<=eta, AVX-512/AVX2==scalar bit-exact, 4T==1T, fp64 parity, paired bench vs naive "
+              f"scalar; R66 sanitized report)")
+        if not v149_ok:
+            failures.append("v1.49.0 section")
+
         results["passed"] = len(failures) == 0
         results["failures"] = failures
 

@@ -18257,4 +18257,20 @@ static inline uint64_t kerna_kv_block_hash(const int32_t *tokens, int n, int loo
 /* ------------------------------------------------------------------------- */
 #include "kerna_2dsd_kv.h"
 
+/* ------------------------------------------------------------------------- */
+/* v1.49.0: BLT Cue-Aware Byte Patcher helper (kerna_cue_* — R66 Part 1b      */
+/* ADOPT: fixed-budget 2-byte cue-table boundary detector + entropy fallback, */
+/* static const .rodata cue/entropy tables, budget cap enforcement, caller    */
+/* scratch only -> arena delta 0, 4T == 1T deterministic plan).              */
+/* ------------------------------------------------------------------------- */
+#include "kerna_cue_patch.h"
+
+/* ------------------------------------------------------------------------- */
+/* v1.49.0: RowNorm LM-Head Optimizer helper (kerna_rownorm_* — R66 Part 2a   */
+/* ADOPT: PRN(G) = P RN(P G), S_RN = -(eta/2) PRN with row diameter <= eta,   */
+/* AVX-512/AVX2 fast paths bit-identical to scalar, 4T pool == 1T, caller    */
+/* scratch only -> arena delta 0, R66 row-diameter / Hilbert metrics).       */
+/* ------------------------------------------------------------------------- */
+#include "kerna_rownorm.h"
+
 #endif /* KERNA_H */
